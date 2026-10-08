@@ -1,0 +1,45 @@
+"""Human-in-the-loop approval interception and model-initiated input tools."""
+
+from __future__ import annotations
+
+from pydantic import BaseModel, ConfigDict, model_validator
+
+from dura_agent.core.hooks.tool_call import ToolCallExtensionPoint
+from dura_agent.extensions.builtin.hitl.approval import ApprovalConfig, ApprovalInterceptor
+from dura_agent.extensions.builtin.hitl.tool import AskUserTool, InputConfig
+from dura_agent.extensions.contracts import Extension
+
+__all__ = [
+    "ApprovalConfig",
+    "ApprovalInterceptor",
+    "AskUserTool",
+    "HitlConfig",
+    "InputConfig",
+    "hitl_extension",
+]
+
+
+class HitlConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    approval: ApprovalConfig | None = None
+    input: InputConfig | None = None
+
+    @model_validator(mode="after")
+    def require_policy(self) -> HitlConfig:
+        if self.approval is None and self.input is None:
+            raise ValueError("HITL requires an approval or input policy")
+        return self
+
+
+def hitl_extension(config: HitlConfig) -> Extension:
+    return Extension(
+        id="hitl",
+        version="1",
+        tools=(AskUserTool(config.input),) if config.input is not None else (),
+        tool_call=ToolCallExtensionPoint(
+            interceptors=(ApprovalInterceptor(config=config.approval),)
+            if config.approval is not None
+            else (),
+        ),
+    )
