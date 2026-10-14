@@ -1,1 +1,1 @@
-"""Model and tool execution through core ports and locally composed hooks."""
+"""Model and tool execution through core contracts and local call pipelines."""

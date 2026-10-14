@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 from dura_agent.core.interaction import InputRequest, validate_schema
-from dura_agent.core.tools import ToolDefinition, ToolExecutionError
+from dura_agent.core.tools import ToolDefinition
 
 
 class InputConfig(BaseModel):
@@ -47,6 +47,10 @@ class AskUserTool:
         self._config = config.model_copy(deep=True)
 
     @property
+    def arguments_type(self) -> type[AskUserArguments]:
+        return AskUserArguments
+
+    @property
     def definition(self) -> ToolDefinition:
         return ToolDefinition(
             name="ask_user",
@@ -56,16 +60,12 @@ class AskUserTool:
             binding=self._config.model_dump(mode="json"),
         )
 
-    async def invoke(self, arguments: dict[str, JsonValue]) -> InputRequest:
-        try:
-            parsed = AskUserArguments.model_validate(arguments, strict=True)
-        except ValidationError as error:
-            raise ToolExecutionError(f"invalid ask_user arguments: {error}") from error
+    async def invoke(self, arguments: AskUserArguments) -> InputRequest:
         timeout = self._config.timeout_seconds
         return InputRequest(
             kind="input",
-            prompt=parsed.prompt,
-            input_schema=parsed.input_schema,
+            prompt=arguments.prompt,
+            input_schema=arguments.input_schema,
             allowed_actors=tuple(self._config.allowed_actors),
             expires_at=datetime.now(UTC) + timedelta(seconds=timeout) if timeout else None,
         )

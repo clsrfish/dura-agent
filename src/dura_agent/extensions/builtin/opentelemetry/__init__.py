@@ -40,13 +40,9 @@ from opentelemetry.context import Context
 from opentelemetry.metrics import MeterProvider, NoOpMeterProvider
 from opentelemetry.trace import Link, NoOpTracerProvider, SpanContext, TracerProvider
 
-from dura_agent.core.hooks.event_commit import EventCommitExtensionPoint
-from dura_agent.core.hooks.model_call import ModelCallExtensionPoint
-from dura_agent.core.hooks.run import RunExtensionPoint
-from dura_agent.core.hooks.tool_call import ToolCallExtensionPoint
-from dura_agent.core.session.models import EventEnvelope
+from dura_agent.core.storage import EventEnvelope
 from dura_agent.extensions.builtin.opentelemetry.genai import GenAIObserver, OpenTelemetryConfig
-from dura_agent.extensions.contracts import Extension
+from dura_agent.extensions.contracts import CallContributions, Extension
 
 if TYPE_CHECKING:
     from dura_agent.extensions.registry import ExtensionRegistry
@@ -75,17 +71,15 @@ def opentelemetry_extension(
     return Extension(
         id="opentelemetry",
         version="1",
-        model_call=ModelCallExtensionPoint(observers=(observer.model_observer(),)),
-        tool_call=ToolCallExtensionPoint(observers=(observer.tool_observer(),)),
-        run=RunExtensionPoint(observers=(observer.run_observer(),)),
-        event_commit=EventCommitExtensionPoint(
-            observers=(
-                OpenTelemetryObserver(
-                    tracer_provider=tracer_provider,
-                    meter_provider=meter_provider,
-                    causal_cache_size=config.causal_cache_size,
-                ),
-            )
+        model_call=CallContributions(observers=(observer.model_observer(),)),
+        tool_call=CallContributions(observers=(observer.tool_observer(),)),
+        run=(observer.run_observer(),),
+        event_commit=(
+            OpenTelemetryObserver(
+                tracer_provider=tracer_provider,
+                meter_provider=meter_provider,
+                causal_cache_size=config.causal_cache_size,
+            ),
         ),
     )
 
@@ -130,7 +124,7 @@ class OpenTelemetryObserver:
         if causal_cache_size < 0:
             raise ValueError("causal_cache_size must be nonnegative")
         self._causal_cache_size = causal_cache_size
-        self._contexts: OrderedDict[tuple[str, str, str], SpanContext] = OrderedDict()
+        self._contexts: OrderedDict[tuple[str, str], SpanContext] = OrderedDict()
         tracer_provider = tracer_provider if tracer_provider is not None else NoOpTracerProvider()
         meter_provider = meter_provider if meter_provider is not None else NoOpMeterProvider()
         self._tracer = tracer_provider.get_tracer("dura_agent.extensions.builtin.opentelemetry")
@@ -165,8 +159,7 @@ class OpenTelemetryObserver:
     def _record_span(self, envelope: EventEnvelope) -> None:
         event = envelope.event
         attributes: dict[str, str | int] = {
-            "dura_agent.session.id": envelope.session_id,
-            "dura_agent.agent.id": envelope.agent_id,
+            "dura_agent.session.id": envelope.event.session_id,
             "dura_agent.event.id": event.event_id,
             "dura_agent.event.type": event.event_type,
             "dura_agent.event.index": envelope.event_index,
@@ -198,7 +191,10 @@ class OpenTelemetryObserver:
         links: list[Link] = []
         causation_id = event.causation_id
         if causation_id is not None:
-            cause_key = (envelope.session_id, envelope.agent_id, causation_id)
+            cause_key = (
+                envelope.event.session_id,
+                causation_id,
+            )
             cause_context = self._contexts.get(cause_key)
             if cause_context is not None:
                 self._contexts.move_to_end(cause_key)
@@ -221,7 +217,10 @@ class OpenTelemetryObserver:
         finally:
             span.end(end_time=timestamp)
         if self._causal_cache_size and span_context.is_valid and span_context.trace_flags.sampled:
-            key = (envelope.session_id, envelope.agent_id, event.event_id)
+            key = (
+                envelope.event.session_id,
+                event.event_id,
+            )
             self._contexts[key] = span_context
             self._contexts.move_to_end(key)
             while len(self._contexts) > self._causal_cache_size:

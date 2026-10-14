@@ -31,6 +31,11 @@ def validate_schema(schema: dict[str, JsonValue]) -> dict[str, JsonValue]:
 
 
 class InputRequest(BaseModel):
+    """Durable request shared by approval interceptors and input tools.
+
+    Their execution entry points remain separate.
+    """
+
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     request_id: str = Field(default_factory=lambda: str(uuid4()), min_length=1)
@@ -83,10 +88,11 @@ class InputResponse(BaseModel):
 def validate_response(
     request: InputRequest, response: InputResponse, *, now: datetime | None = None
 ) -> None:
-    """Validate before persistence; replay uses the durable receipt time.
+    """Validate before commit; replay must use persisted receipt time to preserve acceptance.
 
-    The caller authenticates actors. Empty actor lists allow any authenticated
-    actor for input only. External schema references are never fetched.
+    Callers authenticate actors; this function only checks who may answer. An empty
+    allowlist permits any actor for ordinary input, but approvals require an explicit
+    allowlist. Schema validation does not load external references.
     """
     evaluated_at = datetime.now(UTC) if now is None else now
     if evaluated_at.tzinfo is None or evaluated_at.utcoffset() is None:

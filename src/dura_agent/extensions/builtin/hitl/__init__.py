@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
-from dura_agent.core.hooks.tool_call import ToolCallExtensionPoint
+from dura_agent.core.tools import BoundTool
 from dura_agent.extensions.builtin.hitl.approval import ApprovalConfig, ApprovalInterceptor
 from dura_agent.extensions.builtin.hitl.tool import AskUserTool, InputConfig
-from dura_agent.extensions.contracts import Extension
+from dura_agent.extensions.contracts import CallContributions, Extension
 
 __all__ = [
     "ApprovalConfig",
@@ -36,8 +36,8 @@ def hitl_extension(config: HitlConfig) -> Extension:
     return Extension(
         id="hitl",
         version="1",
-        tools=(AskUserTool(config.input),) if config.input is not None else (),
-        tool_call=ToolCallExtensionPoint(
+        tools=(BoundTool(AskUserTool(config.input)),) if config.input is not None else (),
+        tool_call=CallContributions(
             interceptors=(ApprovalInterceptor(config=config.approval),)
             if config.approval is not None
             else (),

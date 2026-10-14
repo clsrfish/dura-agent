@@ -1,17 +1,17 @@
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 from pydantic import BaseModel, Field, JsonValue
 
-from dura_agent.core.hooks.tool_call import ToolCallExtensionPoint
-from dura_agent.core.interception import Continue, InterceptorContext
+from dura_agent.core.execution import Continue, InterceptionPhase, InterceptorContext
+from dura_agent.core.profile import AgentProfile, ExtensionSpec
 from dura_agent.extensions.builtin import default_extension_registry
 from dura_agent.extensions.builtin.hitl import ApprovalConfig, HitlConfig, hitl_extension
 from dura_agent.extensions.builtin.tool_budget import ToolCallBudgetConfig, tool_budget_extension
-from dura_agent.extensions.contracts import Extension
+from dura_agent.extensions.contracts import CallContributions, Extension
 from dura_agent.extensions.registry import ExtensionRegistry
-from dura_agent.extensions.spec import ExtensionSpec
-from dura_agent.profiles import AgentProfile, load_agent_profile
+from dura_agent.profiles import load_agent_profile
 from dura_agent.profiles.frontmatter import parse_frontmatter
 
 
@@ -20,6 +20,8 @@ class BudgetConfig(BaseModel):
 
 
 class CustomInterceptor:
+    phases: ClassVar[tuple[InterceptionPhase, ...]] = ("before",)
+
     id = "custom"
     version = "1"
 
@@ -38,7 +40,7 @@ def custom_extension(config: BudgetConfig) -> Extension:
     return Extension(
         id="custom",
         version="1",
-        tool_call=ToolCallExtensionPoint(interceptors=(CustomInterceptor(config),)),
+        tool_call=CallContributions(interceptors=(CustomInterceptor(config),)),
     )
 
 
@@ -259,7 +261,7 @@ def test_registry_rejects_mismatched_extension_identity() -> None:
         lambda config: Extension(
             id="wrong",
             version="1",
-            tool_call=ToolCallExtensionPoint(interceptors=(CustomInterceptor(config),)),
+            tool_call=CallContributions(interceptors=(CustomInterceptor(config),)),
         ),
     )
     with pytest.raises(ValueError, match="mismatched"):

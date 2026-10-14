@@ -5,6 +5,8 @@ import sys
 from collections.abc import Iterable
 from pathlib import Path
 
+from dura_agent.core.storage import EventEnvelope
+
 PACKAGE = Path(__file__).parents[1] / "src" / "dura_agent"
 
 
@@ -13,6 +15,39 @@ def test_package_root_only_exposes_assembly() -> None:
     assert {
         path.name for path in PACKAGE.iterdir() if path.is_dir() and path.name != "__pycache__"
     } == {"core", "runtime", "host", "extensions", "profiles", "adapters"}
+
+
+def test_core_is_grouped_by_domain_without_forwarding_modules() -> None:
+    core = PACKAGE / "core"
+    assert {path.name for path in core.glob("*.py")} == {
+        "__init__.py",
+        "_async.py",
+        "events.py",
+        "profile.py",
+        "model.py",
+        "operations.py",
+        "interaction.py",
+        "execution.py",
+        "storage.py",
+    }
+    assert {
+        path.name for path in core.iterdir() if path.is_dir() and path.name != "__pycache__"
+    } == {
+        "session",
+        "tools",
+    }
+    from dura_agent.core.events import ExtensionArtifact
+    from dura_agent.core.model import ModelProvider, ModelRequest, ModelResponse, ModelSettings
+    from dura_agent.core.profile import AgentProfile, ExtensionSpec, ResourceDocument
+    from dura_agent.core.storage import RuntimeStore, ToolExecutionStore
+
+    for module, definitions in (
+        ("events", (ExtensionArtifact,)),
+        ("model", (ModelProvider, ModelRequest, ModelResponse, ModelSettings)),
+        ("profile", (AgentProfile, ExtensionSpec, ResourceDocument)),
+        ("storage", (EventEnvelope, RuntimeStore, ToolExecutionStore)),
+    ):
+        assert all(item.__module__ == f"dura_agent.core.{module}" for item in definitions)
 
 
 def test_tool_mechanisms_share_one_core_package() -> None:
@@ -32,7 +67,7 @@ def test_core_has_no_outward_dependencies() -> None:
         allowed=("dura_agent.core",),
     )
     _assert_internal_imports(
-        [PACKAGE / "core" / "pipeline.py"],
+        [PACKAGE / "core" / "_async.py"],
         allowed=(),
     )
     _assert_internal_imports(
@@ -42,51 +77,75 @@ def test_core_has_no_outward_dependencies() -> None:
                 "events.py",
                 "interaction.py",
                 "operations.py",
-                "messages.py",
+                "model.py",
                 "tools/contracts.py",
-                "runs.py",
+                "profile.py",
             )
         ),
         allowed=(
             "dura_agent.core.events",
             "dura_agent.core.interaction",
             "dura_agent.core.operations",
+            "dura_agent.core.model",
+            "dura_agent.core.tools.contracts",
         ),
     )
 
 
-def test_session_and_ports_only_depend_on_domain_contracts() -> None:
+def test_session_storage_and_execution_depend_on_domain_models() -> None:
     _assert_internal_imports(
         (PACKAGE / "core" / "session").rglob("*.py"),
         allowed=(
             "dura_agent.core.events",
             "dura_agent.core.operations",
             "dura_agent.core.session",
+            "dura_agent.core.model",
+            "dura_agent.core.tools.contracts",
+            "dura_agent.core.storage",
         ),
     )
     _assert_internal_imports(
-        (PACKAGE / "core" / "ports").rglob("*.py"),
+        [PACKAGE / "core" / "storage.py"],
         allowed=(
             "dura_agent.core.operations",
             "dura_agent.core.events",
-            "dura_agent.core.messages",
             "dura_agent.core.tools",
             "dura_agent.core.session",
-            "dura_agent.core.ports",
         ),
     )
     _assert_internal_imports(
-        (PACKAGE / "core" / "hooks").rglob("*.py"),
+        [PACKAGE / "core" / "execution.py"],
         allowed=(
-            "dura_agent.core.interception",
             "dura_agent.core.operations",
             "dura_agent.core.events",
-            "dura_agent.core.pipeline",
-            "dura_agent.core.runs",
+            "dura_agent.core.interaction",
             "dura_agent.core.session",
-            "dura_agent.core.hooks",
+            "dura_agent.core.model",
+            "dura_agent.core.storage",
         ),
     )
+
+
+def test_contribution_groups_belong_to_extensions_not_core() -> None:
+    from dura_agent.extensions import CallContributions
+
+    assert not (PACKAGE / "core" / "hooks").exists()
+    assert not (PACKAGE / "core" / "model_preparation.py").exists()
+    assert not (PACKAGE / "runtime" / "execution" / "preparation.py").exists()
+    assert CallContributions.__module__ == "dura_agent.extensions.contracts"
+    from dura_agent.extensions import contracts
+
+    assert {
+        name
+        for name, value in vars(contracts).items()
+        if isinstance(value, type) and value.__module__ == contracts.__name__
+    } == {"CallContributions", "Extension"}
+    for path in (PACKAGE / "core").rglob("*.py"):
+        assert not any(
+            isinstance(node, ast.ClassDef)
+            and node.name.endswith(("Contributions", "ExtensionPoint"))
+            for node in ast.walk(ast.parse(path.read_text()))
+        ), f"assembly contribution groups do not belong in core: {path.name}"
 
 
 def test_runtime_orchestration_does_not_import_execution_or_features() -> None:
@@ -99,14 +158,18 @@ def test_runtime_orchestration_does_not_import_execution_or_features() -> None:
             "dura_agent.core",
             "dura_agent.runtime.engine",
             "dura_agent.runtime.loop",
+            "dura_agent.runtime.observation",
+            "dura_agent.runtime.model_context",
         ),
     )
     _assert_internal_imports(
         [PACKAGE / "runtime" / "model_context.py"],
         allowed=(
             "dura_agent.core.events",
-            "dura_agent.core.messages",
+            "dura_agent.core.model",
             "dura_agent.core.session",
+            "dura_agent.core.operations",
+            "dura_agent.core.tools.contracts",
         ),
     )
 
@@ -118,6 +181,7 @@ def test_execution_does_not_depend_on_orchestration_or_infrastructure() -> None:
             "dura_agent.core",
             "dura_agent.runtime.execution",
             "dura_agent.runtime.model_context",
+            "dura_agent.runtime.observation",
         ),
     )
     for path in (PACKAGE / "runtime" / "execution").glob("*.py"):
@@ -129,17 +193,18 @@ def test_execution_does_not_depend_on_orchestration_or_infrastructure() -> None:
         ), f"internal tool execution must use Operation: {path.name}"
 
 
-def test_host_only_assembles_environment_ports() -> None:
+def test_host_only_assembles_environment_dependencies() -> None:
     _assert_internal_imports(
         (PACKAGE / "host").rglob("*.py"),
         allowed=(
-            "dura_agent.core.ports",
+            "dura_agent.core.storage",
+            "dura_agent.core.model",
             "dura_agent.host",
         ),
     )
     _assert_internal_imports(
         [PACKAGE / "host" / "contracts.py"],
-        allowed=("dura_agent.core.ports",),
+        allowed=("dura_agent.core.storage", "dura_agent.core.model"),
     )
 
 
@@ -150,7 +215,7 @@ def test_extension_infrastructure_and_observers_depend_only_on_contracts() -> No
             "dura_agent.core",
             "dura_agent.extensions.contracts",
             "dura_agent.extensions.registry",
-            "dura_agent.extensions.spec",
+            "dura_agent.core.profile",
         ),
     )
     _assert_internal_imports(
@@ -189,7 +254,7 @@ def test_builtin_tools_depend_only_on_contracts_and_tool_helpers() -> None:
             "dura_agent.extensions.builtin.tools.echo",
             "dura_agent.extensions.builtin.tools.skills",
             "dura_agent.extensions.contracts",
-            "dura_agent.profiles.models",
+            "dura_agent.core.profile",
         ),
     )
 
@@ -197,7 +262,11 @@ def test_builtin_tools_depend_only_on_contracts_and_tool_helpers() -> None:
 def test_profiles_only_load_configuration_not_extension_implementations() -> None:
     _assert_internal_imports(
         (PACKAGE / "profiles").rglob("*.py"),
-        allowed=("dura_agent.profiles", "dura_agent.extensions.spec"),
+        allowed=(
+            "dura_agent.profiles",
+            "dura_agent.core.profile",
+            "dura_agent.core.model",
+        ),
     )
 
 
@@ -207,7 +276,7 @@ def test_tools_and_skills_do_not_depend_on_runtime_assembly() -> None:
         allowed=(
             "dura_agent.core.interaction",
             "dura_agent.core.tools",
-            "dura_agent.core.task_lifecycle",
+            "dura_agent.core._async",
         ),
     )
     _assert_internal_imports(
@@ -215,6 +284,7 @@ def test_tools_and_skills_do_not_depend_on_runtime_assembly() -> None:
         allowed=(
             "dura_agent.core.tools",
             "dura_agent.extensions.builtin.tools.skills",
+            "dura_agent.core.profile",
             "dura_agent.profiles",
         ),
     )
@@ -252,11 +322,10 @@ def test_optional_features_live_under_their_extension_points() -> None:
         "__init__.py",
         "contracts.py",
         "registry.py",
-        "spec.py",
     }
 
 
-def test_adapters_implement_core_ports_without_runtime_dependencies() -> None:
+def test_adapters_implement_core_contracts_without_runtime_dependencies() -> None:
     _assert_internal_imports(
         (PACKAGE / "adapters").rglob("*.py"),
         allowed=("dura_agent.core", "dura_agent.adapters"),
@@ -296,6 +365,37 @@ extensions = default_extension_registry().resolve_all(profile.extensions)
 assert [item.id for item in extensions] == ['logging', 'hitl']
 assert not any(name == 'opentelemetry' or name.startswith('opentelemetry.')
                for name in sys.modules)
+""",
+        ],
+        cwd=PACKAGE.parents[1],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_core_profile_can_be_used_without_loading_files_or_extensions() -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from dura_agent.core.profile import AgentProfile, ExtensionSpec, ResourceDocument
+from dura_agent.core.model import ModelSettings
+profile = AgentProfile(
+    name="memory", system_prompt="Work", model=ModelSettings(name="chosen"),
+    skills=(ResourceDocument(name="writer", content="Write clearly"),),
+    extensions=(ExtensionSpec(id="logging", version="1"),),
+)
+assert profile.relative_path is None
+assert profile.skills[0].relative_path is None
+assert AgentProfile.model_validate_json(profile.model_dump_json()) == profile
+assert not any(name.startswith((
+    "dura_agent.profiles", "dura_agent.extensions", "dura_agent.runtime",
+    "dura_agent.adapters", "dura_agent.host", "dura_agent.core.execution",
+    "dura_agent.core.storage", "yaml", "opentelemetry",
+)) for name in sys.modules)
 """,
         ],
         cwd=PACKAGE.parents[1],

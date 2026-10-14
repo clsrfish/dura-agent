@@ -6,7 +6,7 @@ import yaml
 from pydantic import JsonValue, TypeAdapter
 from yaml.nodes import MappingNode, Node
 
-from dura_agent.profiles.models import FrontmatterValue
+from dura_agent.profiles.documents import FrontmatterValue
 
 
 class _UniqueSafeLoader(yaml.SafeLoader):

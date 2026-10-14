@@ -5,8 +5,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from dura_agent.core.hooks.event_commit import EventCommitExtensionPoint
-from dura_agent.core.session import EventEnvelope
+from dura_agent.core.storage import EventEnvelope
 from dura_agent.extensions.contracts import Extension
 
 
@@ -29,8 +28,7 @@ class LoggingObserver:
             "durable event committed: %s",
             event.event_type,
             extra={
-                "session_id": envelope.session_id,
-                "agent_id": envelope.agent_id,
+                "session_id": envelope.event.session_id,
                 "event_id": event.event_id,
                 "event_index": envelope.event_index,
                 "event_type": event.event_type,
@@ -45,12 +43,10 @@ def logging_extension(config: LoggingConfig) -> Extension:
     return Extension(
         id="logging",
         version="1",
-        event_commit=EventCommitExtensionPoint(
-            observers=(
-                LoggingObserver(
-                    logger=logging.getLogger(config.logger_name),
-                    level=logging.getLevelNamesMapping()[config.level],
-                ),
-            )
+        event_commit=(
+            LoggingObserver(
+                logger=logging.getLogger(config.logger_name),
+                level=logging.getLevelNamesMapping()[config.level],
+            ),
         ),
     )

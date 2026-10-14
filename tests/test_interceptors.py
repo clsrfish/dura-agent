@@ -5,15 +5,16 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
-from dura_agent.core.interaction import InputRequest, InputResponse, validate_response
-from dura_agent.core.interception import (
+from dura_agent.core.execution import (
     Continue,
     InterceptorContext,
     InterceptorDecision,
     Reject,
     Suspend,
 )
+from dura_agent.core.interaction import InputRequest, InputResponse, validate_response
 from dura_agent.core.operations import Operation
+from dura_agent.core.tools import BoundTool
 from dura_agent.extensions.builtin.hitl import (
     ApprovalConfig,
     ApprovalInterceptor,
@@ -27,9 +28,7 @@ from dura_agent.extensions.builtin.tool_budget import (
 
 
 def context(name: str = "deploy") -> InterceptorContext:
-    return InterceptorContext(
-        session_id="session", agent_id="agent", operation=Operation(kind="tool", name=name)
-    )
+    return InterceptorContext(session_id="session", operation=Operation(kind="tool", name=name))
 
 
 async def test_tool_budget_is_stateless_and_uses_readonly_context() -> None:
@@ -238,7 +237,7 @@ def test_decisions_are_serializable_and_do_not_replace_operations() -> None:
     with pytest.raises(ValidationError):
         Continue.model_validate({"operation": Operation(kind="tool", name="other")})
     with pytest.raises(FrozenInstanceError):
-        context().agent_id = "replacement"  # type: ignore[misc]
+        context().session_id = "other"  # type: ignore[misc]
 
 
 def test_permission_binding_pins_rules_and_actors_without_runtime_identity() -> None:
@@ -309,7 +308,7 @@ def test_budget_configuration_is_the_only_source_of_limit_and_binding() -> None:
 
 def test_hitl_binding_is_a_detached_configuration_snapshot() -> None:
     config = InputConfig(allowed_actors=["owner"], timeout_seconds=60)
-    tool = AskUserTool(config)
+    tool = BoundTool(AskUserTool(config))
     binding = tool.definition.binding
     assert binding == {
         "allowed_actors": ["owner"],

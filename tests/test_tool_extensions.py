@@ -4,19 +4,21 @@ from pathlib import Path
 import pytest
 from pydantic import BaseModel, ConfigDict
 from test_event_runtime import KEY, Provider
+from tool_arguments import EmptyArguments
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime, create_runtime_for_profile
-from dura_agent.core.events import ToolCall, ToolCallFinishedEvent
-from dura_agent.core.ports.model import ModelResponse
-from dura_agent.core.runs import RunState
-from dura_agent.core.tools import Tool, ToolCatalog, ToolDefinition, ToolNotFoundError
+from dura_agent.core.events import ToolCallFinishedEvent
+from dura_agent.core.model import ModelResponse
+from dura_agent.core.profile import AgentProfile, ExtensionSpec, ResourceDocument
+from dura_agent.core.session.models import RunState
+from dura_agent.core.tools import BoundTool, ToolCatalog, ToolDefinition, ToolNotFoundError
+from dura_agent.core.tools.contracts import ToolCall
 from dura_agent.core.tools.function import FunctionTool
 from dura_agent.extensions import Extension
 from dura_agent.extensions.builtin import default_extension_registry
 from dura_agent.extensions.builtin.tools import builtin_tools_extension
-from dura_agent.extensions.spec import ExtensionSpec
-from dura_agent.profiles import AgentProfile, ResourceDocument
+from dura_agent.extensions.builtin.tools.echo import EchoArguments
 from dura_agent.runtime import AgentRuntime
 from dura_agent.runtime.execution.handler import build_operation_handler
 
@@ -49,7 +51,7 @@ async def test_builtin_skill_and_echo_use_the_same_tool_contribution(tmp_path: P
         "load_skill_resource",
     ]
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(
             echo_request("load_skill", {"name": "writer"}), ModelResponse(content="OK")
@@ -72,7 +74,7 @@ async def test_builtin_skill_and_echo_use_the_same_tool_contribution(tmp_path: P
 async def test_builtin_tools_can_be_selected_through_typed_extension_spec(tmp_path: Path) -> None:
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime_for_profile(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(echo_request(), ModelResponse(content="Done")),
         profile=AgentProfile(
@@ -111,7 +113,7 @@ async def test_resource_tool_from_declarative_extension_persists_missing_resourc
     ]
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(
             echo_request("load_skill_resource", {"name": "writer", "path": "missing"}),
@@ -133,7 +135,7 @@ async def test_resource_tool_from_declarative_extension_persists_missing_resourc
 
 async def test_no_tools_are_enabled_implicitly(tmp_path: Path) -> None:
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
-    runtime = create_runtime(repository=store, tool_executions=store, provider=Provider())
+    runtime = create_runtime(store=store, tool_executions=store, provider=Provider())
     await runtime.initialize()
     record = await runtime.create_session(**KEY)
     assert record.metadata["runtime.tools"] == []
@@ -147,8 +149,10 @@ def test_duplicate_contributed_tool_names_fail_before_execution(
     tmp_path: Path, separate_extensions: bool
 ) -> None:
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
-    tool = FunctionTool(
-        ToolDefinition(name="same", description="", input_schema={}), lambda _: None
+    tool = BoundTool(
+        FunctionTool(
+            name="same", description="", arguments_type=EmptyArguments, function=lambda _: None
+        )
     )
     extensions = (
         (
@@ -160,19 +164,21 @@ def test_duplicate_contributed_tool_names_fail_before_execution(
     )
     with pytest.raises(ValueError, match="tool already registered"):
         create_runtime(
-            repository=store, tool_executions=store, provider=Provider(), extensions=extensions
+            store=store, tool_executions=store, provider=Provider(), extensions=extensions
         )
 
 
 async def test_tool_extension_identity_and_version_are_bound(tmp_path: Path) -> None:
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
-    tool = FunctionTool(
-        ToolDefinition(name="same", description="", input_schema={}), lambda _: None
+    tool = BoundTool(
+        FunctionTool(
+            name="same", description="", arguments_type=EmptyArguments, function=lambda _: None
+        )
     )
 
     def assemble(id, version):
         return create_runtime(
-            repository=store,
+            store=store,
             tool_executions=store,
             provider=Provider(),
             extensions=(Extension(id=id, version=version, tools=(tool,)),),
@@ -203,9 +209,13 @@ async def test_tool_factory_configuration_is_bound_even_with_same_definition(
             id="configured_tool",
             version="1",
             tools=(
-                FunctionTool(
-                    ToolDefinition(name="configured", description="", input_schema={}),
-                    lambda _: config.value,
+                BoundTool(
+                    FunctionTool(
+                        name="configured",
+                        description="",
+                        arguments_type=EmptyArguments,
+                        function=lambda _: config.value,
+                    )
                 ),
             ),
         ),
@@ -214,7 +224,7 @@ async def test_tool_factory_configuration_is_bound_even_with_same_definition(
 
     def assemble(value):
         return create_runtime_for_profile(
-            repository=store,
+            store=store,
             tool_executions=store,
             provider=Provider(),
             extension_registry=registry,
@@ -240,15 +250,17 @@ async def test_tool_factory_configuration_is_bound_even_with_same_definition(
 
 
 async def test_execution_accepts_core_catalog_without_concrete_registry(tmp_path: Path) -> None:
-    tool = FunctionTool(
-        ToolDefinition(name="echo", description="", input_schema={}), lambda _: "custom"
+    tool = BoundTool(
+        FunctionTool(
+            name="echo", description="", arguments_type=EchoArguments, function=lambda _: "custom"
+        )
     )
 
     class Catalog:
         def definitions(self) -> tuple[ToolDefinition, ...]:
             return (tool.definition,)
 
-        def get(self, name: str) -> Tool:
+        def get(self, name: str) -> BoundTool:
             if name != "echo":
                 raise ToolNotFoundError(name)
             return tool
@@ -256,7 +268,7 @@ async def test_execution_accepts_core_catalog_without_concrete_registry(tmp_path
     catalog: ToolCatalog = Catalog()
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = AgentRuntime(
-        repository=store,
+        store=store,
         operation_handler=build_operation_handler(
             provider=Provider(echo_request(), ModelResponse(content="Done")),
             tools=catalog,

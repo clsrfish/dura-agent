@@ -2,12 +2,8 @@ import asyncio
 
 import pytest
 
-from dura_agent.core.pipeline import (
-    LifecycleObserver,
-    PipelineHandler,
-    compose_pipeline,
-    observer_wrapper,
-)
+from dura_agent.core.execution import LifecycleObserver, PipelineHandler, compose_pipeline
+from dura_agent.runtime.observation import observe
 
 
 async def test_explicit_wrapper_chain_preserves_onion_order() -> None:
@@ -41,27 +37,15 @@ async def test_explicit_wrapper_chain_preserves_onion_order() -> None:
         trace.append("terminal")
         return context.upper()
 
-    operation = compose_pipeline(
-        terminal,
-        (
-            observer_wrapper(
-                LifecycleObserver(
-                    started=started,
-                    completed=completed,
-                )
-            ),
-            observer_wrapper(
-                LifecycleObserver(
-                    started=second_started,
-                    completed=second_completed,
-                )
-            ),
-            outer,
-            inner,
+    operation = compose_pipeline(terminal, (outer, inner))
+    result = await observe(
+        lambda: operation("input"),
+        context="input",
+        observers=(
+            LifecycleObserver(started=started, completed=completed),
+            LifecycleObserver(started=second_started, completed=second_completed),
         ),
     )
-
-    result = await operation("input")
 
     assert result == "INPUT"
     assert trace == [
@@ -96,20 +80,15 @@ async def test_observer_wraps_a_short_circuited_pipeline() -> None:
     async def terminal(context: str) -> str:
         raise AssertionError(f"terminal called for {context}")
 
-    operation = compose_pipeline(
-        terminal,
-        (
-            observer_wrapper(
-                LifecycleObserver(
-                    started=started,
-                    completed=completed,
-                )
-            ),
-            short_circuit,
-        ),
+    operation = compose_pipeline(terminal, (short_circuit,))
+    assert (
+        await observe(
+            lambda: operation("input"),
+            context="input",
+            observers=(LifecycleObserver(started=started, completed=completed),),
+        )
+        == "cached"
     )
-
-    assert await operation("input") == "cached"
     assert trace == ["started:input", "completed:input:cached"]
 
 
@@ -129,21 +108,12 @@ async def test_cancellation_is_not_reported_as_completion_or_failure() -> None:
         del context
         raise asyncio.CancelledError
 
-    operation = compose_pipeline(
-        terminal,
-        (
-            observer_wrapper(
-                LifecycleObserver(
-                    started=started,
-                    completed=completed,
-                    failed=failed,
-                )
-            ),
-        ),
-    )
-
     with pytest.raises(asyncio.CancelledError):
-        await operation("input")
+        await observe(
+            lambda: terminal("input"),
+            context="input",
+            observers=(LifecycleObserver(started=started, completed=completed, failed=failed),),
+        )
 
     assert trace == ["started:input"]
 
@@ -158,9 +128,10 @@ async def test_cancellation_cleanup_observer_does_not_replace_cancellation() -> 
     async def terminal(context: str) -> str:
         raise asyncio.CancelledError
 
-    pipeline = compose_pipeline(
-        terminal, (observer_wrapper(LifecycleObserver(cancelled=cancelled)),)
-    )
     with pytest.raises(asyncio.CancelledError):
-        await pipeline("input")
+        await observe(
+            lambda: terminal("input"),
+            context="input",
+            observers=(LifecycleObserver(cancelled=cancelled),),
+        )
     assert trace == ["input"]

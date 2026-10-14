@@ -1,30 +1,28 @@
-from collections.abc import Sequence
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 from pydantic import BaseModel, JsonValue
+from tool_arguments import EmptyArguments
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
-from dura_agent.composition import (
-    create_runtime_for_profile,
-    session_metadata_from_profile,
-)
-from dura_agent.core.events import InputRequestedEvent, ToolCall, ToolCallFinishedEvent
-from dura_agent.core.hooks.tool_call import ToolCallExtensionPoint
+from dura_agent.composition import create_runtime_for_profile, session_metadata_from_profile
+from dura_agent.core.events import InputRequestedEvent, ToolCallFinishedEvent
+from dura_agent.core.execution import Continue, InterceptionPhase, InterceptorContext
 from dura_agent.core.interaction import InputResponse
-from dura_agent.core.interception import Continue, InterceptorContext
-from dura_agent.core.messages import ModelMessage
-from dura_agent.core.ports.model import ModelResponse
-from dura_agent.core.runs import RunState
-from dura_agent.core.tools import ToolDefinition
+from dura_agent.core.model import ModelMessage, ModelRequest, ModelResponse, ModelSettings
+from dura_agent.core.profile import AgentProfile, ExtensionSpec, ResourceDocument
+from dura_agent.core.session.models import RunState
+from dura_agent.core.storage import EventEnvelope
+from dura_agent.core.tools import BoundTool, ToolDefinition
+from dura_agent.core.tools.contracts import ToolCall
 from dura_agent.core.tools.function import FunctionTool
 from dura_agent.extensions.builtin import default_extension_registry
 from dura_agent.extensions.builtin.tools.skills import SkillCatalog
-from dura_agent.extensions.contracts import Extension
-from dura_agent.extensions.spec import ExtensionSpec
-from dura_agent.profiles import AgentProfile, ResourceDocument, load_agent_profile
+from dura_agent.extensions.contracts import CallContributions, Extension
+from dura_agent.profiles import load_agent_profile
 
-KEY = {"session_id": "session", "agent_id": "agent"}
+KEY = {"session_id": "session"}
 
 
 class EmptyConfig(BaseModel):
@@ -37,15 +35,17 @@ class Provider:
         self.tools: list[tuple[ToolDefinition, ...]] = []
         self.messages: list[tuple[ModelMessage, ...]] = []
 
-    async def complete(
-        self, messages: Sequence[ModelMessage], tools: Sequence[ToolDefinition]
-    ) -> ModelResponse:
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        messages = request.messages
+        tools = request.tools
         self.messages.append(tuple(messages))
         self.tools.append(tuple(tools))
         return next(self.responses)
 
 
 class Probe:
+    phases: ClassVar[tuple[InterceptionPhase, ...]] = ("before",)
+
     id = "probe"
     version = "1"
 
@@ -69,6 +69,43 @@ def _profile() -> AgentProfile:
         system_prompt="Do work.",
         builtin_tools=("echo",),
     )
+
+
+async def test_programmatic_profile_persists_configuration_and_replays_without_source_files(
+    tmp_path,
+):
+    profile = AgentProfile(
+        name="memory",
+        system_prompt="Be precise.",
+        model=ModelSettings(name="model", reasoning_effort="high", context_window_tokens=32000),
+        skills=(ResourceDocument(name="writer", content="Write clearly."),),
+        metadata={"team": "research"},
+    )
+    assert profile.relative_path is None
+    store = SqliteRuntimeStore(tmp_path / "runtime.db")
+    provider = Provider(ModelResponse(content="Done"))
+    runtime = create_runtime_for_profile(
+        store=store, tool_executions=store, provider=provider, profile=profile
+    )
+    await runtime.initialize()
+    await runtime.submit_message(**KEY, content="Hello")
+    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
+    assert {tool.name for tool in provider.tools[0]} == {"load_skill", "load_skill_resource"}
+    restored_profile = AgentProfile.model_validate_json(profile.model_dump_json())
+    resumed = create_runtime_for_profile(
+        store=store, tool_executions=store, provider=Provider(), profile=restored_profile
+    )
+    session = await resumed.restore(**KEY)
+    assert session.record.config.model == profile.model
+    assert session.record.config.system_prompt == profile.system_prompt
+    assert session.metadata["team"] == "research"
+    assert session.metadata["agent.profile_name"] == "memory"
+    assert all(
+        EventEnvelope.model_validate_json(item.model_dump_json()) == item
+        for item in session.history
+    )
+    assert (await resumed.run(**KEY)).state == RunState.IDLE
+    assert not (tmp_path / ".agents").exists()
 
 
 def _skill_profile(root: Path) -> AgentProfile:
@@ -110,7 +147,7 @@ async def test_profile_skill_discovery_loading_and_durable_snapshot(
         ModelResponse(content="Done"),
     )
     runtime = create_runtime_for_profile(
-        repository=store,
+        store=store,
         provider=provider,
         tool_executions=store,
         profile=profile,
@@ -124,7 +161,7 @@ async def test_profile_skill_discovery_loading_and_durable_snapshot(
         assert first.state == RunState.OPERATION_LIMIT
         restarted_store = SqliteRuntimeStore(tmp_path / "runtime.db")
         runtime = create_runtime_for_profile(
-            repository=restarted_store,
+            store=restarted_store,
             provider=provider,
             tool_executions=restarted_store,
             profile=profile,
@@ -135,7 +172,7 @@ async def test_profile_skill_discovery_loading_and_durable_snapshot(
         assert first.state == RunState.COMPLETED
     definition = provider.tools[0][0]
     assert definition.name == "load_skill"
-    assert definition.version == "2"
+    assert definition.version == "1"
     assert [tool.name for tool in provider.tools[0]] == ["load_skill", "load_skill_resource"]
     assert "Write helpful text" in definition.description
     assert "Private instructions." not in definition.description
@@ -173,7 +210,7 @@ async def test_profile_skill_discovery_loading_and_durable_snapshot(
 
     restored_store = SqliteRuntimeStore(tmp_path / "runtime.db")
     restored = create_runtime_for_profile(
-        repository=restored_store,
+        store=restored_store,
         provider=Provider(),
         tool_executions=restored_store,
         profile=profile,
@@ -185,7 +222,7 @@ async def test_profile_skill_discovery_loading_and_durable_snapshot(
     ]
 
     changed = create_runtime_for_profile(
-        repository=restored_store,
+        store=restored_store,
         provider=Provider(),
         tool_executions=restored_store,
         profile=load_agent_profile(tmp_path, "worker"),
@@ -217,11 +254,11 @@ async def test_profile_approval_precedes_next_extension_and_survives_restart(
         "1",
         EmptyConfig,
         lambda config: Extension(
-            id="probe", version="1", tool_call=ToolCallExtensionPoint(interceptors=(Probe(trace),))
+            id="probe", version="1", tool_call=CallContributions(interceptors=(Probe(trace),))
         ),
     )
     runtime = create_runtime_for_profile(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(
             ModelResponse(
@@ -244,7 +281,7 @@ async def test_profile_approval_precedes_next_extension_and_survives_restart(
 
     restored_store = SqliteRuntimeStore(tmp_path / "runtime.db")
     restored = create_runtime_for_profile(
-        repository=restored_store,
+        store=restored_store,
         tool_executions=restored_store,
         provider=Provider(ModelResponse(content="Done")),
         profile=profile,
@@ -274,13 +311,16 @@ async def test_profile_approval_precedes_next_extension_and_survives_restart(
 
 @pytest.mark.parametrize("field", ["description", "version", "input_schema"])
 async def test_changed_effective_tool_descriptor_rejects_resume(tmp_path: Path, field: str) -> None:
+    class ChangedArguments(EmptyArguments):
+        new: str
+
     profile = _profile()
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     definition = ToolDefinition(
         name="custom", version="1", description="Original", input_schema={"type": "object"}
     )
     runtime = create_runtime_for_profile(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(),
         profile=profile,
@@ -288,7 +328,18 @@ async def test_changed_effective_tool_descriptor_rejects_resume(tmp_path: Path, 
             Extension(
                 id="test_tools",
                 version="1",
-                tools=(FunctionTool(definition, lambda arguments: "ok"),),
+                tools=(
+                    BoundTool(
+                        FunctionTool(
+                            name=definition.name,
+                            description=definition.description,
+                            version=definition.version,
+                            binding=definition.binding,
+                            arguments_type=EmptyArguments,
+                            function=lambda arguments: "ok",
+                        )
+                    ),
+                ),
             ),
         ),
     )
@@ -301,13 +352,28 @@ async def test_changed_effective_tool_descriptor_rejects_resume(tmp_path: Path, 
     }
     updated = definition.model_copy(update={field: changes[field]})
     resumed = create_runtime_for_profile(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(),
         profile=profile,
         extensions=(
             Extension(
-                id="test_tools", version="1", tools=(FunctionTool(updated, lambda arguments: "ok"),)
+                id="test_tools",
+                version="1",
+                tools=(
+                    BoundTool(
+                        FunctionTool(
+                            name=updated.name,
+                            description=updated.description,
+                            version=updated.version,
+                            binding=updated.binding,
+                            arguments_type=ChangedArguments
+                            if field == "input_schema"
+                            else EmptyArguments,
+                            function=lambda arguments: "ok",
+                        )
+                    ),
+                ),
             ),
         ),
     )
@@ -322,7 +388,7 @@ async def test_changed_typed_policy_rejects_resume(tmp_path: Path) -> None:
     )
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime_for_profile(
-        repository=store, tool_executions=store, provider=Provider(), profile=profile
+        store=store, tool_executions=store, provider=Provider(), profile=profile
     )
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Wait")
@@ -336,7 +402,7 @@ async def test_changed_typed_policy_rejects_resume(tmp_path: Path) -> None:
         }
     )
     resumed = create_runtime_for_profile(
-        repository=store, tool_executions=store, provider=Provider(), profile=changed
+        store=store, tool_executions=store, provider=Provider(), profile=changed
     )
     with pytest.raises(ValueError, match="different profile configuration"):
         await resumed.restore(**KEY)
@@ -345,7 +411,7 @@ async def test_changed_typed_policy_rejects_resume(tmp_path: Path) -> None:
 async def test_changed_effective_default_budget_rejects_resume(tmp_path: Path) -> None:
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime_for_profile(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(),
         profile=_profile(),
@@ -354,7 +420,7 @@ async def test_changed_effective_default_budget_rejects_resume(tmp_path: Path) -
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Wait")
     resumed = create_runtime_for_profile(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(),
         profile=_profile(),
@@ -390,14 +456,18 @@ def test_skill_tool_collision_is_rejected(tmp_path: Path, name: str) -> None:
     profile = _profile().model_copy(
         update={"skills": (ResourceDocument(name="one", relative_path="one.md", content="body"),)}
     )
-    duplicate = FunctionTool(
-        ToolDefinition(name=name, description="conflict", input_schema={}),
-        lambda arguments: None,
+    duplicate = BoundTool(
+        FunctionTool(
+            name=name,
+            description="conflict",
+            arguments_type=EmptyArguments,
+            function=lambda arguments: None,
+        )
     )
     with pytest.raises(ValueError, match="already registered"):
         store = SqliteRuntimeStore(tmp_path / "runtime.db")
         create_runtime_for_profile(
-            repository=store,
+            store=store,
             provider=Provider(),
             tool_executions=store,
             profile=profile,
@@ -425,12 +495,12 @@ def test_profile_extension_interceptor_ids_cannot_collide(tmp_path: Path) -> Non
         lambda config: Extension(
             id="duplicate",
             version="1",
-            tool_call=ToolCallExtensionPoint(interceptors=(ApprovalInterceptor(),)),
+            tool_call=CallContributions(interceptors=(ApprovalInterceptor(),)),
         ),
     )
     with pytest.raises(ValueError, match="unique"):
         create_runtime_for_profile(
-            repository=store,
+            store=store,
             tool_executions=store,
             provider=Provider(),
             profile=profile,
@@ -459,7 +529,7 @@ async def test_custom_profile_extension_registry_needs_no_new_profile_field(tmp_
         "1",
         AuditConfig,
         lambda config: Extension(
-            id="audit", version="1", tool_call=ToolCallExtensionPoint(interceptors=(Audit(config),))
+            id="audit", version="1", tool_call=CallContributions(interceptors=(Audit(config),))
         ),
     )
     profile = _profile().model_copy(
@@ -467,7 +537,7 @@ async def test_custom_profile_extension_registry_needs_no_new_profile_field(tmp_
     )
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime_for_profile(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(ModelResponse(content="Done")),
         profile=profile,
@@ -479,5 +549,11 @@ async def test_custom_profile_extension_registry_needs_no_new_profile_field(tmp_
     record = await store.read_session(**KEY)
     assert record is not None
     assert record.metadata["runtime.interceptors"] == [
-        {"hook": "tool_call", "id": "audit", "version": "1", "config": {"label": "custom"}}
+        {
+            "hook": "tool_call",
+            "id": "audit",
+            "version": "1",
+            "config": {"label": "custom"},
+            "phases": ["before"],
+        }
     ]

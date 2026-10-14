@@ -1,4 +1,3 @@
-from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -7,32 +6,28 @@ import pytest
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.core.events import ReasoningEvent, ToolCallFinishedEvent
-from dura_agent.core.hooks.call import CallContext
-from dura_agent.core.hooks.model_call import (
+from dura_agent.core.execution import (
+    CallContext,
+    CallObservationContext,
+    LifecycleObserver,
     ModelCallHandler,
     ModelCallObserver,
-)
-from dura_agent.core.hooks.tool_call import (
     ToolCallHandler,
     ToolCallObserver,
 )
-from dura_agent.core.messages import ModelMessage
+from dura_agent.core.model import ModelProvider, ModelRequest, ModelResponse
 from dura_agent.core.operations import Operation
-from dura_agent.core.pipeline import LifecycleObserver
-from dura_agent.core.ports.model import ModelProvider, ModelResponse
-from dura_agent.core.ports.tools import ToolExecutionClaim
 from dura_agent.core.session import AgentSession, AgentSessionConfig, AgentSessionRecord
-from dura_agent.core.tools import ToolDefinition, ToolRegistry
+from dura_agent.core.storage import ToolExecutionClaim
+from dura_agent.core.tools import ToolRegistry
 from dura_agent.extensions.builtin.tools import built_in_tools
 from dura_agent.runtime.execution.handler import build_operation_handler
 
 
 class StubProvider(ModelProvider):
-    async def complete(
-        self,
-        messages: Sequence[ModelMessage],
-        tools: Sequence[ToolDefinition],
-    ) -> ModelResponse:
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        messages = request.messages
+        tools = request.tools
         del messages, tools
         return ModelResponse(content="base")
 
@@ -41,22 +36,18 @@ class TracingProvider(ModelProvider):
     def __init__(self, trace: list[str]) -> None:
         self._trace = trace
 
-    async def complete(
-        self,
-        messages: Sequence[ModelMessage],
-        tools: Sequence[ToolDefinition],
-    ) -> ModelResponse:
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        messages = request.messages
+        tools = request.tools
         del messages, tools
         self._trace.append("model")
         return ModelResponse(content="done")
 
 
 class FailingProvider(ModelProvider):
-    async def complete(
-        self,
-        messages: Sequence[ModelMessage],
-        tools: Sequence[ToolDefinition],
-    ) -> ModelResponse:
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        messages = request.messages
+        tools = request.tools
         del messages, tools
         raise LookupError("model unavailable")
 
@@ -127,17 +118,17 @@ async def test_model_wrapper_can_transform_result(tmp_path: Path) -> None:
     assert event.content == "extended"
 
 
-async def test_lifecycle_observer_is_adapted_to_wrapper(tmp_path: Path) -> None:
+async def test_lifecycle_observer_surrounds_execution(tmp_path: Path) -> None:
     trace: list[str] = []
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     await store.initialize()
 
-    async def started(context: CallContext) -> None:
+    async def started(context: CallObservationContext) -> None:
         del context
         trace.append("started")
 
     async def completed(
-        context: CallContext,
+        context: CallObservationContext,
         result: ReasoningEvent,
     ) -> None:
         del context
@@ -164,12 +155,12 @@ async def test_lifecycle_observer_wraps_control_retries(tmp_path: Path) -> None:
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     await store.initialize()
 
-    async def started(context: CallContext) -> None:
+    async def started(context: CallObservationContext) -> None:
         del context
         trace.append("started")
 
     async def completed(
-        context: CallContext,
+        context: CallObservationContext,
         result: ReasoningEvent,
     ) -> None:
         del context, result
@@ -215,7 +206,7 @@ async def test_lifecycle_observer_failure_does_not_block_call(
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     await store.initialize()
 
-    async def started(context: CallContext) -> None:
+    async def started(context: CallObservationContext) -> None:
         del context
         raise RuntimeError("telemetry unavailable")
 
@@ -227,7 +218,7 @@ async def test_lifecycle_observer_failure_does_not_block_call(
         model_call_observers=(observer,),
     )
 
-    with caplog.at_level("ERROR", logger="dura_agent.core.pipeline"):
+    with caplog.at_level("ERROR", logger="dura_agent.runtime.observation"):
         event = await handler(Operation(kind="model", name="model"), _session())
 
     assert isinstance(event, ReasoningEvent)
@@ -241,7 +232,7 @@ async def test_lifecycle_observer_sees_call_failure(tmp_path: Path) -> None:
     await store.initialize()
 
     async def failed(
-        context: CallContext,
+        context: CallObservationContext,
         error: Exception,
     ) -> None:
         del context
@@ -266,11 +257,11 @@ async def test_tool_extensions_run_for_each_call(tmp_path: Path) -> None:
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     session = await _stored_session(store)
 
-    async def started(context: CallContext) -> None:
+    async def started(context: CallObservationContext) -> None:
         trace.append(f"started:{context.operation.operation_id}")
 
     async def completed(
-        context: CallContext,
+        context: CallObservationContext,
         result: ToolCallFinishedEvent,
     ) -> None:
         del result
@@ -331,6 +322,7 @@ async def test_tool_pipeline_rejects_mismatched_result_id(tmp_path: Path) -> Non
     ) -> ToolCallFinishedEvent:
         del context, call_next
         return ToolCallFinishedEvent(
+            session_id="session",
             tool_call_id="different-call",
             outcome="failed",
             result="wrong",
@@ -350,30 +342,28 @@ async def test_tool_pipeline_rejects_mismatched_result_id(tmp_path: Path) -> Non
         )
 
 
-async def test_shared_context_and_operation_reach_tool_ledger_without_conversion(
+async def test_detached_observer_context_preserves_operation_identity(
     tmp_path: Path,
 ) -> None:
     claimed: list[Operation] = []
-    contexts: list[CallContext] = []
+    contexts: list[CallObservationContext] = []
 
     class RecordingStore(SqliteRuntimeStore):
         async def claim_tool_call(
             self,
             *,
             session_id: str,
-            agent_id: str,
             operation: Operation,
             owner: str,
         ) -> ToolExecutionClaim:
             claimed.append(operation.model_copy(deep=True))
             return await super().claim_tool_call(
                 session_id=session_id,
-                agent_id=agent_id,
                 operation=operation,
                 owner=owner,
             )
 
-    async def started(context: CallContext) -> None:
+    async def started(context: CallObservationContext) -> None:
         contexts.append(context)
 
     store = RecordingStore(tmp_path / "runtime.db")
@@ -397,7 +387,10 @@ async def test_shared_context_and_operation_reach_tool_ledger_without_conversion
     assert claimed == [tool_operation]
     assert claimed[0].fingerprint == tool_operation.fingerprint
     assert [context.operation for context in contexts] == [model_operation, tool_operation]
-    assert all(type(context) is CallContext and context.session is session for context in contexts)
+    assert all(type(context) is CallObservationContext for context in contexts)
+    assert all(context.session_id == session.session_id for context in contexts)
+    assert all(context.session_id == session.session_id for context in contexts)
+    assert all(not hasattr(context, "session") for context in contexts)
     assert contexts[1].operation is not tool_operation
 
 
@@ -437,13 +430,11 @@ async def _stored_session(store: SqliteRuntimeStore) -> AgentSession:
     session = _session()
     await store.create_session(
         session_id=session.session_id,
-        agent_id=session.agent_id,
         config=session.record.config,
         metadata={},
     )
     assert await store.acquire_run(
         session_id=session.session_id,
-        agent_id=session.agent_id,
         owner="test-run",
         lease_seconds=60,
     )
@@ -456,7 +447,6 @@ def _session() -> AgentSession:
     return AgentSession(
         record=AgentSessionRecord(
             session_id="session-1",
-            agent_id="agent-1",
             created_at=now,
             updated_at=now,
             config=AgentSessionConfig(max_operations_per_run=32),

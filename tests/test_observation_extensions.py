@@ -1,6 +1,6 @@
 import logging
-from collections.abc import Sequence
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
@@ -11,33 +11,31 @@ from pydantic import BaseModel, ConfigDict, JsonValue
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime, create_runtime_for_profile
 from dura_agent.core.events import ReasoningEvent, ToolCallFinishedEvent
-from dura_agent.core.hooks.call import CallContext
-from dura_agent.core.hooks.event_commit import EventCommitExtensionPoint
-from dura_agent.core.hooks.model_call import ModelCallExtensionPoint, ModelCallHandler
-from dura_agent.core.hooks.run import RunExtensionPoint
-from dura_agent.core.hooks.tool_call import ToolCallExtensionPoint, ToolCallHandler
-from dura_agent.core.interception import Continue, InterceptorContext
-from dura_agent.core.messages import ModelMessage
-from dura_agent.core.pipeline import LifecycleObserver
-from dura_agent.core.ports.model import ModelResponse
-from dura_agent.core.runs import RunState
-from dura_agent.core.session import EventEnvelope
-from dura_agent.core.tools import ToolDefinition
+from dura_agent.core.execution import (
+    CallContext,
+    Continue,
+    InterceptionPhase,
+    InterceptorContext,
+    LifecycleObserver,
+    ModelCallHandler,
+    ToolCallHandler,
+)
+from dura_agent.core.model import ModelRequest, ModelResponse
+from dura_agent.core.profile import AgentProfile, ExtensionSpec
+from dura_agent.core.session.models import RunState
+from dura_agent.core.storage import EventEnvelope
 from dura_agent.extensions.builtin import default_extension_registry
 from dura_agent.extensions.builtin.opentelemetry import register_opentelemetry
-from dura_agent.extensions.contracts import Extension
+from dura_agent.extensions.contracts import CallContributions, Extension
 from dura_agent.extensions.registry import ExtensionRegistry
-from dura_agent.extensions.spec import ExtensionSpec
-from dura_agent.profiles import AgentProfile, load_agent_profile
+from dura_agent.profiles import load_agent_profile
 from dura_agent.runtime import AgentRuntime
 
-KEY = {"session_id": "session", "agent_id": "agent"}
+KEY = {"session_id": "session"}
 
 
 class Provider:
-    async def complete(
-        self, messages: Sequence[ModelMessage], tools: Sequence[ToolDefinition]
-    ) -> ModelResponse:
+    async def complete(self, request: ModelRequest) -> ModelResponse:
         return ModelResponse(content="PRIVATE model output")
 
 
@@ -56,7 +54,7 @@ async def test_logging_extension_observes_commits_not_replay(
 ) -> None:
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime_for_profile(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(),
         profile=profile(ExtensionSpec(id="logging", version="1")),
@@ -81,7 +79,7 @@ async def test_observer_configuration_can_change_without_invalidating_session(
 ) -> None:
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     first = create_runtime_for_profile(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(),
         profile=profile(ExtensionSpec(id="logging", version="1", config={"level": "INFO"})),
@@ -89,14 +87,14 @@ async def test_observer_configuration_can_change_without_invalidating_session(
     await first.initialize()
     await first.submit_message(**KEY, content="Run after restart")
     resumed = create_runtime_for_profile(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(),
         profile=profile(ExtensionSpec(id="logging", version="1", config={"level": "DEBUG"})),
     )
     assert (await resumed.run(**KEY)).state == RunState.COMPLETED
     disabled = create_runtime_for_profile(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(),
         profile=profile(),
@@ -107,7 +105,7 @@ async def test_observer_configuration_can_change_without_invalidating_session(
 async def test_control_contribution_configuration_is_still_durably_bound(tmp_path: Path) -> None:
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     first = create_runtime_for_profile(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(),
         profile=profile(ExtensionSpec(id="hitl", version="1", config={"approval": {}})),
@@ -115,7 +113,7 @@ async def test_control_contribution_configuration_is_still_durably_bound(tmp_pat
     await first.initialize()
     await first.submit_message(**KEY, content="Run")
     resumed = create_runtime_for_profile(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(),
         profile=profile(
@@ -138,7 +136,7 @@ async def test_profile_call_wrapper_configuration_is_durably_bound(tmp_path: Pat
         return Extension(
             id="model-wrapper",
             version="1",
-            model_call=ModelCallExtensionPoint(control_wrappers=(wrap,)),
+            model_call=CallContributions(control_wrappers=(wrap,)),
         )
 
     registry = ExtensionRegistry()
@@ -147,7 +145,7 @@ async def test_profile_call_wrapper_configuration_is_durably_bound(tmp_path: Pat
 
     def assemble(content: str) -> AgentRuntime:
         return create_runtime_for_profile(
-            repository=store,
+            store=store,
             tool_executions=store,
             provider=Provider(),
             profile=profile(
@@ -196,17 +194,17 @@ async def test_programmatic_call_wrapper_version_is_durably_bound(
 
     def assemble(version: str) -> AgentRuntime:
         return create_runtime(
-            repository=store,
+            store=store,
             tool_executions=store,
             provider=Provider(),
             extensions=(
                 Extension(
                     id="call-wrapper",
                     version=version,
-                    model_call=ModelCallExtensionPoint(
+                    model_call=CallContributions(
                         control_wrappers=(model_wrap,) if kind == "model" else (),
                     ),
-                    tool_call=ToolCallExtensionPoint(
+                    tool_call=CallContributions(
                         control_wrappers=(tool_wrap,) if kind == "tool" else (),
                     ),
                 ),
@@ -225,23 +223,23 @@ async def test_programmatic_call_wrapper_version_is_durably_bound(
 async def test_local_observation_hooks_do_not_bind_execution(tmp_path: Path) -> None:
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     first = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(),
         extensions=(
             Extension(
                 id="local-observers",
                 version="1",
-                model_call=ModelCallExtensionPoint(observers=(LifecycleObserver(),)),
-                tool_call=ToolCallExtensionPoint(observers=(LifecycleObserver(),)),
-                run=RunExtensionPoint(observers=(LifecycleObserver(),)),
+                model_call=CallContributions(observers=(LifecycleObserver(),)),
+                tool_call=CallContributions(observers=(LifecycleObserver(),)),
+                run=(LifecycleObserver(),),
             ),
         ),
     )
     await first.initialize()
     await first.submit_message(**KEY, content="Pending work")
     resumed = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(),
     )
@@ -261,15 +259,13 @@ async def test_custom_extension_uses_same_registry_and_observation_contract(tmp_
                 raise RuntimeError("extension failed")
             observed.append(envelope.event.event_id)
 
-        return Extension(
-            id="custom", version="1", event_commit=EventCommitExtensionPoint(observers=(observe,))
-        )
+        return Extension(id="custom", version="1", event_commit=(observe,))
 
     registry = ExtensionRegistry()
     registry.register("custom", "1", Config, build)
     with pytest.raises(ValueError):
         registry.resolve(ExtensionSpec(id="custom", version="1", config={"fail": "yes"}))
-    assert registry.resolve(ExtensionSpec(id="custom", version="1")).event_commit.observers
+    assert registry.resolve(ExtensionSpec(id="custom", version="1")).event_commit
     with pytest.raises(ValueError, match="duplicate"):
         registry.resolve_all(
             (
@@ -279,7 +275,7 @@ async def test_custom_extension_uses_same_registry_and_observation_contract(tmp_
         )
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime_for_profile(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(),
         profile=profile(ExtensionSpec(id="custom", version="1")),
@@ -300,14 +296,14 @@ async def test_programmatic_extension_failure_is_isolated(
 
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(),
         extensions=(
             Extension(
                 id="broken",
                 version="1",
-                event_commit=EventCommitExtensionPoint(observers=(broken,)),
+                event_commit=(broken,),
             ),
         ),
     )
@@ -328,7 +324,7 @@ async def test_opentelemetry_is_selected_through_profile_extension(tmp_path: Pat
     try:
         store = SqliteRuntimeStore(tmp_path / "runtime.db")
         runtime = create_runtime_for_profile(
-            repository=store,
+            store=store,
             tool_executions=store,
             provider=Provider(),
             profile=profile(
@@ -384,6 +380,8 @@ async def test_profile_control_contributions_precede_caller_extensions(tmp_path:
         pass
 
     class Control:
+        phases: ClassVar[tuple[InterceptionPhase, ...]] = ("before",)
+
         version = "1"
 
         def __init__(self, id: str) -> None:
@@ -405,13 +403,13 @@ async def test_profile_control_contributions_precede_caller_extensions(tmp_path:
         lambda config: Extension(
             id="profile",
             version="1",
-            model_call=ModelCallExtensionPoint(interceptors=(Control("profile"),)),
+            model_call=CallContributions(interceptors=(Control("profile"),)),
         ),
     )
     configured = profile(ExtensionSpec(id="profile", version="1"))
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime_for_profile(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(),
         profile=configured,
@@ -420,7 +418,7 @@ async def test_profile_control_contributions_precede_caller_extensions(tmp_path:
             Extension(
                 id="caller",
                 version="1",
-                model_call=ModelCallExtensionPoint(interceptors=(Control("caller"),)),
+                model_call=CallContributions(interceptors=(Control("caller"),)),
             ),
         ),
     )

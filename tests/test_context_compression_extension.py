@@ -5,34 +5,34 @@ from test_event_runtime import KEY, Provider
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
-from dura_agent.core.events import OperationCompletedEvent, ReasoningEvent
-from dura_agent.core.runs import RunState
+from dura_agent.core.events import InterceptionFailedEvent, ReasoningEvent
+from dura_agent.core.profile import ExtensionSpec
+from dura_agent.core.session.models import RunState
 from dura_agent.extensions.builtin import default_extension_registry
 from dura_agent.extensions.builtin.context_compression import (
     ContextCompressionConfig,
-    ContextCompressionWrapper,
+    ContextCompressionInterceptor,
     context_compression_extension,
 )
-from dura_agent.extensions.spec import ExtensionSpec
 
 
-def test_context_compression_scaffold_has_typed_factory_and_model_wrapper() -> None:
+def test_context_compression_scaffold_has_typed_factory_and_model_interceptor() -> None:
     extension = context_compression_extension(ContextCompressionConfig())
     registered = default_extension_registry().resolve(
         ExtensionSpec(id="context_compression", version="1", config={})
     )
     assert registered == extension
     assert (extension.id, extension.version) == ("context_compression", "1")
-    assert len(extension.model_call.control_wrappers) == 1
-    assert isinstance(extension.model_call.control_wrappers[0], ContextCompressionWrapper)
-    assert extension.model_call.interceptors == ()
+    assert len(extension.model_call.interceptors) == 1
+    assert isinstance(extension.model_call.interceptors[0], ContextCompressionInterceptor)
+    assert extension.model_call.control_wrappers == ()
     assert extension.model_call.observers == ()
     assert extension.tool_call.interceptors == ()
     assert extension.tool_call.control_wrappers == ()
     assert extension.tool_call.observers == ()
     assert extension.tools == ()
-    assert extension.run.observers == ()
-    assert extension.event_commit.observers == ()
+    assert extension.run == ()
+    assert extension.event_commit == ()
 
 
 def test_context_compression_scaffold_rejects_unimplemented_configuration() -> None:
@@ -53,7 +53,7 @@ async def test_context_compression_scaffold_fails_without_calling_provider(
     def assemble():
         store = SqliteRuntimeStore(database)
         return create_runtime(
-            repository=store,
+            store=store,
             tool_executions=store,
             provider=provider,
             extensions=(context_compression_extension(ContextCompressionConfig()),),
@@ -66,9 +66,8 @@ async def test_context_compression_scaffold_fails_without_calling_provider(
         await runtime.run(**KEY)
     assert provider.requests == []
     events = [item.event for item in await runtime.history(**KEY)]
-    failures = [event for event in events if isinstance(event, OperationCompletedEvent)]
+    failures = [event for event in events if isinstance(event, InterceptionFailedEvent)]
     assert len(failures) == 1
-    assert failures[0].outcome == "failed"
     assert "NotImplementedError" in failures[0].error
     assert not any(isinstance(event, ReasoningEvent) for event in events)
     resumed = assemble()

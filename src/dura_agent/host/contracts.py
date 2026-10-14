@@ -3,16 +3,15 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import Protocol
 
-from dura_agent.core.ports.model import ModelProvider
-from dura_agent.core.ports.runtime import RuntimeRepository
-from dura_agent.core.ports.tools import ToolExecutionStore
+from dura_agent.core.model import ModelProvider
+from dura_agent.core.storage import RuntimeStore, ToolExecutionStore
 
 
 @dataclass(frozen=True, slots=True)
 class Environment:
     """Environment-provided dependencies; configuration and execution live elsewhere."""
 
-    repository: RuntimeRepository
+    store: RuntimeStore
     tool_executions: ToolExecutionStore
     provider: ModelProvider
 

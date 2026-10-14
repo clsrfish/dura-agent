@@ -1,10 +1,24 @@
 from dataclasses import dataclass, field
 
-from dura_agent.core.hooks.event_commit import EventCommitExtensionPoint
-from dura_agent.core.hooks.model_call import ModelCallExtensionPoint
-from dura_agent.core.hooks.run import RunExtensionPoint
-from dura_agent.core.hooks.tool_call import ToolCallExtensionPoint
-from dura_agent.core.tools import Tool
+from dura_agent.core.events import ReasoningEvent
+from dura_agent.core.execution import (
+    CallContext,
+    CallObservationContext,
+    EventObserver,
+    Interceptor,
+    LifecycleObserver,
+    PipelineWrapper,
+    RunObserver,
+    ToolCallResult,
+)
+from dura_agent.core.tools import BoundTool
+
+
+@dataclass(frozen=True, slots=True)
+class CallContributions[ResultT]:
+    interceptors: tuple[Interceptor, ...] = ()
+    observers: tuple[LifecycleObserver[CallObservationContext, ResultT], ...] = ()
+    control_wrappers: tuple[PipelineWrapper[CallContext, ResultT], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -13,26 +27,28 @@ class Extension:
 
     id: str
     version: str
-    tools: tuple[Tool, ...] = ()
-    model_call: ModelCallExtensionPoint = field(default_factory=ModelCallExtensionPoint)
-    tool_call: ToolCallExtensionPoint = field(default_factory=ToolCallExtensionPoint)
-    run: RunExtensionPoint = field(default_factory=RunExtensionPoint)
-    event_commit: EventCommitExtensionPoint = field(default_factory=EventCommitExtensionPoint)
+    tools: tuple[BoundTool, ...] = ()
+    model_call: CallContributions[ReasoningEvent] = field(default_factory=CallContributions)
+    tool_call: CallContributions[ToolCallResult] = field(default_factory=CallContributions)
+    run: tuple[RunObserver, ...] = ()
+    event_commit: tuple[EventObserver, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.id or not self.version:
             raise ValueError("extension id and version must not be empty")
+        if any(not callable(observer) for observer in self.event_commit):
+            raise TypeError("event observers must be callable")
         if not any(
             (
                 self.tools,
-                self.event_commit.observers,
+                self.event_commit,
                 self.model_call.interceptors,
                 self.model_call.observers,
                 self.model_call.control_wrappers,
                 self.tool_call.observers,
                 self.tool_call.interceptors,
                 self.tool_call.control_wrappers,
-                self.run.observers,
+                self.run,
             )
         ):
-            raise ValueError("extension must contribute to at least one extension point")
+            raise ValueError("extension must provide at least one contribution")

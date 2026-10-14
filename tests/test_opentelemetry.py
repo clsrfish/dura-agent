@@ -17,22 +17,18 @@ from dura_agent.core.events import (
     OperationStartedEvent,
     ReasoningEvent,
     SessionStartedEvent,
-    ToolCall,
     ToolCallFinishedEvent,
     UserMessageEvent,
 )
-from dura_agent.core.hooks.event_commit import EventCommitExtensionPoint
-from dura_agent.core.hooks.tool_call import ToolCallExtensionPoint
 from dura_agent.core.interaction import InputRequest, InputResponse
-from dura_agent.core.messages import ModelMessage
+from dura_agent.core.model import ModelMessage, ModelProvider, ModelRequest, ModelResponse
 from dura_agent.core.operations import Operation
-from dura_agent.core.ports.model import ModelProvider, ModelResponse
-from dura_agent.core.runs import RunState
-from dura_agent.core.session.models import AgentSessionConfig, EventEnvelope
-from dura_agent.core.tools import ToolDefinition
+from dura_agent.core.session.models import AgentSessionConfig, RunState
+from dura_agent.core.storage import EventEnvelope
+from dura_agent.core.tools.contracts import ToolCall
 from dura_agent.extensions.builtin.hitl import ApprovalConfig, ApprovalInterceptor
 from dura_agent.extensions.builtin.tools import built_in_tools
-from dura_agent.extensions.contracts import Extension
+from dura_agent.extensions.contracts import CallContributions, Extension
 
 try:
     from opentelemetry import metrics, trace
@@ -50,10 +46,8 @@ except ModuleNotFoundError as exc:
     pytest.skip("install the telemetry extra to test this adapter", allow_module_level=True)
 
 
-def envelope(event: Event, index: int = 0, session_id: str = "session") -> EventEnvelope:
+def envelope(event: Event, index: int = 0) -> EventEnvelope:
     return EventEnvelope(
-        session_id=session_id,
-        agent_id="agent",
         event_index=index,
         recorded_at=datetime(2026, 1, 1, tzinfo=UTC),
         event=event,
@@ -81,11 +75,13 @@ def telemetry() -> Iterator[
 async def test_finite_event_spans_link_actual_cause_and_keep_durable_ids(telemetry) -> None:
     observer, exporter, _, _ = telemetry
     requested = OperationRequestedEvent(
+        session_id="session",
         event_id="requested",
         correlation_id="correlation",
         operation=Operation(operation_id="operation", kind="tool", name="echo"),
     )
     started = OperationStartedEvent(
+        session_id="session",
         event_id="started",
         causation_id=requested.event_id,
         operation_id="operation",
@@ -111,7 +107,15 @@ async def test_finite_event_spans_link_actual_cause_and_keep_durable_ids(telemet
 
 async def test_input_expiry_retains_request_correlation(telemetry) -> None:
     observer, exporter, _, _ = telemetry
-    await observer(envelope(InputExpiredEvent(request_id="request", operation_id="operation")))
+    await observer(
+        envelope(
+            InputExpiredEvent(
+                session_id="session",
+                request_id="request",
+                operation_id="operation",
+            )
+        )
+    )
     span = exporter.get_finished_spans()[0]
     assert span.name == "dura_agent.event.input_expired"
     assert span.attributes["dura_agent.input.request_id"] == "request"
@@ -121,6 +125,7 @@ async def test_input_expiry_retains_request_correlation(telemetry) -> None:
 async def test_completion_after_restart_needs_no_started_span(telemetry) -> None:
     observer, exporter, _, _ = telemetry
     completed = OperationCompletedEvent(
+        session_id="session",
         event_id="completed",
         causation_id="started-before-restart",
         operation_id="operation",
@@ -140,18 +145,29 @@ async def test_completion_after_restart_needs_no_started_span(telemetry) -> None
 async def test_causal_cache_is_bounded(telemetry, cache_size: int) -> None:
     _, exporter, _, tracer_provider = telemetry
     observer = OpenTelemetryObserver(tracer_provider=tracer_provider, causal_cache_size=cache_size)
-    await observer(envelope(SessionStartedEvent(event_id="first")))
-    await observer(envelope(SessionStartedEvent(event_id="second"), 1))
-    await observer(envelope(UserMessageEvent(causation_id="first", content="hidden"), 2))
+    await observer(envelope(SessionStartedEvent(session_id="session", event_id="first")))
+    await observer(envelope(SessionStartedEvent(session_id="session", event_id="second"), 1))
+    await observer(
+        envelope(
+            UserMessageEvent(session_id="session", causation_id="first", content="hidden"),
+            2,
+        )
+    )
     assert exporter.get_finished_spans()[-1].links == ()
     assert len(observer._contexts) <= cache_size
 
 
 async def test_causal_links_do_not_cross_session_boundaries(telemetry) -> None:
     observer, exporter, _, _ = telemetry
-    await observer(envelope(SessionStartedEvent(event_id="cause"), session_id="one"))
     await observer(
-        envelope(UserMessageEvent(causation_id="cause", content="hidden"), session_id="two")
+        envelope(
+            SessionStartedEvent(session_id="one", event_id="cause"),
+        )
+    )
+    await observer(
+        envelope(
+            UserMessageEvent(session_id="two", causation_id="cause", content="hidden"),
+        )
     )
     assert exporter.get_finished_spans()[-1].links == ()
 
@@ -159,7 +175,13 @@ async def test_causal_links_do_not_cross_session_boundaries(telemetry) -> None:
 async def test_event_spans_do_not_inherit_ambient_execution_parent(telemetry) -> None:
     observer, exporter, _, provider = telemetry
     with provider.get_tracer("caller").start_as_current_span("ambient"):
-        await observer(envelope(SessionStartedEvent()))
+        await observer(
+            envelope(
+                SessionStartedEvent(
+                    session_id="session",
+                )
+            )
+        )
     span = exporter.get_finished_spans()[0]
     assert span.name == "dura_agent.event.session_started"
     assert span.parent is None
@@ -169,8 +191,9 @@ async def test_event_spans_do_not_inherit_ambient_execution_parent(telemetry) ->
 @pytest.mark.parametrize(
     "event",
     [
-        UserMessageEvent(content="PRIVATE_MESSAGE"),
+        UserMessageEvent(session_id="session", content="PRIVATE_MESSAGE"),
         ReasoningEvent(
+            session_id="session",
             content="PRIVATE_REASONING",
             stop_reason="PRIVATE_STOP",
             tool_calls=(
@@ -182,22 +205,28 @@ async def test_event_spans_do_not_inherit_ambient_execution_parent(telemetry) ->
             ),
         ),
         OperationRequestedEvent(
+            session_id="session",
             operation=Operation(
                 kind="tool",
                 name="PRIVATE_OPERATION_NAME",
                 arguments={"secret": "PRIVATE_ARGUMENT"},
-            )
+            ),
         ),
         ToolCallFinishedEvent(
-            tool_call_id="call", outcome="failed", result={"secret": "PRIVATE_RESULT"}
+            session_id="session",
+            tool_call_id="call",
+            outcome="failed",
+            result={"secret": "PRIVATE_RESULT"},
         ),
         OperationCompletedEvent(
+            session_id="session",
             operation_id="operation",
             attempt_id="attempt",
             outcome="failed",
             error="PRIVATE_ERROR",
         ),
         InputRequestedEvent(
+            session_id="session",
             operation_id="operation",
             request=InputRequest(
                 request_id="request",
@@ -212,6 +241,7 @@ async def test_event_spans_do_not_inherit_ambient_execution_parent(telemetry) ->
             operation_fingerprint="PRIVATE_FINGERPRINT",
         ),
         InputReceivedEvent(
+            session_id="session",
             operation_id="operation",
             response=InputResponse(
                 request_id="request", actor_id="PRIVATE_ACTOR", value="PRIVATE_REPLY"
@@ -235,11 +265,18 @@ async def test_private_payloads_are_never_exported(telemetry, event: Event) -> N
 
 async def test_counters_count_committed_events_and_completion_outcomes(telemetry) -> None:
     observer, _, reader, _ = telemetry
-    await observer(envelope(SessionStartedEvent()))
+    await observer(
+        envelope(
+            SessionStartedEvent(
+                session_id="session",
+            )
+        )
+    )
     for outcome in ("succeeded", "failed", "unknown"):
         await observer(
             envelope(
                 OperationCompletedEvent(
+                    session_id="session",
                     operation_id="operation",
                     attempt_id="attempt",
                     outcome=outcome,
@@ -275,7 +312,13 @@ async def test_ordinary_trace_failure_preserves_metrics(telemetry, monkeypatch) 
         raise RuntimeError("export infrastructure failed")
 
     monkeypatch.setattr(observer._tracer, "start_span", fail)
-    await observer(envelope(SessionStartedEvent()))
+    await observer(
+        envelope(
+            SessionStartedEvent(
+                session_id="session",
+            )
+        )
+    )
     assert exporter.get_finished_spans() == ()
     assert reader.get_metrics_data() is not None
 
@@ -287,7 +330,13 @@ async def test_exporter_exception_does_not_escape_observer(telemetry, monkeypatc
         raise RuntimeError("exporter unavailable")
 
     monkeypatch.setattr(exporter, "export", fail)
-    await observer(envelope(SessionStartedEvent()))
+    await observer(
+        envelope(
+            SessionStartedEvent(
+                session_id="session",
+            )
+        )
+    )
     assert reader.get_metrics_data() is not None
 
 
@@ -298,7 +347,13 @@ async def test_ordinary_metric_failure_preserves_traces(telemetry, monkeypatch) 
         raise RuntimeError("metric infrastructure failed")
 
     monkeypatch.setattr(observer._events, "add", fail)
-    await observer(envelope(SessionStartedEvent()))
+    await observer(
+        envelope(
+            SessionStartedEvent(
+                session_id="session",
+            )
+        )
+    )
     assert len(exporter.get_finished_spans()) == 1
 
 
@@ -310,7 +365,13 @@ async def test_cancellation_is_not_swallowed(telemetry, monkeypatch) -> None:
 
     monkeypatch.setattr(observer._events, "add", cancel)
     with pytest.raises(asyncio.CancelledError):
-        await observer(envelope(SessionStartedEvent()))
+        await observer(
+            envelope(
+                SessionStartedEvent(
+                    session_id="session",
+                )
+            )
+        )
 
 
 async def test_missing_providers_are_local_noops(telemetry) -> None:
@@ -318,7 +379,13 @@ async def test_missing_providers_are_local_noops(telemetry) -> None:
     tracer_provider = trace.get_tracer_provider()
     meter_provider = metrics.get_meter_provider()
     observer = OpenTelemetryObserver()
-    await observer(envelope(SessionStartedEvent()))
+    await observer(
+        envelope(
+            SessionStartedEvent(
+                session_id="session",
+            )
+        )
+    )
     assert trace.get_tracer_provider() is tracer_provider
     assert metrics.get_meter_provider() is meter_provider
     assert not observer._contexts
@@ -329,7 +396,7 @@ async def test_unsampled_span_contexts_are_not_cached_or_fabricated() -> None:
     provider = TracerProvider(sampler=ALWAYS_OFF)
     observer = OpenTelemetryObserver(tracer_provider=provider)
     try:
-        await observer(envelope(SessionStartedEvent(event_id="cause")))
+        await observer(envelope(SessionStartedEvent(session_id="session", event_id="cause")))
         assert not observer._contexts
     finally:
         provider.shutdown()
@@ -345,7 +412,7 @@ async def test_runtime_traces_committed_history_through_approval_without_replay(
 ) -> None:
     observer, exporter, reader, tracer_provider = telemetry
     database = tmp_path / "telemetry.db"
-    key = {"session_id": "session", "agent_id": "agent"}
+    key = {"session_id": "session"}
     policy = ApprovalInterceptor(
         config=ApprovalConfig(approval_tools=("echo",), allowed_actors=("PRIVATE_ACTOR",))
     )
@@ -356,9 +423,8 @@ async def test_runtime_traces_committed_history_through_approval_without_replay(
             self.response = response
             self.requests: list[Sequence[ModelMessage]] = []
 
-        async def complete(
-            self, messages: Sequence[ModelMessage], tools: Sequence[ToolDefinition]
-        ) -> ModelResponse:
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            messages = request.messages
             assert not self.requests, "restore or idle run must not invoke the model"
             self.requests.append(messages)
             return self.response
@@ -377,7 +443,7 @@ async def test_runtime_traces_committed_history_through_approval_without_replay(
     )
     store = SqliteRuntimeStore(database)
     runtime = create_runtime(
-        repository=store,
+        store=store,
         provider=first_provider,
         tool_executions=store,
         default_session_config=config,
@@ -386,8 +452,8 @@ async def test_runtime_traces_committed_history_through_approval_without_replay(
             Extension(
                 id="observed-policy",
                 version="1",
-                event_commit=EventCommitExtensionPoint(observers=(observer,)),
-                tool_call=ToolCallExtensionPoint(interceptors=(policy,)),
+                event_commit=(observer,),
+                tool_call=CallContributions(interceptors=(policy,)),
             ),
         ),
     )
@@ -405,7 +471,7 @@ async def test_runtime_traces_committed_history_through_approval_without_replay(
     resumed_store = SqliteRuntimeStore(database)
     resumed_provider = Provider(ModelResponse(content="PRIVATE_FINAL_REPLY"))
     resumed = create_runtime(
-        repository=resumed_store,
+        store=resumed_store,
         provider=resumed_provider,
         tool_executions=resumed_store,
         default_session_config=config,
@@ -414,10 +480,8 @@ async def test_runtime_traces_committed_history_through_approval_without_replay(
             Extension(
                 id="observed-policy",
                 version="1",
-                event_commit=EventCommitExtensionPoint(
-                    observers=(OpenTelemetryObserver(tracer_provider=tracer_provider),)
-                ),
-                tool_call=ToolCallExtensionPoint(interceptors=(policy,)),
+                event_commit=(OpenTelemetryObserver(tracer_provider=tracer_provider),),
+                tool_call=CallContributions(interceptors=(policy,)),
             ),
         ),
     )
@@ -451,8 +515,8 @@ async def test_runtime_traces_committed_history_through_approval_without_replay(
         committed = durable_events[span.attributes["dura_agent.event.id"]]
         assert span.attributes["dura_agent.event.index"] == committed.event_index
         assert span.attributes["dura_agent.event.type"] == committed.event.event_type
-        assert span.attributes["dura_agent.session.id"] == committed.session_id
-        assert span.attributes["dura_agent.agent.id"] == committed.agent_id
+        assert span.attributes["dura_agent.session.id"] == committed.event.session_id
+        assert "dura_agent.agent.id" not in span.attributes
         assert span.start_time == span.end_time
         assert "PRIVATE_" not in span.to_json()
         assert request.request.prompt not in span.to_json()

@@ -1,1 +1,1 @@
-"""Concrete infrastructure adapters implementing core ports."""
+"""Concrete infrastructure adapters implementing core storage and model contracts."""

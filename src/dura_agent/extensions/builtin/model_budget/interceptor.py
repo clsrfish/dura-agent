@@ -1,12 +1,14 @@
-from typing import Literal
+from typing import ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, JsonValue
 
-from dura_agent.core.interception import InterceptorContext, InterceptorDecision
+from dura_agent.core.execution import InterceptionPhase, InterceptorContext, InterceptorDecision
 
 
 class ModelBudgetInterceptor(BaseModel):
     """Placeholder at the model-call hook; never imply that a budget was checked."""
+
+    phases: ClassVar[tuple[InterceptionPhase, ...]] = ("before",)
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 

@@ -6,6 +6,64 @@ The event history is the source of truth for business state and causality.
 OpenTelemetry observes execution; it is not the mechanism that connects or
 recovers the workflow.
 
+## Core data model
+
+Start with three data definitions, not with adapters or extension machinery:
+
+| Model | Canonical definition | Responsibility |
+| --- | --- | --- |
+| Event | `core/events.py` | Durable facts with their Session identity, causal IDs and extension artifacts |
+| Session | `core/session/models.py` and `state.py` | Persisted identity/configuration/metadata; execution state projected from event history |
+| AgentProfile | `core/profile.py` | Reusable prompt, model defaults, tools, resolved resources and extension declarations |
+
+```text
+AgentProfile ── composition ──> persisted Session configuration
+                                        +
+                                ordered Event history
+                                        |
+                                        v
+                              Session state projection
+```
+
+`AgentProfile`, `ResourceDocument` and `ExtensionSpec` are pure configuration
+models. They do not import a file loader, extension factory or runtime.
+`relative_path` is optional provenance, not required identity.
+Programmatic and file-loaded profiles use the same domain validation.
+
+```python
+from dura_agent.core.model import ModelSettings
+from dura_agent.core.profile import AgentProfile, ExtensionSpec
+
+profile = AgentProfile(
+    name="researcher",
+    system_prompt="Be precise.",
+    model=ModelSettings(name="my-model", reasoning_effort="high"),
+    extensions=(ExtensionSpec(id="logging", version="1"),),
+)
+```
+
+`profiles/` discovers files and resolves their references into these models.
+Its `AgentDocument` and `AgentCatalog` describe loading inputs, not another
+definition of an Agent. Composition determines the Session's effective configuration;
+restoration uses that stored configuration and validates its bindings.
+Editing a Profile does not rewrite an existing Session.
+
+Business identity belongs to the event: every `Event` requires `session_id`
+when it is constructed, before storage. Serializing the event
+alone preserves its ownership. `EventEnvelope` in `core/storage.py` is a log
+record containing only `event`, `event_index` and `recorded_at`; it does not
+duplicate identity or expose forwarding identity properties.
+The storage contract is shared by replay and observers, but is not a domain fact.
+SQLite keeps identity columns for indexing and rejects mismatches between the
+target stream and event payload on writes and event reads. Session projection
+also rejects events from another Session. Storage never fills in or rewrites
+event identity.
+
+`session_id` uniquely identifies a continuing interaction, including its effective
+configuration, event stream and run lease. Profile selection is a configuration
+binding, not a second identity component. Ready-session queries return a flat
+list of Session IDs.
+
 ## Execution model
 
 ```text
@@ -27,7 +85,7 @@ external input -> durable inbox -> event history -> session projection
 
 - **Event** records a fact, with an event ID, causation ID, correlation ID and,
   where applicable, an operation ID.
-- **Session** is a disposable projection of the complete event history. It
+- **Session execution state** is a disposable projection of the complete event history. It
   tracks pending model work, individual tool calls, operation attempts,
   interceptor decisions and outstanding input requests.
 - **Operation** is one model or tool invocation with stable identity and input.
@@ -45,65 +103,113 @@ Execution resumes from the reconstructed state, not from a serialized call stack
 already-active operation during recovery. Runtime persists the proposal before
 interception and passes that operation directly to `OperationHandler`.
 The handler returns one `OperationResult`: a model response event, a tool result,
-or a tool input request. `actions.py`, `CallModel`, `CallTools` and `ActionHandler`
-are removed; there is no intermediate action/batch-dispatch layer.
+or a tool input request. There is no intermediate action/batch-dispatch layer.
 Tool-call batches remain in `ReasoningEvent` and are advanced one operation at a time.
 
 The default planner follows a ReAct flow. Model adapters implement `ModelProvider`;
-tools implement `Tool`. These ports do not depend on SQLite or the runtime.
+tools implement `Tool[ArgumentsT]`. These interfaces do not depend on SQLite or the runtime.
 
-## Extension points and extensions
+## Extension contributions and core contracts
 
-An extension point is a typed hook location, not a particular feature.
-`Extension` contributes to named points; interception, wrapping and observation
-are capabilities of a point, not parallel global registration mechanisms:
+`Extension` packages implementations of core behavior contracts, grouped by
+execution stage. The contribution groups are defined in `extensions/contracts.py`;
+there is no separate Hooks API or core extension-point container.
+Core defines phased interception, local wrapping and isolated observation
+contracts. Composition collects their implementations from extensions, while
+Runtime owns execution order, durable commits and recovery.
 
-| Extension point | Contract | Examples |
+| Contribution group | Type | Examples |
 | --- | --- | --- |
-| Tool catalog | `Tool`, `ToolDefinition`, `ToolCatalog` | Built-in `echo`, `load_skill`, `load_skill_resource`, `ask_user`, application tools |
-| `model_call` | `ModelCallExtensionPoint` | Model interceptors, call wrappers, GenAI inference observation |
-| `tool_call` | `ToolCallExtensionPoint` | Permission approval, tool budgets, wrappers, GenAI tool observation |
-| `run` | `RunExtensionPoint` | Run lifecycle observers, GenAI agent observation |
-| `event_commit` | `EventCommitExtensionPoint` | Post-commit logging, OpenTelemetry, custom metrics |
+| Tool catalog | `Tool[ArgumentsT]`, `BoundTool`, `ToolDefinition`, `ToolCatalog` | Built-in `echo`, `load_skill`, `load_skill_resource`, `ask_user`, application tools |
+| `model_call` | `CallContributions[ReasoningEvent]` | Before/after interceptors, wrappers, GenAI observation |
+| `tool_call` | `CallContributions[ToolCallResult]` | Permission approval, budget checks/settlement, wrappers, GenAI observation |
+| `run` | Tuple of `RunObserver` | Run lifecycle observers, GenAI agent observation |
+| `event_commit` | Tuple of `EventObserver` | Post-commit logging, OpenTelemetry, custom metrics |
 
-Model and tool call points each expose `interceptors`, `control_wrappers` and
-`observers`. Runtime selects the point from the persisted operation kind; a
+Model and tool calls share one generic contribution type exposing `interceptors`, `control_wrappers`
+and `observers`. Runtime selects
+the contributions from the persisted operation kind; a
 tool interceptor is never called for a model operation, and vice versa.
-Within the selected point, durable interception runs first. Only after it
-passes does the local call pipeline run: observers enclose control wrappers
+For model operations, the request is projected from history through the persisted
+`OperationRequestedEvent`, together with Session settings and the bound tool catalog.
+Only after interception passes does the local call pipeline run: observers enclose control wrappers
 and the terminal provider/tool. Rejection and suspension do not enter that
 execution pipeline. Contributions retain extension declaration order.
-Both call hooks use `CallContext` from `core.hooks.call`, exposing `operation` and `session`.
+Control wrappers use `CallContext` from `core.execution`, exposing `operation` and `session`.
 Each invocation concerns one operation; tool contexts have no batch index or size.
 Wrappers cannot replace the operation or execution session.
 Model and tool handler/result types remain distinct. Model-proposed `ToolCall`
 values become Operations in the session projection; internal tool execution and
 ledger claims consume that Operation directly, without converting it back.
+After-call interceptors propose durable completion artifacts; they are execution controls, not
+best-effort observers. Call observers receive `CallObservationContext` and detached
+results, not the live Session or the result that will be committed.
 
-`run` and `event_commit` expose only `observers`. Sharing the hook-point
-structure does not grant every point permission to reject or suspend work.
-Event commits themselves remain kernel operations; their observation hook
-runs after a successful commit and cannot undo it.
+`run` and `event_commit` are direct observer tuples, without additional containers; they cannot reject or suspend
+work. Event commits themselves remain kernel operations; event observers run
+after a successful commit and cannot undo it. Persisted `hook` fields still
+identify execution stages. Interceptor phase selection participates in the
+Session binding list alongside interceptor identity, version and configuration.
 
 ```python
-from dura_agent.core.hooks.event_commit import EventCommitExtensionPoint
-from dura_agent.core.hooks.model_call import ModelCallExtensionPoint
-from dura_agent.core.hooks.run import RunExtensionPoint
-from dura_agent.core.hooks.tool_call import ToolCallExtensionPoint
-from dura_agent.extensions import Extension
+from dura_agent.extensions import CallContributions, Extension
 
 extension = Extension(
     id="application",
     version="1",
-    model_call=ModelCallExtensionPoint(interceptors=(model_policy,)),
-    tool_call=ToolCallExtensionPoint(
+    model_call=CallContributions(interceptors=(model_policy,)),
+    tool_call=CallContributions(
         interceptors=(tool_policy,),
         control_wrappers=(tool_wrapper,),
     ),
-    run=RunExtensionPoint(observers=(run_observer,)),
-    event_commit=EventCommitExtensionPoint(observers=(event_observer,)),
+    run=(run_observer,),
+    event_commit=(event_observer,),
 )
 ```
+
+An interceptor implements one `intercept(context)` method and declares
+`phases = ("before",)`, `("after",)`, or `("before", "after")`.
+The same object can check/reserve a budget before a call and settle reported usage
+after it; no separate finalizer interface or registration is needed.
+Both phases run in extension declaration order (not reverse stack order).
+`before` returns `Continue`, `Reject`, or `Suspend`; `after` receives `context.result`
+and may only return `Continue`, optionally with artifacts. It cannot undo execution,
+change its result, or request retroactive approval.
+
+For example, this illustrative usage-recording interceptor uses the same contract
+for both phases; it is not the built-in model-budget implementation:
+
+```python
+from typing import ClassVar
+from dura_agent.core.events import ExtensionArtifact, ReasoningEvent
+from dura_agent.core.execution import Continue, InterceptionPhase, InterceptorContext
+
+class UsagePolicy:
+    id = "usage"
+    version = "1"
+    phases: ClassVar[tuple[InterceptionPhase, ...]] = ("before", "after")
+
+    @property
+    def binding(self):
+        return {}
+
+    async def intercept(self, context: InterceptorContext) -> Continue:
+        if context.phase == "before":
+            return Continue()
+        if not isinstance(context.result, ReasoningEvent):
+            raise TypeError("usage policy requires a model result")
+        return Continue(artifacts=(
+            ExtensionArtifact(name="usage", value={
+                "input_tokens": context.result.input_tokens,
+                "output_tokens": context.result.output_tokens,
+            }),
+        ))
+```
+
+Local wrappers still represent around-call execution; observers still use detached
+data and isolated failure/timeout handling. These are not durable continuation
+APIs: merging their execution guarantees would let telemetry failures block work
+or let best-effort callbacks silently bypass policy.
 
 `ExtensionRegistry.register()` registers a typed configuration model
 and an allowlisted factory returning `Extension`. Profile `extensions` declarations
@@ -143,8 +249,9 @@ execution modes and tool configuration bindings.
 Changing the source collection does not change an assembled Runtime; exposed
 definitions are detached copies. Tool-contributing extension identities and versions
 are bound too, as is their declarative Profile configuration.
-Invocation rejects a tool whose live definition
-has changed since assembly. Tool authors must still version behavioral changes;
+`BoundTool` pins each implementation's definition and argument model when it is bound;
+invocation rejects subsequent definition or argument-model changes.
+Tool authors must still version behavioral changes;
 Python implementations are trusted code, not immutable or sandboxed.
 Control contributions remain durably bound by hook point, interceptor identity,
 version and configuration. Interceptor IDs must be unique within a point;
@@ -155,13 +262,14 @@ Profile configuration; programmatic wrapper authors must bump the extension
 version when behavior or configuration changes. Minimal internal failure
 diagnostics remain outside extension dispatch to avoid recursively invoking a
 failed observer.
+Interceptors expose their own `id`, `version` and JSON
+`binding`, so programmatic configuration changes also invalidate recovery.
 
 Event commits, lease fencing and replay are fixed kernel responsibilities, not
 optional extension points. Composition accepts one feature assembly parameter:
 `extensions`. Each `Extension` contributes `tools`, `model_call`, `tool_call`,
 `run` and/or `event_commit`; the runtime receives resolved contracts rather
-than registry or Profile configuration. The old top-level `interceptors`,
-`event_observers` and `run_observers` fields are removed.
+than registry or Profile configuration.
 
 Built-in and third-party tools use the same contribution path:
 
@@ -171,7 +279,7 @@ from dura_agent.extensions import Extension
 from dura_agent.extensions.builtin.tools import builtin_tools_extension
 
 runtime = create_runtime(
-    repository=environment.repository,
+    store=environment.store,
     tool_executions=environment.tool_executions,
     provider=environment.provider,
     extensions=(
@@ -191,15 +299,40 @@ durable execution. A tool-only `Extension` is valid.
 
 ## Durability boundaries
 
+`RuntimeStore` in `core/storage.py` is one atomic persistence boundary for
+Session records, event history, inbox transitions and run leases. It is not
+a repository per entity, and it does not choose when work runs. Runtime
+acquires, renews and releases leases; the store validates ownership and expiry
+in the same transaction as protected writes, preventing stale workers from
+committing. Splitting lease checks from writes would lose that guarantee.
+`ToolExecutionStore` is the separate contract for durable tool claims/results;
+the SQLite adapter implements both contracts against the same database.
+
 SQLite persists immutable Session configuration separately from ordered events.
 The first `session_started` event records a configuration fingerprint. Inbox
 promotion and event append are transactional; appends also check the expected
 event index and current run lease. No broker is required.
-Only the current database schema is accepted. Unsupported schemas fail explicitly;
-initialization never upgrades or rewrites an older database. Reopening a current
-database is idempotent.
+This unpublished project defines one current schema, using `session_id` as the
+sole Session key. There is no database version history or migration machinery.
+Initialization creates an empty database and reopens a current database
+idempotently; it checks required tables, the non-null execution owner and projection
+completeness. Development databases from a different code layout should be recreated
+explicitly by the application, not adapted or deleted by the library.
 
-Function-tool execution uses a ledger keyed by Session + Agent + tool-call ID.
+SQLite maintains a disposable `scheduling_projection` alongside events and inbox
+entries in the same transaction. It indexes ready times and retains only the
+state needed to schedule work or validate the current waiting request. Ready
+polling filters bindings/leases before the SQL limit and does not restore completed
+histories. Reply submission validates and deduplicates against this projection
+inside the store transaction, without a runtime history replay.
+
+`await store.rebuild_scheduling_projection()` explicitly rebuilds the projection
+from events and pending inbox entries, without touching the tool ledger. Initialization
+rejects missing or incomplete projections instead of silently rebuilding them.
+Rebuild is a maintenance operation that blocks writers; full Session restoration
+remains event-based.
+
+Function-tool execution uses a ledger keyed by Session + tool-call ID.
 Input tools instead recover requests and replies directly from event history.
 
 - Results written to the ledger but not yet to history are recovered without
@@ -221,6 +354,17 @@ callbacks must cooperate with cancellation, and synchronous functions must
 eventually return. A hung callback/thread can delay shutdown indefinitely;
 hard termination requires application-owned process isolation.
 
+Call/run observation uses a separate cooperative callback deadline (at most five
+seconds). Call observation pauses the business deadline while notifying observers;
+slow or failed observation cannot turn a returned business result into a failed
+operation. Actual caller cancellation and lease loss still propagate. Call
+observers receive a detached `CallObservationContext`, with IDs and operation
+metadata but no live Session; every callback receives its own copied data/result.
+Callbacks execute in the invocation task to preserve OTel context scopes. An
+observer that fails or times out receives bounded cancellation cleanup.
+Synchronous exporters must use nonblocking/batch export: asyncio cannot preempt a
+blocked event loop or a callback that indefinitely suppresses cancellation.
+
 There is no universal exactly-once guarantee for external systems. Tools with
 side effects should use backend idempotency and result reconciliation.
 Interrupted model attempts may be issued again. Unexpected execution errors
@@ -234,15 +378,14 @@ most one new user message, but it can resume the matching reply of an already
 waiting operation without consuming unrelated user messages.
 The bound is named `max_operations_per_run` in Session configuration and Profiles;
 `RunOutcome.operations_completed` counts completed operations, not tool batches.
-The former action-count field names and `action_limit` state are removed.
 
 `run_ready(limit=...)` discovers and processes a bounded batch of runnable
 sessions. An application worker can call it on startup and after incoming input; the
 library does not start a background service implicitly. Discovery is currently
 based on event replay and pending inbox data, not a separate authoritative
 workflow state table.
-Each result is a `SessionRunSuccess` with `session_id`, `agent_id` and `outcome`,
-or a `SessionRunFailure` with those identities, `error_type` and `error`.
+Each result is a `SessionRunSuccess` with `session_id` and `outcome`,
+or a `SessionRunFailure` with `session_id`, `error_type` and `error`.
 Ordinary per-session exceptions are reported and logged without aborting the
 remaining batch; cancellation and discovery failures propagate.
 An interceptor exception produces `InterceptionFailedEvent` and blocks the
@@ -256,7 +399,7 @@ retries or approval bypass.
 
 The Host only assembles **environment resources**. It does not own agent
 execution, scheduling, concurrency limits, input routing or authentication.
-`host/` defines an `Environment` containing storage and model ports, a `Host`
+`host/` defines an `Environment` containing storage and model dependencies, a `Host`
 protocol with one method, `environment()`, and an `InProcessHost` implementation.
 Neither Host nor Runtime imports the other.
 
@@ -272,7 +415,7 @@ Profile / tools / extensions ----+--> composition -> Runtime
 Each `InProcessHost.environment()` call obtains a resource scope from an
 application-supplied factory. The factory creates environment dependencies and
 releases owned clients/connections in `finally` or an `AsyncExitStack`.
-It yields ports, not a Runtime. Resources supplied from outside the factory remain
+It yields dependencies, not a Runtime. Resources supplied from outside the factory remain
 owned by their caller. Factory errors and application exceptions follow normal
 async context-manager semantics; the Host does not intercept them.
 
@@ -296,7 +439,7 @@ async def resources() -> AsyncIterator[Environment]:
         store = SqliteRuntimeStore("agent.db")
         # SQLite opens/closes connections per operation; no store.close() is needed.
         yield Environment(
-            repository=store,
+            store=store,
             tool_executions=store,
             provider=provider,
         )
@@ -304,17 +447,17 @@ async def resources() -> AsyncIterator[Environment]:
 host = InProcessHost(resources)
 async with host.environment() as environment:
     runtime = create_runtime_for_profile(
-        repository=environment.repository,
+        store=environment.store,
         tool_executions=environment.tool_executions,
         provider=environment.provider,
         profile=profile,
     )
     await runtime.initialize()
     await runtime.submit_message(
-        session_id="s", agent_id="a", content="Hello", event_id="request-1"
+        session_id="s", content="Hello", event_id="request-1"
     )
-    outcome = await runtime.run(session_id="s", agent_id="a")
-    history = await runtime.history(session_id="s", agent_id="a")
+    outcome = await runtime.run(session_id="s")
+    history = await runtime.history(session_id="s")
 ```
 
 The application calls Runtime directly to submit messages/replies, read history,
@@ -335,6 +478,57 @@ to the application/deployment layer, not the Host contract. Distributed executio
 also requires shared storage with cross-node leases/fencing; the SQLite adapter
 is not that backend. Notifications are hints, never a replacement for event history.
 
+### Session configuration and metadata
+
+Each Session persists a typed `AgentSessionConfig` separately from general JSON
+`metadata`. `ModelSettings` is the shared schema for Session configuration,
+Profile frontmatter and model requests:
+
+```python
+from dura_agent.core.model import ModelSettings
+from dura_agent.core.session import AgentSessionConfig
+
+await runtime.create_session(
+    session_id="s",
+    config=AgentSessionConfig(
+        max_operations_per_run=32,
+        model=ModelSettings(
+            name="my-reasoning-deployment",
+            provider="azure.ai.openai",
+            reasoning_effort="high",
+            context_window_tokens=128000,
+        ),
+    ),
+    metadata={"title": "Research", "project": "example"},
+)
+```
+
+Use the actual model/deployment name and supported settings for your Provider.
+`model` is optional; when supplied, `name` is required. Provider identity, reasoning
+effort and context window may remain unknown (`None`). Reasoning effort is a
+nonblank string rather than a provider-specific enum; the context window must be
+a positive integer, not a boolean or numeric string.
+
+Configuration is fixed at creation. Restoration retains the stored values even
+if programmatic runtime defaults change. Existing Sessions cannot be re-created
+with different configuration. Profile-bound Sessions use the Profile's config
+and do not accept per-session overrides; model settings participate in the Profile
+execution fingerprint.
+
+`ModelProvider.complete(request: ModelRequest)` receives the projected messages,
+tools and Session model settings together. A concrete Provider must honor the
+requested selection/reasoning settings or explicitly reject unsupported values;
+the runtime does not provide model routing. Before/after interceptors see the
+same settings. Interceptors cannot change messages, settings or the bound tool catalog.
+The durable interception fingerprint includes
+configured model settings, so approval and recovery refer to the same input.
+
+`context_window_tokens` describes the configured context capacity available to
+policy extensions. It is not a maximum-output-token parameter and
+does not itself implement token counting, truncation, compression or budget checks.
+The compression and model-budget extensions remain scaffolds. Provider-reported
+actual response model identity is recorded separately in `ReasoningEvent`.
+
 ### Retries belong to providers and tools
 
 The concrete `ModelProvider` owns model retries, including error classification,
@@ -349,20 +543,67 @@ known tool results are reused, and unknown tool outcomes require reconciliation.
 An error escaping a Provider or Tool is not permission for the Runtime or an
 application scheduler to invoke it again automatically.
 
+## Model request projection and extension artifacts
+
+The model path is: commit operation → history projection → before interceptors →
+Provider pipeline → after interceptors → commit result/artifacts. `ModelRequest` holds
+typed messages, the bound tool catalog and Session `ModelSettings`. Incomplete
+tool-call/result pairs are rejected. There is no standalone preparation stage,
+request-preparation event or persisted complete-request payload.
+
+The existing `OperationRequestedEvent` fixes the inclusive history boundary.
+On resume, the runtime reconstructs the request deterministically from that
+history prefix, persisted Session configuration and the bound tool catalog.
+Interceptors inspect a detached `context.model_request`; mutations are rejected,
+and passed decisions bind its fingerprint. Waiting replies and later inbox/history
+events cannot change the approved operation's input; they remain available to
+subsequent operations. Provider execution pins a detached in-memory request before
+entering wrappers and observers, so their changes cannot alter the actual call input.
+After-call interceptors receive the same projected request.
+
+Extensions propose `ExtensionArtifact(name, schema_version, value,
+covers_through_event_index=...)`. The kernel assigns source identity/version,
+operation, hook/phase and causal IDs in `ExtensionArtifactRecordedEvent`.
+Coverage cannot point into future history. These artifacts are business facts in
+Event Source, never an extension-owned parallel store or fabricated chat message.
+They are replayed into `session.artifacts` and supplied as detached snapshots to
+both phases of the interception context.
+
+One interceptor return contract proposes artifacts in two phases:
+
+- Before: `Continue`, `Reject`, or `Suspend` with `artifacts` are committed atomically with
+  the interception decision or input request.
+- After: `Continue(artifacts=...)` is committed with the call
+  result and operation completion. The context includes actual reported usage,
+  projected model input when applicable, and previous artifacts.
+
+For example, a future compressor can persist a summary and covered event position;
+a future budget interceptor can propose a reservation before execution and
+settlement using `context.result.input_tokens`. The built-in algorithms remain
+unimplemented. These callbacks do not receive a store or append capability and
+must not perform external side effects: a crash before commit can rerun them.
+An after-call interceptor failure blocks the operation, preserving the returned result in
+`OperationCompletedEvent.details.uncommitted_result` for explicit reconciliation.
+Input-tool waits and rejected operations do not invoke after-call interceptors.
+For input tools, after-call interception runs once the accepted reply becomes a
+finished tool result. Completed operations do not repeat either phase on replay.
+
 ## Context compression scaffold
 
 `extensions/builtin/context_compression/` contains `ContextCompressionConfig`,
-`ContextCompressionWrapper` and `context_compression_extension()`. The default
+`ContextCompressionInterceptor` and `context_compression_extension()`. The default
 registry recognizes `context_compression@1` with empty configuration; registration
-does not enable it. The factory reserves `model_call.control_wrappers`, not a
-permission interceptor or a tool hook.
+does not enable it. The factory contributes a placeholder to `model_call.interceptors`,
+not a tool hook or a generic request-transforming abstraction.
 
-Compression strategies, thresholds, summary persistence and model-message
-projection integration are **not implemented**. The scaffold neither rewrites
+Compression strategies, thresholds and request transformation are **not implemented**.
+Durable before/after interception artifacts are available, but they do not themselves
+compress or change the request. The scaffold neither rewrites
 Session nor deletes event history; Event Source remains authoritative. No
 configuration fields are accepted yet. If explicitly enabled, it raises
-`NotImplementedError` before calling the Provider. Runtime records a failed
-model operation and blocks it instead of pretending compression succeeded.
+`NotImplementedError` before calling the Provider. Runtime records a
+failure (`InterceptionFailedEvent`) and blocks
+the operation instead of pretending compression succeeded.
 Leave this extension disabled for normal execution.
 
 ## Model budget scaffold
@@ -378,6 +619,8 @@ placeholder raises `NotImplementedError` before the provider is called. Runtime
 records an interception failure and blocks the operation; it does not pretend
 that a budget check passed. Leave this extension disabled for normal execution.
 The existing Provider usage fields remain usage reporting only.
+The policy can inspect the actual projected request, and the same interception
+contract supports future reservation and settlement without changing Event Source.
 
 ## Permissions and human input
 
@@ -392,7 +635,7 @@ The built-in `hitl` extension contributes two independent capabilities:
 Both produce `InputRequestedEvent`, with an explicit `interceptor` or `tool`
 source, and return `waiting` without holding a coroutine or run lease open.
 The application authenticates the respondent and calls `submit_response()`.
-The repository atomically validates the pending request, actor, schema and
+The store atomically validates the pending request, actor, schema and
 expiration, deduplicates the reply and durably stamps its receipt time.
 After restart, approval resumes the interceptor; an input-tool reply becomes
 that call's `ToolCallFinishedEvent` and enters model context as a tool result.
@@ -403,8 +646,7 @@ Do not expose it as an unrestricted, client-selected identity.
 The interceptor's identity, implementation version and configuration binding
 are pinned to the Session. Decisions refer to the exact operation fingerprint.
 Control interceptors cannot mutate the operation or replace approved arguments.
-Changing the policy configuration requires an explicit new Session; automatic
-policy migration is not implemented.
+Changing the policy configuration requires an explicit new Session.
 Expired unanswered requests produce `InputExpiredEvent` and fail the operation
 when a worker next processes them. Replies accepted before the deadline remain valid even when
 processed or retried later. Reply promotion and expiration share a transaction:
@@ -441,7 +683,6 @@ For programmatic assembly, pass
 `input: {}` enables `ask_user` with no deadline and any application-authenticated
 respondent. Actor restrictions and deadlines are trusted extension configuration,
 not model-controlled arguments. The extension does not implement a UI.
-The standalone `permissions` and `human_input` registrations are removed.
 
 Approval and tool-budget interceptors each own a validated, immutable `config`;
 policy fields and validation are not repeated in the interceptor. Direct construction
@@ -478,8 +719,8 @@ are not re-executed after a restart.
 from dura_agent.core.interaction import InputResponse
 from dura_agent.core.events import InputRequestedEvent
 
-outcome = await runtime.run(session_id="s", agent_id="a")
-history = await runtime.history(session_id="s", agent_id="a")
+outcome = await runtime.run(session_id="s")
+history = await runtime.history(session_id="s")
 request = next(
     entry.event for entry in reversed(history)
     if isinstance(entry.event, InputRequestedEvent)
@@ -487,14 +728,13 @@ request = next(
 # The application authenticates this actor and collects the answer.
 await runtime.submit_response(
     session_id="s",
-    agent_id="a",
     response=InputResponse(
         request_id=request.request.request_id,
         actor_id="operator",
         value=True,
     ),
 )
-from dura_agent.core.runs import SessionRunFailure
+from dura_agent.core.session.models import SessionRunFailure
 
 for result in await runtime.run_ready():
     if isinstance(result, SessionRunFailure):
@@ -519,7 +759,7 @@ Configuration lives under the repository root:
   commands/
 ```
 
-Profiles declare prompts, enabled tools, skills and versioned extension
+Profiles declare prompts, model settings, enabled tools, skills and versioned extension
 configuration. A registry explicitly maps extension names and versions to
 typed configuration models and factories. Configuration never imports arbitrary
 Python modules.
@@ -532,6 +772,11 @@ attributes belong in the explicit `metadata` mapping. Unknown fields are errors.
 ```yaml
 ---
 description: An agent that asks before running echo
+model:
+  name: my-reasoning-deployment
+  provider: azure.ai.openai
+  reasoning_effort: high
+  context_window_tokens: 128000
 metadata:
   team: platform
 builtin_tools: [echo]
@@ -561,7 +806,6 @@ unknown skills, unknown paths and malformed arguments produce explicit tool erro
 No prior `load_skill` call is required when the caller already knows the path.
 Each result is persisted in the same event history as any other tool result.
 Neither tool executes scripts or grants permission to other tools.
-`load_skill` now uses tool version `2` because its resource result shape changed.
 
 Profile `builtin_tools` and `skills` selections are assembled by
 `builtin_tools_extension()` into a normal tool contribution, not a special Runtime
@@ -582,7 +826,61 @@ Effective tool definitions also participate in the execution fingerprint.
 Tool authors must bump `ToolDefinition.version` when implementation semantics
 change; function code is not introspected or hashed.
 
-Custom input tools use the same `Tool` contract with
+### Typed tool arguments
+
+`Tool[ArgumentsT]` declares an `arguments_type: type[ArgumentsT]` and an
+`invoke(arguments: ArgumentsT)` method, where `ArgumentsT` is a Pydantic model.
+The argument model is the source of the tool's input schema and validation.
+`FunctionTool` generates `ToolDefinition.input_schema` from that model and
+adapts a synchronous or asynchronous typed function:
+
+```python
+from pydantic import BaseModel, ConfigDict
+from dura_agent.core.tools import BoundTool, FunctionTool
+from dura_agent.extensions import Extension
+
+class AddArguments(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    left: int
+    right: int
+
+def add(arguments: AddArguments) -> int:
+    return arguments.left + arguments.right
+
+extension = Extension(
+    id="arithmetic",
+    version="1",
+    tools=(
+        BoundTool(FunctionTool(
+            name="add",
+            description="Add two integers.",
+            arguments_type=AddArguments,
+            function=add,
+        )),
+    ),
+)
+```
+
+`BoundTool` is the JSON calling boundary used by `Extension.tools` and the
+heterogeneous `ToolCatalog`. It binds each parameter model to its typed
+implementation, without erasing the connection with `Any`. It checks schema
+consistency, keeps a detached definition and validates JSON before calling the tool.
+Validation uses Pydantic's strict JSON mode: numeric strings are not coerced into
+integers, while JSON representations of enums, dates and tuples are supported.
+Unknown-field handling, defaults, aliases and field constraints come from the
+model; use `extra="forbid"` to reject undeclared fields.
+Invalid arguments become `ToolExecutionError` and a durable failed tool result,
+not an executed side effect or a pending input request.
+
+`ToolCall.arguments` and `Operation.arguments` remain JSON in Event Source.
+Validation receives a detached JSON representation, so defaults and validators
+cannot mutate the original event arguments. Typed instances exist only during
+the invocation; no Python model class or instance is persisted.
+For class-based tools, expose the parameter class through `arguments_type`,
+generate `definition.input_schema` with its `model_json_schema()`, and contribute
+`BoundTool(your_tool)` through the same path.
+
+Custom input tools use the same `Tool[ArgumentsT]` contract with
 `ToolDefinition(execution="input", binding={...})`, and `invoke()` returns an
 `InputRequest`. Bind all execution-affecting configuration. Input tools must
 only construct requests: no external side effects, background waits or local
@@ -609,7 +907,7 @@ Install the optional adapter with:
 uv sync --extra telemetry
 ```
 
-The adapter contributes observers to model, tool, run and event-commit hooks.
+The adapter contributes observers to model, tool, run and event-commit stages.
 It never contributes interceptors or control wrappers. The application owns
 tracer/meter providers, exporter configuration, flushing and shutdown; no global
 providers are installed.
@@ -640,14 +938,21 @@ extensions:
 
 The optional adapter must be registered with at least one host-owned provider;
 declaring an unregistered extension fails explicitly. Exporter credentials and
-global SDK setup do not belong in Profile data. `provider_name` is required and must
-identify the actual configured provider; use the standard provider spelling when
-applicable (e.g. `azure.ai.openai`, `anthropic`, `openai`). `request_model` is optional:
-omit it when the model is unknown or selected dynamically rather than reporting a
-placeholder. `model_operation` accepts `chat` (default), `generate_content`, or
-`text_completion`. These settings describe the Provider used by this runtime;
-they do not configure or select the model. `agent_name` optionally overrides the
-Profile name. Exported names are operational metadata and must not contain secrets.
+global SDK setup do not belong in Profile data. `provider_name` is required as the
+fallback provider identity; use the standard spelling when applicable (e.g.
+`azure.ai.openai`, `anthropic`, `openai`). The projected request's
+`model.provider` and `model.name` take precedence over the corresponding telemetry
+labels, so different Sessions report their own selections. `request_model` is an
+optional fallback for a Provider-selected default: omit it when unknown or dynamic,
+rather than reporting a placeholder. These telemetry labels do not configure or
+select the model.
+
+`model_operation` accepts `chat` (default), `generate_content`, or `text_completion`.
+`agent_name` optionally overrides the Profile name. Configured reasoning effort
+and context window are span-only custom attributes
+`dura_agent.model.reasoning_effort` and `dura_agent.model.context_window_tokens`;
+the context window is never reported as `gen_ai.request.max_tokens`.
+Exported names are operational metadata and must not contain secrets.
 
 For programmatic assembly, pass
 `opentelemetry_extension(OpenTelemetryConfig(provider_name="openai", request_model="gpt-4.1"),
@@ -742,29 +1047,30 @@ authoritative.
 ```text
 dura_agent/
 ├── core/                    # Facts, state, contracts and generic mechanisms
-│   ├── events.py            # Durable facts and codec
+│   ├── events.py            # Owned durable facts, artifacts and codec
+│   ├── profile.py           # AgentProfile, resources and extension configuration
+│   ├── model.py             # Model settings, messages, request/response and Provider
 │   ├── operations.py        # Stable operation identity and input
 │   ├── interaction.py       # Human input requests and replies
-│   ├── interception.py      # Interceptor protocol and decisions, not policies
-│   ├── messages.py          # Model message types, not projection logic
+│   ├── execution.py         # Operation handler, interceptors and call pipelines
+│   ├── storage.py           # EventEnvelope log record, RuntimeStore and tool ledger contracts
+│   ├── _async.py            # Private task cleanup helpers, not a domain concept
 │   ├── tools/               # Core tool mechanism, not concrete tool features
 │   │   ├── contracts.py     # Tool/catalog protocols, definitions and errors
 │   │   ├── function.py      # Generic FunctionTool adapter
 │   │   └── registry.py      # ToolRegistry and frozen catalog snapshots
-│   ├── runs.py              # Run outcomes returned to application callers
-│   ├── pipeline.py          # Generic call composition
-│   ├── hooks/               # Model, tool, run and event-commit hook contracts
-│   ├── ports/               # Model, storage and operation execution protocols
-│   └── session/             # Event-derived state
+│   └── session/
+│       ├── models.py        # Persisted Session config/record and run outcomes
+│       └── state.py         # Session and Operation state projected from events
 ├── runtime/
 │   ├── engine.py            # Lease, inbox and run orchestration
 │   ├── loop.py              # Durable operation progression
 │   ├── model_context.py     # Event history -> model messages
-│   └── execution/           # Model/tool invocation and hook composition
+│   ├── observation.py       # Detached observation and independent callback deadlines
+│   └── execution/           # Model/tool invocation and pipeline composition
 ├── host/                    # Scoped environment dependencies, not execution control
 ├── extensions/
-│   ├── contracts.py         # Extension contributions
-│   ├── spec.py              # Versioned configuration declarations
+│   ├── contracts.py         # Extension and its typed contribution groups
 │   ├── registry.py          # Typed, allowlisted factory resolution
 │   └── builtin/             # Bundled extensions and default factory registrations
 │       ├── tools/           # Tool contributions, including both skill loaders
@@ -775,17 +1081,20 @@ dura_agent/
 │       │   └── tool.py      # Model-initiated ask_user input tool
 │       ├── tool_budget/     # Budget configuration, factory and interceptor
 │       ├── model_budget/    # Model-call budget scaffold; not implemented
-│       ├── context_compression/ # Model context compression scaffold; not implemented
+│       ├── context_compression/ # Model interceptor scaffold; no compression algorithm
 │       ├── logging/         # Structured event observation
 │       └── opentelemetry/   # GenAI invocation observation and event audit telemetry
-├── profiles/                # Profile models, frontmatter and loading
+├── profiles/                # File discovery, frontmatter parsing and resolution
+│   ├── documents.py         # File-backed AgentDocument and AgentCatalog
+│   ├── frontmatter.py       # Markdown/YAML parsing
+│   └── loader.py            # Resolve files into core.profile.AgentProfile
 ├── adapters/sqlite/         # Transactional storage adapter
-└── composition.py           # Assemble a Runtime from environment ports and configuration
+└── composition.py           # Assemble a Runtime from dependencies and configuration
 ```
 
 Dependencies point toward `core/`: it imports no Runtime, Host, extension
 implementation or adapter. Extensions implement core contracts without importing
-execution code. Profiles describe configuration, while extension factory
+execution code. `core/profile.py` describes configuration, while extension factory
 registration lives in `extensions/`. Model-message types and tool definitions
 are also in core, so a model provider never imports session projection or a
 concrete tool implementation. Tool contracts, `FunctionTool` and `ToolRegistry`
@@ -794,31 +1103,32 @@ share the `core/tools/` package and are exported from `dura_agent.core.tools`.
 Skills live in `extensions/builtin/tools/skills/` as a normal Tool capability, injected by the
 built-in tool extension through `Extension.tools`. All bundled extension modules
 live under `extensions/builtin/`; `extensions/` itself contains only generic
-contribution contracts, declarations and registry infrastructure. Logging and
+contribution contracts and registry infrastructure. Logging and
 OpenTelemetry remain opt-in: logging observes event commits; OpenTelemetry also
 observes call/run lifecycles. Importing the default registry does not import the
 optional OpenTelemetry dependency.
 None is a core/runtime dependency. Profile resource parsing stays in `profiles/`;
 skill interpretation and loading stay in `extensions/builtin/tools/skills/`.
-Old package paths are removed rather than forwarded through compatibility modules.
 
-The model/tool hook points separate durable `interceptors` from local
-`control_wrappers` and `observers`. Local call pipelines are not durable
+The shared call contribution type separates durable before/after `interceptors`
+from local `control_wrappers` and best-effort `observers`.
+Local call pipelines are not durable
 suspension or retry APIs. `build_operation_handler()` accepts only
 `model_call_observers`, `model_call_wrappers`, `tool_call_observers` and
 `tool_call_wrappers` alongside its execution dependencies, not interceptor collections.
 Composition routes each extension's contributions directly to the local executor
-or durable run loop, without an intermediate hook container or stripping fields.
+or durable run loop, without a runtime extension container or stripping fields.
 A tool wrapper cannot
 change the call or Session handed to the terminal executor. Durable permission
-approval belongs in interceptors, before these execution hooks; model-initiated
+approval belongs in interceptors, before the local call pipeline; model-initiated
 questions belong in input tools.
 
 ## Current limits
 
-The runtime currently restores complete histories and projects complete model
-context. Snapshot acceleration, context compaction,
-automatic policy migration, multi-process/distributed worker scheduling and a hosted UI
+Actual Session restoration still reads complete histories, and default model
+request projection uses the operation's history prefix. Scheduling and reply validation no longer
+do that replay. General Session checkpoint acceleration, compression algorithms,
+multi-process/distributed worker scheduling and a hosted UI
 are not included. The
 repository includes fake model providers in tests; applications supply a real
 model adapter.

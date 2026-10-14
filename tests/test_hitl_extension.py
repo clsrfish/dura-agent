@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from test_event_runtime import KEY, Provider
 from test_reply_atomicity import advance_store_clock
+from tool_arguments import EmptyArguments
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime, create_runtime_for_profile
@@ -14,16 +15,15 @@ from dura_agent.core.events import (
     InputReceivedEvent,
     InputRequestedEvent,
     OperationCompletedEvent,
-    ToolCall,
     ToolCallFinishedEvent,
 )
-from dura_agent.core.hooks.tool_call import ToolCallExtensionPoint
+from dura_agent.core.execution import LifecycleObserver
 from dura_agent.core.interaction import InputRequest, InputResponse
-from dura_agent.core.messages import ToolModelMessage
-from dura_agent.core.pipeline import LifecycleObserver
-from dura_agent.core.ports.model import ModelResponse
-from dura_agent.core.runs import RunState
-from dura_agent.core.tools import ToolDefinition, ToolExecutionError
+from dura_agent.core.model import ModelRequest, ModelResponse, ToolModelMessage
+from dura_agent.core.profile import AgentProfile, ExtensionSpec
+from dura_agent.core.session.models import RunState
+from dura_agent.core.tools import BoundTool, ToolDefinition, ToolExecutionError
+from dura_agent.core.tools.contracts import ToolCall
 from dura_agent.extensions import Extension
 from dura_agent.extensions.builtin import default_extension_registry
 from dura_agent.extensions.builtin.hitl import (
@@ -33,8 +33,8 @@ from dura_agent.extensions.builtin.hitl import (
     InputConfig,
     hitl_extension,
 )
-from dura_agent.extensions.spec import ExtensionSpec
-from dura_agent.profiles import AgentProfile
+from dura_agent.extensions.builtin.hitl.tool import AskUserArguments
+from dura_agent.extensions.contracts import CallContributions
 
 
 def question() -> ModelResponse:
@@ -61,7 +61,7 @@ def question() -> ModelResponse:
 def assemble(store, provider, config, *, declarative=False):
     if declarative:
         return create_runtime_for_profile(
-            repository=store,
+            store=store,
             tool_executions=store,
             provider=provider,
             profile=AgentProfile(
@@ -74,7 +74,7 @@ def assemble(store, provider, config, *, declarative=False):
             ),
         )
     return create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=provider,
         extensions=(hitl_extension(config),),
@@ -133,7 +133,7 @@ async def test_input_tool_resumes_as_tool_result_after_restart(
     request = await pending(runtime)
     assert (request.source, request.source_id) == ("tool", "ask_user")
     assert request.request.kind == "input"
-    assert invocations == [question().tool_calls[0].arguments]
+    assert invocations == [AskUserArguments.model_validate(question().tool_calls[0].arguments)]
     assert await runtime.run_ready() == []
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT count(*) FROM tool_executions").fetchone() == (0,)
@@ -326,12 +326,13 @@ async def test_input_policy_changes_reject_session_restore(tmp_path: Path, repla
         await changed.restore(**KEY)
 
 
-def test_hitl_owns_tool_factory_without_legacy_registrations() -> None:
+def test_hitl_owns_approval_and_input_tool_factory() -> None:
     registry = default_extension_registry()
     extension = registry.resolve(ExtensionSpec(id="hitl", version="1", config={"input": {}}))
     assert extension.id == "hitl"
     assert extension.tool_call.interceptors == ()
-    assert isinstance(extension.tools[0], AskUserTool)
+    assert isinstance(extension.tools[0], BoundTool)
+    assert extension.tools[0].definition.input_schema == AskUserArguments.model_json_schema()
     for removed in ("human_input", "permissions"):
         with pytest.raises(LookupError, match="unregistered"):
             registry.resolve(ExtensionSpec(id=removed, version="1"))
@@ -373,12 +374,14 @@ def test_hitl_factory_rejects_invalid_configuration(config) -> None:
 )
 async def test_input_tool_reports_invalid_model_arguments(arguments) -> None:
     with pytest.raises(ToolExecutionError, match="invalid ask_user"):
-        await AskUserTool(InputConfig()).invoke(arguments)
+        await BoundTool(AskUserTool(InputConfig())).invoke(arguments)
 
 
 async def test_input_tool_defaults_and_configured_expiration() -> None:
     before = datetime.now(UTC)
-    request = await AskUserTool(InputConfig(timeout_seconds=60)).invoke({"prompt": "Reply"})
+    request = await BoundTool(AskUserTool(InputConfig(timeout_seconds=60))).invoke(
+        {"prompt": "Reply"}
+    )
     assert request.input_schema == {"type": "string"}
     assert request.allowed_actors == ()
     assert request.expires_at is not None and request.expires_at >= before + timedelta(seconds=60)
@@ -389,14 +392,16 @@ async def test_custom_input_tool_and_call_observers_share_the_generic_path(tmp_p
     invocations = []
 
     class CustomInputTool:
+        arguments_type = EmptyArguments
+
         definition = ToolDefinition(
             name="collect_details",
             description="Collect details",
-            input_schema={},
+            input_schema=EmptyArguments.model_json_schema(),
             execution="input",
         )
 
-        async def invoke(self, arguments):
+        async def invoke(self, arguments: EmptyArguments):
             invocations.append(arguments)
             return InputRequest(kind="input", prompt="How many?", input_schema={"type": "integer"})
 
@@ -404,9 +409,10 @@ async def test_custom_input_tool_and_call_observers_share_the_generic_path(tmp_p
         observed.append(result)
 
     class Model(Provider):
-        async def complete(self, messages, tools):
+        async def complete(self, request: ModelRequest):
+            tools = request.tools
             assert [tool.name for tool in tools] == ["collect_details"]
-            return await super().complete(messages, tools)
+            return await super().complete(request)
 
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     provider = Model(
@@ -417,24 +423,22 @@ async def test_custom_input_tool_and_call_observers_share_the_generic_path(tmp_p
         ModelResponse(content="Done"),
     )
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=provider,
         extensions=(
             Extension(
                 id="custom",
                 version="1",
-                tools=(CustomInputTool(),),
-                tool_call=ToolCallExtensionPoint(
-                    observers=(LifecycleObserver(completed=completed),)
-                ),
+                tools=(BoundTool(CustomInputTool()),),
+                tool_call=CallContributions(observers=(LifecycleObserver(completed=completed),)),
             ),
         ),
     )
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Help")
     assert (await runtime.run(**KEY)).state == RunState.WAITING
-    assert invocations == [{}]
+    assert invocations == [EmptyArguments()]
     assert len(observed) == 1 and isinstance(observed[0], InputRequestedEvent)
     request = await pending(runtime)
     await runtime.submit_response(
@@ -442,7 +446,7 @@ async def test_custom_input_tool_and_call_observers_share_the_generic_path(tmp_p
         response=InputResponse(request_id=request.request.request_id, actor_id="operator", value=3),
     )
     assert (await runtime.run(**KEY)).state == RunState.COMPLETED
-    assert invocations == [{}]
+    assert invocations == [EmptyArguments()]
     assert len(observed) == 2 and isinstance(observed[1], ToolCallFinishedEvent)
     assert observed[1].result == 3
 

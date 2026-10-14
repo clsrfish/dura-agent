@@ -1,26 +1,29 @@
 import asyncio
+import sqlite3
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import ClassVar
+from unittest.mock import AsyncMock
 
 import pytest
 from test_event_runtime import KEY, Approval, Provider, effect_tool, requested_call
+from test_sqlite_scheduling import forbid_replay
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
-from dura_agent.core.events import (
-    InputExpiredEvent,
-    InputReceivedEvent,
-    InputRequestedEvent,
-)
-from dura_agent.core.hooks.tool_call import ToolCallExtensionPoint
+from dura_agent.core.events import InputExpiredEvent, InputReceivedEvent, InputRequestedEvent
+from dura_agent.core.execution import Continue, InterceptionPhase, InterceptorContext, Suspend
 from dura_agent.core.interaction import InputResponse, validate_response
-from dura_agent.core.interception import Continue, InterceptorContext, Suspend
-from dura_agent.core.ports.model import ModelResponse
-from dura_agent.core.runs import RunState
+from dura_agent.core.model import ModelResponse
+from dura_agent.core.session.models import RunState
 from dura_agent.extensions import Extension
+from dura_agent.extensions.contracts import CallContributions
 
 
 class ExpiringApproval(Approval):
+    phases: ClassVar[tuple[InterceptionPhase, ...]] = ("before",)
+
     def __init__(self, expires_at: datetime) -> None:
         self.expires_at = expires_at
 
@@ -49,7 +52,7 @@ def advance_store_clock(monkeypatch: pytest.MonkeyPatch, now: datetime) -> None:
 async def waiting_runtime(store: SqliteRuntimeStore, expires_at: datetime):
     calls: list[str] = []
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(requested_call("call"), ModelResponse(content="Done")),
         extensions=(
@@ -57,7 +60,7 @@ async def waiting_runtime(store: SqliteRuntimeStore, expires_at: datetime):
             Extension(
                 id="approval",
                 version="1",
-                tool_call=ToolCallExtensionPoint(interceptors=(ExpiringApproval(expires_at),)),
+                tool_call=CallContributions(interceptors=(ExpiringApproval(expires_at),)),
             ),
         ),
     )
@@ -80,11 +83,11 @@ async def test_expiration_wins_against_reply_validated_before_enqueue(
     resume = asyncio.Event()
 
     class DelayedStore(SqliteRuntimeStore):
-        async def enqueue(self, *, session_id, agent_id, event):
+        async def enqueue(self, *, session_id, event):
             if isinstance(event, InputReceivedEvent):
                 enqueuing.set()
                 await resume.wait()
-            return await super().enqueue(session_id=session_id, agent_id=agent_id, event=event)
+            return await super().enqueue(session_id=session_id, event=event)
 
     store = DelayedStore(tmp_path / "runtime.db")
     expires_at = datetime.now(UTC) + timedelta(minutes=1)
@@ -149,6 +152,7 @@ async def test_store_rejects_expired_reply_even_with_forged_receipt_time(
         await store.enqueue(
             **KEY,
             event=InputReceivedEvent(
+                session_id="session",
                 response=response,
                 operation_id=request.operation_id,
                 received_at=expires_at - timedelta(days=1),
@@ -165,6 +169,7 @@ async def test_store_stamps_reply_and_rejects_conflicting_duplicates(tmp_path: P
     accepted = await store.enqueue(
         **KEY,
         event=InputReceivedEvent(
+            session_id="session",
             response=response,
             operation_id="forged",
             received_at=before - timedelta(days=1),
@@ -177,9 +182,122 @@ async def test_store_stamps_reply_and_rejects_conflicting_duplicates(tmp_path: P
     with pytest.raises(ValueError, match="different response"):
         await store.enqueue(
             **KEY,
-            event=InputReceivedEvent(response=response.model_copy(update={"value": False})),
+            event=InputReceivedEvent(
+                session_id="session",
+                response=response.model_copy(update={"value": False}),
+            ),
         )
     duplicate = await store.enqueue(
-        **KEY, event=InputReceivedEvent(response=response, received_at=expires_at)
+        **KEY,
+        event=InputReceivedEvent(session_id="session", response=response, received_at=expires_at),
     )
     assert not duplicate.created and duplicate.event == accepted.event
+
+
+@pytest.mark.parametrize("reply", [True, False])
+async def test_reply_and_expiration_transactions_never_restore_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reply: bool
+) -> None:
+    store = SqliteRuntimeStore(tmp_path / "runtime.db")
+    expires_at = datetime.now(UTC) + timedelta(minutes=1)
+    _, _, request, response = await waiting_runtime(store, expires_at)
+    await store.rebuild_scheduling_projection()
+    read = forbid_replay(monkeypatch, store)
+    assert await store.ready_sessions(limit=1) == []
+    if reply:
+        result = await store.enqueue(
+            **KEY,
+            event=InputReceivedEvent(session_id="session", response=response),
+        )
+        duplicate = await store.enqueue(
+            **KEY,
+            event=InputReceivedEvent(session_id="session", response=response),
+        )
+        assert not duplicate.created and duplicate.event == result.event
+        assert await store.ready_sessions(limit=1) == ["session"]
+        await store.rebuild_scheduling_projection()
+        assert await store.ready_sessions(limit=1) == ["session"]
+    advance_store_clock(monkeypatch, expires_at + timedelta(seconds=1))
+    assert await store.acquire_run(**KEY, owner="worker", lease_seconds=60)
+    event = await store.promote_next(
+        **KEY, owner="worker", lease_seconds=60, request_id=request.request.request_id
+    )
+    assert event is not None
+    assert isinstance(event.event, InputReceivedEvent if reply else InputExpiredEvent)
+    if reply:
+        assert event.event == result.event
+    await store.release_run(**KEY, owner="worker")
+    assert await store.ready_sessions(limit=1) == ["session"]
+    assert read.await_count == 0
+
+
+async def test_runtime_valid_and_duplicate_replies_never_restore_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SqliteRuntimeStore(tmp_path / "runtime.db")
+    runtime, _, request, response = await waiting_runtime(
+        store, datetime.now(UTC) + timedelta(minutes=1)
+    )
+    read = forbid_replay(monkeypatch, store)
+    restore = AsyncMock(side_effect=AssertionError("runtime.restore must not run"))
+    monkeypatch.setattr(runtime, "restore", restore)
+
+    accepted = await runtime.submit_response(**KEY, response=response, event_id="accepted")
+    duplicate = await runtime.submit_response(**KEY, response=response, event_id="duplicate")
+    assert accepted.created and accepted.event.event_id == "accepted"
+    assert not duplicate.created and duplicate.event == accepted.event
+    assert accepted.event.operation_id == request.operation_id
+    assert accepted.event.causation_id == request.event_id
+
+    assert await store.acquire_run(**KEY, owner="worker", lease_seconds=60)
+    promoted = await store.promote_next(
+        **KEY, owner="worker", lease_seconds=60, request_id=response.request_id
+    )
+    assert promoted is not None and promoted.event == accepted.event
+    repeated = await runtime.submit_response(**KEY, response=response)
+    assert not repeated.created and repeated.event == accepted.event
+    with pytest.raises(ValueError, match="different response"):
+        await runtime.submit_response(**KEY, response=response.model_copy(update={"value": False}))
+    assert read.await_count == restore.await_count == 0
+
+
+async def test_runtime_unknown_and_nonpending_replies_use_indexed_request_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queries = []
+
+    class TracedStore(SqliteRuntimeStore):
+        @asynccontextmanager
+        async def _connect(self):
+            async with super()._connect() as connection:
+                await connection.set_trace_callback(queries.append)
+                yield connection
+
+    database = tmp_path / "runtime.db"
+    store = TracedStore(database)
+    expires_at = datetime.now(UTC) + timedelta(minutes=1)
+    runtime, _, _, response = await waiting_runtime(store, expires_at)
+    read = forbid_replay(monkeypatch, store)
+    restore = AsyncMock(side_effect=AssertionError("runtime.restore must not run"))
+    monkeypatch.setattr(runtime, "restore", restore)
+    queries.clear()
+    with pytest.raises(LookupError, match="unknown input request: unknown"):
+        await runtime.submit_response(
+            **KEY, response=response.model_copy(update={"request_id": "unknown"})
+        )
+
+    advance_store_clock(monkeypatch, expires_at + timedelta(seconds=1))
+    assert await store.acquire_run(**KEY, owner="worker", lease_seconds=60)
+    expired = await store.promote_next(
+        **KEY, owner="worker", lease_seconds=60, request_id=response.request_id
+    )
+    assert expired is not None and isinstance(expired.event, InputExpiredEvent)
+    with pytest.raises(ValueError, match="no longer pending"):
+        await runtime.submit_response(**KEY, response=response)
+    assert read.await_count == restore.await_count == 0
+    lookups = [query for query in queries if "SELECT 1 FROM events" in query]
+    assert len(lookups) == 2
+    with sqlite3.connect(database) as connection:
+        for query in lookups:
+            plan = connection.execute("EXPLAIN QUERY PLAN " + query).fetchall()
+            assert any("SEARCH" in row[3] and "events_input_request" in row[3] for row in plan)

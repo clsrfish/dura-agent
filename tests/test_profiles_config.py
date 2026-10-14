@@ -1,8 +1,24 @@
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
+from dura_agent.core.profile import AgentProfile, ExtensionSpec, ResourceDocument
 from dura_agent.profiles import load_agent_catalog, load_agent_profile, resolve_agent_profile
+
+
+@pytest.mark.parametrize(
+    "contributions, message",
+    [
+        ({"builtin_tools": ("echo", "echo")}, "duplicate names"),
+        ({"extensions": (ExtensionSpec(id="logging", version="1"),) * 2}, "duplicate extensions"),
+        ({"skills": (ResourceDocument(name="writer", content="Write"),) * 2}, "duplicate skill"),
+        ({"commands": (ResourceDocument(name="run", content="Run"),) * 2}, "duplicate command"),
+    ],
+)
+def test_profile_model_validates_programmatic_contributions(contributions, message):
+    with pytest.raises(ValidationError, match=message):
+        AgentProfile(name="worker", system_prompt="Work", **contributions)
 
 
 def test_load_agent_catalog_reads_agents_skills_and_commands(tmp_path: Path) -> None:

@@ -26,12 +26,16 @@ from opentelemetry.trace import (
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from dura_agent.core.events import InputRequestedEvent, ReasoningEvent
-from dura_agent.core.hooks.call import CallContext
-from dura_agent.core.hooks.model_call import ModelCallObserver
-from dura_agent.core.hooks.run import RunContext, RunObserver
-from dura_agent.core.hooks.tool_call import ToolCallObserver, ToolCallResult
-from dura_agent.core.pipeline import LifecycleObserver
-from dura_agent.core.runs import RunOutcome, RunState
+from dura_agent.core.execution import (
+    CallObservationContext,
+    LifecycleObserver,
+    ModelCallObserver,
+    RunContext,
+    RunObserver,
+    ToolCallObserver,
+    ToolCallResult,
+)
+from dura_agent.core.session.models import RunOutcome, RunState
 
 logger = logging.getLogger(__name__)
 _SCOPE = "dura_agent.extensions.builtin.opentelemetry.genai"
@@ -39,7 +43,7 @@ _DURATION_BUCKETS = tuple(0.01 * 2**index for index in range(14))
 _AGENT_BUCKETS = tuple(0.1 * 2**index for index in range(13))
 _TOKEN_BUCKETS = tuple(4**index for index in range(14))
 _CALL_BUCKETS = tuple(2**index for index in range(8))
-type Key = tuple[str, str, str, str]
+type Key = tuple[str, str, str]
 type AttributeValue = str | int | bool | tuple[str, ...]
 
 
@@ -75,9 +79,8 @@ class _Observation:
 class GenAIObserver:
     """Own only live invocation state, keyed by session, agent, run and operation.
 
-    Run callbacks execute in separate tasks, so run parenting is explicit.
-    Call callbacks share the invocation task and scope downstream instrumentation
-    with a context token that is detached on every terminal callback.
+    Run parenting is explicit. Call callbacks share the invocation task and scope
+    downstream instrumentation with a token detached on every terminal callback.
     """
 
     def __init__(
@@ -208,7 +211,6 @@ class GenAIObserver:
             **self._agent_attributes(context.agent_name),
             "gen_ai.operation.name": "invoke_agent",
             "gen_ai.conversation.id": context.session_id,
-            "dura_agent.agent.id": context.agent_id,
             "dura_agent.run.id": context.run_id,
         }
         name = "invoke_agent"
@@ -216,20 +218,25 @@ class GenAIObserver:
         if agent_name:
             name += f" {agent_name}"
         self._start(
-            (context.session_id, context.agent_id, context.run_id, ""),
+            (
+                context.session_id,
+                context.run_id,
+                "",
+            ),
             name,
             "agent",
             attributes,
             self._agent_attributes(context.agent_name),
         )
 
-    async def _call_started(self, context: CallContext) -> None:
-        operation, session = context.operation, context.session
-        profile_name = session.metadata.get("agent.profile_name")
-        agent_attributes = self._agent_attributes(
-            profile_name if isinstance(profile_name, str) else None
+    async def _call_started(self, context: CallObservationContext) -> None:
+        operation = context.operation
+        agent_attributes = self._agent_attributes(context.agent_name)
+        run_key = (
+            context.session_id,
+            context.run_id or "",
+            "",
         )
-        run_key = (session.session_id, session.agent_id, session.run_owner or "", "")
         run = self._active.get(run_key)
         category: Literal["model", "tool"] = operation.kind
         if run is not None:
@@ -239,25 +246,35 @@ class GenAIObserver:
                 run.tool_calls += 1
         attributes: dict[str, AttributeValue] = {
             **agent_attributes,
-            "gen_ai.conversation.id": session.session_id,
-            "dura_agent.agent.id": session.agent_id,
+            "gen_ai.conversation.id": context.session_id,
             "dura_agent.operation.id": operation.operation_id,
-            "dura_agent.run.id": session.run_owner or "",
+            "dura_agent.run.id": context.run_id or "",
         }
-        state = session.operations.get(operation.operation_id)
-        if state is not None:
-            attributes["dura_agent.event.id"] = state.requested.event_id
-            if state.started is not None:
-                attributes["dura_agent.operation.attempt_id"] = state.started.attempt_id
+        if context.event_id is not None:
+            attributes["dura_agent.event.id"] = context.event_id
+        if context.attempt_id is not None:
+            attributes["dura_agent.operation.attempt_id"] = context.attempt_id
         if category == "model":
+            settings = context.model
+            provider_name = (
+                settings.provider if settings and settings.provider else self._config.provider_name
+            )
+            request_model = settings.name if settings else self._config.request_model
             metric_attributes: dict[str, AttributeValue] = {
                 "gen_ai.operation.name": self._config.model_operation,
-                "gen_ai.provider.name": self._config.provider_name,
+                "gen_ai.provider.name": provider_name,
             }
             name: str = self._config.model_operation
-            if self._config.request_model:
-                metric_attributes["gen_ai.request.model"] = self._config.request_model
-                name += f" {self._config.request_model}"
+            if request_model:
+                metric_attributes["gen_ai.request.model"] = request_model
+                name += f" {request_model}"
+            if settings:
+                if settings.reasoning_effort is not None:
+                    attributes["dura_agent.model.reasoning_effort"] = settings.reasoning_effort
+                if settings.context_window_tokens is not None:
+                    attributes["dura_agent.model.context_window_tokens"] = (
+                        settings.context_window_tokens
+                    )
         else:
             metric_attributes = {
                 **agent_attributes,
@@ -283,7 +300,7 @@ class GenAIObserver:
         attributes.update(metric_attributes)
         parent = set_span_in_context(run.span) if run and run.span else None
         self._start(
-            (*run_key[:3], operation.operation_id),
+            self._call_key(context),
             name,
             category,
             attributes,
@@ -297,15 +314,16 @@ class GenAIObserver:
             except Exception:
                 logger.exception("GenAI call context attachment failed")
 
-    def _call_key(self, context: CallContext) -> Key:
+    def _call_key(self, context: CallObservationContext) -> Key:
         return (
-            context.session.session_id,
-            context.session.agent_id,
-            context.session.run_owner or "",
+            context.session_id,
+            context.run_id or "",
             context.operation.operation_id,
         )
 
-    async def _model_completed(self, context: CallContext, result: ReasoningEvent) -> None:
+    async def _model_completed(
+        self, context: CallObservationContext, result: ReasoningEvent
+    ) -> None:
         attributes: dict[str, AttributeValue] = {}
         for value, key in (
             (result.input_tokens, "gen_ai.usage.input_tokens"),
@@ -319,7 +337,9 @@ class GenAIObserver:
             attributes["gen_ai.response.finish_reasons"] = (result.stop_reason,)
         self._finish(self._call_key(context), attributes=attributes, usage=result)
 
-    async def _tool_completed(self, context: CallContext, result: ToolCallResult) -> None:
+    async def _tool_completed(
+        self, context: CallObservationContext, result: ToolCallResult
+    ) -> None:
         attributes: dict[str, AttributeValue] = {}
         error = None
         if isinstance(result, InputRequestedEvent):
@@ -331,27 +351,40 @@ class GenAIObserver:
                 error = f"tool_{result.outcome}"
         self._finish(self._call_key(context), attributes=attributes, error=error)
 
-    async def _call_failed(self, context: CallContext, error: Exception) -> None:
+    async def _call_failed(self, context: CallObservationContext, error: Exception) -> None:
         self._finish(self._call_key(context), error=_error_type(error))
 
-    async def _call_cancelled(self, context: CallContext) -> None:
+    async def _call_cancelled(self, context: CallObservationContext) -> None:
         self._finish(self._call_key(context), attributes={"dura_agent.cancelled": True})
 
     async def _run_completed(self, context: RunContext, result: RunOutcome) -> None:
         self._finish(
-            (context.session_id, context.agent_id, context.run_id, ""),
+            (
+                context.session_id,
+                context.run_id,
+                "",
+            ),
             attributes={"dura_agent.run.state": result.state.value},
             error="agent_blocked" if result.state == RunState.BLOCKED else None,
         )
 
     async def _run_failed(self, context: RunContext, error: Exception) -> None:
         self._finish(
-            (context.session_id, context.agent_id, context.run_id, ""), error=_error_type(error)
+            (
+                context.session_id,
+                context.run_id,
+                "",
+            ),
+            error=_error_type(error),
         )
 
     async def _run_cancelled(self, context: RunContext) -> None:
         self._finish(
-            (context.session_id, context.agent_id, context.run_id, ""),
+            (
+                context.session_id,
+                context.run_id,
+                "",
+            ),
             attributes={"dura_agent.cancelled": True},
         )
 

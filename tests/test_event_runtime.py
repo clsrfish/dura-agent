@@ -6,9 +6,11 @@ from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 from pydantic import JsonValue
+from tool_arguments import EmptyArguments
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.adapters.sqlite.schema import SCHEMA_SQL
@@ -19,27 +21,30 @@ from dura_agent.core.events import (
     InputRequestedEvent,
     OperationCompletedEvent,
     OperationRequestedEvent,
-    ToolCall,
     ToolCallFinishedEvent,
 )
-from dura_agent.core.hooks.call import CallContext
-from dura_agent.core.hooks.event_commit import EventCommitExtensionPoint
-from dura_agent.core.hooks.tool_call import ToolCallExtensionPoint, ToolCallHandler
+from dura_agent.core.execution import (
+    CallContext,
+    Continue,
+    InterceptionPhase,
+    InterceptorContext,
+    Suspend,
+    ToolCallHandler,
+)
 from dura_agent.core.interaction import InputRequest, InputResponse, validate_response
-from dura_agent.core.interception import Continue, InterceptorContext, Suspend
-from dura_agent.core.messages import ModelMessage
+from dura_agent.core.model import ModelMessage, ModelRequest, ModelResponse
 from dura_agent.core.operations import Operation
-from dura_agent.core.ports.model import ModelResponse
-from dura_agent.core.ports.runtime import RunLeaseLostError
-from dura_agent.core.runs import RunState
-from dura_agent.core.session import AgentSessionConfig, EventEnvelope
-from dura_agent.core.tools import ToolDefinition
+from dura_agent.core.profile import AgentProfile
+from dura_agent.core.session import AgentSessionConfig
+from dura_agent.core.session.models import RunState
+from dura_agent.core.storage import EventEnvelope, RunLeaseLostError
+from dura_agent.core.tools import BoundTool
+from dura_agent.core.tools.contracts import ToolCall
 from dura_agent.core.tools.function import FunctionTool
 from dura_agent.extensions.builtin.hitl import HitlConfig, InputConfig, hitl_extension
-from dura_agent.extensions.contracts import Extension
-from dura_agent.profiles import AgentProfile
+from dura_agent.extensions.contracts import CallContributions, Extension
 
-KEY = {"session_id": "session", "agent_id": "agent"}
+KEY = {"session_id": "session"}
 
 
 class Provider:
@@ -47,14 +52,15 @@ class Provider:
         self.responses = iter(responses)
         self.requests: list[Sequence[ModelMessage]] = []
 
-    async def complete(
-        self, messages: Sequence[ModelMessage], tools: Sequence[ToolDefinition]
-    ) -> ModelResponse:
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        messages = request.messages
         self.requests.append(messages)
         return next(self.responses)
 
 
 class Approval:
+    phases: ClassVar[tuple[InterceptionPhase, ...]] = ("before",)
+
     id = "approval"
     version = "1"
 
@@ -87,13 +93,14 @@ def requested_call(*ids: str) -> ModelResponse:
 
 
 def effect_tool(calls: list[str]) -> FunctionTool:
-    def effect(arguments: dict[str, JsonValue]) -> JsonValue:
+    def effect(arguments: EmptyArguments) -> JsonValue:
         calls.append("effect")
         return {"done": True}
 
-    return FunctionTool(
-        ToolDefinition(name="effect", description="An effect.", input_schema={"type": "object"}),
-        effect,
+    return BoundTool(
+        FunctionTool(
+            name="effect", description="An effect.", arguments_type=EmptyArguments, function=effect
+        )
     )
 
 
@@ -102,7 +109,7 @@ async def test_approval_restart_duplicate_reply_and_causal_history(tmp_path: Pat
     first_store = SqliteRuntimeStore(database)
     calls: list[str] = []
     runtime = create_runtime(
-        repository=first_store,
+        store=first_store,
         provider=Provider(requested_call("call")),
         tool_executions=first_store,
         extensions=(
@@ -110,7 +117,7 @@ async def test_approval_restart_duplicate_reply_and_causal_history(tmp_path: Pat
             Extension(
                 id="approval",
                 version="1",
-                tool_call=ToolCallExtensionPoint(interceptors=(Approval(),)),
+                tool_call=CallContributions(interceptors=(Approval(),)),
             ),
         ),
     )
@@ -132,7 +139,7 @@ async def test_approval_restart_duplicate_reply_and_causal_history(tmp_path: Pat
         observed.append(envelope)
 
     resumed = create_runtime(
-        repository=store,
+        store=store,
         provider=Provider(ModelResponse(content="Done")),
         tool_executions=store,
         extensions=(
@@ -140,8 +147,8 @@ async def test_approval_restart_duplicate_reply_and_causal_history(tmp_path: Pat
             Extension(
                 id="approval",
                 version="1",
-                event_commit=EventCommitExtensionPoint(observers=(observe,)),
-                tool_call=ToolCallExtensionPoint(interceptors=(Approval(),)),
+                event_commit=(observe,),
+                tool_call=CallContributions(interceptors=(Approval(),)),
             ),
         ),
     )
@@ -159,7 +166,7 @@ async def test_approval_restart_duplicate_reply_and_causal_history(tmp_path: Pat
     submitted = await resumed.submit_response(**KEY, response=reply)
     duplicate = await resumed.submit_response(**KEY, response=reply)
     assert submitted.created and not duplicate.created
-    assert await store.ready_sessions() == [("session", "agent")]
+    assert await store.ready_sessions() == ["session"]
     outcomes = await resumed.run_ready()
     assert [item.outcome.state for item in outcomes] == [RunState.COMPLETED]
     assert calls == ["effect"]
@@ -185,7 +192,6 @@ async def test_result_ledger_recovers_after_event_append_interruption(tmp_path: 
             self,
             *,
             session_id: str,
-            agent_id: str,
             owner: str,
             lease_seconds: int,
             expected_next_index: int,
@@ -196,7 +202,6 @@ async def test_result_ledger_recovers_after_event_append_interruption(tmp_path: 
                 raise asyncio.CancelledError()
             return await super().append(
                 session_id=session_id,
-                agent_id=agent_id,
                 owner=owner,
                 lease_seconds=lease_seconds,
                 expected_next_index=expected_next_index,
@@ -207,7 +212,7 @@ async def test_result_ledger_recovers_after_event_append_interruption(tmp_path: 
     store = InterruptedStore(database)
     calls: list[str] = []
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(requested_call("call")),
         extensions=(Extension(id="test_tools", version="1", tools=(effect_tool(calls),)),),
@@ -218,7 +223,7 @@ async def test_result_ledger_recovers_after_event_append_interruption(tmp_path: 
         await runtime.run(**KEY)
     restarted_store = SqliteRuntimeStore(database)
     restarted = create_runtime(
-        repository=restarted_store,
+        store=restarted_store,
         tool_executions=restarted_store,
         provider=Provider(ModelResponse(content="Done")),
         extensions=(Extension(id="test_tools", version="1", tools=(effect_tool(calls),)),),
@@ -231,7 +236,7 @@ async def test_uncertain_tool_blocks_until_explicit_reconciliation(tmp_path: Pat
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     calls: list[str] = []
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(requested_call("call"), ModelResponse(content="Done")),
         extensions=(Extension(id="test_tools", version="1", tools=(effect_tool(calls),)),),
@@ -263,7 +268,7 @@ async def test_uncertain_tool_blocks_until_explicit_reconciliation(tmp_path: Pat
 async def test_truncated_model_is_not_completed(tmp_path: Path) -> None:
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(ModelResponse(content="unfinished", stop_reason="max_tokens")),
     )
@@ -280,7 +285,7 @@ async def test_truncated_tool_arguments_never_become_executable(tmp_path: Path) 
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     calls: list[str] = []
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         extensions=(Extension(id="test_tools", version="1", tools=(effect_tool(calls),)),),
         provider=Provider(
@@ -309,15 +314,13 @@ async def test_truncated_tool_arguments_never_become_executable(tmp_path: Path) 
 
 async def test_lease_loss_does_not_dispatch_next_tool(tmp_path: Path) -> None:
     class LostStore(SqliteRuntimeStore):
-        async def renew_run(
-            self, *, session_id: str, agent_id: str, owner: str, lease_seconds: int
-        ) -> bool:
+        async def renew_run(self, *, session_id: str, owner: str, lease_seconds: int) -> bool:
             return False
 
     calls: list[str] = []
     cancelled = asyncio.Event()
 
-    async def effect(arguments: dict[str, JsonValue]) -> JsonValue:
+    async def effect(arguments: EmptyArguments) -> JsonValue:
         calls.append("started")
         try:
             await asyncio.Event().wait()
@@ -327,7 +330,7 @@ async def test_lease_loss_does_not_dispatch_next_tool(tmp_path: Path) -> None:
 
     store = LostStore(tmp_path / "runtime.db")
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(requested_call("one", "two")),
         extensions=(
@@ -335,8 +338,13 @@ async def test_lease_loss_does_not_dispatch_next_tool(tmp_path: Path) -> None:
                 id="test_tools",
                 version="1",
                 tools=(
-                    FunctionTool(
-                        ToolDefinition(name="effect", description="Effect", input_schema={}), effect
+                    BoundTool(
+                        FunctionTool(
+                            name="effect",
+                            description="Effect",
+                            arguments_type=EmptyArguments,
+                            function=effect,
+                        )
                     ),
                 ),
             ),
@@ -365,14 +373,14 @@ async def test_telemetry_failure_cannot_undo_committed_history(
 
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(ModelResponse(content="Done")),
         extensions=(
             Extension(
                 id="broken",
                 version="1",
-                event_commit=EventCommitExtensionPoint(observers=(broken_observer,)),
+                event_commit=(broken_observer,),
             ),
         ),
     )
@@ -386,14 +394,14 @@ async def test_telemetry_failure_cannot_undo_committed_history(
 async def test_input_response_deduplication_is_transactional(tmp_path: Path) -> None:
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(requested_call("call")),
         extensions=(
             Extension(
                 id="approval",
                 version="1",
-                tool_call=ToolCallExtensionPoint(interceptors=(Approval(),)),
+                tool_call=CallContributions(interceptors=(Approval(),)),
             ),
         ),
     )
@@ -421,7 +429,7 @@ async def test_tool_claim_is_fenced_and_current_schema_reopens(tmp_path: Path) -
     await store.initialize()
     await store.initialize()
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(),
     )
@@ -450,8 +458,10 @@ async def test_tool_claim_is_fenced_and_current_schema_reopens(tmp_path: Path) -
     await store.release_run(**KEY, owner="current")
 
 
-@pytest.mark.parametrize("schema", ["missing_owner", "nullable_owner", "unversioned", "future"])
-async def test_unsupported_schema_is_rejected_without_upgrade(tmp_path: Path, schema: str) -> None:
+@pytest.mark.parametrize("schema", ["missing_owner", "nullable_owner", "missing_table"])
+async def test_invalid_schema_is_rejected_without_modifying_data(
+    tmp_path: Path, schema: str
+) -> None:
     database = tmp_path / "unsupported.db"
     with sqlite3.connect(database) as connection:
         sql = SCHEMA_SQL
@@ -460,16 +470,14 @@ async def test_unsupported_schema_is_rejected_without_upgrade(tmp_path: Path, sc
         elif schema == "nullable_owner":
             sql = sql.replace("execution_owner TEXT NOT NULL", "execution_owner TEXT")
         connection.executescript(sql)
-        if schema == "unversioned":
-            connection.execute("PRAGMA user_version = 0")
-        elif schema == "future":
-            connection.execute("PRAGMA user_version = 999")
+        if schema == "missing_table":
+            connection.execute("DROP TABLE tool_executions")
         connection.execute(
-            "INSERT INTO agent_sessions VALUES ('s', 'a', 'now', 'now', '{}', '{}', NULL, NULL)"
+            "INSERT INTO agent_sessions VALUES ('s', 'now', 'now', '{}', '{}', NULL, NULL)"
         )
         snapshot = list(connection.iterdump())
     store = SqliteRuntimeStore(database)
-    with pytest.raises(ValueError, match="unsupported database schema"):
+    with pytest.raises(ValueError, match=r"(invalid|incomplete) database schema"):
         await store.initialize()
     with sqlite3.connect(database) as connection:
         assert list(connection.iterdump()) == snapshot
@@ -491,7 +499,7 @@ async def test_tool_wrapper_cannot_replace_approved_input(tmp_path: Path) -> Non
 
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(requested_call("call")),
         extensions=(
@@ -499,7 +507,7 @@ async def test_tool_wrapper_cannot_replace_approved_input(tmp_path: Path) -> Non
             Extension(
                 id="approval",
                 version="1",
-                tool_call=ToolCallExtensionPoint(
+                tool_call=CallContributions(
                     interceptors=(Approval(),), control_wrappers=(rewrite,)
                 ),
             ),
@@ -531,20 +539,20 @@ import sys
 from test_event_runtime import Approval, Provider, requested_call, effect_tool, KEY
 from dura_agent.composition import create_runtime
 from dura_agent.extensions.contracts import Extension
-from dura_agent.core.hooks.tool_call import ToolCallExtensionPoint
-from dura_agent.core.runs import RunState
+from dura_agent.extensions.contracts import CallContributions
+from dura_agent.core.session.models import RunState
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 
 async def main():
     store = SqliteRuntimeStore(sys.argv[1])
     runtime = create_runtime(
-        repository=store, tool_executions=store,
+        store=store, tool_executions=store,
         provider=Provider(requested_call("call")),
         extensions=(
             Extension(id="test_tools", version="1", tools=(effect_tool([]),)),
             Extension(
                 id="approval", version="1",
-                tool_call=ToolCallExtensionPoint(interceptors=(Approval(),)),
+                tool_call=CallContributions(interceptors=(Approval(),)),
             ),
         ),
     )
@@ -565,7 +573,7 @@ asyncio.run(main())
     calls: list[str] = []
     store = SqliteRuntimeStore(database)
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(ModelResponse(content="Done")),
         extensions=(
@@ -573,7 +581,7 @@ asyncio.run(main())
             Extension(
                 id="approval",
                 version="1",
-                tool_call=ToolCallExtensionPoint(interceptors=(Approval(),)),
+                tool_call=CallContributions(interceptors=(Approval(),)),
             ),
         ),
     )
@@ -595,7 +603,7 @@ async def test_ready_discovery_does_not_promote_chat_while_waiting(tmp_path: Pat
     calls: list[str] = []
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(
             requested_call("call"),
@@ -607,7 +615,7 @@ async def test_ready_discovery_does_not_promote_chat_while_waiting(tmp_path: Pat
             Extension(
                 id="approval",
                 version="1",
-                tool_call=ToolCallExtensionPoint(interceptors=(Approval(),)),
+                tool_call=CallContributions(interceptors=(Approval(),)),
             ),
         ),
     )
@@ -633,6 +641,8 @@ async def test_ready_discovery_does_not_promote_chat_while_waiting(tmp_path: Pat
 
 async def test_expired_approval_records_rejection_without_tool_execution(tmp_path: Path) -> None:
     class ExpiringApproval(Approval):
+        phases: ClassVar[tuple[InterceptionPhase, ...]] = ("before",)
+
         async def intercept(self, context: InterceptorContext) -> Continue | Suspend:
             decision = await super().intercept(context)
             if isinstance(decision, Suspend):
@@ -646,7 +656,7 @@ async def test_expired_approval_records_rejection_without_tool_execution(tmp_pat
     calls: list[str] = []
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(requested_call("call"), ModelResponse(content="Approval expired")),
         extensions=(
@@ -654,14 +664,14 @@ async def test_expired_approval_records_rejection_without_tool_execution(tmp_pat
             Extension(
                 id="approval",
                 version="1",
-                tool_call=ToolCallExtensionPoint(interceptors=(ExpiringApproval(),)),
+                tool_call=CallContributions(interceptors=(ExpiringApproval(),)),
             ),
         ),
     )
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Run")
     assert (await runtime.run(**KEY)).state == RunState.WAITING
-    assert await store.ready_sessions() == [("session", "agent")]
+    assert await store.ready_sessions() == ["session"]
     assert (await runtime.run_ready())[0].outcome.state == RunState.COMPLETED
     session = await runtime.restore(**KEY)
     assert session.operations["call"].expired is not None
@@ -686,7 +696,7 @@ async def test_hitl_input_preserves_model_tool_message_adjacency(tmp_path: Path)
         ModelResponse(content="Done"),
     )
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=provider,
         extensions=(
@@ -727,7 +737,7 @@ async def test_hitl_input_preserves_model_tool_message_adjacency(tmp_path: Path)
 async def test_profile_binding_rejects_unfingerprinted_config_override(tmp_path: Path) -> None:
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime_for_profile(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(),
         profile=AgentProfile(
@@ -750,6 +760,8 @@ async def test_duplicate_request_id_is_rejected_before_history_commit(
     same_operation: bool,
 ) -> None:
     class FixedRequest(Approval):
+        phases: ClassVar[tuple[InterceptionPhase, ...]] = ("before",)
+
         def __init__(self, id: str) -> None:
             self.id = id
 
@@ -762,7 +774,7 @@ async def test_duplicate_request_id_is_rejected_before_history_commit(
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     calls: list[str] = []
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(requested_call("one", "two")),
         extensions=(
@@ -770,7 +782,7 @@ async def test_duplicate_request_id_is_rejected_before_history_commit(
             Extension(
                 id="approval",
                 version="1",
-                tool_call=ToolCallExtensionPoint(
+                tool_call=CallContributions(
                     interceptors=(FixedRequest("first"), FixedRequest("second"))
                     if same_operation
                     else (FixedRequest("first"),)
@@ -795,19 +807,19 @@ async def test_duplicate_request_id_is_rejected_before_history_commit(
 async def test_ready_batch_limit_applies_after_profile_filter(tmp_path: Path) -> None:
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     other = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(),
         default_session_metadata={"agent.profile_name": "other"},
     )
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(ModelResponse(content="Done")),
         default_session_metadata={"agent.profile_name": "mine"},
     )
     await runtime.initialize()
-    await other.submit_message(session_id="oldest", agent_id="agent", content="Other work")
+    await other.submit_message(session_id="oldest", content="Other work")
     await runtime.submit_message(**KEY, content="My work")
     assert [result.outcome.state for result in await runtime.run_ready(limit=1)] == [
         RunState.COMPLETED
@@ -821,6 +833,8 @@ async def test_queued_reply_retry_remains_idempotent_after_expiry(
     expires_at = datetime.now(UTC) + timedelta(minutes=1)
 
     class ExpiringApproval(Approval):
+        phases: ClassVar[tuple[InterceptionPhase, ...]] = ("before",)
+
         async def intercept(self, context: InterceptorContext) -> Continue | Suspend:
             decision = await super().intercept(context)
             if isinstance(decision, Suspend):
@@ -831,14 +845,14 @@ async def test_queued_reply_retry_remains_idempotent_after_expiry(
 
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(requested_call("call")),
         extensions=(
             Extension(
                 id="approval",
                 version="1",
-                tool_call=ToolCallExtensionPoint(interceptors=(ExpiringApproval(),)),
+                tool_call=CallContributions(interceptors=(ExpiringApproval(),)),
             ),
         ),
     )
@@ -855,10 +869,10 @@ async def test_queued_reply_retry_remains_idempotent_after_expiry(
     )
     accepted = await runtime.submit_response(**KEY, response=response)
 
-    def late_validation(request: InputRequest, reply: InputResponse) -> None:
+    def late_validation(request: InputRequest, reply: InputResponse, *, now: datetime) -> None:
         validate_response(request, reply, now=expires_at + timedelta(seconds=1))
 
-    monkeypatch.setattr("dura_agent.runtime.engine.validate_response", late_validation)
+    monkeypatch.setattr("dura_agent.adapters.sqlite.store.validate_response", late_validation)
     duplicate = await runtime.submit_response(**KEY, response=response)
     assert not duplicate.created
     assert duplicate.event == accepted.event

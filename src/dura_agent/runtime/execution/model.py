@@ -1,23 +1,19 @@
 from __future__ import annotations
 
-from dura_agent.core.events import ReasoningEvent
-from dura_agent.core.ports.model import ModelProvider
-from dura_agent.core.session import AgentSession
-from dura_agent.core.tools import ToolCatalog
-from dura_agent.runtime.model_context import project_model_messages
+from dura_agent.core.events import ReasoningEvent, SessionId
+from dura_agent.core.model import ModelProvider, ModelRequest
 
 
 async def perform_model_reasoning(
-    session: AgentSession,
+    request: ModelRequest,
     *,
     provider: ModelProvider,
-    tools: ToolCatalog,
+    session_id: SessionId,
 ) -> ReasoningEvent:
-    response = await provider.complete(
-        project_model_messages(session),
-        tools.definitions(),
-    )
+    request = request.model_copy(deep=True)
+    response = await provider.complete(request)
     return ReasoningEvent(
+        session_id=session_id,
         content=response.content,
         tool_calls=response.tool_calls,
         stop_reason=response.stop_reason,

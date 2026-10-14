@@ -10,14 +10,14 @@ from dura_agent.core.events import (
     InterceptionPassedEvent,
     OperationStartedEvent,
 )
-from dura_agent.core.runs import RunState
+from dura_agent.core.profile import ExtensionSpec
+from dura_agent.core.session.models import RunState
 from dura_agent.extensions.builtin import default_extension_registry
 from dura_agent.extensions.builtin.model_budget import (
     ModelBudgetConfig,
     ModelBudgetInterceptor,
     model_budget_extension,
 )
-from dura_agent.extensions.spec import ExtensionSpec
 
 
 def test_model_budget_scaffold_has_typed_factory_and_model_hook() -> None:
@@ -35,8 +35,8 @@ def test_model_budget_scaffold_has_typed_factory_and_model_hook() -> None:
     assert extension.model_call.control_wrappers == ()
     assert extension.model_call.observers == ()
     assert extension.tools == ()
-    assert extension.run.observers == ()
-    assert extension.event_commit.observers == ()
+    assert extension.run == ()
+    assert extension.event_commit == ()
 
 
 def test_model_budget_scaffold_does_not_accept_unimplemented_configuration() -> None:
@@ -57,7 +57,7 @@ async def test_model_budget_scaffold_fails_explicitly_without_calling_provider(
     def assemble():
         store = SqliteRuntimeStore(database)
         return create_runtime(
-            repository=store,
+            store=store,
             tool_executions=store,
             provider=provider,
             extensions=(model_budget_extension(ModelBudgetConfig()),),

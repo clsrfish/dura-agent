@@ -1,4 +1,17 @@
-SCHEMA_VERSION = 1
+SCHEDULING_DDL = (
+    """CREATE TABLE scheduling_projection (
+        session_id TEXT NOT NULL,
+        state_json TEXT NOT NULL,
+        ready_at TEXT,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (session_id),
+        FOREIGN KEY (session_id)
+            REFERENCES agent_sessions(session_id)
+    )""",
+    """CREATE INDEX scheduling_ready
+        ON scheduling_projection(ready_at, updated_at, session_id)
+        WHERE ready_at IS NOT NULL""",
+)
 
 SCHEMA_SQL = f"""
 PRAGMA journal_mode = WAL;
@@ -6,51 +19,57 @@ BEGIN IMMEDIATE;
 
 CREATE TABLE IF NOT EXISTS agent_sessions (
     session_id TEXT NOT NULL,
-    agent_id TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     config_json TEXT NOT NULL,
     metadata_json TEXT NOT NULL,
     run_owner TEXT,
     run_lease_until TEXT,
-    PRIMARY KEY (session_id, agent_id)
+    PRIMARY KEY (session_id)
 );
 
 CREATE TABLE IF NOT EXISTS inbox_events (
     inbox_index INTEGER PRIMARY KEY AUTOINCREMENT,
     event_id TEXT NOT NULL UNIQUE,
     session_id TEXT NOT NULL,
-    agent_id TEXT NOT NULL,
     event_json TEXT NOT NULL,
     created_at TEXT NOT NULL,
     consumed_event_index INTEGER,
-    FOREIGN KEY (session_id, agent_id)
-        REFERENCES agent_sessions(session_id, agent_id)
+    FOREIGN KEY (session_id)
+        REFERENCES agent_sessions(session_id)
 );
 
 CREATE INDEX IF NOT EXISTS inbox_events_pending_stream
-    ON inbox_events(session_id, agent_id, inbox_index)
+    ON inbox_events(session_id, inbox_index)
     WHERE consumed_event_index IS NULL;
 
 CREATE UNIQUE INDEX IF NOT EXISTS inbox_input_response
-    ON inbox_events(session_id, agent_id, json_extract(event_json, '$.response.request_id'))
+    ON inbox_events(session_id, json_extract(event_json, '$.response.request_id'))
     WHERE json_extract(event_json, '$.event_type') = 'input_received';
 
 CREATE TABLE IF NOT EXISTS events (
     session_id TEXT NOT NULL,
-    agent_id TEXT NOT NULL,
     event_index INTEGER NOT NULL,
     event_id TEXT NOT NULL UNIQUE,
     event_json TEXT NOT NULL,
     recorded_at TEXT NOT NULL,
-    PRIMARY KEY (session_id, agent_id, event_index),
-    FOREIGN KEY (session_id, agent_id)
-        REFERENCES agent_sessions(session_id, agent_id)
+    PRIMARY KEY (session_id, event_index),
+    FOREIGN KEY (session_id)
+        REFERENCES agent_sessions(session_id)
 );
+
+CREATE INDEX IF NOT EXISTS events_input_request
+    ON events(session_id, json_extract(event_json, '$.request.request_id'))
+    WHERE json_extract(event_json, '$.event_type') = 'input_requested';
+
+{";".join(SCHEDULING_DDL)};
+
+CREATE INDEX IF NOT EXISTS inbox_pending_kind
+    ON inbox_events(session_id, json_extract(event_json, '$.event_type'), inbox_index)
+    WHERE consumed_event_index IS NULL;
 
 CREATE TABLE IF NOT EXISTS tool_executions (
     session_id TEXT NOT NULL,
-    agent_id TEXT NOT NULL,
     tool_call_id TEXT NOT NULL,
     tool_name TEXT NOT NULL,
     arguments_json TEXT NOT NULL,
@@ -60,10 +79,9 @@ CREATE TABLE IF NOT EXISTS tool_executions (
     started_at TEXT NOT NULL,
     execution_owner TEXT NOT NULL,
     completed_at TEXT,
-    PRIMARY KEY (session_id, agent_id, tool_call_id),
-    FOREIGN KEY (session_id, agent_id)
-        REFERENCES agent_sessions(session_id, agent_id)
+    PRIMARY KEY (session_id, tool_call_id),
+    FOREIGN KEY (session_id)
+        REFERENCES agent_sessions(session_id)
 );
-PRAGMA user_version = {SCHEMA_VERSION};
 COMMIT;
 """

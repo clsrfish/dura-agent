@@ -2,13 +2,14 @@
 
 from pydantic import BaseModel, ConfigDict
 
-from dura_agent.core.hooks.model_call import ModelCallExtensionPoint
-from dura_agent.extensions.builtin.context_compression.wrapper import ContextCompressionWrapper
-from dura_agent.extensions.contracts import Extension
+from dura_agent.extensions.builtin.context_compression.interceptor import (
+    ContextCompressionInterceptor,
+)
+from dura_agent.extensions.contracts import CallContributions, Extension
 
 __all__ = [
     "ContextCompressionConfig",
-    "ContextCompressionWrapper",
+    "ContextCompressionInterceptor",
     "context_compression_extension",
 ]
 
@@ -21,5 +22,5 @@ def context_compression_extension(config: ContextCompressionConfig) -> Extension
     return Extension(
         id="context_compression",
         version="1",
-        model_call=ModelCallExtensionPoint(control_wrappers=(ContextCompressionWrapper(),)),
+        model_call=CallContributions(interceptors=(ContextCompressionInterceptor(),)),
     )

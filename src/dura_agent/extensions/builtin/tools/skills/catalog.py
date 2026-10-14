@@ -6,10 +6,10 @@ from typing import Protocol
 
 from pydantic import JsonValue
 
+from dura_agent.core.profile import ResourceDocument
 from dura_agent.extensions.builtin.tools.skills.models import SkillDefinition, SkillResource
 from dura_agent.profiles.frontmatter import parse_frontmatter
 from dura_agent.profiles.loader import load_skill_documents
-from dura_agent.profiles.models import ResourceDocument
 
 
 class SkillSource(Protocol):

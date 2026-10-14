@@ -2,29 +2,29 @@ import asyncio
 import gc
 import inspect
 import threading
-from collections.abc import AsyncIterator, Coroutine, Sequence
+from collections.abc import AsyncIterator, Coroutine
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
 from pydantic import JsonValue
+from tool_arguments import EmptyArguments
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
-from dura_agent.core.events import OperationCompletedEvent, ReasoningEvent, ToolCall
-from dura_agent.core.hooks.run import RunContext
-from dura_agent.core.messages import ModelMessage
-from dura_agent.core.pipeline import LifecycleObserver
-from dura_agent.core.ports.model import ModelResponse
-from dura_agent.core.ports.runtime import RunLeaseLostError
-from dura_agent.core.runs import RunState
-from dura_agent.core.tools import ToolDefinition, ToolRegistry
+from dura_agent.core.events import OperationCompletedEvent, ReasoningEvent
+from dura_agent.core.execution import LifecycleObserver, RunContext
+from dura_agent.core.model import ModelRequest, ModelResponse
+from dura_agent.core.session.models import RunState
+from dura_agent.core.storage import RunLeaseLostError
+from dura_agent.core.tools import BoundTool, ToolDefinition, ToolRegistry
+from dura_agent.core.tools.contracts import ToolCall
 from dura_agent.core.tools.function import FunctionTool
 from dura_agent.host import Environment, InProcessHost
 from dura_agent.runtime import AgentRuntime
 from dura_agent.runtime.execution.handler import build_operation_handler
 
-KEY = {"session_id": "session", "agent_id": "agent"}
+KEY = {"session_id": "session"}
 DEFINITION = ToolDefinition(
     name="next_tool",
     description="Must not run after cancellation.",
@@ -54,9 +54,7 @@ class BlockingProvider:
         self.trace: list[str] = []
         self.task: asyncio.Task[Any] | None = None
 
-    async def complete(
-        self, messages: Sequence[ModelMessage], tools: Sequence[ToolDefinition]
-    ) -> ModelResponse:
+    async def complete(self, request: ModelRequest) -> ModelResponse:
         self.task = asyncio.current_task()
         self.started.set()
         try:
@@ -86,10 +84,23 @@ async def make_runtime(
 ) -> tuple[AgentRuntime, SqliteRuntimeStore]:
     store = SqliteRuntimeStore(tmp_path / "cleanup.db")
     runtime = AgentRuntime(
-        repository=store,
+        store=store,
         operation_handler=build_operation_handler(
             provider=provider,
-            tools=ToolRegistry([FunctionTool(DEFINITION, tool_calls.append)]),
+            tools=ToolRegistry(
+                [
+                    BoundTool(
+                        FunctionTool(
+                            name=DEFINITION.name,
+                            description=DEFINITION.description,
+                            version=DEFINITION.version,
+                            binding=DEFINITION.binding,
+                            arguments_type=EmptyArguments,
+                            function=tool_calls.append,
+                        )
+                    )
+                ]
+            ),
             tool_executions=store,
         ),
         operation_timeout_seconds=timeout,
@@ -130,7 +141,7 @@ async def test_runtime_joins_provider_before_return_and_environment_close(
     @asynccontextmanager
     async def resources() -> AsyncIterator[Environment]:
         try:
-            yield Environment(repository=store, tool_executions=store, provider=provider)
+            yield Environment(store=store, tool_executions=store, provider=provider)
         finally:
             provider.closed = True
             provider.trace.append("environment closed")
@@ -236,10 +247,10 @@ async def test_run_observer_cleanup_finishes_before_run_continues(
     async def operation(*_: Any) -> ReasoningEvent:
         assert cleaned.is_set()
         action_called.set()
-        return ReasoningEvent(content="done")
+        return ReasoningEvent(session_id="session", content="done")
 
     runtime = AgentRuntime(
-        repository=SqliteRuntimeStore(tmp_path / "observer.db"),
+        store=SqliteRuntimeStore(tmp_path / "observer.db"),
         operation_handler=operation,
         run_observers=(LifecycleObserver(started=observe),),
         operation_timeout_seconds=30,
@@ -296,7 +307,7 @@ async def test_cancelled_function_tool_joins_thread_and_disposes_awaitable(
         awaited.set()
         return "done"
 
-    def function(arguments: dict[str, JsonValue]) -> JsonValue | Coroutine[Any, Any, JsonValue]:
+    def function(arguments: EmptyArguments) -> JsonValue | Coroutine[Any, Any, JsonValue]:
         loop.call_soon_threadsafe(started.set)
         try:
             if not release.wait(3):
@@ -310,7 +321,16 @@ async def test_cancelled_function_tool_joins_thread_and_disposes_awaitable(
             finished.set()
             loop.call_soon_threadsafe(worker_finished.set)
 
-    tool = FunctionTool(DEFINITION, function)
+    tool = BoundTool(
+        FunctionTool(
+            name=DEFINITION.name,
+            description=DEFINITION.description,
+            version=DEFINITION.version,
+            binding=DEFINITION.binding,
+            arguments_type=EmptyArguments,
+            function=function,
+        )
+    )
     running = asyncio.create_task(tool.invoke({}))
     try:
         await reached(started)

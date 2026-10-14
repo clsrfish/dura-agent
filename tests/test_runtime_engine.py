@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 from pydantic import JsonValue
+from tool_arguments import AddArguments, EmptyArguments
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.core.events import (
@@ -13,25 +14,24 @@ from dura_agent.core.events import (
     OperationRequestedEvent,
     ReasoningEvent,
     SessionStartedEvent,
-    ToolCall,
     ToolCallFinishedEvent,
     UserMessageEvent,
 )
-from dura_agent.core.hooks.run import RunContext, RunObserver
-from dura_agent.core.interception import Interceptor
-from dura_agent.core.messages import ModelMessage, ToolModelMessage, UserModelMessage
-from dura_agent.core.operations import Operation
-from dura_agent.core.pipeline import LifecycleObserver
-from dura_agent.core.ports.model import ModelProvider, ModelResponse
-from dura_agent.core.ports.runtime import RunLeaseLostError
-from dura_agent.core.runs import RunOutcome, RunState
-from dura_agent.core.session import (
-    AgentSession,
-    AgentSessionConfig,
-    AgentSessionRecord,
-    EventEnvelope,
+from dura_agent.core.execution import Interceptor, LifecycleObserver, RunContext, RunObserver
+from dura_agent.core.model import (
+    ModelMessage,
+    ModelProvider,
+    ModelRequest,
+    ModelResponse,
+    ToolModelMessage,
+    UserModelMessage,
 )
-from dura_agent.core.tools import ToolDefinition, ToolExecutionError, ToolRegistry
+from dura_agent.core.operations import Operation
+from dura_agent.core.session import AgentSession, AgentSessionConfig, AgentSessionRecord
+from dura_agent.core.session.models import RunOutcome, RunState
+from dura_agent.core.storage import EventEnvelope, RunLeaseLostError
+from dura_agent.core.tools import BoundTool, ToolExecutionError, ToolRegistry
+from dura_agent.core.tools.contracts import ToolCall
 from dura_agent.core.tools.function import FunctionTool
 from dura_agent.extensions.builtin.hitl import ApprovalConfig, ApprovalInterceptor
 from dura_agent.extensions.builtin.tool_budget import (
@@ -49,11 +49,9 @@ class StubProvider(ModelProvider):
         self._responses = list(responses)
         self.requests: list[list[ModelMessage]] = []
 
-    async def complete(
-        self,
-        messages: Sequence[ModelMessage],
-        tools: Sequence[ToolDefinition],
-    ) -> ModelResponse:
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        messages = request.messages
+        tools = request.tools
         del tools
         self.requests.append(list(messages))
         if not self._responses:
@@ -70,11 +68,10 @@ class FailingHeartbeatStore(SqliteRuntimeStore):
         self,
         *,
         session_id: str,
-        agent_id: str,
         owner: str,
         lease_seconds: int,
     ) -> bool:
-        del session_id, agent_id, owner, lease_seconds
+        del session_id, owner, lease_seconds
         self.renew_attempted.set()
         raise RuntimeError("heartbeat storage failure")
 
@@ -90,13 +87,11 @@ class BlockingAcquireStore(SqliteRuntimeStore):
         self,
         *,
         session_id: str,
-        agent_id: str,
         owner: str,
         lease_seconds: int,
     ) -> bool:
         acquired = await super().acquire_run(
             session_id=session_id,
-            agent_id=agent_id,
             owner=owner,
             lease_seconds=lease_seconds,
         )
@@ -112,12 +107,10 @@ class FailingReleaseStore(SqliteRuntimeStore):
         self,
         *,
         session_id: str,
-        agent_id: str,
         owner: str,
     ) -> None:
         await super().release_run(
             session_id=session_id,
-            agent_id=agent_id,
             owner=owner,
         )
         raise RuntimeError("release storage failure")
@@ -130,17 +123,30 @@ def test_session_decides_next_operation_from_history() -> None:
     with_message = AgentSession(
         record=_session_record(),
         history=[
-            _record(0, SessionStartedEvent()),
-            _record(1, UserMessageEvent(content="hello")),
+            _record(
+                0,
+                SessionStartedEvent(
+                    session_id="session-1",
+                ),
+            ),
+            _record(1, UserMessageEvent(session_id="session-1", content="hello")),
         ],
     )
     call = ToolCall(tool_call_id="call-1", name="test", arguments={})
     with_tool = AgentSession(
         record=_session_record(),
         history=[
-            _record(0, SessionStartedEvent()),
-            _record(1, UserMessageEvent(content="hello")),
-            _record(2, ReasoningEvent(content="", tool_calls=(call,))),
+            _record(
+                0,
+                SessionStartedEvent(
+                    session_id="session-1",
+                ),
+            ),
+            _record(1, UserMessageEvent(session_id="session-1", content="hello")),
+            _record(
+                2,
+                ReasoningEvent(session_id="session-1", content="", tool_calls=(call,)),
+            ),
         ],
     )
 
@@ -157,8 +163,11 @@ def test_next_operation_reuses_active_identity_and_detaches_input() -> None:
     session = AgentSession(
         record=_session_record(),
         history=[
-            _record(0, UserMessageEvent(content="Run")),
-            _record(1, ReasoningEvent(content="", tool_calls=(call,))),
+            _record(0, UserMessageEvent(session_id="session-1", content="Run")),
+            _record(
+                1,
+                ReasoningEvent(session_id="session-1", content="", tool_calls=(call,)),
+            ),
         ],
     )
     proposed = session.next_operation()
@@ -170,7 +179,12 @@ def test_next_operation_reuses_active_identity_and_detaches_input() -> None:
     assert operation is not None and operation.arguments == {"nested": {"text": "original"}}
     session.apply(
         _record(
-            2, OperationRequestedEvent(operation_id=operation.operation_id, operation=operation)
+            2,
+            OperationRequestedEvent(
+                session_id="session-1",
+                operation_id=operation.operation_id,
+                operation=operation,
+            ),
         )
     )
     restored = AgentSession(record=session.record, history=session.history)
@@ -197,27 +211,31 @@ async def test_single_operation_handler_resumes_remaining_batch_after_restart(
         dispatched.append((operation.kind, operation.operation_id))
         if operation.kind == "model":
             return ReasoningEvent(
+                session_id="session-1",
                 content="",
                 tool_calls=()
                 if any(isinstance(item.event, ReasoningEvent) for item in session.history)
                 else calls,
             )
         return ToolCallFinishedEvent(
-            tool_call_id=operation.operation_id, outcome="succeeded", result=operation.arguments
+            session_id="session-1",
+            tool_call_id=operation.operation_id,
+            outcome="succeeded",
+            result=operation.arguments,
         )
 
     database = tmp_path / "runtime.db"
 
     def assemble():
         return AgentRuntime(
-            repository=SqliteRuntimeStore(database),
+            store=SqliteRuntimeStore(database),
             operation_handler=execute,
             default_session_config=AgentSessionConfig(max_operations_per_run=2),
         )
 
     runtime = assemble()
     await runtime.initialize()
-    key = {"session_id": "session-1", "agent_id": "agent-1"}
+    key = {"session_id": "session-1"}
     await runtime.submit_message(**key, content="Run")
     first = await runtime.run(**key)
     assert first.state == RunState.OPERATION_LIMIT and first.operations_completed == 2
@@ -242,14 +260,24 @@ def test_session_rejects_duplicate_tool_call_id() -> None:
     session = AgentSession(
         record=_session_record(),
         history=[
-            _record(0, SessionStartedEvent()),
-            _record(1, UserMessageEvent(content="hello")),
-            _record(2, ReasoningEvent(content="", tool_calls=(call,))),
+            _record(
+                0,
+                SessionStartedEvent(
+                    session_id="session-1",
+                ),
+            ),
+            _record(1, UserMessageEvent(session_id="session-1", content="hello")),
+            _record(
+                2,
+                ReasoningEvent(session_id="session-1", content="", tool_calls=(call,)),
+            ),
         ],
     )
 
     with pytest.raises(ValueError, match="duplicate tool_call_id"):
-        session.validate_events((ReasoningEvent(content="", tool_calls=(call,)),))
+        session.validate_events(
+            (ReasoningEvent(session_id="session-1", content="", tool_calls=(call,)),)
+        )
 
 
 async def test_runtime_orchestrates_direct_answer(tmp_path: Path) -> None:
@@ -257,12 +285,11 @@ async def test_runtime_orchestrates_direct_answer(tmp_path: Path) -> None:
     runtime = await _runtime(tmp_path, provider=provider, tools=ToolRegistry())
     await runtime.submit_message(
         session_id="session-1",
-        agent_id="agent-1",
         content="Hi",
     )
 
-    completed = await runtime.run(session_id="session-1", agent_id="agent-1")
-    duplicate = await runtime.run(session_id="session-1", agent_id="agent-1")
+    completed = await runtime.run(session_id="session-1")
+    duplicate = await runtime.run(session_id="session-1")
 
     assert completed.state == RunState.COMPLETED
     assert completed.operations_completed == 1
@@ -279,7 +306,6 @@ async def test_run_pipeline_observes_only_an_acquired_run(tmp_path: Path) -> Non
         trace.append(f"started:{context.session_id}")
         acquired = await store.acquire_run(
             session_id=context.session_id,
-            agent_id=context.agent_id,
             owner="competing-run",
             lease_seconds=60,
         )
@@ -294,7 +320,7 @@ async def test_run_pipeline_observes_only_an_acquired_run(tmp_path: Path) -> Non
         completed=completed,
     )
     runtime = AgentRuntime(
-        repository=store,
+        store=store,
         operation_handler=build_operation_handler(
             provider=StubProvider([ModelResponse(content="done")]),
             tools=ToolRegistry(),
@@ -305,21 +331,18 @@ async def test_run_pipeline_observes_only_an_acquired_run(tmp_path: Path) -> Non
     await runtime.initialize()
     await runtime.submit_message(
         session_id="session-1",
-        agent_id="agent-1",
         content="hello",
     )
 
-    outcome = await runtime.run(session_id="session-1", agent_id="agent-1")
+    outcome = await runtime.run(session_id="session-1")
     acquired_after = await store.acquire_run(
         session_id="session-1",
-        agent_id="agent-1",
         owner="after-run",
         lease_seconds=60,
     )
     if acquired_after:
         await store.release_run(
             session_id="session-1",
-            agent_id="agent-1",
             owner="after-run",
         )
 
@@ -339,11 +362,9 @@ async def test_heartbeat_failure_releases_run_lease(
     store = FailingHeartbeatStore(tmp_path / "runtime.db")
 
     class BlockingProvider(ModelProvider):
-        async def complete(
-            self,
-            messages: Sequence[ModelMessage],
-            tools: Sequence[ToolDefinition],
-        ) -> ModelResponse:
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            messages = request.messages
+            tools = request.tools
             del messages, tools
             await store.renew_attempted.wait()
             return ModelResponse(content="done")
@@ -361,7 +382,7 @@ async def test_heartbeat_failure_releases_run_lease(
         failed=failed,
     )
     runtime = AgentRuntime(
-        repository=store,
+        store=store,
         operation_handler=build_operation_handler(
             provider=BlockingProvider(),
             tools=ToolRegistry(),
@@ -373,7 +394,6 @@ async def test_heartbeat_failure_releases_run_lease(
     await runtime.initialize()
     await runtime.submit_message(
         session_id="session-1",
-        agent_id="agent-1",
         content="hello",
     )
 
@@ -381,11 +401,10 @@ async def test_heartbeat_failure_releases_run_lease(
         caplog.at_level("ERROR", logger="dura_agent.runtime.engine"),
         pytest.raises(RunLeaseLostError),
     ):
-        await runtime.run(session_id="session-1", agent_id="agent-1")
+        await runtime.run(session_id="session-1")
 
     acquired = await store.acquire_run(
         session_id="session-1",
-        agent_id="agent-1",
         owner="next-run",
         lease_seconds=60,
     )
@@ -394,7 +413,6 @@ async def test_heartbeat_failure_releases_run_lease(
     assert trace == ["RunLeaseLostError"]
     await store.release_run(
         session_id="session-1",
-        agent_id="agent-1",
         owner="next-run",
     )
 
@@ -404,7 +422,7 @@ async def test_cancellation_after_acquire_commit_releases_run(
 ) -> None:
     store = BlockingAcquireStore(tmp_path / "runtime.db")
     runtime = AgentRuntime(
-        repository=store,
+        store=store,
         operation_handler=build_operation_handler(
             provider=StubProvider([ModelResponse(content="unused")]),
             tools=ToolRegistry(),
@@ -414,11 +432,10 @@ async def test_cancellation_after_acquire_commit_releases_run(
     await runtime.initialize()
     await runtime.submit_message(
         session_id="session-1",
-        agent_id="agent-1",
         content="hello",
     )
 
-    running = asyncio.create_task(runtime.run(session_id="session-1", agent_id="agent-1"))
+    running = asyncio.create_task(runtime.run(session_id="session-1"))
     await store.acquire_committed.wait()
     running.cancel()
     store.allow_acquire_return.set()
@@ -428,14 +445,12 @@ async def test_cancellation_after_acquire_commit_releases_run(
 
     acquired = await store.acquire_run(
         session_id="session-1",
-        agent_id="agent-1",
         owner="next-run",
         lease_seconds=60,
     )
     assert acquired
     await store.release_run(
         session_id="session-1",
-        agent_id="agent-1",
         owner="next-run",
     )
 
@@ -447,16 +462,14 @@ async def test_release_failure_does_not_mask_action_failure(
     store = FailingReleaseStore(tmp_path / "runtime.db")
 
     class FailingProvider(ModelProvider):
-        async def complete(
-            self,
-            messages: Sequence[ModelMessage],
-            tools: Sequence[ToolDefinition],
-        ) -> ModelResponse:
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            messages = request.messages
+            tools = request.tools
             del messages, tools
             raise LookupError("model failure")
 
     runtime = AgentRuntime(
-        repository=store,
+        store=store,
         operation_handler=build_operation_handler(
             provider=FailingProvider(),
             tools=ToolRegistry(),
@@ -466,7 +479,6 @@ async def test_release_failure_does_not_mask_action_failure(
     await runtime.initialize()
     await runtime.submit_message(
         session_id="session-1",
-        agent_id="agent-1",
         content="hello",
     )
 
@@ -474,7 +486,7 @@ async def test_release_failure_does_not_mask_action_failure(
         caplog.at_level("ERROR", logger="dura_agent.runtime.engine"),
         pytest.raises(LookupError, match="model failure"),
     ):
-        await runtime.run(session_id="session-1", agent_id="agent-1")
+        await runtime.run(session_id="session-1")
 
     assert "preserving primary error" in caplog.text
 
@@ -484,14 +496,10 @@ async def test_runtime_persists_tool_result_before_next_reasoning(
 ) -> None:
     invocations = 0
 
-    def add(arguments: dict[str, JsonValue]) -> JsonValue:
+    def add(arguments: AddArguments) -> JsonValue:
         nonlocal invocations
         invocations += 1
-        left = arguments["left"]
-        right = arguments["right"]
-        if not isinstance(left, int) or not isinstance(right, int):
-            raise TypeError("left and right must be integers")
-        return left + right
+        return arguments.left + arguments.right
 
     call = ToolCall(
         tool_call_id="tool-call-1",
@@ -506,25 +514,24 @@ async def test_runtime_persists_tool_result_before_next_reasoning(
     )
     tools = ToolRegistry(
         [
-            FunctionTool(
-                ToolDefinition(
+            BoundTool(
+                FunctionTool(
                     name="add",
                     description="Add two integers.",
-                    input_schema={"type": "object"},
-                ),
-                add,
+                    arguments_type=AddArguments,
+                    function=add,
+                )
             )
         ]
     )
     runtime = await _runtime(tmp_path, provider=provider, tools=tools)
     await runtime.submit_message(
         session_id="session-1",
-        agent_id="agent-1",
         content="What is 2 + 3?",
     )
 
-    result = await runtime.run(session_id="session-1", agent_id="agent-1")
-    history = await runtime.history(session_id="session-1", agent_id="agent-1")
+    result = await runtime.run(session_id="session-1")
+    history = await runtime.history(session_id="session-1")
 
     assert result.state == RunState.COMPLETED
     assert result.operations_completed == 3
@@ -559,12 +566,11 @@ async def test_run_stops_only_at_action_boundary(tmp_path: Path) -> None:
     )
     await runtime.submit_message(
         session_id="session-1",
-        agent_id="agent-1",
         content="Use a tool.",
     )
 
-    outcome = await runtime.run(session_id="session-1", agent_id="agent-1")
-    session = await runtime.restore(session_id="session-1", agent_id="agent-1")
+    outcome = await runtime.run(session_id="session-1")
+    session = await runtime.restore(session_id="session-1")
 
     assert outcome.state == RunState.OPERATION_LIMIT
     assert outcome.operations_completed == 1
@@ -583,16 +589,14 @@ async def test_session_max_operations_overrides_runtime_default(tmp_path: Path) 
     )
     await runtime.create_session(
         session_id="session-1",
-        agent_id="agent-1",
         config=AgentSessionConfig(max_operations_per_run=1),
     )
     await runtime.submit_message(
         session_id="session-1",
-        agent_id="agent-1",
         content="Use a tool.",
     )
 
-    outcome = await runtime.run(session_id="session-1", agent_id="agent-1")
+    outcome = await runtime.run(session_id="session-1")
     assert outcome.state == RunState.OPERATION_LIMIT
     assert outcome.operations_completed == 1
 
@@ -603,7 +607,7 @@ async def test_session_config_survives_runtime_default_change(
     database = tmp_path / "runtime.db"
     first_store = SqliteRuntimeStore(database)
     first_runtime = AgentRuntime(
-        repository=first_store,
+        store=first_store,
         operation_handler=build_operation_handler(
             provider=StubProvider([]),
             tools=ToolRegistry(),
@@ -614,13 +618,12 @@ async def test_session_config_survives_runtime_default_change(
     await first_runtime.initialize()
     await first_runtime.submit_message(
         session_id="session-1",
-        agent_id="agent-1",
         content="queued",
     )
 
     restarted_store = SqliteRuntimeStore(database)
     restarted_runtime = AgentRuntime(
-        repository=restarted_store,
+        store=restarted_store,
         operation_handler=build_operation_handler(
             provider=StubProvider([]),
             tools=ToolRegistry(),
@@ -632,7 +635,6 @@ async def test_session_config_survives_runtime_default_change(
 
     restored = await restarted_runtime.restore(
         session_id="session-1",
-        agent_id="agent-1",
     )
 
     assert restored.max_operations_per_run == 5
@@ -648,13 +650,13 @@ async def test_queued_message_is_not_promoted_before_pending_tool(
         provider=provider,
         tools=ToolRegistry(
             [
-                FunctionTool(
-                    ToolDefinition(
+                BoundTool(
+                    FunctionTool(
                         name="test",
                         description="Test tool.",
-                        input_schema={"type": "object"},
-                    ),
-                    lambda arguments: "done",
+                        arguments_type=EmptyArguments,
+                        function=lambda arguments: "done",
+                    )
                 )
             ]
         ),
@@ -662,18 +664,16 @@ async def test_queued_message_is_not_promoted_before_pending_tool(
     )
     await runtime.submit_message(
         session_id="session-1",
-        agent_id="agent-1",
         content="first",
     )
-    await runtime.run(session_id="session-1", agent_id="agent-1")
+    await runtime.run(session_id="session-1")
     await runtime.submit_message(
         session_id="session-1",
-        agent_id="agent-1",
         content="queued",
     )
 
-    await runtime.run(session_id="session-1", agent_id="agent-1")
-    history = await runtime.history(session_id="session-1", agent_id="agent-1")
+    await runtime.run(session_id="session-1")
+    history = await runtime.history(session_id="session-1")
 
     user_messages = [
         record.event for record in history if isinstance(record.event, UserMessageEvent)
@@ -689,13 +689,12 @@ async def test_known_tool_failure_is_persisted_as_failed(tmp_path: Path) -> None
     session = _session()
     await store.create_session(
         session_id=session.session_id,
-        agent_id=session.agent_id,
         config=session.record.config,
         metadata={},
     )
     await _acquire_run(store, session)
 
-    def fail(arguments: dict[str, JsonValue]) -> JsonValue:
+    def fail(arguments: EmptyArguments) -> JsonValue:
         del arguments
         raise ToolExecutionError("tool rejected the request")
 
@@ -709,13 +708,13 @@ async def test_known_tool_failure_is_persisted_as_failed(tmp_path: Path) -> None
         session=session,
         tools=ToolRegistry(
             [
-                FunctionTool(
-                    ToolDefinition(
+                BoundTool(
+                    FunctionTool(
                         name="fail",
                         description="Always fails.",
-                        input_schema={"type": "object"},
-                    ),
-                    fail,
+                        arguments_type=EmptyArguments,
+                        function=fail,
+                    )
                 )
             ]
         ),
@@ -780,12 +779,12 @@ async def test_tool_budget_counts_durable_results_and_resets_between_runs(tmp_pa
         interceptors=(ToolCallBudgetInterceptor(config=ToolCallBudgetConfig(limit=1)),),
     )
     for message in ("first run", "second run"):
-        await runtime.submit_message(session_id="session-1", agent_id="agent-1", content=message)
-        outcome = await runtime.run(session_id="session-1", agent_id="agent-1")
+        await runtime.submit_message(session_id="session-1", content=message)
+        outcome = await runtime.run(session_id="session-1")
         assert outcome.state == RunState.COMPLETED
     results = [
         envelope.event
-        for envelope in await runtime.history(session_id="session-1", agent_id="agent-1")
+        for envelope in await runtime.history(session_id="session-1")
         if isinstance(envelope.event, ToolCallFinishedEvent)
     ]
     assert [(result.outcome, result.result) for result in results] == [
@@ -813,12 +812,12 @@ async def test_permission_interceptor_preserves_other_tool_calls(tmp_path: Path)
         tools=ToolRegistry(built_in_tools(enabled=("echo",))),
         interceptors=(ApprovalInterceptor(config=ApprovalConfig(denied_tools=("blocked",))),),
     )
-    await runtime.submit_message(session_id="session-1", agent_id="agent-1", content="run")
-    outcome = await runtime.run(session_id="session-1", agent_id="agent-1")
+    await runtime.submit_message(session_id="session-1", content="run")
+    outcome = await runtime.run(session_id="session-1")
     assert outcome.state == RunState.COMPLETED
     results = [
         envelope.event
-        for envelope in await runtime.history(session_id="session-1", agent_id="agent-1")
+        for envelope in await runtime.history(session_id="session-1")
         if isinstance(envelope.event, ToolCallFinishedEvent)
     ]
     assert [(result.outcome, result.result) for result in results] == [
@@ -829,12 +828,17 @@ async def test_permission_interceptor_preserves_other_tool_calls(tmp_path: Path)
 
 @pytest.mark.parametrize(
     "missing_key",
-    ["runtime.interceptors", "runtime.call_extensions", "runtime.tools", "runtime.tool_extensions"],
+    [
+        "runtime.interceptors",
+        "runtime.call_extensions",
+        "runtime.tools",
+        "runtime.tool_extensions",
+    ],
 )
 async def test_runtime_requires_current_binding_metadata(tmp_path: Path, missing_key: str) -> None:
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = AgentRuntime(
-        repository=store,
+        store=store,
         operation_handler=build_operation_handler(
             provider=StubProvider([]), tools=ToolRegistry(), tool_executions=store
         ),
@@ -842,7 +846,6 @@ async def test_runtime_requires_current_binding_metadata(tmp_path: Path, missing
     await runtime.initialize()
     await store.create_session(
         session_id="unbound",
-        agent_id="agent-1",
         config=AgentSessionConfig(max_operations_per_run=32),
         metadata={
             key: []
@@ -856,10 +859,11 @@ async def test_runtime_requires_current_binding_metadata(tmp_path: Path, missing
         },
     )
     await store.enqueue(
-        session_id="unbound", agent_id="agent-1", event=UserMessageEvent(content="hello")
+        session_id="unbound",
+        event=UserMessageEvent(session_id="unbound", content="hello"),
     )
     with pytest.raises(ValueError, match=missing_key.replace(".", r"\.")):
-        await runtime.restore(session_id="unbound", agent_id="agent-1")
+        await runtime.restore(session_id="unbound")
     assert await runtime.run_ready() == []
 
 
@@ -869,21 +873,21 @@ async def test_runtime_pins_call_extension_bindings(tmp_path: Path) -> None:
         provider=StubProvider([]), tools=ToolRegistry(), tool_executions=store
     )
     original = AgentRuntime(
-        repository=store,
+        store=store,
         operation_handler=handler,
         default_session_metadata={"runtime.call_extensions": [{"id": "retry", "version": "1"}]},
     )
     await original.initialize()
-    await original.submit_message(session_id="session-1", agent_id="agent-1", content="hello")
+    await original.submit_message(session_id="session-1", content="hello")
     changed = AgentRuntime(
-        repository=store,
+        store=store,
         operation_handler=handler,
         default_session_metadata={"runtime.call_extensions": [{"id": "retry", "version": "2"}]},
     )
     with pytest.raises(ValueError, match=r"runtime\.call_extensions"):
-        await changed.restore(session_id="session-1", agent_id="agent-1")
+        await changed.restore(session_id="session-1")
     assert await changed.run_ready() == []
-    restored = await original.restore(session_id="session-1", agent_id="agent-1")
+    restored = await original.restore(session_id="session-1")
     assert restored.record.metadata["runtime.call_extensions"] == [{"id": "retry", "version": "1"}]
 
 
@@ -895,7 +899,6 @@ async def test_builtin_argument_error_is_persisted_as_failed(
     session = _session()
     await store.create_session(
         session_id=session.session_id,
-        agent_id=session.agent_id,
         config=session.record.config,
         metadata={},
     )
@@ -914,7 +917,9 @@ async def test_builtin_argument_error_is_persisted_as_failed(
     )
 
     assert result.outcome == "failed"
-    assert result.result == "echo tool requires string field 'text'"
+    assert isinstance(result.result, str)
+    assert "invalid echo arguments" in result.result
+    assert "Field required" in result.result
 
 
 async def test_concurrent_run_is_rejected_before_tool_recovery(
@@ -923,7 +928,7 @@ async def test_concurrent_run_is_rejected_before_tool_recovery(
     tool_started = asyncio.Event()
     allow_tool_to_finish = asyncio.Event()
 
-    async def blocking_tool(arguments: dict[str, JsonValue]) -> JsonValue:
+    async def blocking_tool(arguments: EmptyArguments) -> JsonValue:
         del arguments
         tool_started.set()
         await allow_tool_to_finish.wait()
@@ -941,13 +946,13 @@ async def test_concurrent_run_is_rejected_before_tool_recovery(
         provider=provider,
         tools=ToolRegistry(
             [
-                FunctionTool(
-                    ToolDefinition(
+                BoundTool(
+                    FunctionTool(
                         name="blocking",
                         description="Blocks until released.",
-                        input_schema={"type": "object"},
-                    ),
-                    blocking_tool,
+                        arguments_type=EmptyArguments,
+                        function=blocking_tool,
+                    )
                 )
             ]
         ),
@@ -955,14 +960,13 @@ async def test_concurrent_run_is_rejected_before_tool_recovery(
     )
     await runtime.submit_message(
         session_id="session-1",
-        agent_id="agent-1",
         content="run the tool",
     )
 
-    first_run = asyncio.create_task(runtime.run(session_id="session-1", agent_id="agent-1"))
+    first_run = asyncio.create_task(runtime.run(session_id="session-1"))
     await tool_started.wait()
     await asyncio.sleep(1.2)
-    concurrent = await runtime.run(session_id="session-1", agent_id="agent-1")
+    concurrent = await runtime.run(session_id="session-1")
     allow_tool_to_finish.set()
     completed = await first_run
 
@@ -979,20 +983,18 @@ async def test_execution_recovers_uncertain_tool_without_runtime(
     session = _session()
     await store.create_session(
         session_id=session.session_id,
-        agent_id=session.agent_id,
         config=session.record.config,
         metadata={},
     )
     await _acquire_run(store, session)
     await store.claim_tool_call(
         session_id=session.session_id,
-        agent_id=session.agent_id,
         operation=call,
         owner="test-run",
     )
     invocations = 0
 
-    def side_effect(arguments: dict[str, JsonValue]) -> JsonValue:
+    def side_effect(arguments: EmptyArguments) -> JsonValue:
         nonlocal invocations
         del arguments
         invocations += 1
@@ -1003,13 +1005,13 @@ async def test_execution_recovers_uncertain_tool_without_runtime(
         session=session,
         tools=ToolRegistry(
             [
-                FunctionTool(
-                    ToolDefinition(
+                BoundTool(
+                    FunctionTool(
                         name="side_effect",
                         description="Perform a side effect.",
-                        input_schema={"type": "object"},
-                    ),
-                    side_effect,
+                        arguments_type=EmptyArguments,
+                        function=side_effect,
+                    )
                 )
             ]
         ),
@@ -1024,7 +1026,6 @@ async def test_execution_recovers_uncertain_tool_without_runtime(
 async def _acquire_run(store: SqliteRuntimeStore, session: AgentSession) -> None:
     assert await store.acquire_run(
         session_id=session.session_id,
-        agent_id=session.agent_id,
         owner="test-run",
         lease_seconds=60,
     )
@@ -1042,7 +1043,7 @@ async def _runtime(
 ) -> AgentRuntime:
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = AgentRuntime(
-        repository=store,
+        store=store,
         operation_handler=build_operation_handler(
             provider=provider,
             tools=tools,
@@ -1058,8 +1059,6 @@ async def _runtime(
 
 def _record(index: int, event: Event) -> EventEnvelope:
     return EventEnvelope(
-        session_id="session-1",
-        agent_id="agent-1",
         event_index=index,
         recorded_at=datetime.now(UTC),
         event=event,
@@ -1070,7 +1069,6 @@ def _session_record() -> AgentSessionRecord:
     now = datetime.now(UTC)
     return AgentSessionRecord(
         session_id="session-1",
-        agent_id="agent-1",
         created_at=now,
         updated_at=now,
         config=AgentSessionConfig(max_operations_per_run=32),

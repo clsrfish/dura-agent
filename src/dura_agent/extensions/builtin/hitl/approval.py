@@ -1,17 +1,18 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
-from dura_agent.core.interaction import InputRequest, validate_response
-from dura_agent.core.interception import (
+from dura_agent.core.execution import (
     Continue,
+    InterceptionPhase,
     InterceptorContext,
     InterceptorDecision,
     Reject,
     Suspend,
 )
+from dura_agent.core.interaction import InputRequest, validate_response
 
 
 class ApprovalConfig(BaseModel):
@@ -37,6 +38,8 @@ class ApprovalConfig(BaseModel):
 
 class ApprovalInterceptor(BaseModel):
     """Tool-call hook policy; deny takes precedence over approval."""
+
+    phases: ClassVar[tuple[InterceptionPhase, ...]] = ("before",)
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 

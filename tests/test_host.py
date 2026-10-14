@@ -7,20 +7,18 @@ import pytest
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
-from dura_agent.core.events import InputRequestedEvent, ToolCall
-from dura_agent.core.hooks.tool_call import ToolCallExtensionPoint
+from dura_agent.core.events import InputRequestedEvent
 from dura_agent.core.interaction import InputResponse
-from dura_agent.core.messages import ModelMessage
-from dura_agent.core.ports.model import ModelResponse
-from dura_agent.core.runs import RunState
-from dura_agent.core.tools import ToolDefinition
+from dura_agent.core.model import ModelRequest, ModelResponse
+from dura_agent.core.session.models import RunState
+from dura_agent.core.tools.contracts import ToolCall
 from dura_agent.extensions.builtin.hitl import ApprovalConfig, ApprovalInterceptor
 from dura_agent.extensions.builtin.tools import built_in_tools
-from dura_agent.extensions.contracts import Extension
+from dura_agent.extensions.contracts import CallContributions, Extension
 from dura_agent.host import Environment, EnvironmentFactory, Host, InProcessHost
 from dura_agent.runtime import AgentRuntime
 
-KEY = {"session_id": "session", "agent_id": "agent"}
+KEY = {"session_id": "session"}
 
 
 class Provider:
@@ -29,9 +27,7 @@ class Provider:
         self.calls = 0
         self.closed = False
 
-    async def complete(
-        self, messages: Sequence[ModelMessage], tools: Sequence[ToolDefinition]
-    ) -> ModelResponse:
+    async def complete(self, request: ModelRequest) -> ModelResponse:
         assert not self.closed
         self.calls += 1
         return next(self.responses)
@@ -42,7 +38,7 @@ def factory(store: SqliteRuntimeStore, provider: Provider, trace: list[str]) -> 
     async def resources() -> AsyncIterator[Environment]:
         trace.append("open")
         try:
-            yield Environment(repository=store, tool_executions=store, provider=provider)
+            yield Environment(store=store, tool_executions=store, provider=provider)
         finally:
             provider.closed = True
             trace.append("close")
@@ -52,7 +48,7 @@ def factory(store: SqliteRuntimeStore, provider: Provider, trace: list[str]) -> 
 
 def assemble(environment: Environment, *, extensions: Sequence[Extension] = ()) -> AgentRuntime:
     return create_runtime(
-        repository=environment.repository,
+        store=environment.store,
         tool_executions=environment.tool_executions,
         provider=environment.provider,
         extensions=(
@@ -74,7 +70,7 @@ async def test_host_only_provisions_dependencies_without_initializing_runtime(
     assert trace == [] and not database.exists()
     async with scope as environment:
         assert environment.provider is provider
-        assert environment.repository is environment.tool_executions is store
+        assert environment.store is environment.tool_executions is store
         assert trace == ["open"]
         assert not database.exists()
         assert provider.calls == 0
@@ -118,7 +114,7 @@ async def test_each_environment_scope_uses_a_fresh_factory(tmp_path: Path) -> No
         providers.append(provider)
         store = SqliteRuntimeStore(tmp_path / "host.db")
         try:
-            yield Environment(repository=store, tool_executions=store, provider=provider)
+            yield Environment(store=store, tool_executions=store, provider=provider)
         finally:
             provider.closed = True
 
@@ -151,7 +147,7 @@ async def test_environment_resource_errors_propagate(tmp_path: Path) -> None:
     async def broken_cleanup() -> AsyncIterator[Environment]:
         store = SqliteRuntimeStore(tmp_path / "host.db")
         try:
-            yield Environment(repository=store, tool_executions=store, provider=Provider())
+            yield Environment(store=store, tool_executions=store, provider=Provider())
         finally:
             raise RuntimeError("client close failed")
 
@@ -167,7 +163,7 @@ async def test_body_exception_reaches_environment_context(tmp_path: Path) -> Non
     async def resources() -> AsyncIterator[Environment]:
         store = SqliteRuntimeStore(tmp_path / "host.db")
         try:
-            yield Environment(repository=store, tool_executions=store, provider=Provider())
+            yield Environment(store=store, tool_executions=store, provider=Provider())
         except ValueError as error:
             observed.append(str(error))
             raise
@@ -187,7 +183,7 @@ async def test_cancellation_runs_environment_cleanup(tmp_path: Path) -> None:
     async def resources() -> AsyncIterator[Environment]:
         store = SqliteRuntimeStore(tmp_path / "host.db")
         try:
-            yield Environment(repository=store, tool_executions=store, provider=Provider())
+            yield Environment(store=store, tool_executions=store, provider=Provider())
         finally:
             cleanup_started.set()
             await finish_cleanup.wait()
@@ -217,10 +213,10 @@ async def test_application_owns_task_lifetime_inside_environment(tmp_path: Path)
         runtime = assemble(environment)
         await runtime.initialize()
         for session_id in ("one", "two"):
-            await runtime.submit_message(session_id=session_id, agent_id="agent", content="hello")
+            await runtime.submit_message(session_id=session_id, content="hello")
         async with asyncio.TaskGroup() as tasks:
             runs = [
-                tasks.create_task(runtime.run(session_id=session_id, agent_id="agent"))
+                tasks.create_task(runtime.run(session_id=session_id))
                 for session_id in ("one", "two")
             ]
         assert all(task.result().state == RunState.COMPLETED for task in runs)
@@ -234,7 +230,7 @@ async def test_new_environment_resumes_approval_without_host_state(tmp_path: Pat
         Extension(
             id="hitl",
             version="1",
-            tool_call=ToolCallExtensionPoint(
+            tool_call=CallContributions(
                 interceptors=(
                     ApprovalInterceptor(
                         config=ApprovalConfig(

@@ -3,12 +3,16 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from functools import partial
+from typing import Literal
 from uuid import uuid4
 
 from pydantic import JsonValue
 
+from dura_agent.core._async import cancel_and_join
 from dura_agent.core.events import (
     Event,
+    ExtensionArtifact,
+    ExtensionArtifactRecordedEvent,
     InputRequestedEvent,
     InterceptionFailedEvent,
     InterceptionPassedEvent,
@@ -18,15 +22,24 @@ from dura_agent.core.events import (
     OperationStartedEvent,
     ReasoningEvent,
     ToolCallFinishedEvent,
-    ToolOutcome,
 )
-from dura_agent.core.interception import Continue, Interceptor, InterceptorContext, Reject, Suspend
+from dura_agent.core.execution import (
+    Continue,
+    Interceptor,
+    InterceptorContext,
+    OperationHandler,
+    OperationResult,
+    Reject,
+    Suspend,
+)
+from dura_agent.core.model import ModelRequest
 from dura_agent.core.operations import Operation
-from dura_agent.core.ports.operation import OperationHandler, OperationResult
-from dura_agent.core.ports.runtime import RunLeaseLostError
 from dura_agent.core.session import AgentSession
 from dura_agent.core.session.state import OperationState
-from dura_agent.core.task_lifecycle import cancel_and_join
+from dura_agent.core.storage import RunLeaseLostError
+from dura_agent.core.tools.contracts import ToolDefinition, ToolOutcome
+from dura_agent.runtime.model_context import build_model_request
+from dura_agent.runtime.observation import business_deadline
 
 
 async def run_loop(
@@ -40,6 +53,7 @@ async def run_loop(
     lease_lost: asyncio.Event,
     operation_timeout_seconds: float,
     max_operations: int,
+    model_tools: tuple[ToolDefinition, ...] = (),
 ) -> int:
     """Advance durable operations; callbacks own persistence and session projection."""
     if max_operations < 1:
@@ -59,6 +73,7 @@ async def run_loop(
             await record_events(
                 (
                     OperationRequestedEvent(
+                        session_id=session.session_id,
                         operation=operation,
                         operation_id=operation.operation_id,
                         causation_id=previous.event_id if previous else None,
@@ -73,10 +88,15 @@ async def run_loop(
         if waiting is not None and not await promote_response(waiting.request.request_id):
             break
         try:
+            model_request = (
+                build_model_request(active.operation, session, model_tools)
+                if active.operation.kind == "model"
+                else None
+            )
             decision = (
                 Reject(reason="input request expired")
                 if active.expired is not None
-                else await _intercept(
+                else await _intercept_before(
                     session,
                     active,
                     record_events,
@@ -85,6 +105,7 @@ async def run_loop(
                     else tool_call_interceptors,
                     lease_lost,
                     operation_timeout_seconds,
+                    model_request,
                 )
             )
         except (asyncio.CancelledError, RunLeaseLostError):
@@ -94,6 +115,7 @@ async def run_loop(
             await record_events(
                 (
                     InterceptionFailedEvent(
+                        session_id=session.session_id,
                         operation_id=active.operation.operation_id,
                         causation_id=failure_cause.event_id,
                         correlation_id=active.requested.correlation_id,
@@ -107,22 +129,29 @@ async def run_loop(
         operation = active.operation
         cause = session.last_event
         started = OperationStartedEvent(
+            session_id=session.session_id,
             operation_id=operation.operation_id,
             attempt_id=str(uuid4()),
             causation_id=cause.event_id if cause else None,
             correlation_id=active.requested.correlation_id,
         )
         await record_events((started,))
+        result: OperationResult | None = None
+        completion_artifacts: tuple[ExtensionArtifactRecordedEvent, ...] = ()
         try:
             if isinstance(decision, Reject):
-                result: OperationResult = (
+                result = (
                     ToolCallFinishedEvent(
+                        session_id=session.session_id,
                         tool_call_id=operation.operation_id,
                         outcome="failed",
                         result=decision.reason,
                     )
                     if operation.kind == "tool"
-                    else ReasoningEvent(content=f"Operation rejected: {decision.reason}")
+                    else ReasoningEvent(
+                        session_id=session.session_id,
+                        content=f"Operation rejected: {decision.reason}",
+                    )
                 )
             else:
                 result = await _await_with_lease(
@@ -133,16 +162,39 @@ async def run_loop(
                 )
             _validate_result(operation, result)
             session.validate_events((result,))
+            if not isinstance(result, InputRequestedEvent) and not isinstance(decision, Reject):
+                completion_artifacts = await _await_with_lease(
+                    partial(
+                        _intercept_after,
+                        session,
+                        operation,
+                        result,
+                        model_call_interceptors
+                        if operation.kind == "model"
+                        else tool_call_interceptors,
+                        started,
+                        model_request,
+                    ),
+                    session,
+                    lease_lost,
+                    operation_timeout_seconds,
+                )
         except (asyncio.CancelledError, RunLeaseLostError):
             raise
         except Exception as error:
             await record_events(
                 (
                     OperationCompletedEvent(
+                        session_id=session.session_id,
                         operation_id=operation.operation_id,
                         attempt_id=started.attempt_id,
                         outcome="unknown" if operation.kind == "tool" else "failed",
                         error=f"{type(error).__name__}: {error}",
+                        details=(
+                            {"uncommitted_result": result.model_dump(mode="json")}
+                            if result is not None
+                            else None
+                        ),
                         causation_id=started.event_id,
                         correlation_id=started.correlation_id,
                     ),
@@ -186,8 +238,10 @@ async def run_loop(
                     }
                 )
             )
+        persisted.extend(completion_artifacts)
         persisted.append(
             OperationCompletedEvent(
+                session_id=session.session_id,
                 operation_id=operation.operation_id,
                 attempt_id=started.attempt_id,
                 outcome=outcome,
@@ -223,17 +277,20 @@ def _validate_result(operation: Operation, result: OperationResult) -> None:
         raise ValueError("result operation_id does not match the requested operation")
 
 
-async def _intercept(
+async def _intercept_before(
     session: AgentSession,
     state: OperationState,
     record_events: Callable[[Sequence[Event]], Awaitable[None]],
     interceptors: Sequence[Interceptor],
     lease_lost: asyncio.Event,
     operation_timeout_seconds: float,
+    model_request: ModelRequest | None,
 ) -> Continue | Reject | Suspend:
     if state.rejected is not None:
         return Reject(reason=state.rejected.reason)
     for interceptor in interceptors:
+        if "before" not in interceptor.phases:
+            continue
         passed = state.passed.get(interceptor.id)
         if passed is not None:
             if passed.interceptor_version != interceptor.version:
@@ -252,17 +309,14 @@ async def _intercept(
             raise ValueError("waiting interceptor version changed")
         context = InterceptorContext(
             session_id=session.session_id,
-            agent_id=session.agent_id,
             operation=state.operation.model_copy(deep=True),
+            source_event_index=session.next_event_index - 1,
             request=request.request.model_copy(deep=True) if request else None,
             response=response.response.model_copy(deep=True) if response else None,
             responded_at=response.received_at if response else None,
-            tool_calls_completed=sum(
-                1
-                for envelope in session.history
-                if envelope.event_index >= session.run_start_event_index
-                and isinstance(envelope.event, ToolCallFinishedEvent)
-            ),
+            tool_calls_completed=_tool_calls_completed(session),
+            model_request=model_request.model_copy(deep=True) if model_request else None,
+            artifacts=tuple(event.model_copy(deep=True) for event in session.artifacts),
         )
         decision = await _await_with_lease(
             partial(interceptor.intercept, context),
@@ -270,19 +324,33 @@ async def _intercept(
             lease_lost,
             operation_timeout_seconds,
         )
-        if context.operation.fingerprint != state.operation.fingerprint:
-            raise ValueError("interceptors cannot mutate an operation")
+        _validate_interceptor_context(context, state.operation, model_request)
         cause = response or request or state.requested
+        if not isinstance(decision, Continue | Suspend | Reject):
+            raise TypeError(f"unsupported interception decision: {type(decision).__name__}")
+        artifacts = _artifact_events(
+            decision.artifacts,
+            interceptor,
+            state.operation,
+            "interception",
+            cause,
+            session.next_event_index - 1,
+        )
         if isinstance(decision, Continue):
             await record_events(
                 (
+                    *artifacts,
                     InterceptionPassedEvent(
+                        session_id=session.session_id,
                         operation_id=state.operation.operation_id,
                         causation_id=cause.event_id,
                         correlation_id=state.requested.correlation_id,
                         interceptor_id=interceptor.id,
                         interceptor_version=interceptor.version,
                         operation_fingerprint=state.operation.fingerprint,
+                        model_request_fingerprint=(
+                            model_request.fingerprint if model_request else None
+                        ),
                     ),
                 )
             )
@@ -291,7 +359,9 @@ async def _intercept(
                 raise ValueError("an interceptor cannot suspend the same operation twice")
             await record_events(
                 (
+                    *artifacts,
                     InputRequestedEvent(
+                        session_id=session.session_id,
                         operation_id=state.operation.operation_id,
                         causation_id=cause.event_id,
                         correlation_id=state.requested.correlation_id,
@@ -307,7 +377,9 @@ async def _intercept(
         elif isinstance(decision, Reject):
             await record_events(
                 (
+                    *artifacts,
                     InterceptionRejectedEvent(
+                        session_id=session.session_id,
                         operation_id=state.operation.operation_id,
                         causation_id=cause.event_id,
                         correlation_id=state.requested.correlation_id,
@@ -324,9 +396,98 @@ async def _intercept(
     return Continue()
 
 
+async def _intercept_after(
+    session: AgentSession,
+    operation: Operation,
+    result: ReasoningEvent | ToolCallFinishedEvent,
+    interceptors: Sequence[Interceptor],
+    started: OperationStartedEvent,
+    model_request: ModelRequest | None,
+) -> tuple[ExtensionArtifactRecordedEvent, ...]:
+    events: list[ExtensionArtifactRecordedEvent] = []
+    for interceptor in interceptors:
+        if "after" not in interceptor.phases:
+            continue
+        context = InterceptorContext(
+            session_id=session.session_id,
+            operation=operation.model_copy(deep=True),
+            phase="after",
+            tool_calls_completed=_tool_calls_completed(session),
+            result=result.model_copy(deep=True),
+            source_event_index=session.next_event_index - 1,
+            model_request=model_request.model_copy(deep=True) if model_request else None,
+            artifacts=tuple(event.model_copy(deep=True) for event in session.artifacts),
+        )
+        decision = await interceptor.intercept(context)
+        _validate_interceptor_context(context, operation, model_request)
+        if context.result != result:
+            raise ValueError("interceptors cannot mutate a call result")
+        if not isinstance(decision, Continue):
+            raise TypeError("after-call interceptors must return Continue")
+        events.extend(
+            _artifact_events(
+                decision.artifacts,
+                interceptor,
+                operation,
+                "completion",
+                started,
+                session.next_event_index - 1,
+            )
+        )
+    return tuple(events)
+
+
+def _validate_interceptor_context(
+    context: InterceptorContext, operation: Operation, model_request: ModelRequest | None
+) -> None:
+    if context.operation.fingerprint != operation.fingerprint:
+        raise ValueError("interceptors cannot mutate an operation")
+    if context.model_request != model_request:
+        raise ValueError("interceptors cannot mutate a model request")
+
+
+def _tool_calls_completed(session: AgentSession) -> int:
+    return sum(
+        1
+        for envelope in session.history
+        if envelope.event_index >= session.run_start_event_index
+        and isinstance(envelope.event, ToolCallFinishedEvent)
+    )
+
+
+def _artifact_events(
+    proposals: Sequence[ExtensionArtifact],
+    interceptor: Interceptor,
+    operation: Operation,
+    phase: Literal["interception", "completion"],
+    cause: Event,
+    source_index: int,
+) -> tuple[ExtensionArtifactRecordedEvent, ...]:
+    events: list[ExtensionArtifactRecordedEvent] = []
+    for proposal in proposals:
+        artifact = ExtensionArtifact.model_validate(proposal.model_dump(mode="json"))
+        covered = artifact.covers_through_event_index
+        if covered is not None and covered > source_index:
+            raise ValueError("artifact cannot cover future events")
+        events.append(
+            ExtensionArtifactRecordedEvent(
+                session_id=cause.session_id,
+                source_id=interceptor.id,
+                source_version=interceptor.version,
+                hook="model_call" if operation.kind == "model" else "tool_call",
+                phase=phase,
+                artifact=artifact,
+                operation_id=operation.operation_id,
+                causation_id=cause.event_id,
+                correlation_id=cause.correlation_id,
+            )
+        )
+    return tuple(events)
+
+
 def _check_lease(session: AgentSession, lease_lost: asyncio.Event) -> None:
     if lease_lost.is_set():
-        raise RunLeaseLostError(f"run lease lost for {session.session_id}/{session.agent_id}")
+        raise RunLeaseLostError(f"run lease lost for {session.session_id}")
 
 
 async def _await_with_lease[ResultT](
@@ -337,15 +498,14 @@ async def _await_with_lease[ResultT](
 ) -> ResultT:
     async def execute() -> ResultT:
         _check_lease(session, lease_lost)
-        return await callback()
+        async with business_deadline(timeout_seconds):
+            return await callback()
 
     _check_lease(session, lease_lost)
     execution = asyncio.create_task(execute())
     lost = asyncio.create_task(lease_lost.wait())
     try:
-        done, _ = await asyncio.wait(
-            (execution, lost), timeout=timeout_seconds, return_when=asyncio.FIRST_COMPLETED
-        )
+        done, _ = await asyncio.wait((execution, lost), return_when=asyncio.FIRST_COMPLETED)
         _check_lease(session, lease_lost)
         if execution not in done:
             raise TimeoutError("operation timed out")

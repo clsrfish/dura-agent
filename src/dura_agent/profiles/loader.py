@@ -4,9 +4,10 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from dura_agent.extensions.spec import ExtensionSpec
+from dura_agent.core.model import ModelSettings
+from dura_agent.core.profile import AgentProfile, ExtensionSpec, ResourceDocument
+from dura_agent.profiles.documents import AgentCatalog, AgentDocument
 from dura_agent.profiles.frontmatter import parse_frontmatter
-from dura_agent.profiles.models import AgentCatalog, AgentDocument, AgentProfile, ResourceDocument
 
 
 class _AgentFrontmatter(BaseModel):
@@ -19,6 +20,7 @@ class _AgentFrontmatter(BaseModel):
     builtin_tools: list[str] = Field(default_factory=list)
     extensions: list[ExtensionSpec] = Field(default_factory=list)
     max_operations_per_run: int | None = Field(default=None, gt=0)
+    model: ModelSettings | None = None
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
 
 
@@ -61,16 +63,12 @@ def resolve_agent_profile(catalog: AgentCatalog, *, name: str) -> AgentProfile:
 
     if frontmatter.name is not None and frontmatter.name != document.name:
         raise ValueError("agent frontmatter name must match the .agent.md filename")
-    if len(set(frontmatter.builtin_tools)) != len(frontmatter.builtin_tools):
-        raise ValueError("builtin_tools must not contain duplicate names")
-    if len({spec.id for spec in frontmatter.extensions}) != len(frontmatter.extensions):
-        raise ValueError("duplicate extensions declaration")
-
     return AgentProfile(
         name=document.name,
         relative_path=document.relative_path,
         description=frontmatter.description,
         system_prompt=document.body,
+        model=frontmatter.model,
         metadata=frontmatter.metadata,
         skills=skills,
         commands=commands,

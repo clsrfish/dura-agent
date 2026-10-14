@@ -1,18 +1,24 @@
 import asyncio
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
+from tool_arguments import EmptyArguments
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
-from dura_agent.core.events import InputRequestedEvent, ReasoningEvent, ToolCall
+from dura_agent.core.events import InputRequestedEvent, ReasoningEvent
+from dura_agent.core.execution import CallObservationContext
 from dura_agent.core.interaction import InputResponse
-from dura_agent.core.messages import ModelMessage
-from dura_agent.core.ports.model import ModelResponse
-from dura_agent.core.runs import RunState
-from dura_agent.core.tools import ToolDefinition, ToolExecutionError
+from dura_agent.core.model import ModelRequest, ModelResponse, ModelSettings
+from dura_agent.core.operations import Operation
+from dura_agent.core.profile import ResourceDocument
+from dura_agent.core.session import AgentSessionConfig
+from dura_agent.core.session.models import RunState
+from dura_agent.core.tools import BoundTool, ToolExecutionError
+from dura_agent.core.tools.contracts import ToolCall
 from dura_agent.core.tools.function import FunctionTool
 from dura_agent.extensions import Extension
 from dura_agent.extensions.builtin.hitl import (
@@ -22,7 +28,7 @@ from dura_agent.extensions.builtin.hitl import (
     hitl_extension,
 )
 from dura_agent.extensions.builtin.tools import builtin_tools_extension
-from dura_agent.profiles import ResourceDocument
+from dura_agent.runtime.observation import business_deadline, observe
 
 try:
     from opentelemetry import trace
@@ -43,7 +49,7 @@ except ModuleNotFoundError as exc:
     pytest.skip("install the telemetry extra", allow_module_level=True)
 
 
-KEY = {"session_id": "session", "agent_id": "agent"}
+KEY = {"session_id": "session"}
 
 
 @pytest.fixture
@@ -67,9 +73,7 @@ class Provider:
     def __init__(self, *responses: ModelResponse) -> None:
         self.responses = iter(responses)
 
-    async def complete(
-        self, messages: Sequence[ModelMessage], tools: Sequence[ToolDefinition]
-    ) -> ModelResponse:
+    async def complete(self, request: ModelRequest) -> ModelResponse:
         return next(self.responses)
 
 
@@ -95,10 +99,10 @@ async def test_genai_names_kinds_parenting_usage_and_durable_response_metadata(
     extension, exporter, reader, tracer, _ = telemetry
 
     class NestedProvider(Provider):
-        async def complete(self, messages, tools):
+        async def complete(self, request: ModelRequest):
             with tracer.get_tracer("transport").start_as_current_span("transport"):
                 await asyncio.sleep(0.001)
-                return await super().complete(messages, tools)
+                return await super().complete(request)
 
     provider = NestedProvider(
         ModelResponse(
@@ -116,7 +120,7 @@ async def test_genai_names_kinds_parenting_usage_and_durable_response_metadata(
     )
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=provider,
         extensions=(builtin_tools_extension(enabled=("echo",)), extension),
@@ -194,12 +198,58 @@ async def test_genai_names_kinds_parenting_usage_and_durable_response_metadata(
                 {
                     "gen_ai.conversation.id",
                     "dura_agent.operation.id",
-                    "dura_agent.agent.id",
                     "dura_agent.run.id",
                     "gen_ai.tool.call.id",
                     "gen_ai.response.id",
                 }
             )
+
+
+async def test_session_model_identity_overrides_static_telemetry_labels(telemetry, tmp_path):
+    extension, exporter, reader, _, _ = telemetry
+    settings = ModelSettings(
+        provider="anthropic",
+        name="session-model",
+        reasoning_effort="high",
+        context_window_tokens=64000,
+    )
+
+    class SessionProvider:
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            assert request.model == settings
+            return ModelResponse(
+                content="PRIVATE result",
+                input_tokens=3,
+                output_tokens=1,
+                response_model="resolved-model",
+            )
+
+    store = SqliteRuntimeStore(tmp_path / "runtime.db")
+    runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        provider=SessionProvider(),
+        extensions=(extension,),
+        default_session_config=AgentSessionConfig(max_operations_per_run=8, model=settings),
+    )
+    await runtime.initialize()
+    await runtime.submit_message(**KEY, content="PRIVATE message")
+    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
+    model_span = next(span for span in genai_spans(exporter) if span.kind == SpanKind.CLIENT)
+    assert model_span.name == "chat session-model"
+    assert model_span.attributes["gen_ai.provider.name"] == "anthropic"
+    assert model_span.attributes["gen_ai.request.model"] == "session-model"
+    assert model_span.attributes["gen_ai.response.model"] == "resolved-model"
+    assert model_span.attributes["dura_agent.model.reasoning_effort"] == "high"
+    assert model_span.attributes["dura_agent.model.context_window_tokens"] == 64000
+    assert "gen_ai.request.max_tokens" not in model_span.attributes
+    assert all("PRIVATE" not in span.to_json() for span in genai_spans(exporter))
+    for name, metric in metrics_by_name(reader).items():
+        if name.startswith("gen_ai.client."):
+            for point in metric.data.data_points:
+                assert point.attributes["gen_ai.provider.name"] == "anthropic"
+                assert point.attributes["gen_ai.request.model"] == "session-model"
+                assert "dura_agent.model.context_window_tokens" not in point.attributes
 
 
 async def test_unknown_usage_and_model_identity_are_not_invented(telemetry, tmp_path: Path) -> None:
@@ -211,7 +261,7 @@ async def test_unknown_usage_and_model_identity_are_not_invented(telemetry, tmp_
     )
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(ModelResponse(content="done")),
         extensions=(extension,),
@@ -230,6 +280,54 @@ async def test_unknown_usage_and_model_identity_are_not_invented(telemetry, tmp_
     assert exporter.get_finished_spans() == before
 
 
+@pytest.mark.parametrize("phase", ["started", "completed", "failed", "cancelled"])
+async def test_genai_cleanup_after_observer_deadline_preserves_ambient_context(
+    telemetry, phase: str
+) -> None:
+    extension, exporter, _, tracer, _ = telemetry
+    original = extension.model_call.observers[0]
+    owner = original.started.__self__
+    context = CallObservationContext(
+        operation=Operation(kind="model", name="model"),
+        session_id="session",
+    )
+
+    async def delayed(*args):
+        if phase in ("started", "cancelled"):
+            await getattr(original, phase)(*args)
+        await asyncio.sleep(10)
+        if phase in ("completed", "failed"):
+            await getattr(original, phase)(*args)
+
+    async def terminal() -> ReasoningEvent:
+        if phase == "failed":
+            raise LookupError("provider failure")
+        if phase == "cancelled":
+            raise asyncio.CancelledError
+        with tracer.get_tracer("transport").start_as_current_span("transport"):
+            await asyncio.sleep(0)
+        return ReasoningEvent(session_id="session", content="done")
+
+    observer = replace(original, **{phase: delayed})
+    with tracer.get_tracer("application").start_as_current_span("caller") as caller:
+        async with business_deadline(0.02):
+            if phase in ("failed", "cancelled"):
+                with pytest.raises(LookupError if phase == "failed" else asyncio.CancelledError):
+                    await observe(terminal, context=context, observers=(observer,))
+            else:
+                assert (
+                    await observe(terminal, context=context, observers=(observer,))
+                ).content == "done"
+        assert trace.get_current_span() is caller
+    assert owner._active == {}
+    model = genai_spans(exporter)[0]
+    assert model.end_time
+    assert model.parent == caller.get_span_context()
+    if phase == "completed":
+        transport = next(span for span in exporter.get_finished_spans() if span.name == "transport")
+        assert transport.parent == model.context
+
+
 @pytest.mark.parametrize("input_tool", [False, True])
 async def test_hitl_closes_spans_and_restart_does_not_replay(
     telemetry, tmp_path: Path, input_tool: bool
@@ -246,7 +344,7 @@ async def test_hitl_closes_spans_and_restart_does_not_replay(
     arguments = {"prompt": "PRIVATE question"} if input_tool else {"text": "PRIVATE text"}
     first_store = SqliteRuntimeStore(tmp_path / "runtime.db")
     first = create_runtime(
-        repository=first_store,
+        store=first_store,
         tool_executions=first_store,
         provider=Provider(
             ModelResponse(
@@ -264,7 +362,7 @@ async def test_hitl_closes_spans_and_restart_does_not_replay(
     assert sum(span.attributes["gen_ai.operation.name"] == "execute_tool" for span in spans) == (
         1 if input_tool else 0
     )
-    assert extension.run.observers[0].started.__self__._active == {}
+    assert extension.run[0].started.__self__._active == {}
     request = next(
         item.event
         for item in await first.history(**KEY)
@@ -277,7 +375,7 @@ async def test_hitl_closes_spans_and_restart_does_not_replay(
         meter_provider=meter,
     )
     restarted = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(ModelResponse(content="PRIVATE done")),
         extensions=(builtin_tools_extension(enabled=("echo",)), hitl, restarted_extension),
@@ -297,7 +395,7 @@ async def test_hitl_closes_spans_and_restart_does_not_replay(
     agents = [s for s in all_spans if s.attributes["gen_ai.operation.name"] == "invoke_agent"]
     assert len(agents) == 2
     assert agents[0].context.trace_id != agents[1].context.trace_id
-    assert restarted_extension.run.observers[0].started.__self__._active == {}
+    assert restarted_extension.run[0].started.__self__._active == {}
     assert "PRIVATE" not in repr(reader.get_metrics_data())
 
 
@@ -309,7 +407,7 @@ async def test_failures_and_cancellation_end_spans_without_payloads(
     entered = asyncio.Event()
 
     class FailingProvider:
-        async def complete(self, messages, tools):
+        async def complete(self, request: ModelRequest):
             entered.set()
             if cancel:
                 await asyncio.Event().wait()
@@ -317,7 +415,7 @@ async def test_failures_and_cancellation_end_spans_without_payloads(
 
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=FailingProvider(),
         extensions=(extension,),
@@ -342,7 +440,7 @@ async def test_failures_and_cancellation_end_spans_without_payloads(
             assert span.status.status_code == StatusCode.ERROR
             assert span.attributes["error.type"] == "builtins.ValueError"
             assert span.status.description is None
-    assert extension.run.observers[0].started.__self__._active == {}
+    assert extension.run[0].started.__self__._active == {}
     assert "gen_ai.client.operation.duration" in metrics_by_name(reader)
 
 
@@ -354,7 +452,7 @@ async def test_tool_failures_are_error_spans_not_success(telemetry, tmp_path: Pa
 
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(
             ModelResponse(
@@ -368,8 +466,13 @@ async def test_tool_failures_are_error_spans_not_success(telemetry, tmp_path: Pa
                 id="tools",
                 version="1",
                 tools=(
-                    FunctionTool(
-                        ToolDefinition(name="fail", description="", input_schema={}), fail
+                    BoundTool(
+                        FunctionTool(
+                            name="fail",
+                            description="",
+                            arguments_type=EmptyArguments,
+                            function=fail,
+                        )
                     ),
                 ),
             ),
@@ -390,7 +493,7 @@ async def test_skill_loaders_use_genai_refinements_without_resource_contents(
     extension, exporter, _, _, _ = telemetry
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(
             ModelResponse(
@@ -440,7 +543,7 @@ async def test_telemetry_failure_does_not_change_execution_or_leak_state(
     telemetry, tmp_path: Path, monkeypatch, failure: str
 ) -> None:
     extension, exporter, reader, _, _ = telemetry
-    observer = extension.run.observers[0].started.__self__
+    observer = extension.run[0].started.__self__
 
     def fail(*args, **kwargs):
         raise RuntimeError("export failure")
@@ -451,7 +554,7 @@ async def test_telemetry_failure_does_not_change_execution_or_leak_state(
         monkeypatch.setattr(observer._durations["model"], "record", fail)
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(ModelResponse(content="done", input_tokens=10, output_tokens=4)),
         extensions=(extension,),
@@ -475,7 +578,7 @@ async def test_shared_observer_keeps_concurrent_sessions_and_ambient_contexts_se
     count = 0
 
     class ConcurrentProvider:
-        async def complete(self, messages, tools):
+        async def complete(self, request: ModelRequest):
             nonlocal count
             count += 1
             if count == 2:
@@ -487,18 +590,18 @@ async def test_shared_observer_keeps_concurrent_sessions_and_ambient_contexts_se
 
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=ConcurrentProvider(),
         extensions=(extension,),
     )
     await runtime.initialize()
     for name in ("one", "two"):
-        await runtime.submit_message(session_id=name, agent_id="agent", content="Run")
+        await runtime.submit_message(session_id=name, content="Run")
 
     async def invoke(name: str) -> None:
         with tracer.get_tracer("caller").start_as_current_span(name) as caller:
-            await runtime.run(session_id=name, agent_id="agent")
+            await runtime.run(session_id=name)
             assert trace.get_current_span() is caller
 
     await asyncio.gather(invoke("one"), invoke("two"))
@@ -509,7 +612,7 @@ async def test_shared_observer_keeps_concurrent_sessions_and_ambient_contexts_se
         caller = next(s for s in exporter.get_finished_spans() if s.name == name)
         assert model.parent == agent.context
         assert agent.parent == caller.context
-    assert extension.run.observers[0].started.__self__._active == {}
+    assert extension.run[0].started.__self__._active == {}
     assert not trace.get_current_span().get_span_context().is_valid
 
 
@@ -520,13 +623,13 @@ async def test_timeout_closes_cancelled_model_span_and_marks_run_error(
     entered = asyncio.Event()
 
     class SlowProvider:
-        async def complete(self, messages, tools):
+        async def complete(self, request: ModelRequest):
             entered.set()
             await asyncio.Event().wait()
 
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=SlowProvider(),
         extensions=(extension,),
@@ -541,7 +644,7 @@ async def test_timeout_closes_cancelled_model_span_and_marks_run_error(
     assert model.attributes["dura_agent.cancelled"]
     assert agent.status.status_code == StatusCode.ERROR
     assert agent.attributes["error.type"] == "builtins.TimeoutError"
-    assert extension.run.observers[0].started.__self__._active == {}
+    assert extension.run[0].started.__self__._active == {}
 
 
 async def test_tool_cancellation_closes_both_tool_and_run(telemetry, tmp_path: Path) -> None:
@@ -554,7 +657,7 @@ async def test_tool_cancellation_closes_both_tool_and_run(telemetry, tmp_path: P
 
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime(
-        repository=store,
+        store=store,
         tool_executions=store,
         provider=Provider(
             ModelResponse(
@@ -567,8 +670,13 @@ async def test_tool_cancellation_closes_both_tool_and_run(telemetry, tmp_path: P
                 id="tool",
                 version="1",
                 tools=(
-                    FunctionTool(
-                        ToolDefinition(name="wait", description="", input_schema={}), wait
+                    BoundTool(
+                        FunctionTool(
+                            name="wait",
+                            description="",
+                            arguments_type=EmptyArguments,
+                            function=wait,
+                        )
                     ),
                 ),
             ),
@@ -583,7 +691,7 @@ async def test_tool_cancellation_closes_both_tool_and_run(telemetry, tmp_path: P
         await task
     _, tool, agent = genai_spans(exporter)
     assert tool.attributes["dura_agent.cancelled"] and agent.attributes["dura_agent.cancelled"]
-    assert extension.run.observers[0].started.__self__._active == {}
+    assert extension.run[0].started.__self__._active == {}
 
 
 @pytest.mark.parametrize(
@@ -603,7 +711,8 @@ def test_genai_configuration_requires_truthful_provider_metadata(config) -> None
 @pytest.mark.parametrize("field", ["input_tokens", "output_tokens"])
 @pytest.mark.parametrize("model", [ModelResponse, ReasoningEvent])
 def test_missing_usage_is_distinct_from_zero_and_negative_usage_is_invalid(field, model) -> None:
-    assert getattr(model(content=""), field) is None
-    assert getattr(model(content="", **{field: 0}), field) == 0
+    identity = {"session_id": "session"} if model is ReasoningEvent else {}
+    assert getattr(model(content="", **identity), field) is None
+    assert getattr(model(content="", **identity, **{field: 0}), field) == 0
     with pytest.raises(ValidationError):
-        model(content="", **{field: -1})
+        model(content="", **identity, **{field: -1})

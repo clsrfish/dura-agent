@@ -4,8 +4,8 @@ from collections.abc import Callable, Sequence
 
 from pydantic import BaseModel
 
+from dura_agent.core.profile import ExtensionSpec
 from dura_agent.extensions.contracts import Extension
-from dura_agent.extensions.spec import ExtensionSpec
 
 
 class ExtensionRegistry:

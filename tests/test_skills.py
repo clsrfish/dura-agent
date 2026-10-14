@@ -4,7 +4,8 @@ from pathlib import Path
 import pytest
 from jsonschema import validate
 
-from dura_agent.core.tools import ToolExecutionError
+from dura_agent.core.profile import ResourceDocument
+from dura_agent.core.tools import BoundTool, ToolExecutionError
 from dura_agent.extensions.builtin.tools.skills import (
     FileSystemSkillSource,
     LoadSkillResourceTool,
@@ -14,7 +15,7 @@ from dura_agent.extensions.builtin.tools.skills import (
     SkillRegistry,
     SkillResource,
 )
-from dura_agent.profiles import ResourceDocument, load_agent_catalog, load_agent_profile
+from dura_agent.profiles import load_agent_catalog, load_agent_profile
 
 
 def _skill(root: Path, name: str, body: str = "Secret skill instructions") -> Path:
@@ -75,9 +76,11 @@ async def test_load_skill_is_explicit_and_pinned_at_assembly(tmp_path: Path) -> 
     directory = _skill(tmp_path, "writer")
     (directory / "template.txt").write_text("Original template")
     catalog = SkillCatalog.from_source(FileSystemSkillSource(tmp_path))
-    tool = LoadSkillTool(catalog)
-    resource_tool = LoadSkillResourceTool(catalog)
+    tool = BoundTool(LoadSkillTool(catalog))
+    resource_tool = BoundTool(LoadSkillResourceTool(catalog))
     assert "A useful writer skill" in tool.definition.description
+    assert tool.definition.input_schema["properties"]["name"]["enum"] == ["writer"]
+    assert resource_tool.definition.input_schema["properties"]["name"]["enum"] == ["writer"]
     assert "Secret skill instructions" not in tool.definition.description
     assert "Original template" not in tool.definition.description
     original = await tool.invoke({"name": "writer"})
@@ -97,9 +100,11 @@ async def test_load_skill_is_explicit_and_pinned_at_assembly(tmp_path: Path) -> 
     assert await tool.invoke({"name": "writer"}) == original
     assert await resource_tool.invoke({"name": "writer", "path": "template.txt"}) == resource
     restored = SkillCatalog.from_snapshots(json.loads(json.dumps(catalog.snapshots())))
-    assert await LoadSkillTool(restored).invoke({"name": "writer"}) == original
+    assert await BoundTool(LoadSkillTool(restored)).invoke({"name": "writer"}) == original
     assert (
-        await LoadSkillResourceTool(restored).invoke({"name": "writer", "path": "template.txt"})
+        await BoundTool(LoadSkillResourceTool(restored)).invoke(
+            {"name": "writer", "path": "template.txt"}
+        )
         == resource
     )
     assert SkillCatalog.from_source(FileSystemSkillSource(tmp_path)).get("writer").version != (
@@ -177,7 +182,7 @@ def test_discovery_rejects_agents_root_symlink_escape(tmp_path: Path) -> None:
 
 
 async def test_load_skill_validates_arguments() -> None:
-    tool = LoadSkillTool(SkillCatalog([SkillDefinition(name="one", content="body")]))
+    tool = BoundTool(LoadSkillTool(SkillCatalog([SkillDefinition(name="one", content="body")])))
     for arguments in ({}, {"name": 1}, {"name": "missing"}, {"name": "one", "execute": True}):
         with pytest.raises(ToolExecutionError):
             await tool.invoke(arguments)  # type: ignore[arg-type]
@@ -194,7 +199,7 @@ async def test_resource_tool_returns_only_selected_resource_and_never_executes_s
         ),
     )
     catalog = SkillCatalog([skill])
-    tool = LoadSkillResourceTool(catalog)
+    tool = BoundTool(LoadSkillResourceTool(catalog))
     for resource in skill.resources:
         arguments = {"name": "one", "path": resource.path}
         validate(arguments, tool.definition.input_schema)
@@ -206,7 +211,7 @@ async def test_resource_tool_returns_only_selected_resource_and_never_executes_s
         }
     assert "Selected guide" not in str(tool.definition.model_dump())
     assert "Skill instructions" not in str(tool.definition.model_dump())
-    assert (await LoadSkillTool(catalog).invoke({"name": "one"})) == {
+    assert (await BoundTool(LoadSkillTool(catalog)).invoke({"name": "one"})) == {
         "name": "one",
         "version": skill.version,
         "content": "Skill instructions",
@@ -235,15 +240,17 @@ async def test_resource_tool_returns_only_selected_resource_and_never_executes_s
     ],
 )
 async def test_resource_tool_rejects_invalid_requests(arguments) -> None:
-    tool = LoadSkillResourceTool(
-        SkillCatalog(
-            [
-                SkillDefinition(
-                    name="one",
-                    content="body",
-                    resources=(SkillResource(path="guide.txt", content="guide"),),
-                )
-            ]
+    tool = BoundTool(
+        LoadSkillResourceTool(
+            SkillCatalog(
+                [
+                    SkillDefinition(
+                        name="one",
+                        content="body",
+                        resources=(SkillResource(path="guide.txt", content="guide"),),
+                    )
+                ]
+            )
         )
     )
     with pytest.raises(ToolExecutionError):
@@ -263,7 +270,9 @@ async def test_resource_tool_does_not_search_other_skills() -> None:
     )
     assert catalog.get("empty").to_tool_result()["resources"] == []
     with pytest.raises(ToolExecutionError, match="skill resource not found"):
-        await LoadSkillResourceTool(catalog).invoke({"name": "empty", "path": "guide.txt"})
+        await BoundTool(LoadSkillResourceTool(catalog)).invoke(
+            {"name": "empty", "path": "guide.txt"}
+        )
 
 
 def test_resource_tool_binding_changes_with_skill_content() -> None:
@@ -286,8 +295,8 @@ def test_resource_tool_binding_changes_with_skill_content() -> None:
         ]
     )
     assert (
-        LoadSkillResourceTool(original).definition.binding
-        != LoadSkillResourceTool(changed).definition.binding
+        BoundTool(LoadSkillResourceTool(original)).definition.binding
+        != BoundTool(LoadSkillResourceTool(changed)).definition.binding
     )
 
 

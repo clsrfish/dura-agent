@@ -6,10 +6,10 @@ import pytest
 
 from dura_agent.adapters.sqlite import ConcurrencyError, SqliteRuntimeStore
 from dura_agent.core.events import ReasoningEvent, UserMessageEvent
-from dura_agent.core.messages import AssistantModelMessage, UserModelMessage
+from dura_agent.core.model import AssistantModelMessage, UserModelMessage
 from dura_agent.core.operations import Operation
-from dura_agent.core.ports.runtime import EnqueueResult, RunLeaseLostError
 from dura_agent.core.session import AgentSession, AgentSessionConfig
+from dura_agent.core.storage import EnqueueResult, RunLeaseLostError
 from dura_agent.runtime.model_context import project_model_messages
 
 
@@ -20,21 +20,52 @@ async def store(tmp_path: Path) -> SqliteRuntimeStore:
     return instance
 
 
+async def test_initialization_uses_one_schema_and_preserves_current_data(tmp_path: Path) -> None:
+    database = tmp_path / "runtime.db"
+    store = SqliteRuntimeStore(database)
+    await store.initialize()
+    await _create_session(store)
+    await store.enqueue(
+        session_id="session-1", event=UserMessageEvent(session_id="session-1", content="keep")
+    )
+    with sqlite3.connect(database) as connection:
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            )
+        }
+        assert tables == {
+            "agent_sessions",
+            "events",
+            "inbox_events",
+            "tool_executions",
+            "scheduling_projection",
+        }
+        assert connection.execute("PRAGMA user_version").fetchone() == (0,)
+        before = list(connection.iterdump())
+    await SqliteRuntimeStore(database).initialize()
+    with sqlite3.connect(database) as connection:
+        assert list(connection.iterdump()) == before
+
+
 async def test_event_id_is_the_inbox_idempotency_key(
     store: SqliteRuntimeStore,
 ) -> None:
     await _create_session(store)
-    event = UserMessageEvent(event_id="event-1", content="first payload")
+    event = UserMessageEvent(session_id="session-1", event_id="event-1", content="first payload")
 
     first = await store.enqueue(
         session_id="session-1",
-        agent_id="agent-1",
         event=event,
     )
     duplicate = await store.enqueue(
         session_id="session-1",
-        agent_id="agent-1",
-        event=UserMessageEvent(event_id="event-1", content="different payload"),
+        event=UserMessageEvent(
+            session_id="session-1",
+            event_id="event-1",
+            content="different payload",
+        ),
     )
 
     assert first == EnqueueResult(event=event, created=True)
@@ -45,24 +76,21 @@ async def test_inbox_event_is_promoted_once(store: SqliteRuntimeStore) -> None:
     await _create_session(store)
     await store.enqueue(
         session_id="session-1",
-        agent_id="agent-1",
-        event=UserMessageEvent(content="hello"),
+        event=UserMessageEvent(session_id="session-1", content="hello"),
     )
     owner = await _acquire_run(store, owner="run-1")
 
     promoted = await store.promote_next(
         session_id="session-1",
-        agent_id="agent-1",
         owner=owner,
         lease_seconds=60,
     )
     repeated = await store.promote_next(
         session_id="session-1",
-        agent_id="agent-1",
         owner=owner,
         lease_seconds=60,
     )
-    history = await store.read_history(session_id="session-1", agent_id="agent-1")
+    history = await store.read_history(session_id="session-1")
 
     assert promoted is not None
     assert isinstance(promoted.event, UserMessageEvent)
@@ -79,35 +107,31 @@ async def test_session_record_is_stored_separately_from_event_payload(
     await store.initialize()
     created = await store.create_session(
         session_id="session-1",
-        agent_id="agent-1",
         config=AgentSessionConfig(max_operations_per_run=32),
         metadata={"title": "Weather agent", "model": "test-model"},
     )
     await store.enqueue(
         session_id="session-1",
-        agent_id="agent-1",
-        event=UserMessageEvent(content="hello"),
+        event=UserMessageEvent(session_id="session-1", content="hello"),
     )
     owner = await _acquire_run(store, owner="run-1")
     await store.promote_next(
         session_id="session-1",
-        agent_id="agent-1",
         owner=owner,
         lease_seconds=60,
     )
 
     restored = await store.read_session(
         session_id="session-1",
-        agent_id="agent-1",
     )
     with sqlite3.connect(database) as connection:
         row = connection.execute(
             """
             SELECT event_json
             FROM events
-            WHERE session_id = ? AND agent_id = ? AND event_index = 1
+            WHERE session_id = ? AND event_index = 1
             """,
-            ("session-1", "agent-1"),
+            ("session-1",),
         ).fetchone()
 
     assert restored is not None
@@ -119,7 +143,7 @@ async def test_session_record_is_stored_separately_from_event_payload(
     }
     assert row is not None
     event_payload = json.loads(row[0])
-    assert "session_id" not in event_payload
+    assert event_payload["session_id"] == "session-1"
     assert "agent_id" not in event_payload
     assert "config" not in event_payload
     assert "metadata" not in event_payload
@@ -134,28 +158,24 @@ async def test_agent_session_restores_complete_history_plus_new_event(
     await _create_session(first_store)
     await first_store.enqueue(
         session_id="session-1",
-        agent_id="agent-1",
-        event=UserMessageEvent(content="What is the weather?"),
+        event=UserMessageEvent(session_id="session-1", content="What is the weather?"),
     )
     first_owner = await _acquire_run(first_store, owner="run-1")
     await first_store.promote_next(
         session_id="session-1",
-        agent_id="agent-1",
         owner=first_owner,
         lease_seconds=60,
     )
-    history = await first_store.read_history(session_id="session-1", agent_id="agent-1")
+    history = await first_store.read_history(session_id="session-1")
     await first_store.append(
         session_id="session-1",
-        agent_id="agent-1",
         owner=first_owner,
         lease_seconds=60,
         expected_next_index=len(history),
-        events=[ReasoningEvent(content="It is sunny.")],
+        events=[ReasoningEvent(session_id="session-1", content="It is sunny.")],
     )
     await first_store.release_run(
         session_id="session-1",
-        agent_id="agent-1",
         owner=first_owner,
     )
 
@@ -163,26 +183,22 @@ async def test_agent_session_restores_complete_history_plus_new_event(
     await restarted_store.initialize()
     await restarted_store.enqueue(
         session_id="session-1",
-        agent_id="agent-1",
-        event=UserMessageEvent(content="And tomorrow?"),
+        event=UserMessageEvent(session_id="session-1", content="And tomorrow?"),
     )
     restarted_owner = await _acquire_run(restarted_store, owner="run-2")
     await restarted_store.promote_next(
         session_id="session-1",
-        agent_id="agent-1",
         owner=restarted_owner,
         lease_seconds=60,
     )
     session_record = await restarted_store.read_session(
         session_id="session-1",
-        agent_id="agent-1",
     )
     assert session_record is not None
     restored = AgentSession(
         record=session_record,
         history=await restarted_store.read_history(
             session_id="session-1",
-            agent_id="agent-1",
         ),
     )
 
@@ -199,13 +215,11 @@ async def test_append_rejects_stale_expected_index(
     await _create_session(store)
     await store.enqueue(
         session_id="session-1",
-        agent_id="agent-1",
-        event=UserMessageEvent(content="hello"),
+        event=UserMessageEvent(session_id="session-1", content="hello"),
     )
     owner = await _acquire_run(store, owner="run-1")
     await store.promote_next(
         session_id="session-1",
-        agent_id="agent-1",
         owner=owner,
         lease_seconds=60,
     )
@@ -213,11 +227,10 @@ async def test_append_rejects_stale_expected_index(
     with pytest.raises(ConcurrencyError):
         await store.append(
             session_id="session-1",
-            agent_id="agent-1",
             owner=owner,
             lease_seconds=60,
             expected_next_index=1,
-            events=[ReasoningEvent(content="stale")],
+            events=[ReasoningEvent(session_id="session-1", content="stale")],
         )
 
 
@@ -230,8 +243,7 @@ async def test_expired_run_cannot_promote_or_append(
     await _create_session(store)
     await store.enqueue(
         session_id="session-1",
-        agent_id="agent-1",
-        event=UserMessageEvent(content="hello"),
+        event=UserMessageEvent(session_id="session-1", content="hello"),
     )
     stale_owner = await _acquire_run(store, owner="stale-run")
     with sqlite3.connect(database) as connection:
@@ -239,15 +251,14 @@ async def test_expired_run_cannot_promote_or_append(
             """
             UPDATE agent_sessions
             SET run_lease_until = ?
-            WHERE session_id = ? AND agent_id = ?
+            WHERE session_id = ?
             """,
-            ("2000-01-01T00:00:00+00:00", "session-1", "agent-1"),
+            ("2000-01-01T00:00:00+00:00", "session-1"),
         )
         connection.commit()
 
     assert not await store.renew_run(
         session_id="session-1",
-        agent_id="agent-1",
         owner=stale_owner,
         lease_seconds=60,
     )
@@ -256,14 +267,12 @@ async def test_expired_run_cannot_promote_or_append(
     with pytest.raises(RunLeaseLostError):
         await store.promote_next(
             session_id="session-1",
-            agent_id="agent-1",
             owner=stale_owner,
             lease_seconds=60,
         )
 
     promoted = await store.promote_next(
         session_id="session-1",
-        agent_id="agent-1",
         owner=current_owner,
         lease_seconds=60,
     )
@@ -272,11 +281,10 @@ async def test_expired_run_cannot_promote_or_append(
     with pytest.raises(RunLeaseLostError):
         await store.append(
             session_id="session-1",
-            agent_id="agent-1",
             owner=stale_owner,
             lease_seconds=60,
             expected_next_index=2,
-            events=[ReasoningEvent(content="stale")],
+            events=[ReasoningEvent(session_id="session-1", content="stale")],
         )
 
 
@@ -291,7 +299,6 @@ async def test_session_creation_rejects_different_configuration(
     ):
         await store.create_session(
             session_id="session-1",
-            agent_id="agent-1",
             config=AgentSessionConfig(max_operations_per_run=7),
             metadata={},
         )
@@ -303,18 +310,14 @@ async def test_tool_execution_ids_are_scoped_to_agent_session(
     await _create_session(store)
     await store.create_session(
         session_id="session-2",
-        agent_id="agent-1",
         config=AgentSessionConfig(max_operations_per_run=32),
         metadata={},
     )
     for session_id in ("session-1", "session-2"):
-        assert await store.acquire_run(
-            session_id=session_id, agent_id="agent-1", owner="test-run", lease_seconds=60
-        )
+        assert await store.acquire_run(session_id=session_id, owner="test-run", lease_seconds=60)
 
     first = await store.claim_tool_call(
         session_id="session-1",
-        agent_id="agent-1",
         owner="test-run",
         operation=Operation(
             kind="tool",
@@ -325,7 +328,6 @@ async def test_tool_execution_ids_are_scoped_to_agent_session(
     )
     second = await store.claim_tool_call(
         session_id="session-2",
-        agent_id="agent-1",
         owner="test-run",
         operation=Operation(
             kind="tool",
@@ -345,7 +347,6 @@ async def test_tool_ledger_rejects_model_operations_before_backend_access(tmp_pa
     with pytest.raises(ValueError, match="requires a tool operation"):
         await store.claim_tool_call(
             session_id="session",
-            agent_id="agent",
             owner="owner",
             operation=Operation(kind="model", name="model"),
         )
@@ -361,7 +362,7 @@ async def test_tool_operation_claim_pins_input_and_reuses_completed_result(
     operation = Operation(
         operation_id="call", kind="tool", name="echo", arguments={"text": "hello"}
     )
-    key = {"session_id": "session-1", "agent_id": "agent-1", "owner": owner}
+    key = {"session_id": "session-1", "owner": owner}
     assert (await store.claim_tool_call(**key, operation=operation)).state == "claimed"
     with pytest.raises(ValueError, match="reused with different call"):
         await store.claim_tool_call(**key, operation=operation.model_copy(update=update))
@@ -375,7 +376,6 @@ async def test_tool_operation_claim_pins_input_and_reuses_completed_result(
 async def _create_session(store: SqliteRuntimeStore) -> None:
     await store.create_session(
         session_id="session-1",
-        agent_id="agent-1",
         config=AgentSessionConfig(max_operations_per_run=32),
         metadata={},
     )
@@ -388,7 +388,6 @@ async def _acquire_run(
 ) -> str:
     acquired = await store.acquire_run(
         session_id="session-1",
-        agent_id="agent-1",
         owner=owner,
         lease_seconds=60,
     )

@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from pydantic import JsonValue
 
-from dura_agent.core.events import InputRequestedEvent, ToolCallFinishedEvent, ToolOutcome
+from dura_agent.core.events import InputRequestedEvent, ToolCallFinishedEvent
 from dura_agent.core.interaction import InputRequest, validate_response
 from dura_agent.core.operations import Operation
-from dura_agent.core.ports.tools import ToolExecutionStore
 from dura_agent.core.session import AgentSession
+from dura_agent.core.storage import ToolExecutionStore
 from dura_agent.core.tools import ToolCatalog, ToolExecutionError, ToolNotFoundError
+from dura_agent.core.tools.contracts import ToolOutcome
 
 
 async def perform_tool_call(
@@ -37,6 +38,7 @@ async def perform_tool_call(
                 raise ValueError("input tool cannot resume without a response")
             validate_response(request.request, received.response, now=received.received_at)
             return ToolCallFinishedEvent(
+                session_id=session.session_id,
                 tool_call_id=operation.operation_id,
                 outcome="succeeded",
                 result=received.response.value,
@@ -45,11 +47,15 @@ async def perform_tool_call(
             requested = await tool.invoke(operation.arguments)
         except ToolExecutionError as error:
             return ToolCallFinishedEvent(
-                tool_call_id=operation.operation_id, outcome="failed", result=str(error)
+                session_id=session.session_id,
+                tool_call_id=operation.operation_id,
+                outcome="failed",
+                result=str(error),
             )
         if not isinstance(requested, InputRequest):
             raise TypeError("input tools must return an InputRequest")
         return InputRequestedEvent(
+            session_id=session.session_id,
             operation_id=operation.operation_id,
             operation_fingerprint=state.operation.fingerprint,
             source="tool",
@@ -59,7 +65,6 @@ async def perform_tool_call(
         )
     claim = await tool_executions.claim_tool_call(
         session_id=session.session_id,
-        agent_id=session.agent_id,
         operation=operation,
         owner=owner,
     )
@@ -67,12 +72,14 @@ async def perform_tool_call(
         if claim.outcome is None:
             raise ValueError("completed tool claim is missing outcome")
         return ToolCallFinishedEvent(
+            session_id=session.session_id,
             tool_call_id=operation.operation_id,
             outcome=claim.outcome,
             result=claim.result,
         )
     if claim.state == "uncertain":
         return ToolCallFinishedEvent(
+            session_id=session.session_id,
             tool_call_id=operation.operation_id,
             outcome="unknown",
             result="tool execution was interrupted before its result was persisted",
@@ -96,13 +103,13 @@ async def perform_tool_call(
         result = str(error)
     completed = await tool_executions.complete_tool_call(
         session_id=session.session_id,
-        agent_id=session.agent_id,
         tool_call_id=operation.operation_id,
         outcome=outcome,
         result=result,
         owner=owner,
     )
     return ToolCallFinishedEvent(
+        session_id=session.session_id,
         tool_call_id=operation.operation_id,
         outcome=outcome,
         result=completed.result,

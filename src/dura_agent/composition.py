@@ -6,24 +6,23 @@ from collections.abc import Sequence
 
 from pydantic import JsonValue
 
-from dura_agent.core.ports.model import ModelProvider
-from dura_agent.core.ports.runtime import RuntimeRepository
-from dura_agent.core.ports.tools import ToolExecutionStore
+from dura_agent.core.model import ModelProvider
+from dura_agent.core.profile import AgentProfile
 from dura_agent.core.session import AgentSessionConfig
+from dura_agent.core.storage import RuntimeStore, ToolExecutionStore
 from dura_agent.core.tools import ToolRegistry
 from dura_agent.extensions.builtin import default_extension_registry
 from dura_agent.extensions.builtin.tools import builtin_tools_extension
 from dura_agent.extensions.builtin.tools.skills import SkillCatalog
 from dura_agent.extensions.contracts import Extension
 from dura_agent.extensions.registry import ExtensionRegistry
-from dura_agent.profiles import AgentProfile
 from dura_agent.runtime.engine import AgentRuntime
 from dura_agent.runtime.execution.handler import build_operation_handler
 
 
 def create_runtime(
     *,
-    repository: RuntimeRepository,
+    store: RuntimeStore,
     provider: ModelProvider,
     tool_executions: ToolExecutionStore,
     default_session_config: AgentSessionConfig | None = None,
@@ -54,9 +53,10 @@ def create_runtime(
         ),
     )
     return AgentRuntime(
-        repository=repository,
+        store=store,
         operation_handler=operation_handler,
-        run_observers=tuple(item for extension in extensions for item in extension.run.observers),
+        model_tools=tools.definitions(),
+        run_observers=tuple(item for extension in extensions for item in extension.run),
         default_session_config=default_session_config,
         default_session_metadata={
             **(default_session_metadata or {}),
@@ -86,16 +86,14 @@ def create_runtime(
         tool_call_interceptors=tuple(
             item for extension in extensions for item in extension.tool_call.interceptors
         ),
-        event_observers=tuple(
-            item for extension in extensions for item in extension.event_commit.observers
-        ),
+        event_observers=tuple(item for extension in extensions for item in extension.event_commit),
         operation_timeout_seconds=operation_timeout_seconds,
     )
 
 
 def create_runtime_for_profile(
     *,
-    repository: RuntimeRepository,
+    store: RuntimeStore,
     provider: ModelProvider,
     tool_executions: ToolExecutionStore,
     profile: AgentProfile,
@@ -135,7 +133,7 @@ def create_runtime_for_profile(
         }
     )
     return create_runtime(
-        repository=repository,
+        store=store,
         provider=provider,
         tool_executions=tool_executions,
         default_session_config=session_config,
@@ -179,12 +177,14 @@ def session_config_from_profile(
             else default_max_operations_per_run
         ),
         system_prompt=profile.system_prompt,
+        model=profile.model,
     )
 
 
 def _profile_fingerprint(profile: AgentProfile) -> str:
     payload = {
         "system_prompt": profile.system_prompt,
+        "model": profile.model.model_dump(mode="json") if profile.model else None,
         "max_operations_per_run": profile.max_operations_per_run,
         "builtin_tools": sorted(profile.builtin_tools),
         "skills": SkillCatalog.from_resources(profile.skills).snapshots(),
@@ -203,4 +203,9 @@ def _validate_extension_ids(extensions: Sequence[Extension]) -> None:
 
 
 def _has_call_controls(extension: Extension) -> bool:
-    return bool(extension.model_call.control_wrappers or extension.tool_call.control_wrappers)
+    return bool(
+        extension.model_call.control_wrappers
+        or extension.tool_call.control_wrappers
+        or extension.model_call.interceptors
+        or extension.tool_call.interceptors
+    )
