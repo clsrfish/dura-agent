@@ -8,6 +8,7 @@ from pydantic import ValidationError
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
+from dura_agent.core.approval import ApprovalRequest, ApprovalResponse
 from dura_agent.core.events import (
     ExtensionArtifact,
     ExtensionArtifactRecordedEvent,
@@ -21,7 +22,6 @@ from dura_agent.core.events import (
     UserMessageEvent,
 )
 from dura_agent.core.execution import Continue, InterceptionPhase, LifecycleObserver, Suspend
-from dura_agent.core.interaction import InputRequest, InputResponse
 from dura_agent.core.model import (
     AssistantModelMessage,
     ModelRequest,
@@ -73,9 +73,8 @@ class Policy:
         return Continue(artifacts=(ExtensionArtifact(name="reserved", value=4),))
 
 
-@pytest.mark.parametrize("kind,value", [("approval", True), ("input", "new human input")])
 async def test_request_boundary_and_artifacts_survive_waiting_and_new_history(
-    tmp_path, kind, value
+    tmp_path,
 ):
     observed = []
     approved = []
@@ -119,12 +118,7 @@ async def test_request_boundary_and_artifacts_survive_waiting_and_new_history(
             assert len(context.artifacts) == (2 if context.response else 1)
             if context.response is None:
                 return Suspend(
-                    request=InputRequest(
-                        kind=kind,
-                        prompt="Proceed?",
-                        input_schema={"type": "boolean" if kind == "approval" else "string"},
-                        allowed_actors=("operator",),
-                    ),
+                    request=ApprovalRequest(prompt="Proceed?", allowed_actors=("operator",)),
                     artifacts=(ExtensionArtifact(name="waiting", value=True),),
                 )
             return Continue()
@@ -163,10 +157,10 @@ async def test_request_boundary_and_artifacts_survive_waiting_and_new_history(
     await store.release_run(**KEY, owner="writer")
     runtime = assemble()
     await runtime.submit_message(**KEY, content="queued input")
-    await runtime.submit_response(
+    await runtime.submit_approval(
         **KEY,
-        response=InputResponse(
-            request_id=requested.request.request_id, actor_id="operator", value=value
+        response=ApprovalResponse(
+            request_id=requested.request.request_id, actor_id="operator", approved=True
         ),
     )
     assert (await runtime.run(**KEY)).state == RunState.COMPLETED
@@ -192,14 +186,12 @@ async def test_request_boundary_and_artifacts_survive_waiting_and_new_history(
         assert "messages" not in item.event.model_dump()
     assert "runtime.model_preparers" not in restored.metadata
 
-    # The queued message and human input remain available to the next operation.
+    # Later user messages remain available; approval data never enters model context.
     from dura_agent.runtime.model_context import project_model_messages
 
     messages = project_model_messages(restored)
     assert any(getattr(message, "content", "") == "later committed input" for message in messages)
-    assert any("new human input" in getattr(message, "content", "") for message in messages) == (
-        kind == "input"
-    )
+    assert all("Proceed?" not in getattr(message, "content", "") for message in messages)
     assert "session" in await store.ready_sessions()
     assert (await runtime.run(**KEY)).state == RunState.COMPLETED
     assert len(provider.requests) == 2
@@ -208,10 +200,10 @@ async def test_request_boundary_and_artifacts_survive_waiting_and_new_history(
         getattr(message, "content", "") == "later committed input"
         for message in provider.requests[1].messages
     )
-    assert any(
-        "new human input" in getattr(message, "content", "")
+    assert all(
+        "Proceed?" not in getattr(message, "content", "")
         for message in provider.requests[1].messages
-    ) == (kind == "input")
+    )
     assert finalized == provider.requests
 
 
@@ -345,16 +337,14 @@ async def test_wrappers_observers_and_provider_cannot_mutate_pinned_request(tmp_
         context.operation.arguments["observer"] = True
 
     async def wrapper(context, call_next):
-        object.__setattr__(context.session.record.config, "model", ModelSettings(name="wrapper"))
-        object.__setattr__(context.session.record.config, "system_prompt", "wrapper")
-        for envelope in context.session.history:
-            event = envelope.event
-            if isinstance(event, ReasoningEvent):
-                event.tool_calls[0].arguments["text"] = "wrapper"
-            elif isinstance(event, ToolCallFinishedEvent):
-                event.result["text"] = "wrapper"
+        assert not hasattr(context, "session")
+        assert not hasattr(context, "run_id")
+        assert context.model_request == approved[0]
         await call_next(context)
-        return await call_next(context)
+        result = await call_next(context)
+        context.model_request.tools[0].input_schema["wrapper"] = True
+        context.model_request.messages[2].tool_calls[0].arguments["text"] = "wrapper"
+        return result
 
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime(

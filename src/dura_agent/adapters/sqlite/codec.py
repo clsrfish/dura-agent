@@ -6,8 +6,9 @@ from datetime import datetime
 import aiosqlite
 from pydantic import JsonValue, TypeAdapter
 
-from dura_agent.core.events import EVENT_ADAPTER, Event, SessionId
+from dura_agent.core.events import EVENT_ADAPTER, Event
 from dura_agent.core.session import AgentSessionConfig, AgentSessionRecord
+from dura_agent.core.session.models import SessionBinding, SessionId
 from dura_agent.core.tools.contracts import ToolOutcome
 
 TOOL_OUTCOME_ADAPTER: TypeAdapter[ToolOutcome] = TypeAdapter(ToolOutcome)
@@ -73,13 +74,6 @@ def canonical_json(value: JsonValue) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
-def matches_bindings(metadata_json: str, bindings: dict[str, JsonValue]) -> bool:
-    metadata = JSON_VALUE_ADAPTER.validate_json(metadata_json)
-    if not isinstance(metadata, dict):
-        raise TypeError("session metadata must be an object")
-    return all(metadata.get(key) == value for key, value in bindings.items())
-
-
 def session_record(
     session_id: SessionId,
     row: aiosqlite.Row,
@@ -93,5 +87,6 @@ def session_record(
         created_at=datetime.fromisoformat(text_column(row, "created_at")),
         updated_at=datetime.fromisoformat(text_column(row, "updated_at")),
         config=config,
+        binding=SessionBinding.model_validate_json(text_column(row, "binding_json")),
         metadata=metadata,
     )

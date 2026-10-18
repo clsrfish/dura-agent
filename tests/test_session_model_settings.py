@@ -7,9 +7,9 @@ from pydantic import ValidationError
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime, create_runtime_for_profile
-from dura_agent.core.events import InputRequestedEvent, InterceptionPassedEvent
+from dura_agent.core.approval import ApprovalRequest, ApprovalResponse
+from dura_agent.core.events import ApprovalRequestedEvent, InterceptionPassedEvent
 from dura_agent.core.execution import Continue, InterceptionPhase, Suspend
-from dura_agent.core.interaction import InputRequest, InputResponse
 from dura_agent.core.model import ModelRequest, ModelResponse, ModelSettings
 from dura_agent.core.session import AgentSessionConfig
 from dura_agent.core.session.models import RunState
@@ -115,14 +115,7 @@ async def test_model_settings_are_checked_before_approval_and_reused_after_resta
             assert context.model_request.model == settings
             if context.response:
                 return Continue()
-            return Suspend(
-                request=InputRequest(
-                    kind="approval",
-                    prompt="Proceed?",
-                    allowed_actors=("operator",),
-                    input_schema={"type": "boolean"},
-                )
-            )
+            return Suspend(request=ApprovalRequest(prompt="Proceed?", allowed_actors=("operator",)))
 
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     provider = Provider()
@@ -152,15 +145,15 @@ async def test_model_settings_are_checked_before_approval_and_reused_after_resta
     requested = next(
         item.event
         for item in await runtime.history(**key)
-        if isinstance(item.event, InputRequestedEvent)
+        if isinstance(item.event, ApprovalRequestedEvent)
     )
     resumed = assemble(ModelSettings(name="different-default"))
-    await resumed.submit_response(
+    await resumed.submit_approval(
         **key,
-        response=InputResponse(
+        response=ApprovalResponse(
             request_id=requested.request.request_id,
             actor_id="operator",
-            value=True,
+            approved=True,
         ),
     )
     assert (await resumed.run(**key)).state == RunState.COMPLETED
@@ -252,7 +245,7 @@ async def test_profile_model_settings_are_shared_typed_config_and_bound(tmp_path
     changed = profile.model_copy(
         update={"model": profile.model.model_copy(update={"context_window_tokens": 32000})}
     )
-    with pytest.raises(ValueError, match="different profile configuration"):
+    with pytest.raises(ValueError, match="execution binding"):
         await assemble(changed).restore(**key)
     assert await assemble(changed).run_ready() == []
     assert (await runtime.run(**key)).state == RunState.COMPLETED

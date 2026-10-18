@@ -12,9 +12,13 @@ from test_sqlite_scheduling import forbid_replay
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
-from dura_agent.core.events import InputExpiredEvent, InputReceivedEvent, InputRequestedEvent
+from dura_agent.core.approval import ApprovalResponse, validate_approval
+from dura_agent.core.events import (
+    ApprovalExpiredEvent,
+    ApprovalRequestedEvent,
+    ApprovalResolvedEvent,
+)
 from dura_agent.core.execution import Continue, InterceptionPhase, InterceptorContext, Suspend
-from dura_agent.core.interaction import InputResponse, validate_response
 from dura_agent.core.model import ModelResponse
 from dura_agent.core.session.models import RunState
 from dura_agent.extensions import Extension
@@ -30,7 +34,7 @@ class ExpiringApproval(Approval):
     async def intercept(self, context: InterceptorContext) -> Continue | Suspend:
         if context.response is not None:
             assert context.request is not None
-            validate_response(context.request, context.response, now=context.responded_at)
+            validate_approval(context.request, context.response, now=context.responded_at)
             return Continue()
         decision = await super().intercept(context)
         if isinstance(decision, Suspend):
@@ -70,9 +74,11 @@ async def waiting_runtime(store: SqliteRuntimeStore, expires_at: datetime):
     request = next(
         item.event
         for item in await runtime.history(**KEY)
-        if isinstance(item.event, InputRequestedEvent)
+        if isinstance(item.event, ApprovalRequestedEvent)
     )
-    response = InputResponse(request_id=request.request.request_id, actor_id="alice", value=True)
+    response = ApprovalResponse(
+        request_id=request.request.request_id, actor_id="alice", approved=True
+    )
     return runtime, calls, request, response
 
 
@@ -84,7 +90,7 @@ async def test_expiration_wins_against_reply_validated_before_enqueue(
 
     class DelayedStore(SqliteRuntimeStore):
         async def enqueue(self, *, session_id, event):
-            if isinstance(event, InputReceivedEvent):
+            if isinstance(event, ApprovalResolvedEvent):
                 enqueuing.set()
                 await resume.wait()
             return await super().enqueue(session_id=session_id, event=event)
@@ -92,7 +98,7 @@ async def test_expiration_wins_against_reply_validated_before_enqueue(
     store = DelayedStore(tmp_path / "runtime.db")
     expires_at = datetime.now(UTC) + timedelta(minutes=1)
     runtime, calls, _, response = await waiting_runtime(store, expires_at)
-    submit = asyncio.create_task(runtime.submit_response(**KEY, response=response))
+    submit = asyncio.create_task(runtime.submit_approval(**KEY, response=response))
     try:
         await asyncio.wait_for(enqueuing.wait(), 2)
         advance_store_clock(monkeypatch, expires_at + timedelta(seconds=1))
@@ -105,8 +111,8 @@ async def test_expiration_wins_against_reply_validated_before_enqueue(
     assert await store.read_response(**KEY, request_id=response.request_id) is None
     assert await runtime.run_ready() == []
     history = await runtime.history(**KEY)
-    assert any(isinstance(item.event, InputExpiredEvent) for item in history)
-    assert not any(isinstance(item.event, InputReceivedEvent) for item in history)
+    assert any(isinstance(item.event, ApprovalExpiredEvent) for item in history)
+    assert not any(isinstance(item.event, ApprovalResolvedEvent) for item in history)
 
 
 async def test_accepted_reply_wins_when_worker_resumes_after_expiry(
@@ -128,17 +134,17 @@ async def test_accepted_reply_wins_when_worker_resumes_after_expiry(
     worker = asyncio.create_task(runtime.run(**KEY))
     try:
         await asyncio.wait_for(promoting.wait(), 2)
-        accepted = await runtime.submit_response(**KEY, response=response)
+        accepted = await runtime.submit_approval(**KEY, response=response)
         advance_store_clock(monkeypatch, expires_at + timedelta(seconds=1))
     finally:
         resume.set()
     assert (await worker).state == RunState.COMPLETED
     assert calls == ["effect"]
-    duplicate = await runtime.submit_response(**KEY, response=response)
+    duplicate = await runtime.submit_approval(**KEY, response=response)
     assert not duplicate.created and duplicate.event == accepted.event
     history = await runtime.history(**KEY)
-    assert not any(isinstance(item.event, InputExpiredEvent) for item in history)
-    assert sum(isinstance(item.event, InputReceivedEvent) for item in history) == 1
+    assert not any(isinstance(item.event, ApprovalExpiredEvent) for item in history)
+    assert sum(isinstance(item.event, ApprovalResolvedEvent) for item in history) == 1
 
 
 async def test_store_rejects_expired_reply_even_with_forged_receipt_time(
@@ -151,7 +157,7 @@ async def test_store_rejects_expired_reply_even_with_forged_receipt_time(
     with pytest.raises(ValueError, match="expired"):
         await store.enqueue(
             **KEY,
-            event=InputReceivedEvent(
+            event=ApprovalResolvedEvent(
                 session_id="session",
                 response=response,
                 operation_id=request.operation_id,
@@ -168,28 +174,30 @@ async def test_store_stamps_reply_and_rejects_conflicting_duplicates(tmp_path: P
     before = datetime.now(UTC)
     accepted = await store.enqueue(
         **KEY,
-        event=InputReceivedEvent(
+        event=ApprovalResolvedEvent(
             session_id="session",
             response=response,
             operation_id="forged",
             received_at=before - timedelta(days=1),
         ),
     )
-    assert isinstance(accepted.event, InputReceivedEvent)
+    assert isinstance(accepted.event, ApprovalResolvedEvent)
     assert accepted.event.received_at >= before
     assert accepted.event.operation_id == request.operation_id
     assert accepted.event.causation_id == request.event_id
     with pytest.raises(ValueError, match="different response"):
         await store.enqueue(
             **KEY,
-            event=InputReceivedEvent(
+            event=ApprovalResolvedEvent(
                 session_id="session",
-                response=response.model_copy(update={"value": False}),
+                response=response.model_copy(update={"approved": False}),
             ),
         )
     duplicate = await store.enqueue(
         **KEY,
-        event=InputReceivedEvent(session_id="session", response=response, received_at=expires_at),
+        event=ApprovalResolvedEvent(
+            session_id="session", response=response, received_at=expires_at
+        ),
     )
     assert not duplicate.created and duplicate.event == accepted.event
 
@@ -207,11 +215,11 @@ async def test_reply_and_expiration_transactions_never_restore_history(
     if reply:
         result = await store.enqueue(
             **KEY,
-            event=InputReceivedEvent(session_id="session", response=response),
+            event=ApprovalResolvedEvent(session_id="session", response=response),
         )
         duplicate = await store.enqueue(
             **KEY,
-            event=InputReceivedEvent(session_id="session", response=response),
+            event=ApprovalResolvedEvent(session_id="session", response=response),
         )
         assert not duplicate.created and duplicate.event == result.event
         assert await store.ready_sessions(limit=1) == ["session"]
@@ -223,7 +231,7 @@ async def test_reply_and_expiration_transactions_never_restore_history(
         **KEY, owner="worker", lease_seconds=60, request_id=request.request.request_id
     )
     assert event is not None
-    assert isinstance(event.event, InputReceivedEvent if reply else InputExpiredEvent)
+    assert isinstance(event.event, ApprovalResolvedEvent if reply else ApprovalExpiredEvent)
     if reply:
         assert event.event == result.event
     await store.release_run(**KEY, owner="worker")
@@ -242,8 +250,8 @@ async def test_runtime_valid_and_duplicate_replies_never_restore_history(
     restore = AsyncMock(side_effect=AssertionError("runtime.restore must not run"))
     monkeypatch.setattr(runtime, "restore", restore)
 
-    accepted = await runtime.submit_response(**KEY, response=response, event_id="accepted")
-    duplicate = await runtime.submit_response(**KEY, response=response, event_id="duplicate")
+    accepted = await runtime.submit_approval(**KEY, response=response, event_id="accepted")
+    duplicate = await runtime.submit_approval(**KEY, response=response, event_id="duplicate")
     assert accepted.created and accepted.event.event_id == "accepted"
     assert not duplicate.created and duplicate.event == accepted.event
     assert accepted.event.operation_id == request.operation_id
@@ -254,10 +262,12 @@ async def test_runtime_valid_and_duplicate_replies_never_restore_history(
         **KEY, owner="worker", lease_seconds=60, request_id=response.request_id
     )
     assert promoted is not None and promoted.event == accepted.event
-    repeated = await runtime.submit_response(**KEY, response=response)
+    repeated = await runtime.submit_approval(**KEY, response=response)
     assert not repeated.created and repeated.event == accepted.event
     with pytest.raises(ValueError, match="different response"):
-        await runtime.submit_response(**KEY, response=response.model_copy(update={"value": False}))
+        await runtime.submit_approval(
+            **KEY, response=response.model_copy(update={"approved": False})
+        )
     assert read.await_count == restore.await_count == 0
 
 
@@ -281,8 +291,8 @@ async def test_runtime_unknown_and_nonpending_replies_use_indexed_request_lookup
     restore = AsyncMock(side_effect=AssertionError("runtime.restore must not run"))
     monkeypatch.setattr(runtime, "restore", restore)
     queries.clear()
-    with pytest.raises(LookupError, match="unknown input request: unknown"):
-        await runtime.submit_response(
+    with pytest.raises(LookupError, match="unknown request: unknown"):
+        await runtime.submit_approval(
             **KEY, response=response.model_copy(update={"request_id": "unknown"})
         )
 
@@ -291,13 +301,13 @@ async def test_runtime_unknown_and_nonpending_replies_use_indexed_request_lookup
     expired = await store.promote_next(
         **KEY, owner="worker", lease_seconds=60, request_id=response.request_id
     )
-    assert expired is not None and isinstance(expired.event, InputExpiredEvent)
+    assert expired is not None and isinstance(expired.event, ApprovalExpiredEvent)
     with pytest.raises(ValueError, match="no longer pending"):
-        await runtime.submit_response(**KEY, response=response)
+        await runtime.submit_approval(**KEY, response=response)
     assert read.await_count == restore.await_count == 0
     lookups = [query for query in queries if "SELECT 1 FROM events" in query]
     assert len(lookups) == 2
     with sqlite3.connect(database) as connection:
         for query in lookups:
             plan = connection.execute("EXPLAIN QUERY PLAN " + query).fetchall()
-            assert any("SEARCH" in row[3] and "events_input_request" in row[3] for row in plan)
+            assert any("SEARCH" in row[3] and "events_request" in row[3] for row in plan)

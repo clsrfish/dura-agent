@@ -25,7 +25,7 @@ from opentelemetry.trace import (
 )
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from dura_agent.core.events import InputRequestedEvent, ReasoningEvent
+from dura_agent.core.events import ReasoningEvent, ToolCallFinishedEvent
 from dura_agent.core.execution import (
     CallObservationContext,
     LifecycleObserver,
@@ -33,7 +33,6 @@ from dura_agent.core.execution import (
     RunContext,
     RunObserver,
     ToolCallObserver,
-    ToolCallResult,
 )
 from dura_agent.core.session.models import RunOutcome, RunState
 
@@ -338,17 +337,15 @@ class GenAIObserver:
         self._finish(self._call_key(context), attributes=attributes, usage=result)
 
     async def _tool_completed(
-        self, context: CallObservationContext, result: ToolCallResult
+        self, context: CallObservationContext, result: ToolCallFinishedEvent
     ) -> None:
         attributes: dict[str, AttributeValue] = {}
         error = None
-        if isinstance(result, InputRequestedEvent):
-            attributes["dura_agent.operation.state"] = "waiting"
-            attributes["dura_agent.input.request_id"] = result.request.request_id
-        else:
-            attributes["dura_agent.operation.outcome"] = result.outcome
-            if result.outcome != "succeeded":
-                error = f"tool_{result.outcome}"
+        attributes["dura_agent.operation.outcome"] = result.outcome
+        if result.request_id is not None:
+            attributes["dura_agent.tool.request_id"] = result.request_id
+        if result.outcome != "succeeded":
+            error = f"tool_{result.outcome}"
         self._finish(self._call_key(context), attributes=attributes, error=error)
 
     async def _call_failed(self, context: CallObservationContext, error: Exception) -> None:

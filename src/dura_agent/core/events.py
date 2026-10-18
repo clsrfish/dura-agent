@@ -7,11 +7,20 @@ from datetime import UTC, datetime
 from typing import Annotated, Literal, Self
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    TypeAdapter,
+    model_validator,
+)
 
-from dura_agent.core.interaction import InputRequest, InputResponse
+from dura_agent.core.approval import ApprovalRequest, ApprovalResponse
 from dura_agent.core.operations import Operation
-from dura_agent.core.tools.contracts import ToolCall, ToolOutcome
+from dura_agent.core.session.models import AgentSessionConfig, SessionBinding, SessionId
+from dura_agent.core.tools.contracts import ToolCall, ToolDispatch, ToolOutcome
 
 
 class ExtensionArtifact(BaseModel):
@@ -30,9 +39,6 @@ class ExtensionArtifact(BaseModel):
             raise ValueError("artifact name must not be blank")
         json.dumps(self.value, allow_nan=False)
         return self
-
-
-type SessionId = str
 
 
 type EventId = str
@@ -64,7 +70,15 @@ class DurableEvent(BaseModel):
 
 class SessionStartedEvent(DurableEvent):
     event_type: Literal["session_started"] = "session_started"
-    configuration_fingerprint: str | None = None
+    config: AgentSessionConfig
+    binding: SessionBinding = Field(default_factory=SessionBinding)
+    metadata: dict[str, JsonValue] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_bound_config(self) -> Self:
+        if self.binding.config is not None and self.config != self.binding.config:
+            raise ValueError("Session configuration must match its execution binding")
+        return self
 
 
 class UserMessageEvent(DurableEvent):
@@ -84,10 +98,15 @@ class ReasoningEvent(DurableEvent):
 
 
 class ToolCallFinishedEvent(DurableEvent):
+    """A tool result; consumers identify the dispatched request and their receipt."""
+
     event_type: Literal["tool_call_finished"] = "tool_call_finished"
     tool_call_id: ToolCallId
     outcome: ToolOutcome
     result: JsonValue
+    request_id: str | None = None
+    actor_id: str | None = None
+    received_at: AwareDatetime | None = None
 
 
 class OperationRequestedEvent(DurableEvent):
@@ -114,25 +133,42 @@ class InterceptionPassedEvent(DurableEvent):
     model_request_fingerprint: str | None = None
 
 
-class InputRequestedEvent(DurableEvent):
-    event_type: Literal["input_requested"] = "input_requested"
-    request: InputRequest
-    source: Literal["interceptor", "tool"]
-    source_id: str
-    source_version: str
+class ApprovalRequestedEvent(DurableEvent):
+    event_type: Literal["approval_requested"] = "approval_requested"
+    request: ApprovalRequest
+    interceptor_id: str
+    interceptor_version: str
     operation_fingerprint: str
 
 
-class InputReceivedEvent(DurableEvent):
-    event_type: Literal["input_received"] = "input_received"
-    response: InputResponse
+class ApprovalResolvedEvent(DurableEvent):
+    event_type: Literal["approval_resolved"] = "approval_resolved"
+    response: ApprovalResponse
     # Store sets receipt time; replay checks expiry against it, not the time after a restart.
-    received_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    received_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
+
+    @property
+    def request_id(self) -> str:
+        return self.response.request_id
 
 
-class InputExpiredEvent(DurableEvent):
-    event_type: Literal["input_expired"] = "input_expired"
+class ApprovalExpiredEvent(DurableEvent):
+    event_type: Literal["approval_expired"] = "approval_expired"
     request_id: str
+
+
+class ToolCallDispatchedEvent(DurableEvent):
+    """A committed tool call ready for a consumer to return ToolCallFinishedEvent.
+
+    Core does not interpret the dispatch arguments; the named tool's executor does.
+    """
+
+    event_type: Literal["tool_call_dispatched"] = "tool_call_dispatched"
+    request: ToolDispatch
+    tool_call_id: str
+    tool_name: str
+    tool_version: str
+    operation_fingerprint: str
 
 
 class InterceptionRejectedEvent(DurableEvent):
@@ -179,9 +215,10 @@ Event = Annotated[
     | InterceptionPassedEvent
     | InterceptionRejectedEvent
     | InterceptionFailedEvent
-    | InputRequestedEvent
-    | InputReceivedEvent
-    | InputExpiredEvent
+    | ApprovalRequestedEvent
+    | ApprovalResolvedEvent
+    | ApprovalExpiredEvent
+    | ToolCallDispatchedEvent
     | OperationStartedEvent
     | OperationCompletedEvent
     | OperationResolvedEvent,

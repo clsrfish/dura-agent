@@ -12,7 +12,6 @@ from test_event_runtime import KEY, Provider
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
 from dura_agent.core.events import OperationRequestedEvent, ToolCallFinishedEvent
-from dura_agent.core.interaction import InputRequest
 from dura_agent.core.model import ModelResponse
 from dura_agent.core.session.models import RunState
 from dura_agent.core.tools import (
@@ -24,6 +23,7 @@ from dura_agent.core.tools import (
     ToolExecutionError,
     ToolRegistry,
 )
+from dura_agent.core.tools.contracts import ToolDispatch
 from dura_agent.extensions import Extension
 
 
@@ -78,7 +78,7 @@ async def test_typed_callbacks_share_generated_schema_and_json_validation(
         arguments_type=Arguments,
         function=execute_async if asynchronous else execute,
     )
-    bound = BoundTool(typed)
+    bound = BoundTool.from_tool(typed)
     assert bound.definition.input_schema == Arguments.model_json_schema()
     raw = payload()
     original = copy.deepcopy(raw)
@@ -112,7 +112,7 @@ async def test_typed_callbacks_share_generated_schema_and_json_validation(
 )
 async def test_invalid_arguments_never_enter_tool_body(invalid: dict[str, JsonValue]) -> None:
     calls: list[Arguments] = []
-    tool = BoundTool(
+    tool = BoundTool.from_tool(
         FunctionTool(name="typed", description="", arguments_type=Arguments, function=calls.append)
     )
     with pytest.raises(ToolExecutionError, match="invalid typed arguments"):
@@ -131,7 +131,7 @@ async def test_validators_cannot_mutate_raw_event_arguments() -> None:
             data["value"]["name"] = data["value"]["name"].strip()
             return data
 
-    tool = BoundTool(
+    tool = BoundTool.from_tool(
         FunctionTool(
             name="normalize",
             description="",
@@ -148,14 +148,14 @@ async def test_tool_body_errors_are_not_misreported_as_bad_arguments() -> None:
     def execute(arguments: Arguments) -> JsonValue:
         raise RuntimeError("downstream failure")
 
-    tool = BoundTool(
+    tool = BoundTool.from_tool(
         FunctionTool(name="typed", description="", arguments_type=Arguments, function=execute)
     )
     with pytest.raises(RuntimeError, match="downstream failure"):
         await tool.invoke(payload())
 
 
-async def test_class_based_input_tool_uses_the_same_typed_boundary() -> None:
+async def test_tool_dispatch_preparation_uses_the_same_typed_boundary() -> None:
     class Prompt(BaseModel):
         text: str
 
@@ -165,18 +165,21 @@ async def test_class_based_input_tool_uses_the_same_typed_boundary() -> None:
             name="ask",
             description="",
             input_schema=Prompt.model_json_schema(),
-            execution="input",
         )
 
-        async def invoke(self, arguments: Prompt) -> InputRequest:
-            return InputRequest(
-                kind="input", prompt=arguments.text, input_schema={"type": "string"}
+        async def prepare(self, arguments: Prompt) -> ToolDispatch:
+            return ToolDispatch(
+                arguments={"prompt": arguments.text}, result_schema={"type": "string"}
             )
 
-    typed: Tool[Prompt] = Ask()
-    request = await BoundTool(typed).invoke({"text": "Choose"})
-    assert isinstance(request, InputRequest)
-    assert request.prompt == "Choose"
+    tool = Ask()
+    request = await BoundTool(
+        definition=tool.definition,
+        arguments_type=Prompt,
+        prepare=tool.prepare,
+    ).prepare({"text": "Choose"})
+    assert isinstance(request, ToolDispatch)
+    assert request.arguments == {"prompt": "Choose"}
 
 
 def test_binding_rejects_schema_that_disagrees_with_parameter_model() -> None:
@@ -185,7 +188,7 @@ def test_binding_rejects_schema_that_disagrees_with_parameter_model() -> None:
     )
     tool.definition.input_schema["required"] = []
     with pytest.raises(ValueError, match="schema does not match"):
-        BoundTool(tool)
+        BoundTool.from_tool(tool)
 
 
 async def test_binding_rejects_replacing_argument_class_even_with_same_schema() -> None:
@@ -196,7 +199,7 @@ async def test_binding_rejects_replacing_argument_class_even_with_same_schema() 
     tool = FunctionTool(
         name="typed", description="", arguments_type=Arguments, function=lambda arguments: None
     )
-    bound = BoundTool(tool)
+    bound = BoundTool.from_tool(tool)
     tool._arguments_type = Replacement
     with pytest.raises(ToolExecutionError, match="definition changed after binding"):
         await bound.invoke(payload())
@@ -217,7 +220,7 @@ async def test_typed_tool_failure_and_success_are_durable_json_facts(tmp_path: P
         calls.append(arguments)
         return {"city": arguments.address.city, "count": arguments.count}
 
-    tool = BoundTool(
+    tool = BoundTool.from_tool(
         FunctionTool(name="typed", description="", arguments_type=Arguments, function=execute)
     )
     store = SqliteRuntimeStore(tmp_path / "typed.db")
@@ -286,7 +289,7 @@ typed: Tool[Text] = FunctionTool(
 other: Tool[Count] = FunctionTool(
     name="count", description="", arguments_type=Count, function=count,
 )
-tools = (BoundTool(typed), BoundTool(other))
+tools = (BoundTool.from_tool(typed), BoundTool.from_tool(other))
 registry = ToolRegistry(tools)
 extension = Extension(id="tools", version="1", tools=tools)
 

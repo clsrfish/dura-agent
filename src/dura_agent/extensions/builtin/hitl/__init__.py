@@ -1,4 +1,4 @@
-"""Human-in-the-loop approval interception and model-initiated input tools."""
+"""Human-in-the-loop approval interception and the Client-executed ask_user tool."""
 
 from __future__ import annotations
 
@@ -33,10 +33,19 @@ class HitlConfig(BaseModel):
 
 
 def hitl_extension(config: HitlConfig) -> Extension:
+    tool = AskUserTool(config.input) if config.input is not None else None
     return Extension(
         id="hitl",
         version="1",
-        tools=(BoundTool(AskUserTool(config.input)),) if config.input is not None else (),
+        tools=(
+            BoundTool(
+                definition=tool.definition,
+                arguments_type=tool.arguments_type,
+                prepare=tool.prepare,
+            ),
+        )
+        if tool is not None
+        else (),
         tool_call=CallContributions(
             interceptors=(ApprovalInterceptor(config=config.approval),)
             if config.approval is not None

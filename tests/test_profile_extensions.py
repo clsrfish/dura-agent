@@ -222,7 +222,8 @@ def test_builtin_policy_packages_own_their_factories() -> None:
                 id=extension.id, version=extension.version, config=config.model_dump(mode="json")
             )
         )
-        assert registered == extension
+        assert registered.config == config.model_dump(mode="json")
+        assert registered.tool_call == extension.tool_call
         assert len(extension.tool_call.interceptors) == 1
         assert extension.tool_call.interceptors[0].id in ("hitl.approval", "tool_call_budget")
         assert extension.tools == ()

@@ -11,6 +11,10 @@ SCHEDULING_DDL = (
     """CREATE INDEX scheduling_ready
         ON scheduling_projection(ready_at, updated_at, session_id)
         WHERE ready_at IS NOT NULL""",
+    """CREATE INDEX scheduling_tool_calls
+        ON scheduling_projection(updated_at, session_id)
+        WHERE json_extract(state_json, '$.waiting.event_type') = 'tool_call_dispatched'
+          AND json_extract(state_json, '$.blocked') = 0""",
 )
 
 SCHEMA_SQL = f"""
@@ -22,6 +26,7 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     config_json TEXT NOT NULL,
+    binding_json TEXT NOT NULL,
     metadata_json TEXT NOT NULL,
     run_owner TEXT,
     run_lease_until TEXT,
@@ -43,9 +48,10 @@ CREATE INDEX IF NOT EXISTS inbox_events_pending_stream
     ON inbox_events(session_id, inbox_index)
     WHERE consumed_event_index IS NULL;
 
-CREATE UNIQUE INDEX IF NOT EXISTS inbox_input_response
-    ON inbox_events(session_id, json_extract(event_json, '$.response.request_id'))
-    WHERE json_extract(event_json, '$.event_type') = 'input_received';
+CREATE UNIQUE INDEX IF NOT EXISTS inbox_request_response
+    ON inbox_events(session_id, COALESCE(json_extract(event_json, '$.request_id'),
+                                        json_extract(event_json, '$.response.request_id')))
+    WHERE json_extract(event_json, '$.event_type') IN ('approval_resolved', 'tool_call_finished');
 
 CREATE TABLE IF NOT EXISTS events (
     session_id TEXT NOT NULL,
@@ -58,9 +64,10 @@ CREATE TABLE IF NOT EXISTS events (
         REFERENCES agent_sessions(session_id)
 );
 
-CREATE INDEX IF NOT EXISTS events_input_request
+CREATE INDEX IF NOT EXISTS events_request
     ON events(session_id, json_extract(event_json, '$.request.request_id'))
-    WHERE json_extract(event_json, '$.event_type') = 'input_requested';
+    WHERE json_extract(event_json, '$.event_type')
+        IN ('approval_requested', 'tool_call_dispatched');
 
 {";".join(SCHEDULING_DDL)};
 

@@ -7,8 +7,8 @@ import pytest
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
-from dura_agent.core.events import InputRequestedEvent
-from dura_agent.core.interaction import InputResponse
+from dura_agent.core.approval import ApprovalResponse
+from dura_agent.core.events import ApprovalRequestedEvent
 from dura_agent.core.model import ModelRequest, ModelResponse
 from dura_agent.core.session.models import RunState
 from dura_agent.core.tools.contracts import ToolCall
@@ -254,7 +254,7 @@ async def test_new_environment_resumes_approval_without_host_state(tmp_path: Pat
         assert (await runtime.run(**KEY)).state == RunState.WAITING
         history = await runtime.history(**KEY)
         request = next(
-            item.event.request for item in history if isinstance(item.event, InputRequestedEvent)
+            item.event.request for item in history if isinstance(item.event, ApprovalRequestedEvent)
         )
     resumed_provider = Provider()
     async with InProcessHost(
@@ -264,7 +264,9 @@ async def test_new_environment_resumes_approval_without_host_state(tmp_path: Pat
         await runtime.initialize()
         assert await runtime.history(**KEY) == history
         assert resumed_provider.calls == 0
-        response = InputResponse(request_id=request.request_id, actor_id="operator", value=True)
-        assert (await runtime.submit_response(**KEY, response=response)).created
-        assert not (await runtime.submit_response(**KEY, response=response)).created
+        response = ApprovalResponse(
+            request_id=request.request_id, actor_id="operator", approved=True
+        )
+        assert (await runtime.submit_approval(**KEY, response=response)).created
+        assert not (await runtime.submit_approval(**KEY, response=response)).created
         assert [item.outcome.state for item in await runtime.run_ready()] == [RunState.COMPLETED]

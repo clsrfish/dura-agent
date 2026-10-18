@@ -46,5 +46,10 @@ def builtin_tools_extension(
     tools = list(built_in_tools(enabled))
     catalog = SkillCatalog.from_resources(skills)
     if catalog.definitions:
-        tools.extend((BoundTool(LoadSkillTool(catalog)), BoundTool(LoadSkillResourceTool(catalog))))
+        tools.extend(
+            (
+                BoundTool.from_tool(LoadSkillTool(catalog)),
+                BoundTool.from_tool(LoadSkillResourceTool(catalog)),
+            )
+        )
     return Extension(id="builtin_tools", version="1", tools=tuple(tools))

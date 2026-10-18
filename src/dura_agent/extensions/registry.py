@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 
 from pydantic import BaseModel
 
@@ -42,7 +43,7 @@ class ExtensionRegistry:
                 raise TypeError("extension factory must return an Extension")
             if extension.id != spec.id or extension.version != spec.version:
                 raise ValueError("extension factory returned a mismatched id or version")
-            return extension
+            return replace(extension, config=config.model_dump(mode="json"))
 
         self._factories[key] = build
 

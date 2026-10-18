@@ -13,7 +13,7 @@ class EchoArguments(BaseModel):
 
 
 def echo_tool() -> BoundTool:
-    return BoundTool(
+    return BoundTool.from_tool(
         FunctionTool(
             name="echo",
             description="Return the input text as-is.",

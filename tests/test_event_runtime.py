@@ -15,10 +15,11 @@ from tool_arguments import EmptyArguments
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.adapters.sqlite.schema import SCHEMA_SQL
 from dura_agent.composition import create_runtime, create_runtime_for_profile
+from dura_agent.core.approval import ApprovalRequest, ApprovalResponse, validate_approval
 from dura_agent.core.events import (
+    ApprovalRequestedEvent,
+    ApprovalResolvedEvent,
     Event,
-    InputReceivedEvent,
-    InputRequestedEvent,
     OperationCompletedEvent,
     OperationRequestedEvent,
     ToolCallFinishedEvent,
@@ -31,7 +32,6 @@ from dura_agent.core.execution import (
     Suspend,
     ToolCallHandler,
 )
-from dura_agent.core.interaction import InputRequest, InputResponse, validate_response
 from dura_agent.core.model import ModelMessage, ModelRequest, ModelResponse
 from dura_agent.core.operations import Operation
 from dura_agent.core.profile import AgentProfile
@@ -73,15 +73,10 @@ class Approval:
             return Continue()
         if context.response is not None:
             assert context.request is not None
-            validate_response(context.request, context.response)
+            validate_approval(context.request, context.response)
             return Continue()
         return Suspend(
-            request=InputRequest(
-                kind="approval",
-                prompt="Approve this tool?",
-                input_schema={"type": "boolean"},
-                allowed_actors=["alice"],
-            )
+            request=ApprovalRequest(prompt="Approve this tool?", allowed_actors=["alice"])
         )
 
 
@@ -97,7 +92,7 @@ def effect_tool(calls: list[str]) -> FunctionTool:
         calls.append("effect")
         return {"done": True}
 
-    return BoundTool(
+    return BoundTool.from_tool(
         FunctionTool(
             name="effect", description="An effect.", arguments_type=EmptyArguments, function=effect
         )
@@ -128,7 +123,7 @@ async def test_approval_restart_duplicate_reply_and_causal_history(tmp_path: Pat
     assert calls == []
     assert await first_store.ready_sessions() == []
     history = await runtime.history(**KEY)
-    request = next(item.event for item in history if isinstance(item.event, InputRequestedEvent))
+    request = next(item.event for item in history if isinstance(item.event, ApprovalRequestedEvent))
     assert request.operation_id == "call"
 
     # A fresh adapter/runtime recovers without retaining the original coroutine.
@@ -156,25 +151,25 @@ async def test_approval_restart_duplicate_reply_and_causal_history(tmp_path: Pat
     await resumed.restore(**KEY)
     assert observed == []
     with pytest.raises(ValueError):
-        await resumed.submit_response(
+        await resumed.submit_approval(
             **KEY,
-            response=InputResponse(
-                request_id=request.request.request_id, actor_id="mallory", value=True
+            response=ApprovalResponse(
+                request_id=request.request.request_id, actor_id="mallory", approved=True
             ),
         )
-    reply = InputResponse(request_id=request.request.request_id, actor_id="alice", value=True)
-    submitted = await resumed.submit_response(**KEY, response=reply)
-    duplicate = await resumed.submit_response(**KEY, response=reply)
+    reply = ApprovalResponse(request_id=request.request.request_id, actor_id="alice", approved=True)
+    submitted = await resumed.submit_approval(**KEY, response=reply)
+    duplicate = await resumed.submit_approval(**KEY, response=reply)
     assert submitted.created and not duplicate.created
     assert await store.ready_sessions() == ["session"]
     outcomes = await resumed.run_ready()
     assert [item.outcome.state for item in outcomes] == [RunState.COMPLETED]
     assert calls == ["effect"]
-    assert not (await resumed.submit_response(**KEY, response=reply)).created
+    assert not (await resumed.submit_approval(**KEY, response=reply)).created
     assert (await resumed.run(**KEY)).state == RunState.IDLE
     history = await resumed.history(**KEY)
-    assert sum(isinstance(item.event, InputRequestedEvent) for item in history) == 1
-    assert sum(isinstance(item.event, InputReceivedEvent) for item in history) == 1
+    assert sum(isinstance(item.event, ApprovalRequestedEvent) for item in history) == 1
+    assert sum(isinstance(item.event, ApprovalResolvedEvent) for item in history) == 1
     event_ids = {item.event.event_id for item in history}
     for item in history:
         if item.event.causation_id is not None:
@@ -197,7 +192,9 @@ async def test_result_ledger_recovers_after_event_append_interruption(tmp_path: 
             expected_next_index: int,
             events: Sequence[Event],
         ) -> list[EventEnvelope]:
-            if not self.interrupted and any(isinstance(e, ToolCallFinishedEvent) for e in events):
+            if not self.interrupted and any(
+                isinstance(e, OperationCompletedEvent) and e.operation_id == "call" for e in events
+            ):
                 self.interrupted = True
                 raise asyncio.CancelledError()
             return await super().append(
@@ -338,7 +335,7 @@ async def test_lease_loss_does_not_dispatch_next_tool(tmp_path: Path) -> None:
                 id="test_tools",
                 version="1",
                 tools=(
-                    BoundTool(
+                    BoundTool.from_tool(
                         FunctionTool(
                             name="effect",
                             description="Effect",
@@ -411,16 +408,16 @@ async def test_input_response_deduplication_is_transactional(tmp_path: Path) -> 
     session = await runtime.restore(**KEY)
     active = session.active_operation
     assert active is not None and active.waiting is not None
-    reply = InputResponse(
-        request_id=active.waiting.request.request_id, actor_id="alice", value=True
+    reply = ApprovalResponse(
+        request_id=active.waiting.request.request_id, actor_id="alice", approved=True
     )
     results = await asyncio.gather(
-        *(runtime.submit_response(**KEY, response=reply) for _ in range(8))
+        *(runtime.submit_approval(**KEY, response=reply) for _ in range(8))
     )
     assert sum(result.created for result in results) == 1
     assert len({result.event.event_id for result in results}) == 1
     with pytest.raises(ValueError, match="different response"):
-        await runtime.submit_response(**KEY, response=reply.model_copy(update={"value": False}))
+        await runtime.submit_approval(**KEY, response=reply.model_copy(update={"approved": False}))
 
 
 async def test_tool_claim_is_fenced_and_current_schema_reopens(tmp_path: Path) -> None:
@@ -473,7 +470,7 @@ async def test_invalid_schema_is_rejected_without_modifying_data(
         if schema == "missing_table":
             connection.execute("DROP TABLE tool_executions")
         connection.execute(
-            "INSERT INTO agent_sessions VALUES ('s', 'now', 'now', '{}', '{}', NULL, NULL)"
+            "INSERT INTO agent_sessions VALUES ('s', 'now', 'now', '{}', '{}', '{}', NULL, NULL)"
         )
         snapshot = list(connection.iterdump())
     store = SqliteRuntimeStore(database)
@@ -519,10 +516,10 @@ async def test_tool_wrapper_cannot_replace_approved_input(tmp_path: Path) -> Non
     session = await runtime.restore(**KEY)
     active = session.active_operation
     assert active is not None and active.waiting is not None
-    await runtime.submit_response(
+    await runtime.submit_approval(
         **KEY,
-        response=InputResponse(
-            request_id=active.waiting.request.request_id, actor_id="alice", value=True
+        response=ApprovalResponse(
+            request_id=active.waiting.request.request_id, actor_id="alice", approved=True
         ),
     )
     with pytest.raises(ValueError, match="cannot change"):
@@ -588,13 +585,13 @@ asyncio.run(main())
     session = await runtime.restore(**KEY)
     active = session.active_operation
     assert active is not None and active.waiting is not None
-    response = InputResponse(
+    response = ApprovalResponse(
         request_id=active.waiting.request.request_id,
         actor_id="alice",
-        value=True,
+        approved=True,
     )
-    await runtime.submit_response(**KEY, response=response)
-    await runtime.submit_response(**KEY, response=response)
+    await runtime.submit_approval(**KEY, response=response)
+    await runtime.submit_approval(**KEY, response=response)
     assert (await runtime.run_ready())[0].outcome.state == RunState.COMPLETED
     assert calls == ["effect"]
 
@@ -627,10 +624,10 @@ async def test_ready_discovery_does_not_promote_chat_while_waiting(tmp_path: Pat
     session = await runtime.restore(**KEY)
     active = session.active_operation
     assert active is not None and active.waiting is not None
-    await runtime.submit_response(
+    await runtime.submit_approval(
         **KEY,
-        response=InputResponse(
-            request_id=active.waiting.request.request_id, actor_id="alice", value=True
+        response=ApprovalResponse(
+            request_id=active.waiting.request.request_id, actor_id="alice", approved=True
         ),
     )
     assert (await runtime.run_ready())[0].outcome.state == RunState.COMPLETED
@@ -716,13 +713,12 @@ async def test_hitl_input_preserves_model_tool_message_adjacency(tmp_path: Path)
     session = await runtime.restore(**KEY)
     active = session.active_operation
     assert active is not None and active.waiting is not None
-    await runtime.submit_response(
+    await runtime.submit_tool_result(
         **KEY,
-        response=InputResponse(
-            request_id=active.waiting.request.request_id,
-            actor_id="alice",
-            value="Brief summary",
-        ),
+        tool_call_id="question",
+        request_id=active.waiting.request.request_id,
+        actor_id="alice",
+        result="Brief summary",
     )
     assert (await runtime.run(**KEY)).state == RunState.COMPLETED
     assert [message.role for message in provider.requests[-1]] == [
@@ -793,14 +789,14 @@ async def test_duplicate_request_id_is_rejected_before_history_commit(
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Run")
     assert (await runtime.run(**KEY)).state == RunState.WAITING
-    await runtime.submit_response(
+    await runtime.submit_approval(
         **KEY,
-        response=InputResponse(request_id="fixed", actor_id="alice", value=True),
+        response=ApprovalResponse(request_id="fixed", actor_id="alice", approved=True),
     )
-    with pytest.raises(ValueError, match="duplicate input request"):
+    with pytest.raises(ValueError, match="duplicate request"):
         await runtime.run(**KEY)
     restored = await runtime.restore(**KEY)
-    assert sum(isinstance(item.event, InputRequestedEvent) for item in restored.history) == 1
+    assert sum(isinstance(item.event, ApprovalRequestedEvent) for item in restored.history) == 1
     assert len(calls) == (0 if same_operation else 1)
 
 
@@ -862,17 +858,19 @@ async def test_queued_reply_retry_remains_idempotent_after_expiry(
     session = await runtime.restore(**KEY)
     active = session.active_operation
     assert active is not None and active.waiting is not None
-    response = InputResponse(
+    response = ApprovalResponse(
         request_id=active.waiting.request.request_id,
         actor_id="alice",
-        value=True,
+        approved=True,
     )
-    accepted = await runtime.submit_response(**KEY, response=response)
+    accepted = await runtime.submit_approval(**KEY, response=response)
 
-    def late_validation(request: InputRequest, reply: InputResponse, *, now: datetime) -> None:
-        validate_response(request, reply, now=expires_at + timedelta(seconds=1))
+    def late_validation(
+        request: ApprovalRequest, reply: ApprovalResponse, *, now: datetime
+    ) -> None:
+        validate_approval(request, reply, now=expires_at + timedelta(seconds=1))
 
-    monkeypatch.setattr("dura_agent.adapters.sqlite.store.validate_response", late_validation)
-    duplicate = await runtime.submit_response(**KEY, response=response)
+    monkeypatch.setattr("dura_agent.adapters.sqlite.store.validate_approval", late_validation)
+    duplicate = await runtime.submit_approval(**KEY, response=response)
     assert not duplicate.created
     assert duplicate.event == accepted.event

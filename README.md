@@ -13,12 +13,12 @@ Start with three data definitions, not with adapters or extension machinery:
 | Model | Canonical definition | Responsibility |
 | --- | --- | --- |
 | Event | `core/events.py` | Durable facts with their Session identity, causal IDs and extension artifacts |
-| Session | `core/session/models.py` and `state.py` | Persisted identity/configuration/metadata; execution state projected from event history |
+| Session | `core/session/models.py` and `state.py` | Typed configuration and execution binding; identity and state restored from event history |
 | AgentProfile | `core/profile.py` | Reusable prompt, model defaults, tools, resolved resources and extension declarations |
 
 ```text
-AgentProfile ── composition ──> persisted Session configuration
-                                        +
+AgentProfile ── composition ──> SessionStartedEvent(config, binding, metadata)
+                                        |
                                 ordered Event history
                                         |
                                         v
@@ -67,47 +67,49 @@ list of Session IDs.
 ## Execution model
 
 ```text
-external input -> durable inbox -> event history -> session projection
-                                       ^                  |
-                                       |                  v
-                                  outcome events <- operation
-                                                        |
-                                               interceptor decisions
-                                              /         |          \
-                                           continue   reject      suspend
-                                              |                    |
-                                         execute operation    input requested
-                                         /          \              ^
-                                     effect      input tool -------+
-                                                                   |
-                                                    reply -> durable inbox
+input -> durable inbox -> event history -> session projection -> operation
+                              ^                                   |
+                              |                           before interceptors
+                              |                         /         |          \
+                              |                      allow      reject      approve?
+                              |                        |                       |
+                              |               tool_call_dispatched       approval_requested
+                              |                        |                       |
+                              |                  tool consumer                Client
+                              |                        |                       |
+                              +-- inbox <-- tool_call_finished     approval_resolved --> inbox
+
+committed tool result -> after interceptors -> operation completion -> next operation
 ```
 
 - **Event** records a fact, with an event ID, causation ID, correlation ID and,
   where applicable, an operation ID.
 - **Session execution state** is a disposable projection of the complete event history. It
   tracks pending model work, individual tool calls, operation attempts,
-  interceptor decisions and outstanding input requests.
+  interceptor decisions and outstanding approvals or tool dispatches.
 - **Operation** is one model or tool invocation with stable identity and input.
   A model's tool-call batch becomes separately durable operations.
 - **Interceptor** returns `Continue`, `Reject` or `Suspend`. It does not own
   database transactions or hold an in-memory coroutine open while awaiting a
   human.
 
-Requested operations, passed/rejected decisions and interception failures, input requests,
+Requested operations, passed/rejected decisions and interception failures, tool dispatches,
 accepted replies, attempts and completions all appear in the event history.
 Replaying history never invokes an interceptor, model, tool or telemetry adapter.
 Execution resumes from the reconstructed state, not from a serialized call stack.
 
 `Session.next_operation()` proposes one model or tool operation, or returns the
 already-active operation during recovery. Runtime persists the proposal before
-interception and passes that operation directly to `OperationHandler`.
-The handler returns one `OperationResult`: a model response event, a tool result,
-or a tool input request. There is no intermediate action/batch-dispatch layer.
+interception and passes an `OperationContext` to `OperationHandler`. This invocation
+contains the operation, prepared model request when applicable, and run identity;
+it never exposes the mutable Session projection.
+The handler returns a model response event or a tool dispatch event, never an
+inline tool result. Tool consumers receive committed calls and submit results
+through the inbox. There is no intermediate action/batch-dispatch layer.
 Tool-call batches remain in `ReasoningEvent` and are advanced one operation at a time.
 
 The default planner follows a ReAct flow. Model adapters implement `ModelProvider`;
-tools implement `Tool[ArgumentsT]`. These interfaces do not depend on SQLite or the runtime.
+Python tool handlers implement `Tool[ArgumentsT]`. These interfaces do not depend on SQLite or the runtime.
 
 ## Extension contributions and core contracts
 
@@ -122,7 +124,7 @@ Runtime owns execution order, durable commits and recovery.
 | --- | --- | --- |
 | Tool catalog | `Tool[ArgumentsT]`, `BoundTool`, `ToolDefinition`, `ToolCatalog` | Built-in `echo`, `load_skill`, `load_skill_resource`, `ask_user`, application tools |
 | `model_call` | `CallContributions[ReasoningEvent]` | Before/after interceptors, wrappers, GenAI observation |
-| `tool_call` | `CallContributions[ToolCallResult]` | Permission approval, budget checks/settlement, wrappers, GenAI observation |
+| `tool_call` | `CallContributions[ToolCallFinishedEvent]` | Permission approval, budget checks/settlement, wrappers, GenAI observation |
 | `run` | Tuple of `RunObserver` | Run lifecycle observers, GenAI agent observation |
 | `event_commit` | Tuple of `EventObserver` | Post-commit logging, OpenTelemetry, custom metrics |
 
@@ -135,9 +137,10 @@ For model operations, the request is projected from history through the persiste
 Only after interception passes does the local call pipeline run: observers enclose control wrappers
 and the terminal provider/tool. Rejection and suspension do not enter that
 execution pipeline. Contributions retain extension declaration order.
-Control wrappers use `CallContext` from `core.execution`, exposing `operation` and `session`.
+Control wrappers use `CallContext` from `core.execution`, exposing detached
+`operation`, `session_id` and `model_request` values, not a Session or lease owner.
 Each invocation concerns one operation; tool contexts have no batch index or size.
-Wrappers cannot replace the operation or execution session.
+Wrappers cannot change invocation inputs passed to the terminal executor.
 Model and tool handler/result types remain distinct. Model-proposed `ToolCall`
 values become Operations in the session projection; internal tool execution and
 ledger claims consume that Operation directly, without converting it back.
@@ -150,6 +153,10 @@ work. Event commits themselves remain kernel operations; event observers run
 after a successful commit and cannot undo it. Persisted `hook` fields still
 identify execution stages. Interceptor phase selection participates in the
 Session binding list alongside interceptor identity, version and configuration.
+`InterceptorContext` is the union of `BeforeInterception` and `AfterInterception`.
+Before contexts carry pending requests and replies; a reply requires its original
+request and persisted receipt time. After contexts require an executed result.
+Both phases still use the same `Interceptor.intercept()` method.
 
 ```python
 from dura_agent.extensions import CallContributions, Extension
@@ -308,9 +315,14 @@ committing. Splitting lease checks from writes would lose that guarantee.
 `ToolExecutionStore` is the separate contract for durable tool claims/results;
 the SQLite adapter implements both contracts against the same database.
 
-SQLite persists immutable Session configuration separately from ordered events.
-The first `session_started` event records a configuration fingerprint. Inbox
-promotion and event append are transactional; appends also check the expected
+Session creation atomically commits `SessionStartedEvent(config, binding, metadata)`
+as event zero and initializes query projections. Runtime supplies that business fact;
+SQLite does not synthesize it during inbox promotion. Repeated creation returns the
+original fact, and observers are notified only when the supplied event was committed.
+The Session table's configuration and binding are query projections, not another
+source of business truth. `AgentSession.from_history()` reconstructs a Session from
+events alone; Runtime also rejects a query record that disagrees with its creation fact.
+Inbox promotion and event append are transactional; appends also check the expected
 event index and current run lease. No broker is required.
 This unpublished project defines one current schema, using `session_id` as the
 sole Session key. There is no database version history or migration machinery.
@@ -321,7 +333,9 @@ explicitly by the application, not adapted or deleted by the library.
 
 SQLite maintains a disposable `scheduling_projection` alongside events and inbox
 entries in the same transaction. It indexes ready times and retains only the
-state needed to schedule work or validate the current waiting request. Ready
+state needed to schedule work or validate the current waiting request. The
+`SessionProgress` reducer in `core/session/state.py` owns these transitions and is
+also used by full Session replay; the adapter only persists and indexes its output. Ready
 polling filters bindings/leases before the SQL limit and does not restore completed
 histories. Reply submission validates and deduplicates against this projection
 inside the store transaction, without a runtime history replay.
@@ -332,8 +346,13 @@ rejects missing or incomplete projections instead of silently rebuilding them.
 Rebuild is a maintenance operation that blocks writers; full Session restoration
 remains event-based.
 
-Function-tool execution uses a ledger keyed by Session + tool-call ID.
-Input tools instead recover requests and replies directly from event history.
+Every tool call is committed before any consumer handles it. Results from all
+consumers enter the same inbox and are promoted into the same event history.
+A registered Python handler uses a ledger keyed by Session + tool-call ID to
+recover its effects; a Client or worker owns its execution deduplication.
+Ledger claims are a discriminated union: `ToolCallClaimed`, `ToolCallUncertain`,
+or `ToolCallCompleted`. Only a completed claim carries an outcome and result,
+and both fields are required.
 
 - Results written to the ledger but not yet to history are recovered without
   repeating the tool.
@@ -478,10 +497,23 @@ to the application/deployment layer, not the Host contract. Distributed executio
 also requires shared storage with cross-node leases/fencing; the SQLite adapter
 is not that backend. Notifications are hints, never a replacement for event history.
 
-### Session configuration and metadata
+### Session configuration, binding and metadata
 
-Each Session persists a typed `AgentSessionConfig` separately from general JSON
-`metadata`. `ModelSettings` is the shared schema for Session configuration,
+Each Session's creation event carries `AgentSessionConfig`, `SessionBinding` and
+application `metadata` as separate fields. `SessionBinding` records the Profile
+name/configuration when applicable, effective tool definitions, interceptor bindings,
+and execution-contributing extension versions/configuration. The registry records
+validated extension configuration; programmatic factories should set `Extension.config`
+for behavior-affecting configuration not already expressed by their contributions.
+Observation-only extensions do not constrain recovery.
+
+Worker selection and restoration use the same exact canonical JSON binding comparison;
+there are no reserved metadata keys or layered Profile/execution fingerprints.
+Skill content versions live in tool bindings rather than a second metadata snapshot.
+Run IDs, lease owners and per-run history boundaries stay in runtime contexts,
+not the replayable Session.
+
+`ModelSettings` is the shared schema for Session configuration,
 Profile frontmatter and model requests:
 
 ```python
@@ -512,8 +544,8 @@ a positive integer, not a boolean or numeric string.
 Configuration is fixed at creation. Restoration retains the stored values even
 if programmatic runtime defaults change. Existing Sessions cannot be re-created
 with different configuration. Profile-bound Sessions use the Profile's config
-and do not accept per-session overrides; model settings participate in the Profile
-execution fingerprint.
+and do not accept per-session overrides; model settings participate in the typed
+Session binding.
 
 `ModelProvider.complete(request: ModelRequest)` receives the projected messages,
 tools and Session model settings together. A concrete Provider must honor the
@@ -552,12 +584,14 @@ tool-call/result pairs are rejected. There is no standalone preparation stage,
 request-preparation event or persisted complete-request payload.
 
 The existing `OperationRequestedEvent` fixes the inclusive history boundary.
-On resume, the runtime reconstructs the request deterministically from that
+For each attempt, including after resume, the runtime constructs one request from that
 history prefix, persisted Session configuration and the bound tool catalog.
 Interceptors inspect a detached `context.model_request`; mutations are rejected,
 and passed decisions bind its fingerprint. Waiting replies and later inbox/history
 events cannot change the approved operation's input; they remain available to
-subsequent operations. Provider execution pins a detached in-memory request before
+subsequent operations. The same prepared request flows through before interception,
+the operation handler and after interception; the handler does not project it again.
+Provider execution pins a detached in-memory request before
 entering wrappers and observers, so their changes cannot alter the actual call input.
 After-call interceptors receive the same projected request.
 
@@ -582,11 +616,12 @@ a future budget interceptor can propose a reservation before execution and
 settlement using `context.result.input_tokens`. The built-in algorithms remain
 unimplemented. These callbacks do not receive a store or append capability and
 must not perform external side effects: a crash before commit can rerun them.
-An after-call interceptor failure blocks the operation, preserving the returned result in
-`OperationCompletedEvent.details.uncommitted_result` for explicit reconciliation.
-Input-tool waits and rejected operations do not invoke after-call interceptors.
-For input tools, after-call interception runs once the accepted reply becomes a
-finished tool result. Completed operations do not repeat either phase on replay.
+An after-call interceptor failure blocks the operation. An uncommitted model result is
+preserved in `OperationCompletedEvent.details.uncommitted_result` for reconciliation.
+Every tool result is committed before settlement, referenced by
+`details.committed_result_id`, and cannot be replaced during reconciliation.
+Pending calls and rejected operations do not invoke after-call interceptors.
+Completed operations do not repeat either phase on replay.
 
 ## Context compression scaffold
 
@@ -632,23 +667,37 @@ The built-in `hitl` extension contributes two independent capabilities:
 - **Input:** the model calls `ask_user` with a prompt and optional response JSON
   Schema. This is a tool, not an interceptor matching arbitrary operation names.
 
-Both produce `InputRequestedEvent`, with an explicit `interceptor` or `tool`
-source, and return `waiting` without holding a coroutine or run lease open.
-The application authenticates the respondent and calls `submit_response()`.
-The store atomically validates the pending request, actor, schema and
-expiration, deduplicates the reply and durably stamps its receipt time.
-After restart, approval resumes the interceptor; an input-tool reply becomes
-that call's `ToolCallFinishedEvent` and enters model context as a tool result.
+The two event flows have distinct domain contracts:
 
-`InputResponse.actor_id` is supplied by a trusted application; it is not authentication.
+- `ApprovalRequestedEvent → ApprovalResolvedEvent`: the Client displays the
+  approval and submits `ApprovalResponse(approved=True | False)` through
+  `submit_approval()`. The interceptor then allows or rejects the original
+  operation; an approval is not a tool result.
+- `ToolCallDispatchedEvent → ToolCallFinishedEvent`: for `tool_name="ask_user"`,
+  the Client renders `request.arguments` as a question and submits the answer
+  through `submit_tool_result()`. The answer is that tool call's result and enters
+  model context as a tool message. Core has no question/answer event or input-tool
+  mode: every tool uses exactly the same tool events and submission API.
+
+Both return `waiting` without holding a coroutine or run lease open.
+The store atomically checks the pending request, result type, actor and deadline;
+tool answers also validate against the requested JSON Schema. It deduplicates
+replies and stamps their receipt time. After restart, a committed tool result
+resumes after-interceptor settlement without preparing another dispatch or
+writing a second result. If settlement fails, explicit reconciliation must
+preserve the committed result.
+
+The application authenticates the respondent. `actor_id` is a trusted application
+assertion, not authentication.
 Do not expose it as an unrestricted, client-selected identity.
 
 The interceptor's identity, implementation version and configuration binding
 are pinned to the Session. Decisions refer to the exact operation fingerprint.
 Control interceptors cannot mutate the operation or replace approved arguments.
 Changing the policy configuration requires an explicit new Session.
-Expired unanswered requests produce `InputExpiredEvent` and fail the operation
-when a worker next processes them. Replies accepted before the deadline remain valid even when
+Expired approval requests produce `ApprovalExpiredEvent`; expired tool dispatches
+produce a failed `ToolCallFinishedEvent`. A worker records expiry when
+it next processes the request. Replies accepted before the deadline remain valid even when
 processed or retried later. Reply promotion and expiration share a transaction:
 an already accepted reply wins, and a reply delayed until after expiration or
 closure is rejected rather than silently orphaned. Caller-supplied receipt times
@@ -660,7 +709,7 @@ approved tool arguments. Approval rules can also apply to `ask_user`: the
 approval must pass before the tool can publish its question.
 
 The built-in `hitl` extension owns its configuration, approval interceptor,
-input tool and factory in
+`ask_user` tool and factory in
 `extensions/builtin/hitl/`. Enable it declaratively:
 
 ```yaml
@@ -711,29 +760,41 @@ interceptor and factory. Programmatic callers use
 within a run, not across the whole Session.
 
 Custom interceptors implement the exported `Interceptor` protocol and register
-at `model_call.interceptors` or `tool_call.interceptors`. Requests use JSON Schema.
+at `model_call.interceptors` or `tool_call.interceptors`. `Suspend` carries an
+`ApprovalRequest`; asking questions belongs to the `ask_user` tool and its Client executor.
 Multiple interceptors at a point run in declared order, and completed decisions
 are not re-executed after a restart.
 
 ```python
-from dura_agent.core.interaction import InputResponse
-from dura_agent.core.events import InputRequestedEvent
+from dura_agent.core.approval import ApprovalResponse
+from dura_agent.core.events import ApprovalRequestedEvent, ToolCallDispatchedEvent
 
 outcome = await runtime.run(session_id="s")
 history = await runtime.history(session_id="s")
 request = next(
     entry.event for entry in reversed(history)
-    if isinstance(entry.event, InputRequestedEvent)
+    if isinstance(entry.event, (ApprovalRequestedEvent, ToolCallDispatchedEvent))
 )
 # The application authenticates this actor and collects the answer.
-await runtime.submit_response(
-    session_id="s",
-    response=InputResponse(
+if isinstance(request, ApprovalRequestedEvent):
+    await runtime.submit_approval(
+        session_id="s",
+        response=ApprovalResponse(
+            request_id=request.request.request_id,
+            actor_id="operator",
+            approved=True,
+        ),
+    )
+else:
+    # This example expects ask_user; other tool names route to their own executors.
+    assert request.tool_name == "ask_user"
+    await runtime.submit_tool_result(
+        session_id="s",
+        tool_call_id=request.tool_call_id,
         request_id=request.request.request_id,
         actor_id="operator",
-        value=True,
-    ),
-)
+        result="east",
+    )
 from dura_agent.core.session.models import SessionRunFailure
 
 for result in await runtime.run_ready():
@@ -822,7 +883,7 @@ documents are rejected.
 `from_snapshots()`. `SkillDefinition.to_tool_result()` produces the model-facing
 `load_skill` result instead: name, version, content and a resource-path list.
 That tool result is not a replacement for the full skill snapshot.
-Effective tool definitions also participate in the execution fingerprint.
+Effective tool definitions are part of `SessionBinding`.
 Tool authors must bump `ToolDefinition.version` when implementation semantics
 change; function code is not introspected or hashed.
 
@@ -831,6 +892,9 @@ change; function code is not introspected or hashed.
 `Tool[ArgumentsT]` declares an `arguments_type: type[ArgumentsT]` and an
 `invoke(arguments: ArgumentsT)` method, where `ArgumentsT` is a Pydantic model.
 The argument model is the source of the tool's input schema and validation.
+`BoundTool.from_tool()` registers this typed implementation as a consumer handler.
+It never runs during call preparation. Handlers return JSON, which becomes the
+tool result; there is no execution-mode field on `ToolDefinition`.
 `FunctionTool` generates `ToolDefinition.input_schema` from that model and
 adapts a synchronous or asynchronous typed function:
 
@@ -851,7 +915,7 @@ extension = Extension(
     id="arithmetic",
     version="1",
     tools=(
-        BoundTool(FunctionTool(
+        BoundTool.from_tool(FunctionTool(
             name="add",
             description="Add two integers.",
             arguments_type=AddArguments,
@@ -861,7 +925,7 @@ extension = Extension(
 )
 ```
 
-`BoundTool` is the JSON calling boundary used by `Extension.tools` and the
+`BoundTool` is the JSON registration boundary used by `Extension.tools` and the
 heterogeneous `ToolCatalog`. It binds each parameter model to its typed
 implementation, without erasing the connection with `Any`. It checks schema
 consistency, keeps a detached definition and validates JSON before calling the tool.
@@ -870,7 +934,8 @@ integers, while JSON representations of enums, dates and tuples are supported.
 Unknown-field handling, defaults, aliases and field constraints come from the
 model; use `extra="forbid"` to reject undeclared fields.
 Invalid arguments become `ToolExecutionError` and a durable failed tool result,
-not an executed side effect or a pending input request.
+not an executed side effect or a pending call. Validation rejects delivery before
+any handler consumes the call, just as a rejected approval prevents delivery.
 
 `ToolCall.arguments` and `Operation.arguments` remain JSON in Event Source.
 Validation receives a detached JSON representation, so defaults and validators
@@ -878,20 +943,54 @@ cannot mutate the original event arguments. Typed instances exist only during
 the invocation; no Python model class or instance is persisted.
 For class-based tools, expose the parameter class through `arguments_type`,
 generate `definition.input_schema` with its `model_json_schema()`, and contribute
-`BoundTool(your_tool)` through the same path.
+`BoundTool.from_tool(your_tool)` through the same path.
 
-Custom input tools use the same `Tool[ArgumentsT]` contract with
-`ToolDefinition(execution="input", binding={...})`, and `invoke()` returns an
-`InputRequest`. Bind all execution-affecting configuration. Input tools must
-only construct requests: no external side effects, background waits or local
-state needed for recovery. Request construction may run again if interrupted
-before persistence; once committed, the same request is reused without invoking
-the tool again. The reply and final result are recovered from event history.
-Unlike side-effecting function tools, input tools do not claim the
-`tool_executions` ledger. Runtime dispatches by execution mode, never by a
-built-in tool name. Tool-call wrappers and lifecycle observers receive
-`ToolCallResult`, either a finished result or an input-request event; returning
-a request ends the local invocation, not the durable tool call.
+### One tool-call protocol
+
+Every tool uses `ToolCallDispatchedEvent → consumer → ToolCallFinishedEvent`.
+Runtime first persists the dispatch after before-interceptors allow it. Only then
+can a handler consume it. A Python handler registered through `BoundTool.from_tool()`
+is delivered the committed call in the same process. A Client or worker reads the
+same event and submits the same result protocol. This is wiring, not a tool category.
+
+`BoundTool(definition=..., arguments_type=..., handler=..., prepare=...)`
+registers the schema, an optional Python handler, and an optional pure preparer.
+Omitting `handler` means the process has no handler for that tool, so the call waits
+for another consumer; it does not select a different runtime path. Preparation
+defaults to the original arguments. A custom preparer returns `ToolDispatch` with
+delivery arguments, a successful `result_schema`, actor restrictions and a deadline.
+It cannot execute the tool or perform side effects, and may run again if interrupted
+before persistence. All tools publish the same dispatch event.
+
+`ask_user` registers its argument schema and preparer in the HITL extension.
+The Client interprets its question arguments and submits the user's answer as the
+tool result. Core does not understand prompts, questions or answers.
+
+All consumers submit results into the durable inbox. A worker/Client uses
+`submit_tool_result()` with the same Session, call and request IDs. The registered
+Python consumer uses the same store receipt contract after executing its handler;
+it cannot pass an uncommitted result back to the loop. Schema, actor, expiry and
+duplicate checks are atomic for every consumer. Pass `outcome="failed"` for errors
+or `outcome="unknown"` when effects are uncertain. Only a successful result must
+match the result schema; all payloads must be JSON. Applications authenticate
+consumers before setting `actor_id`.
+
+Consumers must deduplicate delivery before performing side effects. The Python
+consumer uses `tool_executions` to reuse completed results and refuse uncertain
+re-execution; other consumers implement the same responsibility in their own systems.
+An unknown result blocks for explicit reconciliation and never enters model context.
+A deadline closes the wait, not the consumer process, and cannot prove that an
+effect did not occur. Core never automatically redispatches a timed-out call.
+
+Tool-call wrappers and lifecycle observers wrap a registered handler's consumption
+of an already-committed call. Client/worker processing is observed through its
+committed events, not a fabricated Python invocation. After-interceptors settle
+every committed tool result through the same path.
+
+Worker discovery uses the disposable scheduling index to find outstanding calls
+its registered consumers can handle, even when no result is queued yet. Process
+registration is not saved as a tool execution mode. Calls handled by a Client do
+not keep that worker polling them; a result or deadline makes them runnable again.
 
 ## OpenTelemetry
 
@@ -1012,9 +1111,9 @@ the run records `builtins.TimeoutError`. Success leaves status `UNSET`.
 
 These durations cover **one live invocation**, including retries owned by the
 Provider/tool, not an entire multi-run durable task. A run ends when it returns
-waiting, reaches its operation limit, completes or fails. An input-tool invocation
-ends when it creates its request; a later reply is a new local invocation correlated
-by the same operation ID. No live span spans a human wait or survives a process
+waiting, reaches its operation limit, completes or fails. Tool execution spans
+cover a registered consumer's live handling of a committed call, not dispatch
+preparation or a Client waiting for an answer. No live span spans a human wait or survives a process
 restart, and cache/ledger result reuse does not pretend to be a new external effect.
 `restore()` emits neither GenAI spans nor token metrics.
 
@@ -1051,12 +1150,13 @@ dura_agent/
 │   ├── profile.py           # AgentProfile, resources and extension configuration
 │   ├── model.py             # Model settings, messages, request/response and Provider
 │   ├── operations.py        # Stable operation identity and input
-│   ├── interaction.py       # Human input requests and replies
+│   ├── approval.py          # Interceptor approval requests and decisions
+│   ├── _validation.py       # Shared schema, actor and receipt validation
 │   ├── execution.py         # Operation handler, interceptors and call pipelines
 │   ├── storage.py           # EventEnvelope log record, RuntimeStore and tool ledger contracts
 │   ├── _async.py            # Private task cleanup helpers, not a domain concept
 │   ├── tools/               # Core tool mechanism, not concrete tool features
-│   │   ├── contracts.py     # Tool/catalog protocols, definitions and errors
+│   │   ├── contracts.py     # Tool/catalog protocols, dispatch, definitions and errors
 │   │   ├── function.py      # Generic FunctionTool adapter
 │   │   └── registry.py      # ToolRegistry and frozen catalog snapshots
 │   └── session/
@@ -1078,7 +1178,7 @@ dura_agent/
 │       │   └── skills/      # Discovery, snapshots, load_skill and load_skill_resource
 │       ├── hitl/            # HITL configuration and factory
 │       │   ├── approval.py  # Permission approval interceptor
-│       │   └── tool.py      # Model-initiated ask_user input tool
+│       │   └── tool.py      # ask_user arguments and Client execution dispatch
 │       ├── tool_budget/     # Budget configuration, factory and interceptor
 │       ├── model_budget/    # Model-call budget scaffold; not implemented
 │       ├── context_compression/ # Model interceptor scaffold; no compression algorithm
@@ -1119,9 +1219,9 @@ suspension or retry APIs. `build_operation_handler()` accepts only
 Composition routes each extension's contributions directly to the local executor
 or durable run loop, without a runtime extension container or stripping fields.
 A tool wrapper cannot
-change the call or Session handed to the terminal executor. Durable permission
+change the invocation inputs handed to the terminal executor. Durable permission
 approval belongs in interceptors, before the local call pipeline; model-initiated
-questions belong in input tools.
+questions belong in tools such as `ask_user`, executed by the Client.
 
 ## Current limits
 

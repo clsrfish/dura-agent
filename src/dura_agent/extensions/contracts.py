@@ -1,6 +1,8 @@
 from dataclasses import dataclass, field
 
-from dura_agent.core.events import ReasoningEvent
+from pydantic import JsonValue
+
+from dura_agent.core.events import ReasoningEvent, ToolCallFinishedEvent
 from dura_agent.core.execution import (
     CallContext,
     CallObservationContext,
@@ -9,7 +11,6 @@ from dura_agent.core.execution import (
     LifecycleObserver,
     PipelineWrapper,
     RunObserver,
-    ToolCallResult,
 )
 from dura_agent.core.tools import BoundTool
 
@@ -27,9 +28,10 @@ class Extension:
 
     id: str
     version: str
+    config: dict[str, JsonValue] = field(default_factory=dict)
     tools: tuple[BoundTool, ...] = ()
     model_call: CallContributions[ReasoningEvent] = field(default_factory=CallContributions)
-    tool_call: CallContributions[ToolCallResult] = field(default_factory=CallContributions)
+    tool_call: CallContributions[ToolCallFinishedEvent] = field(default_factory=CallContributions)
     run: tuple[RunObserver, ...] = ()
     event_commit: tuple[EventObserver, ...] = ()
 

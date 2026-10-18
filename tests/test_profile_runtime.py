@@ -6,10 +6,10 @@ from pydantic import BaseModel, JsonValue
 from tool_arguments import EmptyArguments
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
-from dura_agent.composition import create_runtime_for_profile, session_metadata_from_profile
-from dura_agent.core.events import InputRequestedEvent, ToolCallFinishedEvent
+from dura_agent.composition import create_runtime_for_profile
+from dura_agent.core.approval import ApprovalResponse
+from dura_agent.core.events import ApprovalRequestedEvent, ToolCallFinishedEvent
 from dura_agent.core.execution import Continue, InterceptionPhase, InterceptorContext
-from dura_agent.core.interaction import InputResponse
 from dura_agent.core.model import ModelMessage, ModelRequest, ModelResponse, ModelSettings
 from dura_agent.core.profile import AgentProfile, ExtensionSpec, ResourceDocument
 from dura_agent.core.session.models import RunState
@@ -99,7 +99,7 @@ async def test_programmatic_profile_persists_configuration_and_replays_without_s
     assert session.record.config.model == profile.model
     assert session.record.config.system_prompt == profile.system_prompt
     assert session.metadata["team"] == "research"
-    assert session.metadata["agent.profile_name"] == "memory"
+    assert session.record.binding.profile_name == "memory"
     assert all(
         EventEnvelope.model_validate_json(item.model_dump_json()) == item
         for item in session.history
@@ -202,11 +202,9 @@ async def test_profile_skill_discovery_loading_and_durable_snapshot(
     assert any("Pinned template" in str(message) for message in provider.messages[2])
     record = await store.read_session(**KEY)
     assert record is not None
-    assert (
-        record.metadata["agent.skills"] == SkillCatalog.from_resources(profile.skills).snapshots()
-    )
-    assert isinstance(record.metadata["agent.execution_fingerprint"], str)
-    assert record.metadata["runtime.interceptors"] == []
+    assert "agent.skills" not in record.metadata
+    assert record.binding.config == record.config
+    assert [item.model_dump(mode="json") for item in record.binding.interceptors] == []
 
     restored_store = SqliteRuntimeStore(tmp_path / "runtime.db")
     restored = create_runtime_for_profile(
@@ -227,7 +225,7 @@ async def test_profile_skill_discovery_loading_and_durable_snapshot(
         tool_executions=restored_store,
         profile=load_agent_profile(tmp_path, "worker"),
     )
-    with pytest.raises(ValueError, match="different profile configuration"):
+    with pytest.raises(ValueError, match="execution binding"):
         await changed.restore(**KEY)
 
 
@@ -277,7 +275,9 @@ async def test_profile_approval_precedes_next_extension_and_survives_restart(
     assert trace == []
     history = await runtime.history(**KEY)
     assert not any(isinstance(item.event, ToolCallFinishedEvent) for item in history)
-    requested = next(item.event for item in history if isinstance(item.event, InputRequestedEvent))
+    requested = next(
+        item.event for item in history if isinstance(item.event, ApprovalRequestedEvent)
+    )
 
     restored_store = SqliteRuntimeStore(tmp_path / "runtime.db")
     restored = create_runtime_for_profile(
@@ -289,15 +289,17 @@ async def test_profile_approval_precedes_next_extension_and_survives_restart(
     )
     await restored.restore(**KEY)
     with pytest.raises(ValueError, match="actor"):
-        await restored.submit_response(
+        await restored.submit_approval(
             **KEY,
-            response=InputResponse(
-                request_id=requested.request.request_id, actor_id="mallory", value=True
+            response=ApprovalResponse(
+                request_id=requested.request.request_id, actor_id="mallory", approved=True
             ),
         )
-    response = InputResponse(request_id=requested.request.request_id, actor_id="alice", value=True)
-    assert (await restored.submit_response(**KEY, response=response)).created
-    assert not (await restored.submit_response(**KEY, response=response)).created
+    response = ApprovalResponse(
+        request_id=requested.request.request_id, actor_id="alice", approved=True
+    )
+    assert (await restored.submit_approval(**KEY, response=response)).created
+    assert not (await restored.submit_approval(**KEY, response=response)).created
     assert (await restored.run(**KEY)).state == RunState.COMPLETED
     assert trace == ["echo"]
     finished = [
@@ -329,7 +331,7 @@ async def test_changed_effective_tool_descriptor_rejects_resume(tmp_path: Path, 
                 id="test_tools",
                 version="1",
                 tools=(
-                    BoundTool(
+                    BoundTool.from_tool(
                         FunctionTool(
                             name=definition.name,
                             description=definition.description,
@@ -361,7 +363,7 @@ async def test_changed_effective_tool_descriptor_rejects_resume(tmp_path: Path, 
                 id="test_tools",
                 version="1",
                 tools=(
-                    BoundTool(
+                    BoundTool.from_tool(
                         FunctionTool(
                             name=updated.name,
                             description=updated.description,
@@ -404,7 +406,7 @@ async def test_changed_typed_policy_rejects_resume(tmp_path: Path) -> None:
     resumed = create_runtime_for_profile(
         store=store, tool_executions=store, provider=Provider(), profile=changed
     )
-    with pytest.raises(ValueError, match="different profile configuration"):
+    with pytest.raises(ValueError, match="execution binding"):
         await resumed.restore(**KEY)
 
 
@@ -430,7 +432,7 @@ async def test_changed_effective_default_budget_rejects_resume(tmp_path: Path) -
         await resumed.restore(**KEY)
 
 
-def test_profile_fingerprint_includes_skill_body_and_resources() -> None:
+async def test_profile_binding_includes_skill_body_and_resources(tmp_path: Path) -> None:
     profile = _profile().model_copy(
         update={
             "skills": (
@@ -443,12 +445,21 @@ def test_profile_fingerprint_includes_skill_body_and_resources() -> None:
             )
         }
     )
-    original = session_metadata_from_profile(profile)["agent.profile_fingerprint"]
+    store = SqliteRuntimeStore(tmp_path / "runtime.db")
+    runtime = create_runtime_for_profile(
+        store=store, tool_executions=store, provider=Provider(), profile=profile
+    )
+    await runtime.initialize()
+    original = (await runtime.create_session(session_id="original")).binding
     for update in ({"content": "changed"}, {"resources": {"resource.txt": "changed"}}):
         changed = profile.model_copy(
             update={"skills": (profile.skills[0].model_copy(update=update),)}
         )
-        assert session_metadata_from_profile(changed)["agent.profile_fingerprint"] != original
+        runtime = create_runtime_for_profile(
+            store=store, tool_executions=store, provider=Provider(), profile=changed
+        )
+        binding = (await runtime.create_session(session_id=next(iter(update)))).binding
+        assert binding != original
 
 
 @pytest.mark.parametrize("name", ["load_skill", "load_skill_resource"])
@@ -456,7 +467,7 @@ def test_skill_tool_collision_is_rejected(tmp_path: Path, name: str) -> None:
     profile = _profile().model_copy(
         update={"skills": (ResourceDocument(name="one", relative_path="one.md", content="body"),)}
     )
-    duplicate = BoundTool(
+    duplicate = BoundTool.from_tool(
         FunctionTool(
             name=name,
             description="conflict",
@@ -548,7 +559,7 @@ async def test_custom_profile_extension_registry_needs_no_new_profile_field(tmp_
     assert (await runtime.run(**KEY)).state == RunState.COMPLETED
     record = await store.read_session(**KEY)
     assert record is not None
-    assert record.metadata["runtime.interceptors"] == [
+    assert [item.model_dump(mode="json") for item in record.binding.interceptors] == [
         {
             "hook": "tool_call",
             "id": "audit",

@@ -6,14 +6,16 @@ from test_event_runtime import KEY, Provider, effect_tool, requested_call
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
+from dura_agent.core.approval import ApprovalRequest, ApprovalResponse, validate_approval
 from dura_agent.core.events import (
+    ApprovalRequestedEvent,
     ExtensionArtifact,
     ExtensionArtifactRecordedEvent,
-    InputRequestedEvent,
     InterceptionPassedEvent,
     OperationCompletedEvent,
     OperationStartedEvent,
     ReasoningEvent,
+    ToolCallDispatchedEvent,
     ToolCallFinishedEvent,
 )
 from dura_agent.core.execution import (
@@ -23,7 +25,6 @@ from dura_agent.core.execution import (
     Reject,
     Suspend,
 )
-from dura_agent.core.interaction import InputRequest, InputResponse, validate_response
 from dura_agent.core.model import ModelResponse
 from dura_agent.core.session.models import RunState
 from dura_agent.core.tools import ToolRegistry
@@ -129,7 +130,7 @@ async def test_contribution_routing_order_and_scoped_ids(tmp_path: Path) -> None
     assert committed == [item.event.event_id for item in history]
     session = await runtime.restore(**KEY)
     assert len(trace) == 11
-    assert session.metadata["runtime.interceptors"] == [
+    assert [item.model_dump(mode="json") for item in session.record.binding.interceptors] == [
         {
             "hook": hook,
             "id": "shared-policy",
@@ -169,15 +170,10 @@ async def test_interceptor_suspension_resumes_before_local_call_after_restart(
             trace.append(f"gate:{context.operation.kind}")
             assert f"{context.operation.kind}_call" == hook
             if context.response is not None:
-                validate_response(context.request, context.response, now=context.responded_at)
+                validate_approval(context.request, context.response, now=context.responded_at)
                 return Continue()
             return Suspend(
-                request=InputRequest(
-                    kind="approval",
-                    prompt="Approve operation?",
-                    input_schema={"type": "boolean"},
-                    allowed_actors=("operator",),
-                )
+                request=ApprovalRequest(prompt="Approve operation?", allowed_actors=("operator",))
             )
 
     async def wrap(context, call_next):
@@ -207,7 +203,9 @@ async def test_interceptor_suspension_resumes_before_local_call_after_restart(
     assert trace == [f"gate:{hook.removesuffix('_call')}"]
     assert effects == []
     history = await first.history(**KEY)
-    requested = next(item.event for item in history if isinstance(item.event, InputRequestedEvent))
+    requested = next(
+        item.event for item in history if isinstance(item.event, ApprovalRequestedEvent)
+    )
     assert not any(
         isinstance(item.event, OperationStartedEvent)
         and item.event.operation_id == requested.operation_id
@@ -216,10 +214,10 @@ async def test_interceptor_suspension_resumes_before_local_call_after_restart(
     resumed = assemble(Provider(ModelResponse(content="Done")))
     await resumed.restore(**KEY)
     assert len(trace) == 1
-    await resumed.submit_response(
+    await resumed.submit_approval(
         **KEY,
-        response=InputResponse(
-            request_id=requested.request.request_id, actor_id="operator", value=True
+        response=ApprovalResponse(
+            request_id=requested.request.request_id, actor_id="operator", approved=True
         ),
     )
     assert (await resumed.run(**KEY)).state == RunState.COMPLETED
@@ -236,7 +234,7 @@ async def test_interceptor_suspension_resumes_before_local_call_after_restart(
             [
                 item
                 for item in await resumed.history(**KEY)
-                if isinstance(item.event, InputRequestedEvent)
+                if isinstance(item.event, ApprovalRequestedEvent)
             ]
         )
         == 1
@@ -308,7 +306,7 @@ async def test_moving_control_to_another_hook_invalidates_session(tmp_path: Path
     await original.initialize()
     await original.submit_message(**KEY, content="Run")
     await assemble("model_call").restore(**KEY)
-    with pytest.raises(ValueError, match="different profile configuration"):
+    with pytest.raises(ValueError, match="execution binding"):
         await assemble("tool_call").restore(**KEY)
 
 
@@ -390,12 +388,7 @@ async def test_after_interceptor_failure_preserves_result_and_discards_artifacts
                 return Reject(reason="too late")
             if failure == "suspend":
                 return Suspend(
-                    request=InputRequest(
-                        kind="approval",
-                        prompt="too late",
-                        input_schema={"type": "boolean"},
-                        allowed_actors=("operator",),
-                    )
+                    request=ApprovalRequest(prompt="too late", allowed_actors=("operator",))
                 )
             if failure == "mutation":
                 object.__setattr__(context.result, "content", "mutated")
@@ -465,7 +458,7 @@ async def test_interceptor_phase_selection_is_bound_to_session(tmp_path):
     await assemble(("before",)).restore(**KEY)
     for phases in (("after",), ("before", "after")):
         changed = assemble(phases)
-        with pytest.raises(ValueError, match=r"runtime\.interceptors"):
+        with pytest.raises(ValueError, match="execution binding"):
             await changed.restore(**KEY)
         assert await changed.run_ready() == []
 
@@ -565,16 +558,15 @@ async def test_after_phase_waits_for_input_tool_result_and_survives_restart(tmp_
     request = next(
         item.event
         for item in await runtime.history(**KEY)
-        if isinstance(item.event, InputRequestedEvent)
+        if isinstance(item.event, ToolCallDispatchedEvent)
     )
     resumed = assemble(Provider(ModelResponse(content="Done")))
-    await resumed.submit_response(
+    await resumed.submit_tool_result(
         **KEY,
-        response=InputResponse(
-            request_id=request.request.request_id,
-            actor_id="operator",
-            value="here",
-        ),
+        tool_call_id="question",
+        request_id=request.request.request_id,
+        actor_id="operator",
+        result="here",
     )
     assert (await resumed.run(**KEY)).state == RunState.COMPLETED
     assert calls == ["before", "after"]

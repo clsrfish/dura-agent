@@ -4,21 +4,20 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import Annotated, Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from dura_agent.core.events import (
+    ApprovalResolvedEvent,
     Event,
-    InputReceivedEvent,
-    SessionId,
+    SessionStartedEvent,
+    ToolCallFinishedEvent,
     UserMessageEvent,
 )
 from dura_agent.core.operations import Operation
+from dura_agent.core.session.models import AgentSessionRecord, SessionBinding, SessionId
 from dura_agent.core.tools.contracts import ToolOutcome
-
-if TYPE_CHECKING:
-    from dura_agent.core.session.models import AgentSessionConfig, AgentSessionRecord
 
 
 class EventEnvelope(BaseModel):
@@ -38,7 +37,7 @@ class EventEnvelope(BaseModel):
 class EnqueueResult(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    event: UserMessageEvent | InputReceivedEvent
+    event: UserMessageEvent | ApprovalResolvedEvent | ToolCallFinishedEvent
     created: bool
 
 
@@ -83,10 +82,13 @@ class RuntimeStore(Protocol):
     async def create_session(
         self,
         *,
-        session_id: SessionId,
-        config: AgentSessionConfig,
-        metadata: dict[str, JsonValue],
-    ) -> AgentSessionRecord: ...
+        event: SessionStartedEvent,
+    ) -> EventEnvelope:
+        """Atomically persist creation and its projections; return the stored creation fact.
+
+        Repeated creation with identical configuration returns the original event.
+        """
+        ...
 
     async def read_session(
         self,
@@ -98,7 +100,7 @@ class RuntimeStore(Protocol):
         self,
         *,
         session_id: SessionId,
-        event: UserMessageEvent | InputReceivedEvent,
+        event: UserMessageEvent | ApprovalResolvedEvent | ToolCallFinishedEvent,
     ) -> EnqueueResult:
         """Accept replies atomically against live input state.
 
@@ -123,12 +125,22 @@ class RuntimeStore(Protocol):
         ...
 
     async def ready_sessions(
-        self, *, limit: int = 100, bindings: dict[str, JsonValue] | None = None
-    ) -> list[SessionId]: ...
+        self,
+        *,
+        limit: int = 100,
+        binding: SessionBinding | None = None,
+        unhandled_tools: tuple[str, ...] | None = None,
+    ) -> list[SessionId]:
+        """Find indexed work; consumer exclusions are transient process wiring.
+
+        None polls only messages, receipts and expirations. A tuple also discovers
+        unconsumed calls, except tools this process delegates to another consumer.
+        """
+        ...
 
     async def read_response(
         self, *, session_id: SessionId, request_id: str
-    ) -> InputReceivedEvent | None: ...
+    ) -> ApprovalResolvedEvent | ToolCallFinishedEvent | None: ...
 
     async def append(
         self,
@@ -153,14 +165,29 @@ class RuntimeStore(Protocol):
     ) -> list[EventEnvelope]: ...
 
 
-class ToolExecutionClaim(BaseModel):
-    """claimed permits execution, completed reuses a result, uncertain means effects may exist."""
-
+class ToolCallClaimed(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    state: Literal["claimed", "completed", "uncertain"]
-    outcome: ToolOutcome | None = None
-    result: JsonValue = None
+    state: Literal["claimed"] = "claimed"
+
+
+class ToolCallUncertain(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    state: Literal["uncertain"] = "uncertain"
+
+
+class ToolCallCompleted(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    state: Literal["completed"] = "completed"
+    outcome: ToolOutcome
+    result: JsonValue
+
+
+ToolExecutionClaim = Annotated[
+    ToolCallClaimed | ToolCallUncertain | ToolCallCompleted, Field(discriminator="state")
+]
 
 
 class ToolExecutionStore(Protocol):
@@ -168,7 +195,8 @@ class ToolExecutionStore(Protocol):
 
     Claims and result writes also validate leases. The ledger cannot guarantee
     exactly-once external execution; uncertain outcomes require reconciliation,
-    not blind retries. Tools that only create human input requests bypass this ledger.
+    not blind retries. A function handler claims this ledger when consuming a committed call;
+    other consumers own their execution deduplication at the same event boundary.
     """
 
     async def claim_tool_call(
@@ -187,4 +215,4 @@ class ToolExecutionStore(Protocol):
         outcome: ToolOutcome,
         result: JsonValue,
         owner: str,
-    ) -> ToolExecutionClaim: ...
+    ) -> ToolCallCompleted: ...

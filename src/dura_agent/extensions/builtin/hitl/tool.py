@@ -4,8 +4,9 @@ from datetime import UTC, datetime, timedelta
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
-from dura_agent.core.interaction import InputRequest, validate_schema
+from dura_agent.core._validation import validate_actor, validate_schema
 from dura_agent.core.tools import ToolDefinition
+from dura_agent.core.tools.contracts import ToolDispatch
 
 
 class InputConfig(BaseModel):
@@ -17,7 +18,8 @@ class InputConfig(BaseModel):
     @field_validator("allowed_actors")
     @classmethod
     def check_actors(cls, actors: list[str]) -> list[str]:
-        InputRequest.validate_actors(tuple(actors))
+        for actor in actors:
+            validate_actor(actor)
         return actors
 
 
@@ -41,7 +43,7 @@ class AskUserArguments(BaseModel):
 
 
 class AskUserTool:
-    """Construct a durable request; the runtime turns the reply into the tool result."""
+    """Delegate a question to the Client; the user's answer is the tool's result."""
 
     def __init__(self, config: InputConfig) -> None:
         self._config = config.model_copy(deep=True)
@@ -56,16 +58,14 @@ class AskUserTool:
             name="ask_user",
             description="Ask the user a question and wait for their response.",
             input_schema=AskUserArguments.model_json_schema(),
-            execution="input",
             binding=self._config.model_dump(mode="json"),
         )
 
-    async def invoke(self, arguments: AskUserArguments) -> InputRequest:
+    async def prepare(self, arguments: AskUserArguments) -> ToolDispatch:
         timeout = self._config.timeout_seconds
-        return InputRequest(
-            kind="input",
-            prompt=arguments.prompt,
-            input_schema=arguments.input_schema,
+        return ToolDispatch(
+            arguments=arguments.model_dump(mode="json"),
+            result_schema=arguments.input_schema,
             allowed_actors=tuple(self._config.allowed_actors),
             expires_at=datetime.now(UTC) + timedelta(seconds=timeout) if timeout else None,
         )

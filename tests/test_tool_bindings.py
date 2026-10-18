@@ -8,9 +8,9 @@ from tool_arguments import DeployArguments
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime, create_runtime_for_profile
-from dura_agent.core.events import InputRequestedEvent, ToolCallFinishedEvent
+from dura_agent.core.approval import ApprovalResponse
+from dura_agent.core.events import ApprovalRequestedEvent, ToolCallFinishedEvent
 from dura_agent.core.execution import LifecycleObserver, RunContext
-from dura_agent.core.interaction import InputResponse
 from dura_agent.core.model import ModelRequest, ModelResponse
 from dura_agent.core.profile import AgentProfile
 from dura_agent.core.session import AgentSessionConfig
@@ -68,7 +68,7 @@ def deploy_tool(
     )
     tool.definition.input_schema.clear()
     tool.definition.input_schema.update(definition.input_schema)
-    return BoundTool(tool)
+    return BoundTool.from_tool(tool)
 
 
 def runtime_for(
@@ -124,10 +124,14 @@ async def test_tool_manifest_is_effective_snapshot_not_user_metadata(
             else AgentSessionConfig(max_operations_per_run=5)
         ),
     )
-    assert session.metadata["runtime.tools"] == [tool.definition.model_dump(mode="json")]
+    assert [tool.model_dump(mode="json") for tool in session.binding.tools] == [
+        tool.definition.model_dump(mode="json")
+    ]
     record = await store.read_session(**KEY)
     assert record is not None
-    assert record.metadata["runtime.tools"] == [tool.definition.model_dump(mode="json")]
+    assert [tool.model_dump(mode="json") for tool in record.binding.tools] == [
+        tool.definition.model_dump(mode="json")
+    ]
 
 
 @pytest.mark.parametrize("profile", [False, True])
@@ -212,7 +216,7 @@ async def test_changed_tool_definitions_reject_restore_and_ready_work(
         metadata={"runtime.tools": [original.model_dump(mode="json")]},
     )
 
-    with pytest.raises(ValueError, match=r"runtime\.tools"):
+    with pytest.raises(ValueError, match="execution binding"):
         await second.restore(**KEY)
     assert await second.run_ready() == []
     assert provider.calls == 0
@@ -263,9 +267,9 @@ async def test_approval_for_v1_cannot_execute_v2(tmp_path: Path, profile: bool) 
     request = next(
         item.event.request
         for item in await original.history(**KEY)
-        if isinstance(item.event, InputRequestedEvent)
+        if isinstance(item.event, ApprovalRequestedEvent)
     )
-    response = InputResponse(request_id=request.request_id, actor_id="owner", value=True)
+    response = ApprovalResponse(request_id=request.request_id, actor_id="owner", approved=True)
     second_store = SqliteRuntimeStore(database)
     changed = runtime_for(
         second_store,
@@ -274,12 +278,12 @@ async def test_approval_for_v1_cannot_execute_v2(tmp_path: Path, profile: bool) 
         profile=profile,
         extensions=(extension,),
     )
-    with pytest.raises(ValueError, match=r"runtime\.tools"):
+    with pytest.raises(ValueError, match="execution binding"):
         await changed.restore(**KEY)
-    with pytest.raises(ValueError, match=r"runtime\.tools"):
-        await changed.submit_response(**KEY, response=response)
-    await original.submit_response(**KEY, response=response)
-    with pytest.raises(ValueError, match=r"runtime\.tools"):
+    with pytest.raises(ValueError, match="execution binding"):
+        await changed.submit_approval(**KEY, response=response)
+    await original.submit_approval(**KEY, response=response)
+    with pytest.raises(ValueError, match="execution binding"):
         await changed.run(**KEY)
     assert await changed.run_ready() == []
     assert calls == []
@@ -422,7 +426,9 @@ async def test_source_registry_additions_and_replacements_do_not_change_runtime_
     ]
     record = await store.read_session(**KEY)
     assert record is not None
-    assert record.metadata["runtime.tools"] == [original.model_dump(mode="json")]
+    assert [tool.model_dump(mode="json") for tool in record.binding.tools] == [
+        original.model_dump(mode="json")
+    ]
 
 
 @pytest.mark.parametrize("profile", [False, True])
@@ -465,7 +471,9 @@ async def test_model_cannot_mutate_runtime_tool_schema(tmp_path: Path, profile: 
     assert finished.outcome == "succeeded"
     record = await store.read_session(**KEY)
     assert record is not None
-    assert record.metadata["runtime.tools"] == [original.model_dump(mode="json")]
+    assert [tool.model_dump(mode="json") for tool in record.binding.tools] == [
+        original.model_dump(mode="json")
+    ]
 
 
 @pytest.mark.parametrize("profile", [False, True])
@@ -499,7 +507,7 @@ async def test_mutated_tool_definition_cannot_execute_pending_approval(
     runtime = runtime_for(
         store,
         provider,
-        (BoundTool(tool),),
+        (BoundTool.from_tool(tool),),
         profile=profile,
         extensions=(
             Extension(
@@ -523,7 +531,7 @@ async def test_mutated_tool_definition_cannot_execute_pending_approval(
     request = next(
         item.event.request
         for item in await runtime.history(**KEY)
-        if isinstance(item.event, InputRequestedEvent)
+        if isinstance(item.event, ApprovalRequestedEvent)
     )
     if change == "schema":
         tool.definition.input_schema["required"] = []
@@ -531,8 +539,9 @@ async def test_mutated_tool_definition_cannot_execute_pending_approval(
         tool.definition = tool.definition.model_copy(
             update={"version": "2"} if change == "version" else {"name": "deploy_v2"}
         )
-    await runtime.submit_response(
-        **KEY, response=InputResponse(request_id=request.request_id, actor_id="owner", value=True)
+    await runtime.submit_approval(
+        **KEY,
+        response=ApprovalResponse(request_id=request.request_id, actor_id="owner", approved=True),
     )
     assert (await runtime.run(**KEY)).state == RunState.COMPLETED
 
@@ -547,4 +556,6 @@ async def test_mutated_tool_definition_cannot_execute_pending_approval(
     assert finished.result == "tool definition changed after binding: deploy"
     record = await store.read_session(**KEY)
     assert record is not None
-    assert record.metadata["runtime.tools"] == [original.model_dump(mode="json")]
+    assert [tool.model_dump(mode="json") for tool in record.binding.tools] == [
+        original.model_dump(mode="json")
+    ]

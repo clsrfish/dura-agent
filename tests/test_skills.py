@@ -76,8 +76,8 @@ async def test_load_skill_is_explicit_and_pinned_at_assembly(tmp_path: Path) -> 
     directory = _skill(tmp_path, "writer")
     (directory / "template.txt").write_text("Original template")
     catalog = SkillCatalog.from_source(FileSystemSkillSource(tmp_path))
-    tool = BoundTool(LoadSkillTool(catalog))
-    resource_tool = BoundTool(LoadSkillResourceTool(catalog))
+    tool = BoundTool.from_tool(LoadSkillTool(catalog))
+    resource_tool = BoundTool.from_tool(LoadSkillResourceTool(catalog))
     assert "A useful writer skill" in tool.definition.description
     assert tool.definition.input_schema["properties"]["name"]["enum"] == ["writer"]
     assert resource_tool.definition.input_schema["properties"]["name"]["enum"] == ["writer"]
@@ -100,9 +100,9 @@ async def test_load_skill_is_explicit_and_pinned_at_assembly(tmp_path: Path) -> 
     assert await tool.invoke({"name": "writer"}) == original
     assert await resource_tool.invoke({"name": "writer", "path": "template.txt"}) == resource
     restored = SkillCatalog.from_snapshots(json.loads(json.dumps(catalog.snapshots())))
-    assert await BoundTool(LoadSkillTool(restored)).invoke({"name": "writer"}) == original
+    assert await BoundTool.from_tool(LoadSkillTool(restored)).invoke({"name": "writer"}) == original
     assert (
-        await BoundTool(LoadSkillResourceTool(restored)).invoke(
+        await BoundTool.from_tool(LoadSkillResourceTool(restored)).invoke(
             {"name": "writer", "path": "template.txt"}
         )
         == resource
@@ -182,7 +182,9 @@ def test_discovery_rejects_agents_root_symlink_escape(tmp_path: Path) -> None:
 
 
 async def test_load_skill_validates_arguments() -> None:
-    tool = BoundTool(LoadSkillTool(SkillCatalog([SkillDefinition(name="one", content="body")])))
+    tool = BoundTool.from_tool(
+        LoadSkillTool(SkillCatalog([SkillDefinition(name="one", content="body")]))
+    )
     for arguments in ({}, {"name": 1}, {"name": "missing"}, {"name": "one", "execute": True}):
         with pytest.raises(ToolExecutionError):
             await tool.invoke(arguments)  # type: ignore[arg-type]
@@ -199,7 +201,7 @@ async def test_resource_tool_returns_only_selected_resource_and_never_executes_s
         ),
     )
     catalog = SkillCatalog([skill])
-    tool = BoundTool(LoadSkillResourceTool(catalog))
+    tool = BoundTool.from_tool(LoadSkillResourceTool(catalog))
     for resource in skill.resources:
         arguments = {"name": "one", "path": resource.path}
         validate(arguments, tool.definition.input_schema)
@@ -211,7 +213,7 @@ async def test_resource_tool_returns_only_selected_resource_and_never_executes_s
         }
     assert "Selected guide" not in str(tool.definition.model_dump())
     assert "Skill instructions" not in str(tool.definition.model_dump())
-    assert (await BoundTool(LoadSkillTool(catalog)).invoke({"name": "one"})) == {
+    assert (await BoundTool.from_tool(LoadSkillTool(catalog)).invoke({"name": "one"})) == {
         "name": "one",
         "version": skill.version,
         "content": "Skill instructions",
@@ -240,7 +242,7 @@ async def test_resource_tool_returns_only_selected_resource_and_never_executes_s
     ],
 )
 async def test_resource_tool_rejects_invalid_requests(arguments) -> None:
-    tool = BoundTool(
+    tool = BoundTool.from_tool(
         LoadSkillResourceTool(
             SkillCatalog(
                 [
@@ -270,7 +272,7 @@ async def test_resource_tool_does_not_search_other_skills() -> None:
     )
     assert catalog.get("empty").to_tool_result()["resources"] == []
     with pytest.raises(ToolExecutionError, match="skill resource not found"):
-        await BoundTool(LoadSkillResourceTool(catalog)).invoke(
+        await BoundTool.from_tool(LoadSkillResourceTool(catalog)).invoke(
             {"name": "empty", "path": "guide.txt"}
         )
 
@@ -295,8 +297,8 @@ def test_resource_tool_binding_changes_with_skill_content() -> None:
         ]
     )
     assert (
-        BoundTool(LoadSkillResourceTool(original)).definition.binding
-        != BoundTool(LoadSkillResourceTool(changed)).definition.binding
+        BoundTool.from_tool(LoadSkillResourceTool(original)).definition.binding
+        != BoundTool.from_tool(LoadSkillResourceTool(changed)).definition.binding
     )
 
 

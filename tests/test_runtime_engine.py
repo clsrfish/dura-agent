@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from execution_helpers import consume_tool
 from pydantic import JsonValue
 from tool_arguments import AddArguments, EmptyArguments
 
@@ -14,10 +15,17 @@ from dura_agent.core.events import (
     OperationRequestedEvent,
     ReasoningEvent,
     SessionStartedEvent,
+    ToolCallDispatchedEvent,
     ToolCallFinishedEvent,
     UserMessageEvent,
 )
-from dura_agent.core.execution import Interceptor, LifecycleObserver, RunContext, RunObserver
+from dura_agent.core.execution import (
+    Interceptor,
+    LifecycleObserver,
+    OperationHandler,
+    RunContext,
+    RunObserver,
+)
 from dura_agent.core.model import (
     ModelMessage,
     ModelProvider,
@@ -27,10 +35,17 @@ from dura_agent.core.model import (
     UserModelMessage,
 )
 from dura_agent.core.operations import Operation
-from dura_agent.core.session import AgentSession, AgentSessionConfig, AgentSessionRecord
-from dura_agent.core.session.models import RunOutcome, RunState
+from dura_agent.core.session import AgentSessionRecord
+from dura_agent.core.session.models import (
+    AgentSessionConfig,
+    ExtensionBinding,
+    RunOutcome,
+    RunState,
+    SessionBinding,
+)
+from dura_agent.core.session.state import AgentSession
 from dura_agent.core.storage import EventEnvelope, RunLeaseLostError
-from dura_agent.core.tools import BoundTool, ToolExecutionError, ToolRegistry
+from dura_agent.core.tools import BoundTool, ToolDispatch, ToolExecutionError, ToolRegistry
 from dura_agent.core.tools.contracts import ToolCall
 from dura_agent.core.tools.function import FunctionTool
 from dura_agent.extensions.builtin.hitl import ApprovalConfig, ApprovalInterceptor
@@ -41,7 +56,6 @@ from dura_agent.extensions.builtin.tool_budget import (
 from dura_agent.extensions.builtin.tools import built_in_tools
 from dura_agent.runtime import AgentRuntime
 from dura_agent.runtime.execution.handler import build_operation_handler
-from dura_agent.runtime.execution.tool_call import perform_tool_call
 
 
 class StubProvider(ModelProvider):
@@ -126,7 +140,7 @@ def test_session_decides_next_operation_from_history() -> None:
             _record(
                 0,
                 SessionStartedEvent(
-                    session_id="session-1",
+                    session_id="session-1", config=AgentSessionConfig(max_operations_per_run=32)
                 ),
             ),
             _record(1, UserMessageEvent(session_id="session-1", content="hello")),
@@ -139,7 +153,7 @@ def test_session_decides_next_operation_from_history() -> None:
             _record(
                 0,
                 SessionStartedEvent(
-                    session_id="session-1",
+                    session_id="session-1", config=AgentSessionConfig(max_operations_per_run=32)
                 ),
             ),
             _record(1, UserMessageEvent(session_id="session-1", content="hello")),
@@ -203,25 +217,39 @@ async def test_single_operation_handler_resumes_remaining_batch_after_restart(
         for identifier in ("first", "second")
     )
 
-    async def execute(operation: Operation, session: AgentSession):
-        active = session.active_operation
-        assert active is not None and active.started is not None
-        assert active.operation == operation
-        assert active.operation is not operation
+    async def execute(context):
+        operation = context.call.operation
+        assert context.event_id and context.attempt_id and context.run_id
+        assert not hasattr(context, "session")
         dispatched.append((operation.kind, operation.operation_id))
         if operation.kind == "model":
             return ReasoningEvent(
                 session_id="session-1",
                 content="",
                 tool_calls=()
-                if any(isinstance(item.event, ReasoningEvent) for item in session.history)
+                if any(
+                    message.role == "assistant" for message in context.call.model_request.messages
+                )
                 else calls,
             )
-        return ToolCallFinishedEvent(
+        return ToolCallDispatchedEvent(
             session_id="session-1",
             tool_call_id=operation.operation_id,
+            operation_id=operation.operation_id,
+            tool_name=operation.name,
+            tool_version="1",
+            operation_fingerprint=operation.fingerprint,
+            request=ToolDispatch(arguments=operation.arguments),
+        )
+
+    async def consume(event, context):
+        return ToolCallFinishedEvent(
+            session_id=event.session_id,
+            tool_call_id=event.tool_call_id,
+            request_id=event.request.request_id,
+            actor_id="test",
             outcome="succeeded",
-            result=operation.arguments,
+            result=event.request.arguments,
         )
 
     database = tmp_path / "runtime.db"
@@ -229,7 +257,7 @@ async def test_single_operation_handler_resumes_remaining_batch_after_restart(
     def assemble():
         return AgentRuntime(
             store=SqliteRuntimeStore(database),
-            operation_handler=execute,
+            operation_handler=OperationHandler(execute=execute, consume_tool_call=consume),
             default_session_config=AgentSessionConfig(max_operations_per_run=2),
         )
 
@@ -263,7 +291,7 @@ def test_session_rejects_duplicate_tool_call_id() -> None:
             _record(
                 0,
                 SessionStartedEvent(
-                    session_id="session-1",
+                    session_id="session-1", config=AgentSessionConfig(max_operations_per_run=32)
                 ),
             ),
             _record(1, UserMessageEvent(session_id="session-1", content="hello")),
@@ -514,7 +542,7 @@ async def test_runtime_persists_tool_result_before_next_reasoning(
     )
     tools = ToolRegistry(
         [
-            BoundTool(
+            BoundTool.from_tool(
                 FunctionTool(
                     name="add",
                     description="Add two integers.",
@@ -546,6 +574,7 @@ async def test_runtime_persists_tool_result_before_next_reasoning(
         "operation_completed",
         "operation_requested",
         "operation_started",
+        "tool_call_dispatched",
         "tool_call_finished",
         "operation_completed",
         "operation_requested",
@@ -650,7 +679,7 @@ async def test_queued_message_is_not_promoted_before_pending_tool(
         provider=provider,
         tools=ToolRegistry(
             [
-                BoundTool(
+                BoundTool.from_tool(
                     FunctionTool(
                         name="test",
                         description="Test tool.",
@@ -688,9 +717,9 @@ async def test_known_tool_failure_is_persisted_as_failed(tmp_path: Path) -> None
     await store.initialize()
     session = _session()
     await store.create_session(
-        session_id=session.session_id,
-        config=session.record.config,
-        metadata={},
+        event=SessionStartedEvent(
+            session_id=session.session_id, config=session.record.config, metadata={}
+        )
     )
     await _acquire_run(store, session)
 
@@ -698,17 +727,18 @@ async def test_known_tool_failure_is_persisted_as_failed(tmp_path: Path) -> None
         del arguments
         raise ToolExecutionError("tool rejected the request")
 
-    result = await perform_tool_call(
+    result = await consume_tool(
         Operation(
             kind="tool",
             operation_id="tool-call-1",
             name="fail",
             arguments={},
         ),
-        session=session,
+        session_id=session.session_id,
+        owner="test-run",
         tools=ToolRegistry(
             [
-                BoundTool(
+                BoundTool.from_tool(
                     FunctionTool(
                         name="fail",
                         description="Always fails.",
@@ -728,10 +758,11 @@ async def test_known_tool_failure_is_persisted_as_failed(tmp_path: Path) -> None
 
 async def test_tool_execution_requires_a_run_owner_before_backend_access(tmp_path: Path) -> None:
     store = SqliteRuntimeStore(tmp_path / "uninitialized.db")
-    with pytest.raises(ValueError, match=r"session\.run_owner"):
-        await perform_tool_call(
+    with pytest.raises(ValueError, match="lease owner"):
+        await consume_tool(
             Operation(kind="tool", operation_id="call", name="echo", arguments={"text": "hello"}),
-            session=_session(),
+            session_id=_session().session_id,
+            owner="",
             tools=ToolRegistry(built_in_tools(enabled=("echo",))),
             tool_executions=store,
         )
@@ -743,9 +774,10 @@ async def test_tool_execution_rejects_model_operations_before_backend_access(
 ) -> None:
     database = tmp_path / "uninitialized.db"
     with pytest.raises(ValueError, match="requires a tool operation"):
-        await perform_tool_call(
+        await consume_tool(
             Operation(kind="model", name="echo", arguments={"text": "hello"}),
-            session=_session(),
+            session_id=_session().session_id,
+            owner="test-run",
             tools=ToolRegistry(built_in_tools(enabled=("echo",))),
             tool_executions=SqliteRuntimeStore(database),
         )
@@ -827,15 +859,15 @@ async def test_permission_interceptor_preserves_other_tool_calls(tmp_path: Path)
 
 
 @pytest.mark.parametrize(
-    "missing_key",
+    "field",
     [
-        "runtime.interceptors",
-        "runtime.call_extensions",
-        "runtime.tools",
-        "runtime.tool_extensions",
+        "profile_name",
+        "config",
+        "tools",
+        "extensions",
     ],
 )
-async def test_runtime_requires_current_binding_metadata(tmp_path: Path, missing_key: str) -> None:
+async def test_runtime_requires_matching_typed_binding(tmp_path: Path, field: str) -> None:
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = AgentRuntime(
         store=store,
@@ -844,25 +876,24 @@ async def test_runtime_requires_current_binding_metadata(tmp_path: Path, missing
         ),
     )
     await runtime.initialize()
+    differences = {
+        "profile_name": "other",
+        "config": AgentSessionConfig(max_operations_per_run=8),
+        "tools": tuple(tool.definition for tool in built_in_tools(enabled=("echo",))),
+        "extensions": (ExtensionBinding(id="retry", version="1", points=("model_call",)),),
+    }
     await store.create_session(
-        session_id="unbound",
-        config=AgentSessionConfig(max_operations_per_run=32),
-        metadata={
-            key: []
-            for key in (
-                "runtime.interceptors",
-                "runtime.call_extensions",
-                "runtime.tools",
-                "runtime.tool_extensions",
-            )
-            if key != missing_key
-        },
+        event=SessionStartedEvent(
+            session_id="unbound",
+            config=AgentSessionConfig(max_operations_per_run=8 if field == "config" else 32),
+            binding=SessionBinding(**{field: differences[field]}),
+        )
     )
     await store.enqueue(
         session_id="unbound",
         event=UserMessageEvent(session_id="unbound", content="hello"),
     )
-    with pytest.raises(ValueError, match=missing_key.replace(".", r"\.")):
+    with pytest.raises(ValueError, match="execution binding"):
         await runtime.restore(session_id="unbound")
     assert await runtime.run_ready() == []
 
@@ -875,20 +906,26 @@ async def test_runtime_pins_call_extension_bindings(tmp_path: Path) -> None:
     original = AgentRuntime(
         store=store,
         operation_handler=handler,
-        default_session_metadata={"runtime.call_extensions": [{"id": "retry", "version": "1"}]},
+        session_binding=SessionBinding(
+            extensions=(ExtensionBinding(id="retry", version="1", points=("model_call",)),)
+        ),
     )
     await original.initialize()
     await original.submit_message(session_id="session-1", content="hello")
     changed = AgentRuntime(
         store=store,
         operation_handler=handler,
-        default_session_metadata={"runtime.call_extensions": [{"id": "retry", "version": "2"}]},
+        session_binding=SessionBinding(
+            extensions=(ExtensionBinding(id="retry", version="2", points=("model_call",)),)
+        ),
     )
-    with pytest.raises(ValueError, match=r"runtime\.call_extensions"):
+    with pytest.raises(ValueError, match="execution binding"):
         await changed.restore(session_id="session-1")
     assert await changed.run_ready() == []
     restored = await original.restore(session_id="session-1")
-    assert restored.record.metadata["runtime.call_extensions"] == [{"id": "retry", "version": "1"}]
+    assert restored.record.binding.extensions == (
+        ExtensionBinding(id="retry", version="1", points=("model_call",)),
+    )
 
 
 async def test_builtin_argument_error_is_persisted_as_failed(
@@ -898,20 +935,21 @@ async def test_builtin_argument_error_is_persisted_as_failed(
     await store.initialize()
     session = _session()
     await store.create_session(
-        session_id=session.session_id,
-        config=session.record.config,
-        metadata={},
+        event=SessionStartedEvent(
+            session_id=session.session_id, config=session.record.config, metadata={}
+        )
     )
     await _acquire_run(store, session)
 
-    result = await perform_tool_call(
+    result = await consume_tool(
         Operation(
             kind="tool",
             operation_id="tool-call-1",
             name="echo",
             arguments={},
         ),
-        session=session,
+        session_id=session.session_id,
+        owner="test-run",
         tools=ToolRegistry(built_in_tools(enabled=("echo",))),
         tool_executions=store,
     )
@@ -946,7 +984,7 @@ async def test_concurrent_run_is_rejected_before_tool_recovery(
         provider=provider,
         tools=ToolRegistry(
             [
-                BoundTool(
+                BoundTool.from_tool(
                     FunctionTool(
                         name="blocking",
                         description="Blocks until released.",
@@ -982,9 +1020,9 @@ async def test_execution_recovers_uncertain_tool_without_runtime(
     call = Operation(operation_id="tool-call-1", kind="tool", name="side_effect", arguments={})
     session = _session()
     await store.create_session(
-        session_id=session.session_id,
-        config=session.record.config,
-        metadata={},
+        event=SessionStartedEvent(
+            session_id=session.session_id, config=session.record.config, metadata={}
+        )
     )
     await _acquire_run(store, session)
     await store.claim_tool_call(
@@ -1000,12 +1038,13 @@ async def test_execution_recovers_uncertain_tool_without_runtime(
         invocations += 1
         return "done"
 
-    result = await perform_tool_call(
+    result = await consume_tool(
         call,
-        session=session,
+        session_id=session.session_id,
+        owner="test-run",
         tools=ToolRegistry(
             [
-                BoundTool(
+                BoundTool.from_tool(
                     FunctionTool(
                         name="side_effect",
                         description="Perform a side effect.",
@@ -1029,7 +1068,7 @@ async def _acquire_run(store: SqliteRuntimeStore, session: AgentSession) -> None
         owner="test-run",
         lease_seconds=60,
     )
-    session.run_owner = "test-run"
+    assert not hasattr(session, "run_owner")
 
 
 async def _runtime(

@@ -60,8 +60,8 @@ async def test_logging_extension_observes_commits_not_replay(
         profile=profile(ExtensionSpec(id="logging", version="1")),
     )
     await runtime.initialize()
-    await runtime.submit_message(**KEY, content="PRIVATE user input")
     with caplog.at_level(logging.INFO, logger="dura_agent.events"):
+        await runtime.submit_message(**KEY, content="PRIVATE user input")
         assert (await runtime.run(**KEY)).state == RunState.COMPLETED
         records = [record for record in caplog.records if record.name == "dura_agent.events"]
         history = await runtime.history(**KEY)
@@ -120,7 +120,7 @@ async def test_control_contribution_configuration_is_still_durably_bound(tmp_pat
             ExtensionSpec(id="hitl", version="1", config={"approval": {"denied_tools": ["echo"]}})
         ),
     )
-    with pytest.raises(ValueError, match="different profile configuration"):
+    with pytest.raises(ValueError, match="execution binding"):
         await resumed.restore(**KEY)
 
 
@@ -168,7 +168,7 @@ async def test_profile_call_wrapper_configuration_is_durably_bound(tmp_path: Pat
         if isinstance(item.event, ReasoningEvent)
     ] == ["original"]
     await assemble("original").restore(**KEY)
-    with pytest.raises(ValueError, match="different profile configuration"):
+    with pytest.raises(ValueError, match="execution binding"):
         await assemble("changed").restore(**KEY)
     assert not await assemble("changed").run_ready()
 
@@ -215,7 +215,7 @@ async def test_programmatic_call_wrapper_version_is_durably_bound(
     await first.initialize()
     await first.submit_message(**KEY, content="Pending work")
     await assemble("1").restore(**KEY)
-    with pytest.raises(ValueError, match="different profile configuration"):
+    with pytest.raises(ValueError, match="execution binding"):
         await assemble("2").restore(**KEY)
     assert not await assemble("2").run_ready()
 

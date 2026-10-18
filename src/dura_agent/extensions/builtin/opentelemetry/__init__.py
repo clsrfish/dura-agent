@@ -19,7 +19,7 @@ missing contexts are not invented. Attaching this observer to a runtime does
 not trace replay; explicitly invoking it with historical events would do so.
 
 For event-only audit spans, only IDs, event types, timestamps, versions, operation kinds and
-outcomes are exported. Arguments, operation names, messages, input requests,
+outcomes are exported. Arguments, operation names, messages, requests,
 responses, tool results, and exception contents are never exported. IDs should
 be opaque identifiers, not user content. Audit metrics use low-cardinality event type
 and outcome labels, never event, session, operation or agent IDs.
@@ -181,12 +181,16 @@ class OpenTelemetryObserver:
             attributes["dura_agent.operation.kind"] = operation.kind
         if event.event_type == "operation_completed":
             attributes["dura_agent.operation.outcome"] = event.outcome
-        if event.event_type == "input_requested":
-            attributes["dura_agent.input.request_id"] = event.request.request_id
-        if event.event_type == "input_received":
-            attributes["dura_agent.input.request_id"] = event.response.request_id
-        if event.event_type == "input_expired":
-            attributes["dura_agent.input.request_id"] = event.request_id
+        if event.event_type == "tool_call_dispatched":
+            attributes["dura_agent.tool.request_id"] = event.request.request_id
+        if event.event_type == "approval_requested":
+            attributes["dura_agent.approval.request_id"] = event.request.request_id
+        if event.event_type == "approval_resolved":
+            attributes["dura_agent.approval.request_id"] = event.response.request_id
+        if event.event_type == "approval_expired":
+            attributes["dura_agent.approval.request_id"] = event.request_id
+        if event.event_type == "tool_call_finished" and event.request_id is not None:
+            attributes["dura_agent.tool.request_id"] = event.request_id
 
         links: list[Link] = []
         causation_id = event.causation_id

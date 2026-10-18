@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Awaitable, Sequence
 from contextlib import suppress
@@ -10,32 +11,38 @@ from uuid import uuid4
 from pydantic import JsonValue
 
 from dura_agent.core._async import cancel_and_join
+from dura_agent.core.approval import ApprovalResponse
 from dura_agent.core.events import (
+    ApprovalResolvedEvent,
     Event,
     EventId,
-    InputReceivedEvent,
     OperationResolvedEvent,
     ReasoningEvent,
-    SessionId,
+    SessionStartedEvent,
+    ToolCallDispatchedEvent,
     ToolCallFinishedEvent,
     UserMessageEvent,
 )
 from dura_agent.core.execution import (
     EventObserver,
     Interceptor,
+    OperationContext,
     OperationHandler,
     RunContext,
     RunObserver,
+    bind_interceptors,
 )
-from dura_agent.core.interaction import InputResponse
-from dura_agent.core.session import AgentSession, AgentSessionConfig, AgentSessionRecord
+from dura_agent.core.session import AgentSessionConfig, AgentSessionRecord
 from dura_agent.core.session.models import (
     RunOutcome,
     RunState,
+    SessionBinding,
+    SessionId,
     SessionRunFailure,
     SessionRunResult,
     SessionRunSuccess,
 )
+from dura_agent.core.session.state import AgentSession
 from dura_agent.core.storage import EnqueueResult, EventEnvelope, RunLeaseLostError, RuntimeStore
 from dura_agent.core.tools.contracts import ToolDefinition
 from dura_agent.runtime.loop import run_loop
@@ -54,6 +61,7 @@ class AgentRuntime:
         run_observers: Sequence[RunObserver] = (),
         default_session_config: AgentSessionConfig | None = None,
         default_session_metadata: dict[str, JsonValue] | None = None,
+        session_binding: SessionBinding | None = None,
         run_lease_seconds: int = 3600,
         model_call_interceptors: Sequence[Interceptor] = (),
         tool_call_interceptors: Sequence[Interceptor] = (),
@@ -66,27 +74,14 @@ class AgentRuntime:
             raise ValueError("operation_timeout_seconds must be positive")
         self._model_call_interceptors = tuple(model_call_interceptors)
         self._tool_call_interceptors = tuple(tool_call_interceptors)
-        interceptor_points = (
-            ("model_call", self._model_call_interceptors),
-            ("tool_call", self._tool_call_interceptors),
+        interceptors = bind_interceptors(
+            self._model_call_interceptors, self._tool_call_interceptors
         )
-        for hook, interceptors in interceptor_points:
-            if len({interceptor.id for interceptor in interceptors}) != len(interceptors):
-                raise ValueError(f"interceptor ids must be unique within {hook}")
-            for interceptor in interceptors:
-                phases = interceptor.phases
-                if (
-                    not phases
-                    or len(set(phases)) != len(phases)
-                    or any(phase not in ("before", "after") for phase in phases)
-                ):
-                    raise ValueError("interceptor phases must be unique before/after values")
         self._event_observers = tuple(event_observers)
         self._operation_timeout_seconds = operation_timeout_seconds
         self._observation_timeout_seconds = min(operation_timeout_seconds, 5.0)
         self._store = store
         self._operation_handler = operation_handler
-        self._model_tools = tuple(tool.model_copy(deep=True) for tool in model_tools)
         self._run_observers = tuple(run_observers)
         self._default_session_config = default_session_config or AgentSessionConfig(
             max_operations_per_run=32
@@ -95,21 +90,17 @@ class AgentRuntime:
             dict(default_session_metadata) if default_session_metadata else {}
         )
         self._run_lease_seconds = run_lease_seconds
-        manifest: JsonValue = [
-            {
-                "hook": hook,
-                "id": interceptor.id,
-                "version": interceptor.version,
-                "config": interceptor.binding,
-                "phases": list(interceptor.phases),
-            }
-            for hook, interceptors in interceptor_points
-            for interceptor in interceptors
-        ]
-        self._default_session_metadata["runtime.interceptors"] = manifest
-        self._default_session_metadata.setdefault("runtime.call_extensions", [])
-        self._default_session_metadata.setdefault("runtime.tools", [])
-        self._default_session_metadata.setdefault("runtime.tool_extensions", [])
+        tools = tuple(sorted(model_tools, key=lambda item: item.name))
+        self._binding = (
+            session_binding or SessionBinding(tools=tools, interceptors=interceptors)
+        ).model_copy(deep=True)
+        if self._binding.tools != tools or self._binding.interceptors != interceptors:
+            raise ValueError("Session binding does not match configured tools or interceptors")
+        if (
+            self._binding.config is not None
+            and self._binding.config != self._default_session_config
+        ):
+            raise ValueError("Session binding does not match configured defaults")
 
     @property
     def default_session_config(self) -> AgentSessionConfig:
@@ -126,22 +117,27 @@ class AgentRuntime:
         metadata: dict[str, JsonValue] | None = None,
     ) -> AgentSessionRecord:
         if (
-            "agent.profile_fingerprint" in self._default_session_metadata
+            self._binding.config is not None
             and config is not None
             and config != self._default_session_config
         ):
             raise ValueError("profile-bound session configuration cannot be overridden")
         session_metadata = dict(self._default_session_metadata)
         if metadata:
-            reserved = set(metadata).intersection(self._default_session_metadata)
-            if any(metadata[key] != session_metadata[key] for key in reserved):
-                raise ValueError("bound session metadata cannot be overridden")
             session_metadata.update(metadata)
-        return await self._store.create_session(
+        event = SessionStartedEvent(
             session_id=session_id,
             config=config or self._default_session_config,
+            binding=self._binding,
             metadata=session_metadata,
         )
+        envelope = await self._store.create_session(event=event)
+        if envelope.event.event_id == event.event_id:
+            await self._observe((envelope,))
+        record = await self._store.read_session(session_id=session_id)
+        if record is None:
+            raise LookupError(f"created Session has no query record: {session_id}")
+        return record
 
     async def submit_message(
         self,
@@ -168,11 +164,11 @@ class AgentRuntime:
             event=event,
         )
 
-    async def submit_response(
+    async def submit_approval(
         self,
         *,
         session_id: SessionId,
-        response: InputResponse,
+        response: ApprovalResponse,
         event_id: EventId | None = None,
     ) -> EnqueueResult:
         """Accept an application-authenticated actor's reply; identity is not authentication."""
@@ -182,34 +178,59 @@ class AgentRuntime:
         self._validate_session_binding(record)
         return await self._store.enqueue(
             session_id=session_id,
-            event=InputReceivedEvent(
+            event=ApprovalResolvedEvent(
                 session_id=session_id,
                 event_id=event_id or str(uuid4()),
                 response=response,
             ),
         )
 
+    async def submit_tool_result(
+        self,
+        *,
+        session_id: SessionId,
+        tool_call_id: str,
+        request_id: str,
+        actor_id: str,
+        result: JsonValue,
+        outcome: Literal["succeeded", "failed", "unknown"] = "succeeded",
+        event_id: EventId | None = None,
+    ) -> EnqueueResult:
+        """Accept an authenticated executor's result for a pending tool dispatch."""
+        record = await self._store.read_session(session_id=session_id)
+        if record is None:
+            raise LookupError(f"agent session does not exist: {session_id}")
+        self._validate_session_binding(record)
+        return await self._store.enqueue(
+            session_id=session_id,
+            event=ToolCallFinishedEvent(
+                session_id=session_id,
+                event_id=event_id or str(uuid4()),
+                tool_call_id=tool_call_id,
+                request_id=request_id,
+                actor_id=actor_id,
+                outcome=outcome,
+                result=result,
+            ),
+        )
+
     async def run_ready(self, *, limit: int = 100) -> list[SessionRunResult]:
         """Process one bounded batch; an application worker calls this after startup or wakeup."""
         outcomes: list[SessionRunResult] = []
-        bindings = {
-            key: self._default_session_metadata.get(key)
-            for key in (
-                "agent.profile_name",
-                "agent.profile_fingerprint",
-                "agent.execution_fingerprint",
-                "runtime.interceptors",
-                "runtime.call_extensions",
-                "runtime.tools",
-                "runtime.tool_extensions",
-            )
-        }
-        for session_id in await self._store.ready_sessions(limit=limit, bindings=bindings):
+        for session_id in await self._store.ready_sessions(
+            limit=limit,
+            binding=self._binding,
+            unhandled_tools=(
+                self._operation_handler.unhandled_tools
+                if self._operation_handler.consume_tool_call is not None
+                else None
+            ),
+        ):
             try:
                 record = await self._store.read_session(session_id=session_id)
                 if record is None:
                     continue
-                if any(record.metadata.get(key) != expected for key, expected in bindings.items()):
+                if not record.binding.matches(self._binding):
                     continue
                 outcome = await self.run(session_id=session_id)
             except Exception as error:
@@ -260,7 +281,13 @@ class AgentRuntime:
                 correlation_id=state.requested.correlation_id,
             )
             events: list[Event] = [resolved]
-            if state.operation.kind == "tool":
+            if state.tool_result is not None and state.tool_result.outcome != "unknown":
+                saved = state.tool_result
+                if outcome != saved.outcome or json.dumps(
+                    result, sort_keys=True, allow_nan=False
+                ) != json.dumps(saved.result, sort_keys=True, allow_nan=False):
+                    raise ValueError("reconciliation cannot replace a committed tool result")
+            elif state.operation.kind == "tool":
                 events.append(
                     ToolCallFinishedEvent(
                         session_id=session_id,
@@ -365,11 +392,10 @@ class AgentRuntime:
 
         primary_error: BaseException | None = None
         try:
-            profile_name = self._default_session_metadata.get("agent.profile_name")
             context = RunContext(
                 run_id=run_id,
                 session_id=session_id,
-                agent_name=profile_name if isinstance(profile_name, str) else None,
+                agent_name=self._binding.profile_name,
             )
             observation = asyncio.create_task(
                 observe(
@@ -459,7 +485,6 @@ class AgentRuntime:
         lease_lost: asyncio.Event,
     ) -> RunOutcome:
         session = await self.restore(session_id=session_id)
-        session.run_owner = run_id
         promoted = None
         if session.active_operation is None and session.next_operation() is None:
             previous_index = session.next_event_index
@@ -472,7 +497,6 @@ class AgentRuntime:
                 session = await self.restore(
                     session_id=session_id,
                 )
-                session.run_owner = run_id
                 await self._observe(
                     tuple(
                         envelope
@@ -511,10 +535,36 @@ class AgentRuntime:
             await self._observe((reply,))
             return True
 
+        async def consume_tool_call(
+            event: ToolCallDispatchedEvent,
+            invocation: OperationContext,
+        ) -> None:
+            consumer = self._operation_handler.consume_tool_call
+            if consumer is None:
+                return
+            result = await consumer(event, invocation)
+            if result is not None:
+                if lease_lost.is_set():
+                    raise RunLeaseLostError(f"run lease lost for {session_id}")
+                if (
+                    result.tool_call_id != event.tool_call_id
+                    or result.request_id != event.request.request_id
+                    or result.session_id != event.session_id
+                ):
+                    raise ValueError("tool consumer returned a result for a different call")
+                await self._store.enqueue(session_id=session_id, event=result)
+
         operations_completed = await run_loop(
             session,
+            run=RunContext(
+                run_id=run_id,
+                session_id=session_id,
+                agent_name=self._binding.profile_name,
+                start_event_index=session.next_event_index,
+            ),
             execute_operation=self._operation_handler,
-            model_tools=self._model_tools,
+            consume_tool_call=consume_tool_call,
+            model_tools=self._binding.tools,
             record_events=record,
             promote_response=promote_response,
             model_call_interceptors=self._model_call_interceptors,
@@ -592,10 +642,15 @@ class AgentRuntime:
         history = await self._store.read_history(
             session_id=session_id,
         )
-        return AgentSession(
-            record=record,
-            history=history,
-        )
+        session = AgentSession.from_history(history)
+        if (
+            record.config != session.record.config
+            or not record.binding.matches(session.record.binding)
+            or record.metadata != session.record.metadata
+        ):
+            raise ValueError("Session record differs from its creation fact")
+        self._validate_session_binding(session.record)
+        return session
 
     async def _ensure_session(
         self,
@@ -613,22 +668,8 @@ class AgentRuntime:
         self._validate_session_binding(existing)
 
     def _validate_session_binding(self, record: AgentSessionRecord) -> None:
-        for key in (
-            "agent.profile_name",
-            "agent.profile_fingerprint",
-            "agent.execution_fingerprint",
-            "runtime.interceptors",
-            "runtime.call_extensions",
-            "runtime.tools",
-            "runtime.tool_extensions",
-        ):
-            expected = self._default_session_metadata.get(key)
-            actual = record.metadata.get(key)
-            if expected is not None and actual != expected:
-                raise ValueError(
-                    "agent session belongs to a different profile configuration: "
-                    f"{key} expected {expected!r}, got {actual!r}"
-                )
+        if not record.binding.matches(self._binding):
+            raise ValueError("Session execution binding does not match this runtime")
 
     async def history(
         self,

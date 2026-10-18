@@ -68,7 +68,9 @@ async def test_builtin_skill_and_echo_use_the_same_tool_contribution(tmp_path: P
     )
     assert isinstance(event.result, dict) and event.result["content"] == "Write."
     session = await runtime.restore(**KEY)
-    assert session.metadata["runtime.tool_extensions"] == [{"id": "builtin_tools", "version": "1"}]
+    assert [(item.id, item.version) for item in session.record.binding.extensions] == [
+        ("builtin_tools", "1")
+    ]
 
 
 async def test_builtin_tools_can_be_selected_through_typed_extension_spec(tmp_path: Path) -> None:
@@ -138,8 +140,8 @@ async def test_no_tools_are_enabled_implicitly(tmp_path: Path) -> None:
     runtime = create_runtime(store=store, tool_executions=store, provider=Provider())
     await runtime.initialize()
     record = await runtime.create_session(**KEY)
-    assert record.metadata["runtime.tools"] == []
-    assert record.metadata["runtime.tool_extensions"] == []
+    assert [tool.model_dump(mode="json") for tool in record.binding.tools] == []
+    assert record.binding.extensions == ()
     with pytest.raises(ValueError, match="at least one"):
         builtin_tools_extension()
 
@@ -149,7 +151,7 @@ def test_duplicate_contributed_tool_names_fail_before_execution(
     tmp_path: Path, separate_extensions: bool
 ) -> None:
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
-    tool = BoundTool(
+    tool = BoundTool.from_tool(
         FunctionTool(
             name="same", description="", arguments_type=EmptyArguments, function=lambda _: None
         )
@@ -170,7 +172,7 @@ def test_duplicate_contributed_tool_names_fail_before_execution(
 
 async def test_tool_extension_identity_and_version_are_bound(tmp_path: Path) -> None:
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
-    tool = BoundTool(
+    tool = BoundTool.from_tool(
         FunctionTool(
             name="same", description="", arguments_type=EmptyArguments, function=lambda _: None
         )
@@ -188,7 +190,7 @@ async def test_tool_extension_identity_and_version_are_bound(tmp_path: Path) -> 
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Work")
     for changed in (assemble("changed", "1"), assemble("original", "2")):
-        with pytest.raises(ValueError, match=r"runtime\.tool_extensions"):
+        with pytest.raises(ValueError, match="execution binding"):
             await changed.restore(**KEY)
         assert await changed.run_ready() == []
 
@@ -209,7 +211,7 @@ async def test_tool_factory_configuration_is_bound_even_with_same_definition(
             id="configured_tool",
             version="1",
             tools=(
-                BoundTool(
+                BoundTool.from_tool(
                     FunctionTool(
                         name="configured",
                         description="",
@@ -245,12 +247,12 @@ async def test_tool_factory_configuration_is_bound_even_with_same_definition(
     original = assemble("one")
     await original.initialize()
     await original.submit_message(**KEY, content="Work")
-    with pytest.raises(ValueError, match=r"agent\.execution_fingerprint"):
+    with pytest.raises(ValueError, match="execution binding"):
         await assemble("two").restore(**KEY)
 
 
 async def test_execution_accepts_core_catalog_without_concrete_registry(tmp_path: Path) -> None:
-    tool = BoundTool(
+    tool = BoundTool.from_tool(
         FunctionTool(
             name="echo", description="", arguments_type=EchoArguments, function=lambda _: "custom"
         )

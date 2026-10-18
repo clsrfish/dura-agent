@@ -5,16 +5,18 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
+from dura_agent.core.approval import ApprovalRequest, ApprovalResponse, validate_approval
 from dura_agent.core.execution import (
+    BeforeInterception,
     Continue,
     InterceptorContext,
     InterceptorDecision,
     Reject,
     Suspend,
 )
-from dura_agent.core.interaction import InputRequest, InputResponse, validate_response
 from dura_agent.core.operations import Operation
 from dura_agent.core.tools import BoundTool
+from dura_agent.core.tools.contracts import ToolDispatch
 from dura_agent.extensions.builtin.hitl import (
     ApprovalConfig,
     ApprovalInterceptor,
@@ -28,7 +30,7 @@ from dura_agent.extensions.builtin.tool_budget import (
 
 
 def context(name: str = "deploy") -> InterceptorContext:
-    return InterceptorContext(session_id="session", operation=Operation(kind="tool", name=name))
+    return BeforeInterception(session_id="session", operation=Operation(kind="tool", name=name))
 
 
 async def test_tool_budget_is_stateless_and_uses_readonly_context() -> None:
@@ -76,14 +78,19 @@ async def test_permissions_round_trip_approval(approved: bool) -> None:
     before = operation_context.operation.fingerprint
     suspended = await interceptor.intercept(operation_context)
     assert isinstance(suspended, Suspend)
-    assert suspended.request.kind == "approval"
-    assert suspended.request.input_schema == {"type": "boolean"}
-    persisted_request = InputRequest.model_validate_json(suspended.request.model_dump_json())
-    response = InputResponse(
-        request_id=persisted_request.request_id, actor_id="owner", value=approved
+    assert not hasattr(suspended.request, "kind")
+    assert not hasattr(suspended.request, "input_schema")
+    persisted_request = ApprovalRequest.model_validate_json(suspended.request.model_dump_json())
+    response = ApprovalResponse(
+        request_id=persisted_request.request_id, actor_id="owner", approved=approved
     )
     resumed = await interceptor.intercept(
-        replace(operation_context, request=persisted_request, response=response)
+        replace(
+            operation_context,
+            request=persisted_request,
+            response=response,
+            responded_at=datetime.now(UTC),
+        )
     )
     assert isinstance(resumed, Continue if approved else Reject)
     assert operation_context.operation.fingerprint == before
@@ -94,50 +101,41 @@ async def test_permissions_round_trip_approval(approved: bool) -> None:
     [
         ("stranger", "request", True, "actor"),
         ("owner", "another-request", True, "request_id"),
-        ("owner", "request", "yes", "schema"),
-        ("owner", "request", 1, "schema"),
-        ("owner", "request", None, "schema"),
+        ("owner", "request", "yes", "boolean"),
+        ("owner", "request", 1, "boolean"),
+        ("owner", "request", None, "boolean"),
     ],
 )
 def test_invalid_approval_response(
     actor: str, request_id: str, value: JsonValue, message: str
 ) -> None:
-    request = InputRequest(
-        request_id="request",
-        kind="approval",
-        prompt="Approve?",
-        input_schema={"type": "boolean"},
-        allowed_actors=("owner",),
-    )
+    request = ApprovalRequest(request_id="request", prompt="Approve?", allowed_actors=("owner",))
     with pytest.raises(ValueError, match=message):
-        validate_response(
-            request, InputResponse(request_id=request_id, actor_id=actor, value=value)
+        validate_approval(
+            request, ApprovalResponse(request_id=request_id, actor_id=actor, approved=value)
         )
 
 
 def test_expired_request_rejects_response() -> None:
-    request = InputRequest(
-        kind="input",
+    request = ApprovalRequest(
         prompt="Reply",
-        input_schema={},
         expires_at=datetime.now(UTC) - timedelta(seconds=1),
+        allowed_actors=("operator",),
     )
     with pytest.raises(ValueError, match="expired"):
-        validate_response(
-            request, InputResponse(request_id=request.request_id, actor_id="owner", value="reply")
+        validate_approval(
+            request,
+            ApprovalResponse(request_id=request.request_id, actor_id="operator", approved=True),
         )
 
 
 def test_future_expiry_and_local_schema_references() -> None:
-    request = InputRequest(
-        kind="input",
-        prompt="Reply",
-        input_schema={"$defs": {"reply": {"type": "string"}}, "$ref": "#/$defs/reply"},
+    request = ToolDispatch(
+        arguments={"prompt": "Reply"},
+        result_schema={"$defs": {"reply": {"type": "string"}}, "$ref": "#/$defs/reply"},
         expires_at=datetime.now(UTC) + timedelta(hours=1),
     )
-    validate_response(
-        request, InputResponse(request_id=request.request_id, actor_id="owner", value="reply")
-    )
+    request.validate_result("reply", actor_id="owner", received_at=datetime.now(UTC))
 
 
 @pytest.mark.parametrize(
@@ -145,11 +143,9 @@ def test_future_expiry_and_local_schema_references() -> None:
     ["https://example.invalid/schema", "http://example.invalid/schema", "file:///schema"],
 )
 def test_external_schema_reference_fails_closed_without_fetching(reference: str) -> None:
-    request = InputRequest(kind="input", prompt="Reply", input_schema={"$ref": reference})
+    request = ToolDispatch(arguments={"prompt": "Reply"}, result_schema={"$ref": reference})
     with pytest.raises(ValueError, match="schema"):
-        validate_response(
-            request, InputResponse(request_id=request.request_id, actor_id="owner", value="reply")
-        )
+        request.validate_result("reply", actor_id="owner", received_at=datetime.now(UTC))
 
 
 async def test_resume_uses_receipt_time_not_worker_time() -> None:
@@ -160,9 +156,9 @@ async def test_resume_uses_receipt_time_not_worker_time() -> None:
     assert isinstance(suspended, Suspend)
     expires_at = datetime.now(UTC) - timedelta(hours=1)
     request = suspended.request.model_copy(update={"expires_at": expires_at})
-    response = InputResponse(request_id=request.request_id, actor_id="owner", value=True)
+    response = ApprovalResponse(request_id=request.request_id, actor_id="owner", approved=True)
     received_at = expires_at - timedelta(seconds=1)
-    validate_response(request, response, now=received_at)
+    validate_approval(request, response, now=received_at)
     assert isinstance(
         await interceptor.intercept(
             replace(context(), request=request, response=response, responded_at=received_at)
@@ -176,42 +172,46 @@ async def test_resume_uses_receipt_time_not_worker_time() -> None:
 
 
 def test_validation_rejects_naive_receipt_time() -> None:
-    request = InputRequest(kind="input", prompt="Reply", input_schema={})
-    response = InputResponse(request_id=request.request_id, actor_id="owner", value=True)
+    request = ApprovalRequest(prompt="Reply", allowed_actors=("operator",))
+    response = ApprovalResponse(request_id=request.request_id, actor_id="owner", approved=True)
     with pytest.raises(ValueError, match="timezone-aware"):
-        validate_response(request, response, now=datetime(2025, 1, 1))
+        validate_approval(request, response, now=datetime(2025, 1, 1))
 
 
 def test_invalid_schema_rejected_at_configuration() -> None:
     with pytest.raises(ValueError, match="schema"):
-        InputRequest(kind="input", prompt="Reply", input_schema={"type": "nonsense"})
+        ToolDispatch(arguments={"prompt": "Reply"}, result_schema={"type": "invalid"})
 
 
 def test_input_contract_validation() -> None:
-    with pytest.raises(ValueError, match="allowed actors"):
-        InputRequest(kind="approval", prompt="Approve?", input_schema={})
+    with pytest.raises(ValueError, match="allowed_actors"):
+        ApprovalRequest(prompt="Approve?", allowed_actors=())
     with pytest.raises(ValueError, match="allowed actors"):
         ApprovalInterceptor(config=ApprovalConfig(approval_tools=("deploy",)))
     with pytest.raises(ValueError, match="actor"):
-        InputResponse(request_id="request", actor_id=" ", value=True)
+        ApprovalResponse(request_id="request", actor_id=" ", approved=True)
     with pytest.raises(ValueError, match="actor"):
         InputConfig(allowed_actors=[""])
     with pytest.raises(ValidationError, match="timezone"):
-        InputRequest(kind="input", prompt="Reply", input_schema={}, expires_at=datetime(2025, 1, 1))
+        ApprovalRequest(
+            prompt="Reply", expires_at=datetime(2025, 1, 1), allowed_actors=("operator",)
+        )
     with pytest.raises(ValueError):
-        InputResponse(request_id="request", actor_id="owner", value=float("nan"))
+        ApprovalResponse(request_id="request", actor_id="owner", approved=float("nan"))
 
 
 async def test_missing_or_substituted_pending_request_cannot_approve() -> None:
     interceptor = ApprovalInterceptor(
         config=ApprovalConfig(approval_tools=("deploy",), allowed_actors=("owner",))
     )
-    response = InputResponse(request_id="request", actor_id="owner", value=True)
-    with pytest.raises(ValueError, match="original pending request"):
+    response = ApprovalResponse(request_id="request", actor_id="owner", approved=True)
+    with pytest.raises(ValueError, match="matching request"):
         await interceptor.intercept(replace(context(), response=response))
-    request = InputRequest(request_id="request", kind="input", prompt="Reply", input_schema={})
+    request = ApprovalRequest(request_id="request", prompt="Reply", allowed_actors=("operator",))
     with pytest.raises(ValueError, match="permission policy"):
-        await interceptor.intercept(replace(context(), request=request, response=response))
+        await interceptor.intercept(
+            replace(context(), request=request, response=response, responded_at=datetime.now(UTC))
+        )
 
 
 async def test_pending_request_is_reused_without_response() -> None:
@@ -230,7 +230,7 @@ def test_decisions_are_serializable_and_do_not_replace_operations() -> None:
     decisions: list[Continue | Reject | Suspend] = [
         Continue(),
         Reject(reason="Not permitted"),
-        Suspend(request=InputRequest(kind="input", prompt="Reply", input_schema={})),
+        Suspend(request=ApprovalRequest(prompt="Reply", allowed_actors=("operator",))),
     ]
     for decision in decisions:
         assert adapter.validate_json(adapter.dump_json(decision)) == decision
@@ -308,7 +308,12 @@ def test_budget_configuration_is_the_only_source_of_limit_and_binding() -> None:
 
 def test_hitl_binding_is_a_detached_configuration_snapshot() -> None:
     config = InputConfig(allowed_actors=["owner"], timeout_seconds=60)
-    tool = BoundTool(AskUserTool(config))
+    declared = AskUserTool(config)
+    tool = BoundTool(
+        definition=declared.definition,
+        arguments_type=declared.arguments_type,
+        prepare=declared.prepare,
+    )
     binding = tool.definition.binding
     assert binding == {
         "allowed_actors": ["owner"],

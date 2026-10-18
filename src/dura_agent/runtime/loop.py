@@ -10,10 +10,10 @@ from pydantic import JsonValue
 
 from dura_agent.core._async import cancel_and_join
 from dura_agent.core.events import (
+    ApprovalRequestedEvent,
     Event,
     ExtensionArtifact,
     ExtensionArtifactRecordedEvent,
-    InputRequestedEvent,
     InterceptionFailedEvent,
     InterceptionPassedEvent,
     InterceptionRejectedEvent,
@@ -21,23 +21,28 @@ from dura_agent.core.events import (
     OperationRequestedEvent,
     OperationStartedEvent,
     ReasoningEvent,
+    ToolCallDispatchedEvent,
     ToolCallFinishedEvent,
 )
 from dura_agent.core.execution import (
+    AfterInterception,
+    BeforeInterception,
+    CallContext,
     Continue,
     Interceptor,
     InterceptorContext,
+    OperationContext,
     OperationHandler,
     OperationResult,
     Reject,
+    RunContext,
     Suspend,
 )
 from dura_agent.core.model import ModelRequest
 from dura_agent.core.operations import Operation
-from dura_agent.core.session import AgentSession
-from dura_agent.core.session.state import OperationState
+from dura_agent.core.session.state import AgentSession, OperationState
 from dura_agent.core.storage import RunLeaseLostError
-from dura_agent.core.tools.contracts import ToolDefinition, ToolOutcome
+from dura_agent.core.tools.contracts import ToolDefinition, ToolExecutionError, ToolOutcome
 from dura_agent.runtime.model_context import build_model_request
 from dura_agent.runtime.observation import business_deadline
 
@@ -45,7 +50,9 @@ from dura_agent.runtime.observation import business_deadline
 async def run_loop(
     session: AgentSession,
     *,
+    run: RunContext,
     execute_operation: OperationHandler,
+    consume_tool_call: Callable[[ToolCallDispatchedEvent, OperationContext], Awaitable[None]],
     record_events: Callable[[Sequence[Event]], Awaitable[None]],
     promote_response: Callable[[str], Awaitable[bool]],
     model_call_interceptors: Sequence[Interceptor],
@@ -86,7 +93,49 @@ async def run_loop(
             break
         waiting = active.waiting
         if waiting is not None and not await promote_response(waiting.request.request_id):
-            break
+            if not isinstance(waiting, ToolCallDispatchedEvent):
+                break
+            started_call = active.started
+            assert started_call is not None
+            try:
+                await _await_with_lease(
+                    partial(
+                        consume_tool_call,
+                        waiting.model_copy(deep=True),
+                        OperationContext(
+                            call=CallContext(
+                                operation=active.operation.model_copy(deep=True),
+                                session_id=session.session_id,
+                            ),
+                            run_id=run.run_id,
+                            agent_name=run.agent_name,
+                            event_id=waiting.event_id,
+                            attempt_id=started_call.attempt_id,
+                        ),
+                    ),
+                    session,
+                    lease_lost,
+                    operation_timeout_seconds,
+                )
+            except (asyncio.CancelledError, RunLeaseLostError):
+                raise
+            except Exception as error:
+                await record_events(
+                    (
+                        OperationCompletedEvent(
+                            session_id=session.session_id,
+                            operation_id=active.operation.operation_id,
+                            attempt_id=started_call.attempt_id,
+                            outcome="unknown",
+                            error=f"{type(error).__name__}: {error}",
+                            causation_id=waiting.event_id,
+                            correlation_id=waiting.correlation_id,
+                        ),
+                    )
+                )
+                raise
+            if not await promote_response(waiting.request.request_id):
+                break
         try:
             model_request = (
                 build_model_request(active.operation, session, model_tools)
@@ -94,7 +143,7 @@ async def run_loop(
                 else None
             )
             decision = (
-                Reject(reason="input request expired")
+                Reject(reason="approval request expired")
                 if active.expired is not None
                 else await _intercept_before(
                     session,
@@ -106,6 +155,7 @@ async def run_loop(
                     lease_lost,
                     operation_timeout_seconds,
                     model_request,
+                    run,
                 )
             )
         except (asyncio.CancelledError, RunLeaseLostError):
@@ -128,18 +178,25 @@ async def run_loop(
             break
         operation = active.operation
         cause = session.last_event
-        started = OperationStartedEvent(
-            session_id=session.session_id,
-            operation_id=operation.operation_id,
-            attempt_id=str(uuid4()),
-            causation_id=cause.event_id if cause else None,
-            correlation_id=active.requested.correlation_id,
-        )
-        await record_events((started,))
+        # Every tool result is already committed; resume settlement, never execution.
+        saved_result = active.tool_result
+        started = active.started if operation.kind == "tool" else None
+        if started is None:
+            started = OperationStartedEvent(
+                session_id=session.session_id,
+                operation_id=operation.operation_id,
+                attempt_id=str(uuid4()),
+                causation_id=cause.event_id if cause else None,
+                correlation_id=active.requested.correlation_id,
+            )
+            await record_events((started,))
         result: OperationResult | None = None
+        preparation_failed = False
         completion_artifacts: tuple[ExtensionArtifactRecordedEvent, ...] = ()
         try:
-            if isinstance(decision, Reject):
+            if saved_result is not None:
+                result = saved_result
+            elif isinstance(decision, Reject):
                 result = (
                     ToolCallFinishedEvent(
                         session_id=session.session_id,
@@ -154,15 +211,54 @@ async def run_loop(
                     )
                 )
             else:
-                result = await _await_with_lease(
-                    partial(execute_operation, operation.model_copy(deep=True), session),
-                    session,
-                    lease_lost,
-                    operation_timeout_seconds,
+                invocation = OperationContext(
+                    call=CallContext(
+                        operation=operation.model_copy(deep=True),
+                        session_id=session.session_id,
+                        model_request=model_request.model_copy(deep=True)
+                        if model_request
+                        else None,
+                    ),
+                    run_id=run.run_id,
+                    agent_name=run.agent_name,
+                    event_id=active.requested.event_id,
+                    attempt_id=started.attempt_id,
                 )
+                try:
+                    result = await _await_with_lease(
+                        partial(execute_operation, invocation),
+                        session,
+                        lease_lost,
+                        operation_timeout_seconds,
+                    )
+                except ToolExecutionError as error:
+                    if operation.kind != "tool":
+                        raise
+                    # Validation rejected delivery; no tool consumer has been called.
+                    preparation_failed = True
+                    result = ToolCallFinishedEvent(
+                        session_id=session.session_id,
+                        tool_call_id=operation.operation_id,
+                        outcome="failed",
+                        result=str(error),
+                    )
+                if (
+                    operation.kind == "tool"
+                    and not preparation_failed
+                    and not isinstance(result, ToolCallDispatchedEvent)
+                ):
+                    raise ValueError(
+                        "tool operations must dispatch a call before receiving a result"
+                    )
             _validate_result(operation, result)
-            session.validate_events((result,))
-            if not isinstance(result, InputRequestedEvent) and not isinstance(decision, Reject):
+            if saved_result is None:
+                session.validate_events((result,))
+            if (
+                not isinstance(result, ToolCallDispatchedEvent)
+                and not isinstance(decision, Reject)
+                and not preparation_failed
+                and not (isinstance(result, ToolCallFinishedEvent) and result.outcome == "unknown")
+            ):
                 completion_artifacts = await _await_with_lease(
                     partial(
                         _intercept_after,
@@ -172,8 +268,9 @@ async def run_loop(
                         model_call_interceptors
                         if operation.kind == "model"
                         else tool_call_interceptors,
-                        started,
+                        result.model_copy(update={"correlation_id": started.correlation_id}),
                         model_request,
+                        run,
                     ),
                     session,
                     lease_lost,
@@ -191,7 +288,9 @@ async def run_loop(
                         outcome="unknown" if operation.kind == "tool" else "failed",
                         error=f"{type(error).__name__}: {error}",
                         details=(
-                            {"uncommitted_result": result.model_dump(mode="json")}
+                            {"committed_result_id": saved_result.event_id}
+                            if saved_result is not None
+                            else {"uncommitted_result": result.model_dump(mode="json")}
                             if result is not None
                             else None
                         ),
@@ -202,7 +301,7 @@ async def run_loop(
             )
             raise
 
-        if isinstance(result, InputRequestedEvent):
+        if isinstance(result, ToolCallDispatchedEvent):
             await record_events(
                 (
                     result.model_copy(
@@ -213,7 +312,7 @@ async def run_loop(
                     ),
                 )
             )
-            break
+            continue
 
         outcome: ToolOutcome = "failed" if isinstance(decision, Reject) else "succeeded"
         error_text = None
@@ -228,7 +327,7 @@ async def run_loop(
             details = {"partial_response": result.model_dump(mode="json")}
         persisted: list[Event] = []
         # Uncertain or truncated output is diagnostic, never executable session state.
-        if outcome != "unknown" and error_text is None:
+        if saved_result is None and outcome != "unknown" and error_text is None:
             persisted.append(
                 result.model_copy(
                     update={
@@ -247,7 +346,9 @@ async def run_loop(
                 outcome=outcome,
                 error=error_text,
                 details=details,
-                causation_id=persisted[-1].event_id if persisted else started.event_id,
+                causation_id=persisted[-1].event_id
+                if persisted
+                else (saved_result or started).event_id,
                 correlation_id=started.correlation_id,
             )
         )
@@ -261,16 +362,16 @@ def _validate_result(operation: Operation, result: OperationResult) -> None:
     if operation.kind == "model":
         if not isinstance(result, ReasoningEvent):
             raise ValueError("model operation must produce a ReasoningEvent")
-    elif isinstance(result, InputRequestedEvent):
+    elif isinstance(result, ToolCallDispatchedEvent):
         if (
-            result.source != "tool"
-            or result.source_id != operation.name
+            result.tool_call_id != operation.operation_id
+            or result.tool_name != operation.name
             or result.operation_fingerprint != operation.fingerprint
             or result.operation_id != operation.operation_id
         ):
-            raise ValueError("tool input request does not match the requested operation")
+            raise ValueError("tool dispatch does not match the requested operation")
     elif not isinstance(result, ToolCallFinishedEvent):
-        raise ValueError("tool operation must produce a tool result or input request")
+        raise ValueError("tool operation must produce a tool result or dispatch")
     elif result.tool_call_id != operation.operation_id:
         raise ValueError("tool operation returned a result for a different operation")
     if result.operation_id not in (None, operation.operation_id):
@@ -285,6 +386,7 @@ async def _intercept_before(
     lease_lost: asyncio.Event,
     operation_timeout_seconds: float,
     model_request: ModelRequest | None,
+    run: RunContext,
 ) -> Continue | Reject | Suspend:
     if state.rejected is not None:
         return Reject(reason=state.rejected.reason)
@@ -297,24 +399,20 @@ async def _intercept_before(
                 raise ValueError("interceptor version changed during operation")
             continue
         request = next(
-            (
-                item
-                for item in state.requests.values()
-                if item.source == "interceptor" and item.source_id == interceptor.id
-            ),
+            (item for item in state.requests.values() if item.interceptor_id == interceptor.id),
             None,
         )
         response = state.responses.get(request.request.request_id) if request else None
-        if request is not None and request.source_version != interceptor.version:
+        if request is not None and request.interceptor_version != interceptor.version:
             raise ValueError("waiting interceptor version changed")
-        context = InterceptorContext(
+        context = BeforeInterception(
             session_id=session.session_id,
             operation=state.operation.model_copy(deep=True),
             source_event_index=session.next_event_index - 1,
             request=request.request.model_copy(deep=True) if request else None,
             response=response.response.model_copy(deep=True) if response else None,
             responded_at=response.received_at if response else None,
-            tool_calls_completed=_tool_calls_completed(session),
+            tool_calls_completed=_tool_calls_completed(session, run),
             model_request=model_request.model_copy(deep=True) if model_request else None,
             artifacts=tuple(event.model_copy(deep=True) for event in session.artifacts),
         )
@@ -360,15 +458,14 @@ async def _intercept_before(
             await record_events(
                 (
                     *artifacts,
-                    InputRequestedEvent(
+                    ApprovalRequestedEvent(
                         session_id=session.session_id,
                         operation_id=state.operation.operation_id,
                         causation_id=cause.event_id,
                         correlation_id=state.requested.correlation_id,
                         request=decision.request,
-                        source="interceptor",
-                        source_id=interceptor.id,
-                        source_version=interceptor.version,
+                        interceptor_id=interceptor.id,
+                        interceptor_version=interceptor.version,
                         operation_fingerprint=state.operation.fingerprint,
                     ),
                 )
@@ -401,18 +498,19 @@ async def _intercept_after(
     operation: Operation,
     result: ReasoningEvent | ToolCallFinishedEvent,
     interceptors: Sequence[Interceptor],
-    started: OperationStartedEvent,
+    cause: Event,
     model_request: ModelRequest | None,
+    run: RunContext,
 ) -> tuple[ExtensionArtifactRecordedEvent, ...]:
     events: list[ExtensionArtifactRecordedEvent] = []
     for interceptor in interceptors:
         if "after" not in interceptor.phases:
             continue
-        context = InterceptorContext(
+        context = AfterInterception(
             session_id=session.session_id,
             operation=operation.model_copy(deep=True),
             phase="after",
-            tool_calls_completed=_tool_calls_completed(session),
+            tool_calls_completed=_tool_calls_completed(session, run),
             result=result.model_copy(deep=True),
             source_event_index=session.next_event_index - 1,
             model_request=model_request.model_copy(deep=True) if model_request else None,
@@ -430,7 +528,7 @@ async def _intercept_after(
                 interceptor,
                 operation,
                 "completion",
-                started,
+                cause,
                 session.next_event_index - 1,
             )
         )
@@ -446,11 +544,11 @@ def _validate_interceptor_context(
         raise ValueError("interceptors cannot mutate a model request")
 
 
-def _tool_calls_completed(session: AgentSession) -> int:
+def _tool_calls_completed(session: AgentSession, run: RunContext) -> int:
     return sum(
         1
         for envelope in session.history
-        if envelope.event_index >= session.run_start_event_index
+        if envelope.event_index >= run.start_event_index
         and isinstance(envelope.event, ToolCallFinishedEvent)
     )
 

@@ -22,11 +22,12 @@ def test_core_is_grouped_by_domain_without_forwarding_modules() -> None:
     assert {path.name for path in core.glob("*.py")} == {
         "__init__.py",
         "_async.py",
+        "_validation.py",
         "events.py",
         "profile.py",
         "model.py",
         "operations.py",
-        "interaction.py",
+        "approval.py",
         "execution.py",
         "storage.py",
     }
@@ -75,7 +76,7 @@ def test_core_has_no_outward_dependencies() -> None:
             PACKAGE / "core" / name
             for name in (
                 "events.py",
-                "interaction.py",
+                "approval.py",
                 "operations.py",
                 "model.py",
                 "tools/contracts.py",
@@ -84,10 +85,12 @@ def test_core_has_no_outward_dependencies() -> None:
         ),
         allowed=(
             "dura_agent.core.events",
-            "dura_agent.core.interaction",
+            "dura_agent.core.approval",
             "dura_agent.core.operations",
             "dura_agent.core.model",
             "dura_agent.core.tools.contracts",
+            "dura_agent.core._validation",
+            "dura_agent.core.session.models",
         ),
     )
 
@@ -96,6 +99,7 @@ def test_session_storage_and_execution_depend_on_domain_models() -> None:
     _assert_internal_imports(
         (PACKAGE / "core" / "session").rglob("*.py"),
         allowed=(
+            "dura_agent.core.approval",
             "dura_agent.core.events",
             "dura_agent.core.operations",
             "dura_agent.core.session",
@@ -118,7 +122,7 @@ def test_session_storage_and_execution_depend_on_domain_models() -> None:
         allowed=(
             "dura_agent.core.operations",
             "dura_agent.core.events",
-            "dura_agent.core.interaction",
+            "dura_agent.core.approval",
             "dura_agent.core.session",
             "dura_agent.core.model",
             "dura_agent.core.storage",
@@ -274,9 +278,9 @@ def test_tools_and_skills_do_not_depend_on_runtime_assembly() -> None:
     _assert_internal_imports(
         (PACKAGE / "core" / "tools").rglob("*.py"),
         allowed=(
-            "dura_agent.core.interaction",
             "dura_agent.core.tools",
             "dura_agent.core._async",
+            "dura_agent.core._validation",
         ),
     )
     _assert_internal_imports(

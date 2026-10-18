@@ -14,19 +14,17 @@ from typing import Annotated, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
+from dura_agent.core.approval import ApprovalRequest, ApprovalResponse
 from dura_agent.core.events import (
     ExtensionArtifact,
     ExtensionArtifactRecordedEvent,
-    InputRequestedEvent,
     ReasoningEvent,
-    SessionId,
+    ToolCallDispatchedEvent,
     ToolCallFinishedEvent,
 )
-from dura_agent.core.interaction import InputRequest, InputResponse
 from dura_agent.core.model import ModelRequest, ModelSettings
 from dura_agent.core.operations import Operation
-from dura_agent.core.session import AgentSession
-from dura_agent.core.session.models import RunOutcome
+from dura_agent.core.session.models import InterceptorBinding, RunOutcome, SessionId
 from dura_agent.core.storage import EventEnvelope
 
 type PipelineHandler[ContextT, ResultT] = Callable[[ContextT], Awaitable[ResultT]]
@@ -101,7 +99,7 @@ class Suspend(_Decision):
     """Ask Runtime to persist a wait and yield, not keep a coroutine awaiting a human."""
 
     kind: Literal["suspend"] = "suspend"
-    request: InputRequest
+    request: ApprovalRequest
 
 
 InterceptorDecision = Annotated[Continue | Reject | Suspend, Field(discriminator="kind")]
@@ -110,8 +108,8 @@ InterceptorDecision = Annotated[Continue | Reject | Suspend, Field(discriminator
 type InterceptionPhase = Literal["before", "after"]
 
 
-@dataclass(frozen=True)
-class InterceptorContext:
+@dataclass(frozen=True, kw_only=True)
+class _InterceptionContext:
     """Read-only policy view; nested operations, requests and results must not be mutated.
 
     result is available only after execution. artifacts contains committed history,
@@ -121,15 +119,46 @@ class InterceptorContext:
 
     session_id: str
     operation: Operation
-    phase: InterceptionPhase = "before"
-    result: ReasoningEvent | ToolCallFinishedEvent | None = None
     source_event_index: int | None = None
-    response: InputResponse | None = None
-    request: InputRequest | None = None
-    responded_at: datetime | None = None
     tool_calls_completed: int = 0
     model_request: ModelRequest | None = None
     artifacts: tuple[ExtensionArtifactRecordedEvent, ...] = ()
+
+
+@dataclass(frozen=True, kw_only=True)
+class BeforeInterception(_InterceptionContext):
+    phase: Literal["before"] = "before"
+    request: ApprovalRequest | None = None
+    response: ApprovalResponse | None = None
+    responded_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        if self.phase != "before":
+            raise ValueError("before context requires the before phase")
+        if self.response is None:
+            if self.responded_at is not None:
+                raise ValueError("receipt time requires a response")
+        elif (
+            self.request is None
+            or self.responded_at is None
+            or self.response.request_id != self.request.request_id
+        ):
+            raise ValueError("response requires its matching request and persisted receipt time")
+
+
+@dataclass(frozen=True, kw_only=True)
+class AfterInterception(_InterceptionContext):
+    result: ReasoningEvent | ToolCallFinishedEvent
+    phase: Literal["after"] = "after"
+
+    def __post_init__(self) -> None:
+        if self.phase != "after" or not isinstance(
+            self.result, ReasoningEvent | ToolCallFinishedEvent
+        ):
+            raise ValueError("after context requires an executed result")
+
+
+type InterceptorContext = BeforeInterception | AfterInterception
 
 
 class Interceptor(Protocol):
@@ -156,12 +185,55 @@ class Interceptor(Protocol):
     async def intercept(self, context: InterceptorContext) -> InterceptorDecision: ...
 
 
+def bind_interceptors(
+    model_call: Sequence[Interceptor], tool_call: Sequence[Interceptor]
+) -> tuple[InterceptorBinding, ...]:
+    bindings: list[InterceptorBinding] = []
+    for hook, interceptors in (("model_call", model_call), ("tool_call", tool_call)):
+        if len({item.id for item in interceptors}) != len(interceptors):
+            raise ValueError(f"interceptor ids must be unique within {hook}")
+        for item in interceptors:
+            if (
+                not item.phases
+                or len(set(item.phases)) != len(item.phases)
+                or any(phase not in ("before", "after") for phase in item.phases)
+            ):
+                raise ValueError("interceptor phases must be unique before/after values")
+            bindings.append(
+                InterceptorBinding(
+                    hook="model_call" if hook == "model_call" else "tool_call",
+                    id=item.id,
+                    version=item.version,
+                    config=item.binding,
+                    phases=item.phases,
+                )
+            )
+    return tuple(bindings)
+
+
 @dataclass(frozen=True, slots=True)
 class CallContext:
-    """Local wrapper context; observers do not receive this mutable Session reference."""
+    """Detached invocation data; wrappers never receive the Session or lease capability."""
 
     operation: Operation
-    session: AgentSession
+    session_id: SessionId
+    model_request: ModelRequest | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OperationContext:
+    """Runtime-owned invocation input, rebuilt for each attempt without storing a snapshot."""
+
+    call: CallContext
+    run_id: str
+    event_id: str
+    attempt_id: str
+    agent_name: str | None = None
+
+    def __post_init__(self) -> None:
+        operation = self.call.operation
+        if (operation.kind == "model") != (self.call.model_request is not None):
+            raise ValueError("only model operations require a prepared model request")
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,16 +258,13 @@ type ModelCallWrapper = PipelineWrapper[CallContext, ReasoningEvent]
 type ModelCallObserver = LifecycleObserver[CallObservationContext, ReasoningEvent]
 
 
-type ToolCallResult = ToolCallFinishedEvent | InputRequestedEvent
+type ToolCallHandler = PipelineHandler[CallContext, ToolCallFinishedEvent]
 
 
-type ToolCallHandler = PipelineHandler[CallContext, ToolCallResult]
+type ToolCallWrapper = PipelineWrapper[CallContext, ToolCallFinishedEvent]
 
 
-type ToolCallWrapper = PipelineWrapper[CallContext, ToolCallResult]
-
-
-type ToolCallObserver = LifecycleObserver[CallObservationContext, ToolCallResult]
+type ToolCallObserver = LifecycleObserver[CallObservationContext, ToolCallFinishedEvent]
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,6 +272,7 @@ class RunContext:
     run_id: str
     session_id: SessionId
     agent_name: str | None = None
+    start_event_index: int = 0
 
 
 type RunObserver = LifecycleObserver[RunContext, RunOutcome]
@@ -212,7 +282,24 @@ class EventObserver(Protocol):
     async def __call__(self, envelope: EventEnvelope) -> None: ...
 
 
-type OperationResult = ReasoningEvent | ToolCallFinishedEvent | InputRequestedEvent
+type OperationResult = ReasoningEvent | ToolCallFinishedEvent | ToolCallDispatchedEvent
 
 
-type OperationHandler = Callable[[Operation, AgentSession], Awaitable[OperationResult]]
+type ToolCallConsumer = Callable[
+    [ToolCallDispatchedEvent, OperationContext], Awaitable[ToolCallFinishedEvent | None]
+]
+
+
+@dataclass(frozen=True, slots=True)
+class OperationHandler:
+    """Execution-layer wiring; consumers receive only already-committed tool calls."""
+
+    execute: Callable[[OperationContext], Awaitable[ReasoningEvent | ToolCallDispatchedEvent]]
+    consume_tool_call: ToolCallConsumer | None = None
+    unhandled_tools: tuple[str, ...] = ()
+
+    async def __call__(
+        self,
+        context: OperationContext,
+    ) -> ReasoningEvent | ToolCallDispatchedEvent:
+        return await self.execute(context)

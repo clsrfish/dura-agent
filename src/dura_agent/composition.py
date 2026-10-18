@@ -1,19 +1,19 @@
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Sequence
+from typing import Literal
 
 from pydantic import JsonValue
 
+from dura_agent.core.execution import bind_interceptors
 from dura_agent.core.model import ModelProvider
 from dura_agent.core.profile import AgentProfile
 from dura_agent.core.session import AgentSessionConfig
+from dura_agent.core.session.models import ExtensionBinding, SessionBinding
 from dura_agent.core.storage import RuntimeStore, ToolExecutionStore
 from dura_agent.core.tools import ToolRegistry
 from dura_agent.extensions.builtin import default_extension_registry
 from dura_agent.extensions.builtin.tools import builtin_tools_extension
-from dura_agent.extensions.builtin.tools.skills import SkillCatalog
 from dura_agent.extensions.contracts import Extension
 from dura_agent.extensions.registry import ExtensionRegistry
 from dura_agent.runtime.engine import AgentRuntime
@@ -30,11 +30,44 @@ def create_runtime(
     run_lease_seconds: int = 3600,
     operation_timeout_seconds: float = 300,
     extensions: Sequence[Extension] = (),
+    profile_name: str | None = None,
+    bind_config: bool = False,
 ) -> AgentRuntime:
     _validate_extension_ids(extensions)
     tools = ToolRegistry(
         tuple(tool for extension in extensions for tool in extension.tools)
     ).snapshot()
+    model_interceptors = tuple(
+        item for extension in extensions for item in extension.model_call.interceptors
+    )
+    tool_interceptors = tuple(
+        item for extension in extensions for item in extension.tool_call.interceptors
+    )
+    extension_bindings: list[ExtensionBinding] = []
+    for extension in extensions:
+        points: list[Literal["tools", "model_call", "tool_call"]] = []
+        if extension.tools:
+            points.append("tools")
+        if extension.model_call.control_wrappers or extension.model_call.interceptors:
+            points.append("model_call")
+        if extension.tool_call.control_wrappers or extension.tool_call.interceptors:
+            points.append("tool_call")
+        if points:
+            extension_bindings.append(
+                ExtensionBinding(
+                    id=extension.id,
+                    version=extension.version,
+                    config=extension.config,
+                    points=tuple(points),
+                )
+            )
+    binding = SessionBinding(
+        profile_name=profile_name,
+        config=default_session_config if bind_config else None,
+        tools=tuple(sorted(tools.definitions(), key=lambda item: item.name)),
+        interceptors=bind_interceptors(model_interceptors, tool_interceptors),
+        extensions=tuple(extension_bindings),
+    )
     operation_handler = build_operation_handler(
         provider=provider,
         tools=tools,
@@ -58,34 +91,11 @@ def create_runtime(
         model_tools=tools.definitions(),
         run_observers=tuple(item for extension in extensions for item in extension.run),
         default_session_config=default_session_config,
-        default_session_metadata={
-            **(default_session_metadata or {}),
-            "runtime.tools": [
-                definition.model_dump(mode="json")
-                for definition in sorted(tools.definitions(), key=lambda item: item.name)
-            ],
-            "runtime.tool_extensions": [
-                {"id": extension.id, "version": extension.version}
-                for extension in extensions
-                if extension.tools
-            ],
-            "runtime.call_extensions": [
-                {"id": extension.id, "version": extension.version, "hook": hook}
-                for extension in extensions
-                for hook, point in (
-                    ("model_call", extension.model_call),
-                    ("tool_call", extension.tool_call),
-                )
-                if point.control_wrappers
-            ],
-        },
+        default_session_metadata=default_session_metadata,
+        session_binding=binding,
         run_lease_seconds=run_lease_seconds,
-        model_call_interceptors=tuple(
-            item for extension in extensions for item in extension.model_call.interceptors
-        ),
-        tool_call_interceptors=tuple(
-            item for extension in extensions for item in extension.tool_call.interceptors
-        ),
+        model_call_interceptors=model_interceptors,
+        tool_call_interceptors=tool_interceptors,
         event_observers=tuple(item for extension in extensions for item in extension.event_commit),
         operation_timeout_seconds=operation_timeout_seconds,
     )
@@ -117,52 +127,18 @@ def create_runtime_for_profile(
         profile,
         default_max_operations_per_run=default_max_operations_per_run,
     )
-    metadata = session_metadata_from_profile(profile)
-    metadata["agent.skills"] = [
-        snapshot for snapshot in SkillCatalog.from_resources(profile.skills).snapshots()
-    ]
-    metadata["agent.execution_fingerprint"] = _fingerprint(
-        {
-            "profile": metadata["agent.profile_fingerprint"],
-            "session_config": session_config.model_dump(mode="json"),
-            "execution_extensions": [
-                spec.model_dump(mode="json")
-                for spec, contribution in zip(profile.extensions, contributions, strict=True)
-                if _has_call_controls(contribution) or contribution.tools
-            ],
-        }
-    )
     return create_runtime(
         store=store,
         provider=provider,
         tool_executions=tool_executions,
         default_session_config=session_config,
-        default_session_metadata=metadata,
+        default_session_metadata=profile.metadata,
+        profile_name=profile.name,
+        bind_config=True,
         run_lease_seconds=run_lease_seconds,
         extensions=(*builtins, *contributions, *extensions),
         operation_timeout_seconds=operation_timeout_seconds,
     )
-
-
-def session_metadata_from_profile(
-    profile: AgentProfile,
-    *,
-    overrides: dict[str, JsonValue] | None = None,
-) -> dict[str, JsonValue]:
-    metadata = dict(profile.metadata)
-    metadata["agent.profile_name"] = profile.name
-    metadata["agent.profile_fingerprint"] = _profile_fingerprint(profile)
-    if overrides:
-        reserved = {
-            "agent.profile_name",
-            "agent.profile_fingerprint",
-            "agent.execution_fingerprint",
-            "agent.skills",
-        }
-        if reserved.intersection(overrides):
-            raise ValueError("profile binding metadata cannot be overridden")
-        metadata.update(overrides)
-    return metadata
 
 
 def session_config_from_profile(
@@ -181,31 +157,6 @@ def session_config_from_profile(
     )
 
 
-def _profile_fingerprint(profile: AgentProfile) -> str:
-    payload = {
-        "system_prompt": profile.system_prompt,
-        "model": profile.model.model_dump(mode="json") if profile.model else None,
-        "max_operations_per_run": profile.max_operations_per_run,
-        "builtin_tools": sorted(profile.builtin_tools),
-        "skills": SkillCatalog.from_resources(profile.skills).snapshots(),
-    }
-    return _fingerprint(payload)
-
-
-def _fingerprint(payload: object) -> str:
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(canonical.encode()).hexdigest()
-
-
 def _validate_extension_ids(extensions: Sequence[Extension]) -> None:
     if len({extension.id for extension in extensions}) != len(extensions):
         raise ValueError("duplicate extension contribution")
-
-
-def _has_call_controls(extension: Extension) -> bool:
-    return bool(
-        extension.model_call.control_wrappers
-        or extension.tool_call.control_wrappers
-        or extension.model_call.interceptors
-        or extension.tool_call.interceptors
-    )

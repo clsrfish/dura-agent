@@ -59,7 +59,7 @@ class LoadSkillTool:
 
 
 def load_skill_tool(catalog: SkillCatalog) -> BoundTool:
-    return BoundTool(LoadSkillTool(catalog))
+    return BoundTool.from_tool(LoadSkillTool(catalog))
 
 
 class LoadSkillResourceTool:
@@ -103,4 +103,4 @@ class LoadSkillResourceTool:
 
 
 def load_skill_resource_tool(catalog: SkillCatalog) -> BoundTool:
-    return BoundTool(LoadSkillResourceTool(catalog))
+    return BoundTool.from_tool(LoadSkillResourceTool(catalog))

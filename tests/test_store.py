@@ -5,10 +5,11 @@ from pathlib import Path
 import pytest
 
 from dura_agent.adapters.sqlite import ConcurrencyError, SqliteRuntimeStore
-from dura_agent.core.events import ReasoningEvent, UserMessageEvent
+from dura_agent.core.events import ReasoningEvent, SessionStartedEvent, UserMessageEvent
 from dura_agent.core.model import AssistantModelMessage, UserModelMessage
 from dura_agent.core.operations import Operation
-from dura_agent.core.session import AgentSession, AgentSessionConfig
+from dura_agent.core.session import AgentSessionConfig
+from dura_agent.core.session.state import AgentSession
 from dura_agent.core.storage import EnqueueResult, RunLeaseLostError
 from dura_agent.runtime.model_context import project_model_messages
 
@@ -106,9 +107,11 @@ async def test_session_record_is_stored_separately_from_event_payload(
     store = SqliteRuntimeStore(database)
     await store.initialize()
     created = await store.create_session(
-        session_id="session-1",
-        config=AgentSessionConfig(max_operations_per_run=32),
-        metadata={"title": "Weather agent", "model": "test-model"},
+        event=SessionStartedEvent(
+            session_id="session-1",
+            config=AgentSessionConfig(max_operations_per_run=32),
+            metadata={"title": "Weather agent", "model": "test-model"},
+        )
     )
     await store.enqueue(
         session_id="session-1",
@@ -135,7 +138,7 @@ async def test_session_record_is_stored_separately_from_event_payload(
         ).fetchone()
 
     assert restored is not None
-    assert restored.created_at == created.created_at
+    assert restored.created_at == created.recorded_at
     assert restored.config == AgentSessionConfig(max_operations_per_run=32)
     assert restored.metadata == {
         "title": "Weather agent",
@@ -298,9 +301,11 @@ async def test_session_creation_rejects_different_configuration(
         match="already exists with different configuration",
     ):
         await store.create_session(
-            session_id="session-1",
-            config=AgentSessionConfig(max_operations_per_run=7),
-            metadata={},
+            event=SessionStartedEvent(
+                session_id="session-1",
+                config=AgentSessionConfig(max_operations_per_run=7),
+                metadata={},
+            )
         )
 
 
@@ -309,9 +314,11 @@ async def test_tool_execution_ids_are_scoped_to_agent_session(
 ) -> None:
     await _create_session(store)
     await store.create_session(
-        session_id="session-2",
-        config=AgentSessionConfig(max_operations_per_run=32),
-        metadata={},
+        event=SessionStartedEvent(
+            session_id="session-2",
+            config=AgentSessionConfig(max_operations_per_run=32),
+            metadata={},
+        )
     )
     for session_id in ("session-1", "session-2"):
         assert await store.acquire_run(session_id=session_id, owner="test-run", lease_seconds=60)
@@ -375,9 +382,11 @@ async def test_tool_operation_claim_pins_input_and_reuses_completed_result(
 
 async def _create_session(store: SqliteRuntimeStore) -> None:
     await store.create_session(
-        session_id="session-1",
-        config=AgentSessionConfig(max_operations_per_run=32),
-        metadata={},
+        event=SessionStartedEvent(
+            session_id="session-1",
+            config=AgentSessionConfig(max_operations_per_run=32),
+            metadata={},
+        )
     )
 
 

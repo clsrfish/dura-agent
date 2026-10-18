@@ -13,7 +13,7 @@ from tool_arguments import EmptyArguments
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.core.events import OperationCompletedEvent, ReasoningEvent
-from dura_agent.core.execution import LifecycleObserver, RunContext
+from dura_agent.core.execution import LifecycleObserver, OperationHandler, RunContext
 from dura_agent.core.model import ModelRequest, ModelResponse
 from dura_agent.core.session.models import RunState
 from dura_agent.core.storage import RunLeaseLostError
@@ -89,7 +89,7 @@ async def make_runtime(
             provider=provider,
             tools=ToolRegistry(
                 [
-                    BoundTool(
+                    BoundTool.from_tool(
                         FunctionTool(
                             name=DEFINITION.name,
                             description=DEFINITION.description,
@@ -251,7 +251,7 @@ async def test_run_observer_cleanup_finishes_before_run_continues(
 
     runtime = AgentRuntime(
         store=SqliteRuntimeStore(tmp_path / "observer.db"),
-        operation_handler=operation,
+        operation_handler=OperationHandler(execute=operation),
         run_observers=(LifecycleObserver(started=observe),),
         operation_timeout_seconds=30,
     )
@@ -321,7 +321,7 @@ async def test_cancelled_function_tool_joins_thread_and_disposes_awaitable(
             finished.set()
             loop.call_soon_threadsafe(worker_finished.set)
 
-    tool = BoundTool(
+    tool = BoundTool.from_tool(
         FunctionTool(
             name=DEFINITION.name,
             description=DEFINITION.description,

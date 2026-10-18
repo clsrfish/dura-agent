@@ -17,19 +17,26 @@ from dura_agent.core.events import (
     OperationResolvedEvent,
     OperationStartedEvent,
     ReasoningEvent,
+    SessionStartedEvent,
+    ToolCallDispatchedEvent,
     ToolCallFinishedEvent,
     UserMessageEvent,
 )
 from dura_agent.core.operations import Operation
-from dura_agent.core.session import AgentSession, AgentSessionConfig
-from dura_agent.core.tools.contracts import ToolCall
+from dura_agent.core.session import AgentSessionConfig
+from dura_agent.core.session.models import ExtensionBinding, SessionBinding
+from dura_agent.core.session.state import AgentSession
+from dura_agent.core.tools.contracts import ToolCall, ToolDispatch
 
 
-async def create_session(store, session_id, *, metadata=None):
+async def create_session(store, session_id, *, metadata=None, binding=None):
     await store.create_session(
-        session_id=session_id,
-        config=AgentSessionConfig(max_operations_per_run=1),
-        metadata=metadata or {},
+        event=SessionStartedEvent(
+            session_id=session_id,
+            config=AgentSessionConfig(max_operations_per_run=1),
+            metadata=metadata or {},
+            binding=binding or SessionBinding(),
+        )
     )
 
 
@@ -68,7 +75,7 @@ async def test_ready_poll_is_indexed_and_does_not_restore_completed_histories(
             **key,
             owner="owner",
             lease_seconds=60,
-            expected_next_index=0,
+            expected_next_index=1,
             events=[
                 event
                 for _ in range(30)
@@ -99,44 +106,180 @@ async def test_ready_filters_bindings_and_leases_before_limit(tmp_path: Path) ->
     database = tmp_path / "runtime.db"
     store = SqliteRuntimeStore(database)
     await store.initialize()
-    for session_id, metadata in (
-        ("other-profile", {"profile": "other"}),
-        ("leased", {"profile": "target"}),
-        ("first", {"profile": "target", "nested": {"b": 2, "a": [True]}}),
-        ("second", {"profile": "target"}),
+    target = SessionBinding(
+        profile_name="target",
+        extensions=(
+            ExtensionBinding(
+                id="policy",
+                version="1",
+                points=("tool_call",),
+                config={"nested": {"b": 2, "a": [True]}},
+            ),
+        ),
+    )
+    for session_id, binding in (
+        ("other-profile", SessionBinding(profile_name="other")),
+        ("leased", target),
+        ("first", target),
+        ("second", target),
     ):
-        await create_session(store, session_id, metadata=metadata)
+        await create_session(store, session_id, binding=binding)
         await store.enqueue(
             session_id=session_id,
             event=UserMessageEvent(session_id=session_id, content="work"),
         )
     assert await store.acquire_run(session_id="leased", owner="live", lease_seconds=60)
-    assert await store.ready_sessions(limit=1, bindings={"profile": "target"}) == ["first"]
-    assert await store.ready_sessions(
-        limit=1, bindings={"nested": {"a": [True], "b": 2}, "missing": None}
-    ) == ["first"]
-    assert await store.ready_sessions(limit=1, bindings={"nested": {"a": [1], "b": 2.0}}) == [
-        "first"
-    ]
-    assert await store.ready_sessions(bindings={"nested": '{"a":[true],"b":2}'}) == []
+    assert await store.ready_sessions(limit=1, binding=target) == ["first"]
+    reordered = SessionBinding(
+        profile_name="target",
+        extensions=(
+            ExtensionBinding(
+                id="policy",
+                version="1",
+                points=("tool_call",),
+                config={"nested": {"a": [True], "b": 2}},
+            ),
+        ),
+    )
+    assert target.matches(reordered)
+    assert await store.ready_sessions(limit=1, binding=reordered) == ["first"]
+    changed = reordered.model_copy(
+        update={
+            "extensions": (
+                reordered.extensions[0].model_copy(
+                    update={"config": {"nested": {"a": [1], "b": 2.0}}}
+                ),
+            )
+        }
+    )
+    assert not target.matches(changed)
+    assert await store.ready_sessions(binding=changed) == []
     first = {"session_id": "first"}
     assert await store.acquire_run(**first, owner="first-owner", lease_seconds=60)
     await store.append(
         **first,
         owner="first-owner",
         lease_seconds=60,
-        expected_next_index=0,
+        expected_next_index=1,
         events=[UserMessageEvent(session_id="first", content="partial progress")],
     )
     await store.release_run(**first, owner="first-owner")
-    assert await store.ready_sessions(limit=1, bindings={"profile": "target"}) == ["second"]
+    assert await store.ready_sessions(limit=1, binding=target) == ["second"]
     with sqlite3.connect(database) as connection:
         connection.execute(
             "UPDATE agent_sessions SET run_lease_until = ? WHERE session_id = 'leased'",
             ((datetime.now(UTC) - timedelta(seconds=1)).isoformat(),),
         )
-    assert await store.ready_sessions(limit=1, bindings={"profile": "target"}) == ["leased"]
-    assert await store.ready_sessions(limit=1, bindings={"profile": "other"}) == ["other-profile"]
+    assert await store.ready_sessions(limit=1, binding=target) == ["leased"]
+    assert await store.ready_sessions(limit=1, binding=SessionBinding(profile_name="other")) == [
+        "other-profile"
+    ]
+
+
+async def test_waiting_tool_consumers_are_indexed_filtered_and_deduplicated(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queries = []
+
+    class TracedStore(SqliteRuntimeStore):
+        @asynccontextmanager
+        async def _connect(self):
+            async with super()._connect() as connection:
+                await connection.set_trace_callback(queries.append)
+                yield connection
+
+    database = tmp_path / "runtime.db"
+    store = TracedStore(database)
+    await store.initialize()
+    target = SessionBinding(profile_name="target")
+    dispatches = {}
+    for session_id, name, binding in (
+        ("client", "ask_user", target),
+        ("leased", "echo", target),
+        ("other", "echo", SessionBinding(profile_name="other")),
+        ("worker", "echo", target),
+    ):
+        await create_session(store, session_id, binding=binding)
+        assert await store.acquire_run(session_id=session_id, owner="owner", lease_seconds=60)
+        operation = Operation(operation_id="call", kind="tool", name=name, arguments={})
+        dispatch = ToolCallDispatchedEvent(
+            session_id=session_id,
+            operation_id="call",
+            tool_call_id="call",
+            tool_name=name,
+            tool_version="1",
+            operation_fingerprint=operation.fingerprint,
+            request=ToolDispatch(arguments={}),
+        )
+        dispatches[session_id] = dispatch
+        await store.append(
+            session_id=session_id,
+            owner="owner",
+            lease_seconds=60,
+            expected_next_index=1,
+            events=[
+                ReasoningEvent(
+                    session_id=session_id,
+                    content="",
+                    tool_calls=(ToolCall(tool_call_id="call", name=name, arguments={}),),
+                ),
+                OperationRequestedEvent(
+                    session_id=session_id, operation_id="call", operation=operation
+                ),
+                OperationStartedEvent(session_id=session_id, operation_id="call", attempt_id="try"),
+                dispatch,
+            ],
+        )
+        if session_id != "leased":
+            await store.release_run(session_id=session_id, owner="owner")
+    forbid_replay(monkeypatch, store)
+    assert await store.ready_sessions() == []
+    queries.clear()
+    assert await store.ready_sessions(
+        limit=1,
+        binding=target,
+        unhandled_tools=("ask_user",),
+    ) == ["worker"]
+    ready_query = next(query for query in queries if "SELECT p.session_id" in query)
+    assert not any("FROM events" in query for query in queries)
+    with sqlite3.connect(database) as connection:
+        plan = connection.execute("EXPLAIN QUERY PLAN " + ready_query).fetchall()
+    assert any("scheduling_tool_calls" in row[3] for row in plan)
+    assert await store.ready_sessions(
+        limit=1,
+        binding=SessionBinding(profile_name="other"),
+        unhandled_tools=("ask_user",),
+    ) == ["other"]
+    worker = dispatches["worker"]
+    await store.enqueue(
+        session_id="worker",
+        event=ToolCallFinishedEvent(
+            session_id="worker",
+            tool_call_id="call",
+            request_id=worker.request.request_id,
+            actor_id="test",
+            outcome="succeeded",
+            result="done",
+        ),
+    )
+    assert await store.ready_sessions(binding=target, unhandled_tools=("ask_user",)) == ["worker"]
+    client = dispatches["client"]
+    await store.enqueue(
+        session_id="client",
+        event=ToolCallFinishedEvent(
+            session_id="client",
+            tool_call_id="call",
+            request_id=client.request.request_id,
+            actor_id="user",
+            outcome="succeeded",
+            result="answer",
+        ),
+    )
+    assert set(await store.ready_sessions(binding=target, unhandled_tools=("ask_user",))) == {
+        "worker",
+        "client",
+    }
 
 
 async def test_incomplete_projection_requires_explicit_rebuild(
@@ -181,9 +324,11 @@ async def test_append_failure_rolls_back_projection_with_history(tmp_path: Path)
     event = UserMessageEvent(session_id="session", content="hello")
     with pytest.raises(sqlite3.IntegrityError):
         await store.append(
-            **key, owner="owner", lease_seconds=60, expected_next_index=0, events=[event, event]
+            **key, owner="owner", lease_seconds=60, expected_next_index=1, events=[event, event]
         )
-    assert await store.read_history(**key) == []
+    assert [item.event.event_type for item in await store.read_history(**key)] == [
+        "session_started"
+    ]
     await store.release_run(**key, owner="owner")
     assert await store.ready_sessions() == []
     with sqlite3.connect(database) as connection:
@@ -201,7 +346,7 @@ async def test_scheduling_projection_matches_core_and_survives_rebuild(tmp_path:
     await create_session(store, "session")
     record = await store.read_session(**key)
     assert record is not None
-    session = AgentSession(record=record)
+    session = AgentSession.from_history(await store.read_history(**key))
     first = Operation(operation_id="first", kind="tool", name="effect", arguments={})
     second = first.model_copy(update={"operation_id": "second"})
     model = Operation(operation_id="model", kind="model", name="model")

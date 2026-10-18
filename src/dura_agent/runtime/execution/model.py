@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from dura_agent.core.events import ReasoningEvent, SessionId
+from dura_agent.core.events import ReasoningEvent
 from dura_agent.core.model import ModelProvider, ModelRequest
+from dura_agent.core.session.models import SessionId
 
 
 async def perform_model_reasoning(

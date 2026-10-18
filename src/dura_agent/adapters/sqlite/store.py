@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -11,26 +10,32 @@ from pydantic import JsonValue
 
 from dura_agent.adapters.sqlite import codec
 from dura_agent.adapters.sqlite.errors import ConcurrencyError
-from dura_agent.adapters.sqlite.scheduling import SchedulingState
 from dura_agent.adapters.sqlite.schema import (
     SCHEDULING_DDL,
     SCHEMA_SQL,
 )
+from dura_agent.core.approval import validate_approval
 from dura_agent.core.events import (
+    ApprovalExpiredEvent,
+    ApprovalRequestedEvent,
+    ApprovalResolvedEvent,
     Event,
-    InputExpiredEvent,
-    InputReceivedEvent,
-    SessionId,
     SessionStartedEvent,
+    ToolCallDispatchedEvent,
+    ToolCallFinishedEvent,
     UserMessageEvent,
 )
-from dura_agent.core.interaction import validate_response
 from dura_agent.core.operations import Operation
-from dura_agent.core.session import AgentSessionConfig, AgentSessionRecord
+from dura_agent.core.session import AgentSessionRecord
+from dura_agent.core.session.models import SessionBinding, SessionId
+from dura_agent.core.session.state import SessionProgress
 from dura_agent.core.storage import (
     EnqueueResult,
     EventEnvelope,
     RunLeaseLostError,
+    ToolCallClaimed,
+    ToolCallCompleted,
+    ToolCallUncertain,
     ToolExecutionClaim,
 )
 from dura_agent.core.tools.contracts import ToolOutcome
@@ -155,27 +160,28 @@ class SqliteRuntimeStore:
     async def create_session(
         self,
         *,
-        session_id: SessionId,
-        config: AgentSessionConfig,
-        metadata: dict[str, JsonValue],
-    ) -> AgentSessionRecord:
+        event: SessionStartedEvent,
+    ) -> EventEnvelope:
+        session_id = event.session_id
         now = _utc_now_text()
-        config_json = config.model_dump_json()
-        metadata_json = codec.canonical_json(metadata)
+        config_json = event.config.model_dump_json()
+        binding_json = event.binding.canonical_json()
+        metadata_json = codec.canonical_json(event.metadata)
         async with self._connect() as connection:
             await connection.execute("BEGIN IMMEDIATE")
             cursor = await connection.execute(
                 """
                 INSERT OR IGNORE INTO agent_sessions (
                     session_id, created_at, updated_at,
-                    config_json, metadata_json
-                ) VALUES (?, ?, ?, ?, ?)
+                    config_json, binding_json, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (
                     session_id,
                     now,
                     now,
                     config_json,
+                    binding_json,
                     metadata_json,
                 ),
             )
@@ -186,24 +192,54 @@ class SqliteRuntimeStore:
                        VALUES (?, ?, NULL, ?)""",
                     (
                         session_id,
-                        SchedulingState().model_dump_json(),
+                        SessionProgress().model_dump_json(),
                         now,
                     ),
+                )
+                await self._insert_event(
+                    connection,
+                    session_id=session_id,
+                    event_index=0,
+                    event=event,
+                    recorded_at=datetime.fromisoformat(now),
                 )
             await connection.commit()
             row = await codec.fetch_one(
                 connection,
                 """
-                SELECT created_at, updated_at, config_json, metadata_json
+                SELECT created_at, updated_at, config_json, binding_json, metadata_json
                 FROM agent_sessions
                 WHERE session_id = ?
                 """,
                 (session_id,),
             )
+            creation = await codec.fetch_one(
+                connection,
+                "SELECT event_index, event_json, recorded_at FROM events "
+                "WHERE session_id = ? AND event_index = 0",
+                (session_id,),
+            )
         record = codec.session_record(session_id, row)
-        if record.config != config or record.metadata != metadata:
+        if (
+            record.config != event.config
+            or not record.binding.matches(event.binding)
+            or record.metadata != event.metadata
+        ):
             raise ValueError("agent session already exists with different configuration")
-        return record
+        stored = codec.stored_event(creation, session_id)
+        if not isinstance(stored, SessionStartedEvent):
+            raise ValueError("Session history must start with its creation fact")
+        if (
+            stored.config != record.config
+            or not stored.binding.matches(record.binding)
+            or stored.metadata != record.metadata
+        ):
+            raise ValueError("Session record differs from its creation fact")
+        return EventEnvelope(
+            event=stored,
+            event_index=0,
+            recorded_at=datetime.fromisoformat(codec.text_column(creation, "recorded_at")),
+        )
 
     async def read_session(
         self,
@@ -214,7 +250,7 @@ class SqliteRuntimeStore:
             row = await codec.fetch_optional(
                 connection,
                 """
-                SELECT created_at, updated_at, config_json, metadata_json
+                SELECT created_at, updated_at, config_json, binding_json, metadata_json
                 FROM agent_sessions
                 WHERE session_id = ?
                 """,
@@ -228,7 +264,7 @@ class SqliteRuntimeStore:
         self,
         *,
         session_id: SessionId,
-        event: UserMessageEvent | InputReceivedEvent,
+        event: UserMessageEvent | ApprovalResolvedEvent | ToolCallFinishedEvent,
     ) -> EnqueueResult:
         codec.validate_event_owner(event, session_id)
         async with self._connect() as connection:
@@ -245,49 +281,71 @@ class SqliteRuntimeStore:
             )
             if session is None:
                 raise LookupError(f"agent session does not exist: {session_id}")
-            if isinstance(event, InputReceivedEvent):
+            if isinstance(event, ApprovalResolvedEvent | ToolCallFinishedEvent):
+                if not event.request_id:
+                    raise ValueError("client tool result requires a pending request_id")
+                if isinstance(event, ToolCallFinishedEvent) and (not event.actor_id):
+                    raise ValueError("tool result requires an authenticated executor actor")
                 existing = await codec.fetch_optional(
                     connection,
                     """
                     SELECT event_json FROM inbox_events
                     WHERE session_id = ?
-                      AND json_extract(event_json, '$.event_type') = 'input_received'
-                      AND json_extract(event_json, '$.response.request_id') = ?
+                      AND json_extract(event_json, '$.event_type')
+                          IN ('approval_resolved', 'tool_call_finished')
+                      AND COALESCE(json_extract(event_json, '$.request_id'),
+                                   json_extract(event_json, '$.response.request_id')) = ?
                     """,
                     (
                         session_id,
-                        event.response.request_id,
+                        event.request_id,
                     ),
                 )
                 if existing is not None:
                     prior = codec.stored_event(existing, session_id)
-                    if (
-                        not isinstance(prior, InputReceivedEvent)
-                        or prior.response != event.response
-                    ):
-                        raise ValueError("input request already has a different response")
+                    if not _same_client_result(prior, event):
+                        raise ValueError("request already has a different response")
+                    assert isinstance(prior, ApprovalResolvedEvent | ToolCallFinishedEvent)
                     await connection.commit()
                     return EnqueueResult(event=prior, created=False)
                 projection = await self._read_scheduling(connection, session_id)
                 waiting = projection.waiting if not projection.blocked else None
-                if waiting is None or waiting.request.request_id != event.response.request_id:
+                if waiting is None or waiting.request.request_id != event.request_id:
                     known = await codec.fetch_optional(
                         connection,
                         """SELECT 1 FROM events
                            WHERE session_id = ?
-                             AND json_extract(event_json, '$.event_type') = 'input_requested'
+                             AND json_extract(event_json, '$.event_type')
+                                 IN ('approval_requested', 'tool_call_dispatched')
                              AND json_extract(event_json, '$.request.request_id') = ?
                            LIMIT 1""",
                         (
                             session_id,
-                            event.response.request_id,
+                            event.request_id,
                         ),
                     )
                     if known is None:
-                        raise LookupError(f"unknown input request: {event.response.request_id}")
-                    raise ValueError("input request is no longer pending")
+                        raise LookupError(f"unknown request: {event.request_id}")
+                    raise ValueError("request is no longer pending")
                 received_at = datetime.now(UTC)
-                validate_response(waiting.request, event.response, now=received_at)
+                if isinstance(waiting, ApprovalRequestedEvent) and isinstance(
+                    event, ApprovalResolvedEvent
+                ):
+                    validate_approval(waiting.request, event.response, now=received_at)
+                elif isinstance(waiting, ToolCallDispatchedEvent) and isinstance(
+                    event, ToolCallFinishedEvent
+                ):
+                    if event.tool_call_id != waiting.tool_call_id:
+                        raise ValueError("tool result references a different tool call")
+                    assert event.actor_id is not None
+                    waiting.request.validate_result(
+                        event.result,
+                        actor_id=event.actor_id,
+                        received_at=received_at,
+                        outcome=event.outcome,
+                    )
+                else:
+                    raise ValueError("client result type does not match the pending request")
                 event = event.model_copy(
                     update={
                         "received_at": received_at,
@@ -326,9 +384,11 @@ class SqliteRuntimeStore:
         if codec.text_column(row, "session_id") != session_id:
             raise ValueError(f"event_id reused in a different agent session: {event.event_id}")
         persisted = codec.stored_event(row, session_id)
-        if not isinstance(persisted, UserMessageEvent | InputReceivedEvent):
+        if not isinstance(
+            persisted, UserMessageEvent | ApprovalResolvedEvent | ToolCallFinishedEvent
+        ):
             raise TypeError("unsupported inbox event")
-        if isinstance(event, InputReceivedEvent) and persisted != event:
+        if not isinstance(event, UserMessageEvent) and persisted != event:
             raise ValueError("input response event_id reused")
         return EnqueueResult(event=persisted, created=created)
 
@@ -359,7 +419,8 @@ class SqliteRuntimeStore:
                       AND (
                           (? IS NULL
                             AND json_extract(event_json, '$.event_type') = 'user_message')
-                          OR json_extract(event_json, '$.response.request_id') = ?
+                          OR COALESCE(json_extract(event_json, '$.request_id'),
+                                      json_extract(event_json, '$.response.request_id')) = ?
                       )
                     ORDER BY inbox_index
                     LIMIT 1
@@ -380,13 +441,27 @@ class SqliteRuntimeStore:
                             and waiting.request.expires_at is not None
                             and waiting.request.expires_at <= datetime.now(UTC)
                         ):
-                            rejection = InputExpiredEvent(
-                                session_id=session_id,
-                                operation_id=waiting.operation_id,
-                                causation_id=waiting.event_id,
-                                correlation_id=waiting.correlation_id,
-                                request_id=waiting.request.request_id,
-                            )
+                            rejection: Event
+                            if isinstance(waiting, ApprovalRequestedEvent):
+                                rejection = ApprovalExpiredEvent(
+                                    session_id=session_id,
+                                    operation_id=waiting.operation_id,
+                                    causation_id=waiting.event_id,
+                                    correlation_id=waiting.correlation_id,
+                                    request_id=waiting.request.request_id,
+                                )
+                            else:
+                                rejection = ToolCallFinishedEvent(
+                                    session_id=session_id,
+                                    operation_id=waiting.operation_id,
+                                    causation_id=waiting.event_id,
+                                    correlation_id=waiting.correlation_id,
+                                    tool_call_id=waiting.tool_call_id,
+                                    request_id=waiting.request.request_id,
+                                    outcome="failed",
+                                    result="tool call expired",
+                                    received_at=datetime.now(UTC),
+                                )
                             stored = await self._insert_event(
                                 connection,
                                 session_id=session_id,
@@ -400,34 +475,10 @@ class SqliteRuntimeStore:
                     return None
 
                 next_index = await self._next_index(connection, session_id)
-                if next_index == 0:
-                    config = await codec.fetch_one(
-                        connection,
-                        """SELECT config_json, metadata_json FROM agent_sessions
-                           WHERE session_id = ?""",
-                        (session_id,),
-                    )
-                    fingerprint = hashlib.sha256(
-                        (
-                            codec.text_column(config, "config_json")
-                            + codec.text_column(config, "metadata_json")
-                        ).encode()
-                    ).hexdigest()
-                    await self._insert_event(
-                        connection,
-                        session_id=session_id,
-                        event_index=0,
-                        event=SessionStartedEvent(
-                            session_id=session_id,
-                            configuration_fingerprint=fingerprint,
-                        ),
-                    )
-                    next_index = 1
-
                 event = codec.stored_event(row, session_id)
                 if request_id is not None:
                     projection = await self._read_scheduling(connection, session_id)
-                    if not isinstance(event, InputReceivedEvent):
+                    if not isinstance(event, ApprovalResolvedEvent | ToolCallFinishedEvent):
                         raise TypeError("response inbox entry has an invalid event type")
                     projection.validate_reply(event)
                 stored = await self._insert_event(
@@ -580,18 +631,17 @@ class SqliteRuntimeStore:
                 raise
 
         if created:
-            return ToolExecutionClaim(state="claimed")
+            return ToolCallClaimed()
         status = codec.text_column(row, "status")
         if status == "started":
-            return ToolExecutionClaim(state="uncertain")
+            return ToolCallUncertain()
         if status != "completed":
             raise ValueError(f"invalid tool execution status: {status}")
         outcome_text = codec.optional_text_column(row, "outcome")
         result_json = codec.optional_text_column(row, "result_json")
         if outcome_text is None or result_json is None:
             raise ValueError("completed tool execution is missing its result")
-        return ToolExecutionClaim(
-            state="completed",
+        return ToolCallCompleted(
             outcome=codec.TOOL_OUTCOME_ADAPTER.validate_python(outcome_text),
             result=codec.JSON_VALUE_ADAPTER.validate_json(result_json),
         )
@@ -604,7 +654,7 @@ class SqliteRuntimeStore:
         outcome: ToolOutcome,
         result: JsonValue,
         owner: str,
-    ) -> ToolExecutionClaim:
+    ) -> ToolCallCompleted:
         result_json = codec.canonical_json(result)
         async with self._connect() as connection:
             await connection.execute("BEGIN IMMEDIATE")
@@ -637,7 +687,7 @@ class SqliteRuntimeStore:
             except BaseException:
                 await connection.rollback()
                 raise
-        return ToolExecutionClaim(state="completed", outcome=outcome, result=result)
+        return ToolCallCompleted(outcome=outcome, result=result)
 
     async def _assert_owner(
         self,
@@ -663,15 +713,17 @@ class SqliteRuntimeStore:
 
     async def read_response(
         self, *, session_id: SessionId, request_id: str
-    ) -> InputReceivedEvent | None:
+    ) -> ApprovalResolvedEvent | ToolCallFinishedEvent | None:
         async with self._connect() as connection:
             row = await codec.fetch_optional(
                 connection,
                 """
                 SELECT event_json FROM inbox_events
                 WHERE session_id = ?
-                  AND json_extract(event_json, '$.event_type') = 'input_received'
-                  AND json_extract(event_json, '$.response.request_id') = ?
+                  AND json_extract(event_json, '$.event_type')
+                      IN ('approval_resolved', 'tool_call_finished')
+                  AND COALESCE(json_extract(event_json, '$.request_id'),
+                               json_extract(event_json, '$.response.request_id')) = ?
                 """,
                 (
                     session_id,
@@ -681,37 +733,61 @@ class SqliteRuntimeStore:
         if row is None:
             return None
         event = codec.stored_event(row, session_id)
-        if not isinstance(event, InputReceivedEvent):
+        if not isinstance(event, ApprovalResolvedEvent | ToolCallFinishedEvent):
             raise TypeError("response inbox entry has an invalid event type")
         return event
 
     async def ready_sessions(
-        self, *, limit: int = 100, bindings: dict[str, JsonValue] | None = None
+        self,
+        *,
+        limit: int = 100,
+        binding: SessionBinding | None = None,
+        unhandled_tools: tuple[str, ...] | None = None,
     ) -> list[SessionId]:
         if limit < 1:
             raise ValueError("limit must be positive")
-        binding_filter = "AND scheduling_bindings_match(s.metadata_json)" if bindings else ""
-        async with self._connect() as connection:
-            if bindings:
-                await connection.create_function(
-                    "scheduling_bindings_match",
-                    1,
-                    lambda metadata: codec.matches_bindings(metadata, bindings),
-                    deterministic=True,
+        binding_filter = "AND s.binding_json = ?" if binding is not None else ""
+        candidates = """
+            SELECT session_id, ready_at AS due_at, updated_at
+            FROM scheduling_projection WHERE ready_at <= ?
+        """
+        parameters: tuple[object, ...] = (_utc_now_text(),)
+        if unhandled_tools is not None:
+            # Consumer availability is process wiring, not persisted tool semantics.
+            candidates += """
+                UNION ALL
+                SELECT session_id, updated_at AS due_at, updated_at
+                FROM scheduling_projection
+                WHERE json_extract(state_json, '$.waiting.event_type') = 'tool_call_dispatched'
+                  AND json_extract(state_json, '$.blocked') = 0
+            """
+            if unhandled_tools:
+                placeholders = ", ".join("?" for _ in unhandled_tools)
+                candidates += (
+                    f" AND json_extract(state_json, '$.waiting.tool_name') NOT IN ({placeholders})"
                 )
+                parameters += unhandled_tools
+        parameters += (_utc_now_text(),)
+        if binding is not None:
+            parameters += (binding.canonical_json(),)
+        parameters += (limit,)
+        grouping = "GROUP BY p.session_id" if unhandled_tools is not None else ""
+        ordering = "MIN(p.due_at)" if unhandled_tools is not None else "p.due_at"
+        async with self._connect() as connection:
             cursor = await connection.execute(
                 f"""
+                WITH candidates AS ({candidates})
                 SELECT p.session_id
-                FROM scheduling_projection AS p
+                FROM candidates AS p
                 JOIN agent_sessions AS s
                   ON s.session_id = p.session_id
-                WHERE p.ready_at <= ?
-                  AND (s.run_owner IS NULL OR s.run_lease_until <= ?)
+                WHERE (s.run_owner IS NULL OR s.run_lease_until <= ?)
                   {binding_filter}
-                ORDER BY p.ready_at, p.updated_at, p.session_id
+                {grouping}
+                ORDER BY {ordering}, p.updated_at, p.session_id
                 LIMIT ?
                 """,
-                (_utc_now_text(), _utc_now_text(), limit),
+                parameters,
             )
             rows = await cursor.fetchall()
         return [codec.text_column(row, "session_id") for row in rows]
@@ -746,7 +822,7 @@ class SqliteRuntimeStore:
         self,
         connection: aiosqlite.Connection,
         session_id: SessionId,
-    ) -> SchedulingState:
+    ) -> SessionProgress:
         row = await codec.fetch_optional(
             connection,
             """SELECT state_json FROM scheduling_projection
@@ -755,13 +831,13 @@ class SqliteRuntimeStore:
         )
         if row is None:
             raise ValueError("missing scheduling projection; run rebuild_scheduling_projection()")
-        return SchedulingState.model_validate_json(codec.text_column(row, "state_json"))
+        return SessionProgress.model_validate_json(codec.text_column(row, "state_json"))
 
     async def _refresh_scheduling(
         self,
         connection: aiosqlite.Connection,
         session_id: SessionId,
-        state: SchedulingState | None = None,
+        state: SessionProgress | None = None,
     ) -> None:
         if state is None:
             state = await self._read_scheduling(connection, session_id)
@@ -775,8 +851,10 @@ class SqliteRuntimeStore:
                     AS pending_message,
                 EXISTS(SELECT 1 FROM inbox_events
                     WHERE session_id = ? AND consumed_event_index IS NULL
-                      AND json_extract(event_json, '$.event_type') = 'input_received'
-                      AND json_extract(event_json, '$.response.request_id') = ?)
+                      AND json_extract(event_json, '$.event_type')
+                          IN ('approval_resolved', 'tool_call_finished')
+                      AND COALESCE(json_extract(event_json, '$.request_id'),
+                                   json_extract(event_json, '$.response.request_id')) = ?)
                     AS pending_response
                 FROM agent_sessions WHERE session_id = ?""",
             (
@@ -819,7 +897,7 @@ class SqliteRuntimeStore:
                 )
                 async for row in cursor:
                     session_id = codec.text_column(row, "session_id")
-                    state = SchedulingState()
+                    state = SessionProgress()
                     events = await connection.execute(
                         """SELECT event_index, event_json FROM events
                            WHERE session_id = ? ORDER BY event_index""",
@@ -882,9 +960,10 @@ class SqliteRuntimeStore:
         session_id: SessionId,
         event_index: int,
         event: Event,
+        recorded_at: datetime | None = None,
     ) -> EventEnvelope:
         codec.validate_event_owner(event, session_id)
-        recorded_at = datetime.now(UTC)
+        recorded_at = recorded_at or datetime.now(UTC)
         state = await self._read_scheduling(connection, session_id)
         if state.next_event_index != event_index:
             raise ValueError("stale scheduling projection; run rebuild_scheduling_projection()")
@@ -933,3 +1012,19 @@ class SqliteRuntimeStore:
 
 def _utc_now_text() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _same_client_result(
+    prior: Event, incoming: ApprovalResolvedEvent | ToolCallFinishedEvent
+) -> bool:
+    if isinstance(prior, ApprovalResolvedEvent) and isinstance(incoming, ApprovalResolvedEvent):
+        return prior.response == incoming.response
+    if isinstance(prior, ToolCallFinishedEvent) and isinstance(incoming, ToolCallFinishedEvent):
+        return (
+            prior.tool_call_id == incoming.tool_call_id
+            and prior.request_id == incoming.request_id
+            and prior.actor_id == incoming.actor_id
+            and prior.outcome == incoming.outcome
+            and codec.canonical_json(prior.result) == codec.canonical_json(incoming.result)
+        )
+    return False

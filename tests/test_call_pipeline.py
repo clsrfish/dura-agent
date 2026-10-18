@@ -3,9 +3,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from execution_helpers import execute_call, invocation
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
-from dura_agent.core.events import ReasoningEvent, ToolCallFinishedEvent
+from dura_agent.core.events import ReasoningEvent, SessionStartedEvent, ToolCallFinishedEvent
 from dura_agent.core.execution import (
     CallContext,
     CallObservationContext,
@@ -17,7 +18,8 @@ from dura_agent.core.execution import (
 )
 from dura_agent.core.model import ModelProvider, ModelRequest, ModelResponse
 from dura_agent.core.operations import Operation
-from dura_agent.core.session import AgentSession, AgentSessionConfig, AgentSessionRecord
+from dura_agent.core.session import AgentSessionConfig, AgentSessionRecord
+from dura_agent.core.session.state import AgentSession
 from dura_agent.core.storage import ToolExecutionClaim
 from dura_agent.core.tools import ToolRegistry
 from dura_agent.extensions.builtin.tools import built_in_tools
@@ -92,7 +94,7 @@ async def test_model_wrappers_use_onion_order(tmp_path: Path) -> None:
         model_call_wrappers=(outer, inner),
     )
 
-    await handler(Operation(kind="model", name="model"), _session())
+    await execute_call(handler, invocation(Operation(kind="model", name="model"), _session()))
 
     assert trace == [
         "outer_before",
@@ -113,7 +115,9 @@ async def test_model_wrapper_can_transform_result(tmp_path: Path) -> None:
         model_call_wrappers=(ReplaceModelContentWrapper(),),
     )
 
-    event = await handler(Operation(kind="model", name="model"), _session())
+    event = await execute_call(
+        handler, invocation(Operation(kind="model", name="model"), _session())
+    )
     assert isinstance(event, ReasoningEvent)
     assert event.content == "extended"
 
@@ -145,7 +149,7 @@ async def test_lifecycle_observer_surrounds_execution(tmp_path: Path) -> None:
         model_call_observers=(observer,),
     )
 
-    await handler(Operation(kind="model", name="model"), _session())
+    await execute_call(handler, invocation(Operation(kind="model", name="model"), _session()))
 
     assert trace == ["started", "model", "completed:done"]
 
@@ -187,7 +191,7 @@ async def test_lifecycle_observer_wraps_control_retries(tmp_path: Path) -> None:
         model_call_wrappers=(retry,),
     )
 
-    await handler(Operation(kind="model", name="model"), _session())
+    await execute_call(handler, invocation(Operation(kind="model", name="model"), _session()))
 
     assert trace == [
         "started",
@@ -219,7 +223,9 @@ async def test_lifecycle_observer_failure_does_not_block_call(
     )
 
     with caplog.at_level("ERROR", logger="dura_agent.runtime.observation"):
-        event = await handler(Operation(kind="model", name="model"), _session())
+        event = await execute_call(
+            handler, invocation(Operation(kind="model", name="model"), _session())
+        )
 
     assert isinstance(event, ReasoningEvent)
     assert event.content == "base"
@@ -247,7 +253,7 @@ async def test_lifecycle_observer_sees_call_failure(tmp_path: Path) -> None:
     )
 
     with pytest.raises(LookupError, match="model unavailable"):
-        await handler(Operation(kind="model", name="model"), _session())
+        await execute_call(handler, invocation(Operation(kind="model", name="model"), _session()))
 
     assert failures == ["model unavailable"]
 
@@ -289,9 +295,14 @@ async def test_tool_extensions_run_for_each_call(tmp_path: Path) -> None:
     )
 
     events = [
-        await handler(
-            Operation(operation_id=identifier, kind="tool", name="echo", arguments={"text": text}),
-            session,
+        await execute_call(
+            handler,
+            invocation(
+                Operation(
+                    operation_id=identifier, kind="tool", name="echo", arguments={"text": text}
+                ),
+                session,
+            ),
         )
         for identifier, text in (("echo-1", "one"), ("echo-2", "two"))
     ]
@@ -336,9 +347,11 @@ async def test_tool_pipeline_rejects_mismatched_result_id(tmp_path: Path) -> Non
     )
 
     with pytest.raises(ValueError, match="different call"):
-        await handler(
-            Operation(operation_id="expected-call", kind="tool", name="missing"),
-            session,
+        await execute_call(
+            handler,
+            invocation(
+                Operation(operation_id="expected-call", kind="tool", name="missing"), session
+            ),
         )
 
 
@@ -379,8 +392,8 @@ async def test_detached_observer_context_preserves_operation_identity(
     tool_operation = Operation(
         operation_id="echo-call", kind="tool", name="echo", arguments={"text": "hello"}
     )
-    await handler(model_operation, session)
-    result = await handler(tool_operation, session)
+    await execute_call(handler, invocation(model_operation, session))
+    result = await execute_call(handler, invocation(tool_operation, session))
     assert isinstance(result, ToolCallFinishedEvent)
     assert result.tool_call_id == tool_operation.operation_id
     assert result.result == "hello"
@@ -388,7 +401,6 @@ async def test_detached_observer_context_preserves_operation_identity(
     assert claimed[0].fingerprint == tool_operation.fingerprint
     assert [context.operation for context in contexts] == [model_operation, tool_operation]
     assert all(type(context) is CallObservationContext for context in contexts)
-    assert all(context.session_id == session.session_id for context in contexts)
     assert all(context.session_id == session.session_id for context in contexts)
     assert all(not hasattr(context, "session") for context in contexts)
     assert contexts[1].operation is not tool_operation
@@ -408,7 +420,7 @@ async def test_call_wrappers_cannot_replace_operation_or_session(
                 operation=context.operation.model_copy(update={"operation_id": "substituted"}),
             )
         else:
-            context = replace(context, session=_session())
+            context = replace(context, session_id="different-session")
         return await call_next(context)
 
     handler = build_operation_handler(
@@ -418,10 +430,13 @@ async def test_call_wrappers_cannot_replace_operation_or_session(
         **{f"{kind}_call_wrappers": (rewrite,)},
     )
     operation = Operation(
-        operation_id="expected", kind=kind, name="model" if kind == "model" else "echo"
+        operation_id="expected",
+        kind=kind,
+        name="model" if kind == "model" else "echo",
+        arguments={"text": "hello"} if kind == "tool" else {},
     )
-    with pytest.raises(ValueError, match=r"persisted operation|execution session"):
-        await handler(operation, _session())
+    with pytest.raises(ValueError, match="invocation input"):
+        await execute_call(handler, invocation(operation, _session()))
     assert trace == []
 
 
@@ -429,16 +444,16 @@ async def _stored_session(store: SqliteRuntimeStore) -> AgentSession:
     await store.initialize()
     session = _session()
     await store.create_session(
-        session_id=session.session_id,
-        config=session.record.config,
-        metadata={},
+        event=SessionStartedEvent(
+            session_id=session.session_id, config=session.record.config, metadata={}
+        )
     )
     assert await store.acquire_run(
         session_id=session.session_id,
         owner="test-run",
         lease_seconds=60,
     )
-    session.run_owner = "test-run"
+    assert not hasattr(session, "run_owner")
     return session
 
 

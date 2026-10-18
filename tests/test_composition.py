@@ -8,7 +8,6 @@ from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import (
     create_runtime,
     create_runtime_for_profile,
-    session_metadata_from_profile,
 )
 from dura_agent.core.events import InterceptionRejectedEvent, ToolCallFinishedEvent
 from dura_agent.core.execution import (
@@ -73,7 +72,7 @@ async def test_create_runtime_wires_run_pipeline(tmp_path: Path) -> None:
     assert trace == [outcome.run_id]
 
 
-def test_session_metadata_from_profile_merges_overrides() -> None:
+async def test_profile_metadata_is_separate_from_execution_binding(tmp_path: Path) -> None:
     profile = AgentProfile(
         name="assistant",
         relative_path="agents/assistant.agent.md",
@@ -82,21 +81,18 @@ def test_session_metadata_from_profile_merges_overrides() -> None:
         max_operations_per_run=7,
     )
 
-    metadata = session_metadata_from_profile(
-        profile,
-        overrides={"team": "platform"},
+    store = SqliteRuntimeStore(tmp_path / "runtime.db")
+    runtime = create_runtime_for_profile(
+        store=store,
+        tool_executions=store,
+        provider=StubProvider([]),
+        profile=profile,
     )
-
-    assert set(metadata) == {
-        "agent.profile_name",
-        "agent.profile_fingerprint",
-        "team",
-    }
-    assert metadata["agent.profile_name"] == "assistant"
-    assert metadata["team"] == "platform"
-    fingerprint = metadata["agent.profile_fingerprint"]
-    assert isinstance(fingerprint, str)
-    assert len(fingerprint) == 64
+    await runtime.initialize()
+    record = await runtime.create_session(session_id="session", metadata={"team": "platform"})
+    assert record.metadata == {"team": "platform"}
+    assert record.binding.profile_name == "assistant"
+    assert record.binding.config == record.config
 
 
 async def test_create_runtime_for_profile_applies_max_operations_per_run(
@@ -172,13 +168,13 @@ async def test_profile_runtime_rejects_changed_profile_policy(
     )
     await second_runtime.initialize()
 
-    with pytest.raises(ValueError, match="different profile configuration"):
+    with pytest.raises(ValueError, match="execution binding"):
         await second_runtime.restore(
             session_id="session-1",
         )
 
 
-def test_profile_binding_metadata_cannot_be_overridden() -> None:
+async def test_user_metadata_cannot_change_execution_binding(tmp_path: Path) -> None:
     profile = AgentProfile(
         name="assistant",
         relative_path="agents/assistant.agent.md",
@@ -186,11 +182,19 @@ def test_profile_binding_metadata_cannot_be_overridden() -> None:
         metadata={},
     )
 
-    with pytest.raises(ValueError, match="cannot be overridden"):
-        session_metadata_from_profile(
-            profile,
-            overrides={"agent.profile_name": "other"},
-        )
+    store = SqliteRuntimeStore(tmp_path / "runtime.db")
+    runtime = create_runtime_for_profile(
+        store=store,
+        tool_executions=store,
+        provider=StubProvider([]),
+        profile=profile,
+    )
+    await runtime.initialize()
+    record = await runtime.create_session(
+        session_id="session", metadata={"agent.profile_name": "other"}
+    )
+    assert record.binding.profile_name == "assistant"
+    assert record.metadata["agent.profile_name"] == "other"
 
 
 async def test_create_runtime_for_profile_executes_builtin_echo_tool(

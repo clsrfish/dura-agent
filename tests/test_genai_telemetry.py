@@ -9,9 +9,9 @@ from tool_arguments import EmptyArguments
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
-from dura_agent.core.events import InputRequestedEvent, ReasoningEvent
+from dura_agent.core.approval import ApprovalResponse
+from dura_agent.core.events import ApprovalRequestedEvent, ReasoningEvent, ToolCallDispatchedEvent
 from dura_agent.core.execution import CallObservationContext
-from dura_agent.core.interaction import InputResponse
 from dura_agent.core.model import ModelRequest, ModelResponse, ModelSettings
 from dura_agent.core.operations import Operation
 from dura_agent.core.profile import ResourceDocument
@@ -359,14 +359,12 @@ async def test_hitl_closes_spans_and_restart_does_not_replay(
     assert (await first.run(**KEY)).state == RunState.WAITING
     spans = genai_spans(exporter)
     assert all(span.end_time for span in spans)
-    assert sum(span.attributes["gen_ai.operation.name"] == "execute_tool" for span in spans) == (
-        1 if input_tool else 0
-    )
+    assert not any(span.attributes["gen_ai.operation.name"] == "execute_tool" for span in spans)
     assert extension.run[0].started.__self__._active == {}
     request = next(
         item.event
         for item in await first.history(**KEY)
-        if isinstance(item.event, InputRequestedEvent)
+        if isinstance(item.event, (ApprovalRequestedEvent, ToolCallDispatchedEvent))
     )
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     restarted_extension = opentelemetry_extension(
@@ -382,14 +380,23 @@ async def test_hitl_closes_spans_and_restart_does_not_replay(
     )
     await restarted.restore(**KEY)
     assert genai_spans(exporter) == spans
-    await restarted.submit_response(
-        **KEY,
-        response=InputResponse(
+    if input_tool:
+        await restarted.submit_tool_result(
+            **KEY,
+            tool_call_id="call",
             request_id=request.request.request_id,
             actor_id="owner",
-            value="PRIVATE reply" if input_tool else True,
-        ),
-    )
+            result="PRIVATE reply",
+        )
+    else:
+        await restarted.submit_approval(
+            **KEY,
+            response=ApprovalResponse(
+                request_id=request.request.request_id,
+                actor_id="owner",
+                approved=True,
+            ),
+        )
     assert (await restarted.run(**KEY)).state == RunState.COMPLETED
     all_spans = genai_spans(exporter)
     agents = [s for s in all_spans if s.attributes["gen_ai.operation.name"] == "invoke_agent"]
@@ -466,7 +473,7 @@ async def test_tool_failures_are_error_spans_not_success(telemetry, tmp_path: Pa
                 id="tools",
                 version="1",
                 tools=(
-                    BoundTool(
+                    BoundTool.from_tool(
                         FunctionTool(
                             name="fail",
                             description="",
@@ -670,7 +677,7 @@ async def test_tool_cancellation_closes_both_tool_and_run(telemetry, tmp_path: P
                 id="tool",
                 version="1",
                 tools=(
-                    BoundTool(
+                    BoundTool.from_tool(
                         FunctionTool(
                             name="wait",
                             description="",

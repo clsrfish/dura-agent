@@ -10,14 +10,16 @@ import pytest
 from pydantic import ValidationError
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
+from dura_agent.core.approval import ApprovalResponse
 from dura_agent.core.events import (
     EVENT_ADAPTER,
-    InputReceivedEvent,
+    ApprovalResolvedEvent,
+    SessionStartedEvent,
     UserMessageEvent,
 )
-from dura_agent.core.interaction import InputResponse
 from dura_agent.core.operations import Operation
-from dura_agent.core.session import AgentSession, AgentSessionConfig, AgentSessionRecord
+from dura_agent.core.session import AgentSessionConfig, AgentSessionRecord
+from dura_agent.core.session.state import AgentSession
 from dura_agent.core.storage import EventEnvelope, RunLeaseLostError
 from dura_agent.runtime import AgentRuntime
 
@@ -87,7 +89,9 @@ async def initialized_store(tmp_path: Path) -> SqliteRuntimeStore:
     store = SqliteRuntimeStore(tmp_path / "identity.db")
     await store.initialize()
     await store.create_session(
-        **KEY, config=AgentSessionConfig(max_operations_per_run=10), metadata={}
+        event=SessionStartedEvent(
+            **KEY, config=AgentSessionConfig(max_operations_per_run=10), metadata={}
+        )
     )
     assert await store.acquire_run(**KEY, owner="owner", lease_seconds=60)
     return store
@@ -98,9 +102,9 @@ async def test_store_rejects_foreign_input_and_batch_before_writing(tmp_path: Pa
     foreign = UserMessageEvent(**(KEY | {"session_id": "other"}), content="not ours")
     for event in (
         foreign,
-        InputReceivedEvent(
+        ApprovalResolvedEvent(
             **(KEY | {"session_id": "other"}),
-            response=InputResponse(request_id="unknown", actor_id="actor", value=True),
+            response=ApprovalResponse(request_id="unknown", actor_id="actor", approved=True),
         ),
     ):
         with pytest.raises(ValueError, match="different agent session"):
@@ -110,10 +114,12 @@ async def test_store_rejects_foreign_input_and_batch_before_writing(tmp_path: Pa
             **KEY,
             owner="owner",
             lease_seconds=60,
-            expected_next_index=0,
+            expected_next_index=1,
             events=(UserMessageEvent(**KEY, content="ours"), foreign),
         )
-    assert await store.read_history(**KEY) == []
+    assert [item.event.event_type for item in await store.read_history(**KEY)] == [
+        "session_started"
+    ]
     assert await store.ready_sessions() == []
     with sqlite3.connect(tmp_path / "identity.db") as connection:
         assert connection.execute("SELECT count(*) FROM inbox_events").fetchone() == (0,)
@@ -123,7 +129,7 @@ async def test_history_read_and_rebuild_reject_misfiled_payload(tmp_path: Path) 
     store = await initialized_store(tmp_path)
     event = UserMessageEvent(**KEY, content="hello")
     await store.append(
-        **KEY, owner="owner", lease_seconds=60, expected_next_index=0, events=(event,)
+        **KEY, owner="owner", lease_seconds=60, expected_next_index=1, events=(event,)
     )
     with sqlite3.connect(tmp_path / "identity.db") as connection:
         connection.execute(
@@ -147,7 +153,9 @@ async def test_inbox_promotion_rejects_misfiled_payload_atomically(tmp_path: Pat
         )
     with pytest.raises(ValueError, match="different agent session"):
         await store.promote_next(**KEY, owner="owner", lease_seconds=60)
-    assert await store.read_history(**KEY) == []
+    assert [item.event.event_type for item in await store.read_history(**KEY)] == [
+        "session_started"
+    ]
     with sqlite3.connect(tmp_path / "identity.db") as connection:
         assert connection.execute("SELECT consumed_event_index FROM inbox_events").fetchone() == (
             None,
@@ -156,18 +164,23 @@ async def test_inbox_promotion_rejects_misfiled_payload_atomically(tmp_path: Pat
 
 def test_no_secondary_identity_in_domain_or_runtime_api() -> None:
     from dura_agent.core import events
-    from dura_agent.core.execution import CallObservationContext, InterceptorContext, RunContext
+    from dura_agent.core.execution import (
+        AfterInterception,
+        BeforeInterception,
+        CallObservationContext,
+        RunContext,
+    )
     from dura_agent.core.session.models import SessionRunFailure, SessionRunSuccess
 
     assert not hasattr(events, "AgentId")
     for model in (UserMessageEvent, AgentSessionRecord, SessionRunSuccess, SessionRunFailure):
         assert "agent_id" not in model.model_fields
-    for context in (CallObservationContext, InterceptorContext, RunContext):
+    for context in (CallObservationContext, BeforeInterception, AfterInterception, RunContext):
         assert "agent_id" not in signature(context).parameters
     for name in (
         "create_session",
         "submit_message",
-        "submit_response",
+        "submit_approval",
         "run",
         "restore",
         "history",
@@ -198,7 +211,9 @@ async def test_schema_keys_and_session_config_have_one_identity(tmp_path: Path) 
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
     with pytest.raises(ValueError, match="different configuration"):
         await store.create_session(
-            **KEY, config=AgentSessionConfig(max_operations_per_run=20), metadata={}
+            event=SessionStartedEvent(
+                **KEY, config=AgentSessionConfig(max_operations_per_run=20), metadata={}
+            )
         )
     record = await store.read_session(**KEY)
     assert record is not None and record.config.max_operations_per_run == 10
@@ -207,7 +222,9 @@ async def test_schema_keys_and_session_config_have_one_identity(tmp_path: Path) 
 async def test_leases_and_same_tool_call_id_are_isolated_by_session(tmp_path: Path) -> None:
     store = await initialized_store(tmp_path)
     await store.create_session(
-        session_id="other", config=AgentSessionConfig(max_operations_per_run=10), metadata={}
+        event=SessionStartedEvent(
+            session_id="other", config=AgentSessionConfig(max_operations_per_run=10), metadata={}
+        )
     )
     assert not await store.acquire_run(**KEY, owner="second", lease_seconds=60)
     assert await store.acquire_run(session_id="other", owner="second", lease_seconds=60)
