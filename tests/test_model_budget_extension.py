@@ -5,13 +5,8 @@ from test_event_runtime import KEY, Provider
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
-from dura_agent.core.events import (
-    InterceptionFailedEvent,
-    InterceptionPassedEvent,
-    OperationStartedEvent,
-)
 from dura_agent.core.profile import ExtensionSpec
-from dura_agent.core.session.models import RunState
+from dura_agent.core.session.events import ModelCallFinishedEvent
 from dura_agent.extensions.builtin import default_extension_registry
 from dura_agent.extensions.builtin.model_budget import (
     ModelBudgetConfig,
@@ -32,8 +27,7 @@ def test_model_budget_scaffold_has_typed_factory_and_model_hook() -> None:
     assert isinstance(interceptor, ModelBudgetInterceptor)
     assert (interceptor.id, interceptor.version, interceptor.binding) == ("model_budget", "1", {})
     assert extension.tool_call.interceptors == ()
-    assert extension.model_call.control_wrappers == ()
-    assert extension.model_call.observers == ()
+    assert extension.model_call.wrappers == ()
     assert extension.tools == ()
     assert extension.run == ()
     assert extension.event_commit == ()
@@ -70,13 +64,12 @@ async def test_model_budget_scaffold_fails_explicitly_without_calling_provider(
         await runtime.run(**KEY)
     assert provider.requests == []
     events = [item.event for item in await runtime.history(**KEY)]
-    failures = [event for event in events if isinstance(event, InterceptionFailedEvent)]
+    failures = [event for event in events if isinstance(event, ModelCallFinishedEvent)]
     assert len(failures) == 1
+    assert failures[0].content is None and failures[0].outcome == "failed"
     assert "NotImplementedError" in failures[0].error
-    assert not any(
-        isinstance(event, InterceptionPassedEvent | OperationStartedEvent) for event in events
-    )
     resumed = assemble()
-    assert (await resumed.run(**KEY)).state == RunState.BLOCKED
-    assert await resumed.run_ready() == []
+    await resumed.run(**KEY)
+    await resumed.run_ready()
+    assert [item.event for item in await resumed.history(**KEY)] == events
     assert provider.requests == []

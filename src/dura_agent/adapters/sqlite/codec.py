@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
 
 import aiosqlite
 from pydantic import JsonValue, TypeAdapter
 
-from dura_agent.core.events import EVENT_ADAPTER, Event
-from dura_agent.core.session import AgentSessionConfig, AgentSessionRecord
+from dura_agent.core.session import AgentSessionConfig
+from dura_agent.core.session.events import EVENT_ADAPTER, Event, SessionStartedEvent
 from dura_agent.core.session.models import SessionBinding, SessionId
 from dura_agent.core.tools.contracts import ToolOutcome
 
@@ -74,19 +73,18 @@ def canonical_json(value: JsonValue) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
-def session_record(
-    session_id: SessionId,
+def validate_session_projection(
     row: aiosqlite.Row,
-) -> AgentSessionRecord:
+    creation: SessionStartedEvent,
+) -> None:
     config = AgentSessionConfig.model_validate_json(text_column(row, "config_json"))
+    binding = SessionBinding.model_validate_json(text_column(row, "binding_json"))
     metadata = JSON_VALUE_ADAPTER.validate_json(text_column(row, "metadata_json"))
     if not isinstance(metadata, dict):
         raise TypeError("session metadata must be an object")
-    return AgentSessionRecord(
-        session_id=session_id,
-        created_at=datetime.fromisoformat(text_column(row, "created_at")),
-        updated_at=datetime.fromisoformat(text_column(row, "updated_at")),
-        config=config,
-        binding=SessionBinding.model_validate_json(text_column(row, "binding_json")),
-        metadata=metadata,
-    )
+    if (
+        config != creation.config
+        or not binding.matches(creation.binding)
+        or metadata != creation.metadata
+    ):
+        raise ValueError("Session query projection differs from its creation fact")

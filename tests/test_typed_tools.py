@@ -6,14 +6,13 @@ from enum import StrEnum
 from pathlib import Path
 
 import pytest
+from execution_helpers import model_result
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 from test_event_runtime import KEY, Provider
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
-from dura_agent.core.events import OperationRequestedEvent, ToolCallFinishedEvent
-from dura_agent.core.model import ModelResponse
-from dura_agent.core.session.models import RunState
+from dura_agent.core.session.events import CallRequestedEvent, ToolCallFinishedEvent
 from dura_agent.core.tools import (
     BoundTool,
     FunctionTool,
@@ -228,20 +227,20 @@ async def test_typed_tool_failure_and_success_are_durable_json_facts(tmp_path: P
         store=store,
         tool_executions=store,
         provider=Provider(
-            ModelResponse(
+            model_result(
                 content="",
                 tool_calls=(
                     ToolCall(tool_call_id="invalid", name="typed", arguments={"count": "2"}),
                     ToolCall(tool_call_id="valid", name="typed", arguments=payload()),
                 ),
             ),
-            ModelResponse(content="Done"),
+            model_result(content="Done"),
         ),
         extensions=(Extension(id="tools", version="1", tools=(tool,)),),
     )
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Go")
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
+    await runtime.run(**KEY)
     assert len(calls) == 1 and isinstance(calls[0], Arguments)
     history = await runtime.history(**KEY)
     results = [item.event for item in history if isinstance(item.event, ToolCallFinishedEvent)]
@@ -249,10 +248,9 @@ async def test_typed_tool_failure_and_success_are_durable_json_facts(tmp_path: P
     assert "invalid typed arguments" in str(results[0].result)
     assert results[1].result == {"city": "Shanghai", "count": 2}
     operation = next(
-        item.event.operation
+        item.event
         for item in history
-        if isinstance(item.event, OperationRequestedEvent)
-        and item.event.operation.operation_id == "valid"
+        if isinstance(item.event, CallRequestedEvent) and item.event.operation_id == "valid"
     )
     assert operation.arguments == payload()
     restored = create_runtime(
@@ -261,7 +259,8 @@ async def test_typed_tool_failure_and_success_are_durable_json_facts(tmp_path: P
         provider=Provider(),
         extensions=(Extension(id="tools", version="1", tools=(tool,)),),
     )
-    assert (await restored.run(**KEY)).state == RunState.IDLE
+    await restored.run(**KEY)
+    assert await restored.history(**KEY) == history
     assert len(calls) == 1
 
 

@@ -8,15 +8,16 @@ from typing import Annotated, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from dura_agent.core.events import (
-    ApprovalResolvedEvent,
+from dura_agent.core.session.events import (
+    CallResultEvent,
     Event,
+    ExtensionEvent,
     SessionStartedEvent,
     ToolCallFinishedEvent,
+    ToolCallRequestedEvent,
     UserMessageEvent,
 )
-from dura_agent.core.operations import Operation
-from dura_agent.core.session.models import AgentSessionRecord, SessionBinding, SessionId
+from dura_agent.core.session.models import SessionBinding, SessionId
 from dura_agent.core.tools.contracts import ToolOutcome
 
 
@@ -37,7 +38,7 @@ class EventEnvelope(BaseModel):
 class EnqueueResult(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    event: UserMessageEvent | ApprovalResolvedEvent | ToolCallFinishedEvent
+    event: UserMessageEvent | ToolCallFinishedEvent | ExtensionEvent
     created: bool
 
 
@@ -90,22 +91,24 @@ class RuntimeStore(Protocol):
         """
         ...
 
-    async def read_session(
+    async def read_session_start(
         self,
         *,
         session_id: SessionId,
-    ) -> AgentSessionRecord | None: ...
+    ) -> SessionStartedEvent | None:
+        """Read the authoritative creation fact, checking any internal query projection."""
+        ...
 
     async def enqueue(
         self,
         *,
         session_id: SessionId,
-        event: UserMessageEvent | ApprovalResolvedEvent | ToolCallFinishedEvent,
+        event: UserMessageEvent | ToolCallFinishedEvent | ExtensionEvent,
     ) -> EnqueueResult:
         """Accept replies atomically against live input state.
 
         Reject events whose identity differs from the target stream; never assign it here.
-        Resolve operation/causal IDs from the stored request and stamp receipt at acceptance.
+        Validate the call identity, derive causal IDs from the stored request and stamp receipt.
         Identical previously accepted replies remain idempotent after expiration/consumption.
         """
         ...
@@ -118,10 +121,7 @@ class RuntimeStore(Protocol):
         lease_seconds: int,
         request_id: str | None = None,
     ) -> EventEnvelope | None:
-        """Promote input, or atomically expire an unanswered request when request_id is set.
-
-        An already accepted reply wins over expiry. With no request_id, promote a user message.
-        """
+        """Promote a message or extension reply. Call results finish through append()."""
         ...
 
     async def ready_sessions(
@@ -140,7 +140,29 @@ class RuntimeStore(Protocol):
 
     async def read_response(
         self, *, session_id: SessionId, request_id: str
-    ) -> ApprovalResolvedEvent | ToolCallFinishedEvent | None: ...
+    ) -> ToolCallFinishedEvent | None: ...
+
+    async def pending_result(
+        self,
+        *,
+        session_id: SessionId,
+        operation_id: str,
+        owner: str,
+        lease_seconds: int,
+    ) -> CallResultEvent | None:
+        """Read a staged result, atomically staging tool expiry if no reply arrived first."""
+        ...
+
+    async def stage_result(
+        self,
+        *,
+        session_id: SessionId,
+        owner: str,
+        lease_seconds: int,
+        event: CallResultEvent,
+    ) -> CallResultEvent:
+        """Save execution output under the lease without publishing Finished to history."""
+        ...
 
     async def append(
         self,
@@ -150,10 +172,12 @@ class RuntimeStore(Protocol):
         lease_seconds: int,
         expected_next_index: int,
         events: Sequence[Event],
+        consume_result: str | None = None,
     ) -> list[EventEnvelope]:
         """Commit all facts atomically, checking ownership, lease and expected index.
 
-        Event identity must not be rewritten, and partial batches must not be persisted.
+        consume_result acknowledges a staged result in this same transaction. The batch
+        must contain its final call result. No partial facts or acknowledgement may persist.
         """
         ...
 
@@ -203,7 +227,7 @@ class ToolExecutionStore(Protocol):
         self,
         *,
         session_id: SessionId,
-        operation: Operation,
+        operation: ToolCallRequestedEvent,
         owner: str,
     ) -> ToolExecutionClaim: ...
 

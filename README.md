@@ -12,8 +12,8 @@ Start with three data definitions, not with adapters or extension machinery:
 
 | Model | Canonical definition | Responsibility |
 | --- | --- | --- |
-| Event | `core/events.py` | Durable facts with their Session identity, causal IDs and extension artifacts |
-| Session | `core/session/models.py` and `state.py` | Typed configuration and execution binding; identity and state restored from event history |
+| Event | `core/session/events.py` | Durable facts with Session identity, causal IDs and extension-owned payloads |
+| Session | `core/session/models.py`, `agent_session.py`, `scheduler.py` | Configuration, checked event transitions and event-derived scheduling |
 | AgentProfile | `core/profile.py` | Reusable prompt, model defaults, tools, resolved resources and extension declarations |
 
 ```text
@@ -31,8 +31,8 @@ models. They do not import a file loader, extension factory or runtime.
 Programmatic and file-loaded profiles use the same domain validation.
 
 ```python
-from dura_agent.core.model import ModelSettings
 from dura_agent.core.profile import AgentProfile, ExtensionSpec
+from dura_agent.core.session.models import ModelSettings
 
 profile = AgentProfile(
     name="researcher",
@@ -53,11 +53,35 @@ when it is constructed, before storage. Serializing the event
 alone preserves its ownership. `EventEnvelope` in `core/storage.py` is a log
 record containing only `event`, `event_index` and `recorded_at`; it does not
 duplicate identity or expose forwarding identity properties.
-The storage contract is shared by replay and observers, but is not a domain fact.
+Runtime checks log positions and unwraps these records before passing ordered
+events to `AgentSession`. Post-commit pipelines and `Runtime.history()` retain the
+envelopes for logging and observation; the domain Session does not import storage.
 SQLite keeps identity columns for indexing and rejects mismatches between the
 target stream and event payload on writes and event reads. Session projection
 also rejects events from another Session. Storage never fills in or rewrites
 event identity.
+
+`DurableEvent` contains only the shared fields:
+
+| Field | Meaning |
+|---|---|
+| `session_id` | The owning Session and event stream |
+| `event_id` | This fact's identity |
+| `causation_id` | The event that directly caused this fact, when applicable |
+| `correlation_id` | The originating interaction, shared across its operations and children |
+| `dependencies` | Prerequisite event IDs; all must finish before processing continues |
+
+Session creation and user messages have no `operation_id`. Call lifecycle,
+model-result and extension events require a nonempty `operation_id` at construction.
+Request events store it directly as `operation_id`; tool dispatch
+and result events derive it from `tool_call_id`. These event types expose an
+`operation_id` property for projections, without serializing or accepting a second
+copy of the same ID. A model result must identify its operation when created;
+Runtime rejects mismatches instead of attaching an ID afterward.
+
+The base event has no `schema_version`: this unpublished project defines only the
+current schema. Extension `data_version` and implementation versions still identify
+the payload protocols and bindings that their consumers actually interpret.
 
 `session_id` uniquely identifies a continuing interaction, including its effective
 configuration, event stream and run lease. Profile selection is a configuration
@@ -68,45 +92,82 @@ list of Session IDs.
 
 ```text
 input -> durable inbox -> event history -> session projection -> operation
-                              ^                                   |
-                              |                           before interceptors
-                              |                         /         |          \
-                              |                      allow      reject      approve?
-                              |                        |                       |
-                              |               tool_call_dispatched       approval_requested
-                              |                        |                       |
-                              |                  tool consumer                Client
-                              |                        |                       |
-                              +-- inbox <-- tool_call_finished     approval_resolved --> inbox
+    before interceptors -> Continue -> next interceptor
+                        -> Reject   -> failed operation
+                        -> Wait     -> persist dependency, stop this pass
 
-committed tool result -> after interceptors -> operation completion -> next operation
+    terminal execution interceptor:
+        pending children -> wait for their Finished result
+        no pending work  -> execute the operation
+
+tool:  dispatch -> consumer -> durable result inbox -> remaining interceptors
+model: provider             -> durable result inbox -> remaining interceptors
+
+atomic commit: extension facts + ModelCallFinishedEvent / ToolCallFinishedEvent
+               + acknowledge the inbox result
+    root: next model/tool operation
+    child: projection makes the waiting parent runnable
 ```
+
+The event stream uses concrete call types:
+
+| Fact | Model call | Tool call |
+|---|---|---|
+| Requested | `ModelCallRequestedEvent` | `ToolCallRequestedEvent` |
+| Waiting on a dependency | `ModelCallAwaitingEvent` | `ToolCallAwaitingEvent` |
+| Delivered to a consumer | Direct Provider invocation | `ToolCallDispatchedEvent` |
+| Final result | `ModelCallFinishedEvent` | `ToolCallFinishedEvent` |
+
+`Finished` ends the call, including definitive failure or refusal. There is no
+separate completion, reconciliation or parent-resumption event. Each concrete
+event directly inherits `DurableEvent`. The `Call*` unions are type categories,
+not additional event variants.
+Construction and replay reject events from the wrong call family.
+
+The normal paths are `ModelCallRequested → ModelCallFinished` and
+`ToolCallRequested → ToolCallDispatched → ToolCallFinished`. `Awaiting` records
+dependencies when the call cannot continue. To require application confirmation,
+Runtime records an `Awaiting` event whose `dependencies` contains its own call
+request's event ID and whose `error` explains the failure. Blocking is a projection
+of that wait; no separate dependency type is stored.
+
+`ModelCallFinishedEvent` defines model output directly: `content`, `tool_calls`,
+stop reason, token usage and response identity. Providers return this event as a
+candidate; only Runtime commitment makes it a historical fact. Success requires
+content (which may be empty), and failure requires an error without model output.
+Policy refusals use the ordinary failed result: the model's `error`
+or the tool's failure payload contains the reason, without a separate rejection field.
 
 - **Event** records a fact, with an event ID, causation ID, correlation ID and,
   where applicable, an operation ID.
 - **Session execution state** is a disposable projection of the complete event history. It
-  tracks pending model work, individual tool calls, operation attempts,
-  interceptor decisions and outstanding approvals or tool dispatches.
-- **Operation** is one model or tool invocation with stable identity and input.
-  A model's tool-call batch becomes separately durable operations.
-- **Interceptor** returns `Continue`, `Reject` or `Suspend`. It does not own
-  database transactions or hold an in-memory coroutine open while awaiting a
-  human.
+  tracks pending calls, waits, final outcomes, suspended parents and the active
+  leaf's tool dispatch.
+- **Call request** is a `ModelCallRequestedEvent` or `ToolCallRequestedEvent`
+  with its own stable `operation_id` and input. Model requests carry an optional
+  child `prompt`; tool requests carry `name` and JSON `arguments`. There is no
+  nested operation object, duplicate kind field or placeholder model name.
+  Interceptors and execution steps can also propose these events as child calls.
+- **Interceptor** reads event-derived state and returns `Continue`, `Reject` or
+  `Wait`. Any decision can include extension events; `Continue` and `Wait` can also
+  request children. Runtime commits proposed facts with any dependency wait or failed result.
+  `Continue` only advances the current pass; it does not generate an event.
 
-Requested operations, passed/rejected decisions and interception failures, tool dispatches,
-accepted replies, attempts and completions all appear in the event history.
+Requests, waits, tool dispatches and final outcomes appear in the event history.
+Accepted execution replies remain in the durable inbox until the chain succeeds.
+Interceptors have no separate lifecycle events.
 Replaying history never invokes an interceptor, model, tool or telemetry adapter.
 Execution resumes from the reconstructed state, not from a serialized call stack.
 
-`Session.next_operation()` proposes one model or tool operation, or returns the
-already-active operation during recovery. Runtime persists the proposal before
+`Session.next_operation()` proposes one concrete call request event, or returns the
+already-active request during recovery. Runtime persists the proposal before
 interception and passes an `OperationContext` to `OperationHandler`. This invocation
-contains the operation, prepared model request when applicable, and run identity;
+contains that request as `operation`, prepared model input when applicable, and run identity;
 it never exposes the mutable Session projection.
 The handler returns a model response event or a tool dispatch event, never an
 inline tool result. Tool consumers receive committed calls and submit results
 through the inbox. There is no intermediate action/batch-dispatch layer.
-Tool-call batches remain in `ReasoningEvent` and are advanced one operation at a time.
+Tool-call batches remain in `ModelCallFinishedEvent` and are advanced one operation at a time.
 
 The default planner follows a ReAct flow. Model adapters implement `ModelProvider`;
 Python tool handlers implement `Tool[ArgumentsT]`. These interfaces do not depend on SQLite or the runtime.
@@ -116,46 +177,56 @@ Python tool handlers implement `Tool[ArgumentsT]`. These interfaces do not depen
 `Extension` packages implementations of core behavior contracts, grouped by
 execution stage. The contribution groups are defined in `extensions/contracts.py`;
 there is no separate Hooks API or core extension-point container.
-Core defines phased interception, local wrapping and isolated observation
-contracts. Composition collects their implementations from extensions, while
-Runtime owns execution order, durable commits and recovery.
+`core/pipeline.py` defines `PipelineHandler`, `PipelineWrapper` and
+`compose_pipeline()` without importing agent domain models. Every wrapper uses
+`async wrapper(context, call_next)`. Composition collects extensions; Runtime
+uses this same pipeline primitive for calls, runs, committed events and the
+adapters that persist proposed facts and operation transitions.
 
 | Contribution group | Type | Examples |
 | --- | --- | --- |
 | Tool catalog | `Tool[ArgumentsT]`, `BoundTool`, `ToolDefinition`, `ToolCatalog` | Built-in `echo`, `load_skill`, `load_skill_resource`, `ask_user`, application tools |
-| `model_call` | `CallContributions[ReasoningEvent]` | Before/after interceptors, wrappers, GenAI observation |
-| `tool_call` | `CallContributions[ToolCallFinishedEvent]` | Permission approval, budget checks/settlement, wrappers, GenAI observation |
-| `run` | Tuple of `RunObserver` | Run lifecycle observers, GenAI agent observation |
-| `event_commit` | Tuple of `EventObserver` | Post-commit logging, OpenTelemetry, custom metrics |
+| `model_call` | `CallContributions[ModelCallFinishedEvent]` | Before/after interceptors, call wrappers, GenAI telemetry |
+| `tool_call` | `CallContributions[ToolCallFinishedEvent]` | Permission approval, budget checks/settlement, call wrappers |
+| `run` | Tuple of `PipelineWrapper[RunContext, None]` | Run instrumentation and GenAI agent spans |
+| `event_commit` | Tuple of `PipelineWrapper[EventEnvelope, None]` | Post-commit logging, OpenTelemetry, custom metrics |
 
-Model and tool calls share one generic contribution type exposing `interceptors`, `control_wrappers`
-and `observers`. Runtime selects
-the contributions from the persisted operation kind; a
+Model and tool calls share `CallContributions`, with `interceptors` and `wrappers`.
+Runtime selects contributions from the concrete request event type; a
 tool interceptor is never called for a model operation, and vice versa.
 For model operations, the request is projected from history through the persisted
-`OperationRequestedEvent`, together with Session settings and the bound tool catalog.
-Only after interception passes does the local call pipeline run: observers enclose control wrappers
-and the terminal provider/tool. Rejection and suspension do not enter that
-execution pipeline. Contributions retain extension declaration order.
-Control wrappers use `CallContext` from `core.execution`, exposing detached
-`operation`, `session_id` and `model_request` values, not a Session or lease owner.
+`ModelCallRequestedEvent`, together with Session settings and the bound tool catalog.
+Only after interception passes does the call pipeline run. Rejection and waiting
+do not enter execution. Wrappers retain extension declaration order, with the
+first wrapper outermost. Instrumentation and execution controls use that same list;
+place telemetry outside a retry wrapper to measure the whole logical call.
+
+Call wrappers receive `CallContext` from `core.execution`: detached `operation`,
+`session_id`, `model_request`, and runtime metadata (`run_id`, `event_id`,
+`attempt_id`, `agent_name`). They never receive a mutable Session or lease capability.
 Each invocation concerns one operation; tool contexts have no batch index or size.
 Wrappers cannot change invocation inputs passed to the terminal executor.
-Model and tool handler/result types remain distinct. Model-proposed `ToolCall`
-values become Operations in the session projection; internal tool execution and
-ledger claims consume that Operation directly, without converting it back.
-After-call interceptors propose durable completion artifacts; they are execution controls, not
-best-effort observers. Call observers receive `CallObservationContext` and detached
-results, not the live Session or the result that will be committed.
+They can call the next handler, short-circuit, retry, or transform its result.
+Model and tool result types remain distinct. Model-proposed `ToolCall`
+values become `ToolCallRequestedEvent` candidates in the Session projection;
+internal tool execution and ledger claims consume that request directly.
+Requests already own their Session identity. Runtime and storage reject foreign
+requests rather than assigning them to the current Session.
 
-`run` and `event_commit` are direct observer tuples, without additional containers; they cannot reject or suspend
-work. Event commits themselves remain kernel operations; event observers run
-after a successful commit and cannot undo it. Persisted `hook` fields still
-identify execution stages. Interceptor phase selection participates in the
-Session binding list alongside interceptor identity, version and configuration.
+Run wrappers surround an acquired run. Runtime guards their invocation identity
+and joins cleanup before releasing the lease. The event pipeline receives a
+detached envelope only after its transaction commits, so it cannot veto or undo
+that commit. An unhandled event-pipeline error is logged; it ends publication of
+that envelope without preventing publication of later committed events.
+Each wrapper chooses whether to call the next handler.
+
+After-call interceptors propose extension facts. Their adapters commit
+those facts with `Finished`; ordinary wrappers do not themselves persist a
+continuation. Interceptor phase selection participates in the Session binding
+alongside interceptor identity, version and configuration.
 `InterceptorContext` is the union of `BeforeInterception` and `AfterInterception`.
-Before contexts carry pending requests and replies; a reply requires its original
-request and persisted receipt time. After contexts require an executed result.
+Before contexts carry committed extension events and child states, including
+pending children and finished results. After contexts inspect the staged execution result.
 Both phases still use the same `Interceptor.intercept()` method.
 
 ```python
@@ -167,20 +238,51 @@ extension = Extension(
     model_call=CallContributions(interceptors=(model_policy,)),
     tool_call=CallContributions(
         interceptors=(tool_policy,),
-        control_wrappers=(tool_wrapper,),
+        wrappers=(tool_wrapper,),
     ),
-    run=(run_observer,),
-    event_commit=(event_observer,),
+    run=(run_wrapper,),
+    event_commit=(event_wrapper,),
 )
 ```
+
+Before/after instrumentation uses normal Python control flow inside a wrapper:
+
+```python
+import logging
+from time import perf_counter
+
+from dura_agent.core._async import best_effort
+from dura_agent.core.execution import CallContext
+from dura_agent.core.session.events import ModelCallFinishedEvent
+from dura_agent.core.pipeline import PipelineHandler
+
+logger = logging.getLogger("agent.timing")
+
+async def timing(
+    context: CallContext,
+    call_next: PipelineHandler[CallContext, ModelCallFinishedEvent],
+) -> ModelCallFinishedEvent:
+    start = perf_counter()
+    try:
+        return await call_next(context)
+    finally:
+        async with best_effort("call timing"):
+            logger.info("model call took %s seconds", perf_counter() - start)
+```
+
+Use `best_effort` only around instrumentation, never around `call_next` or a policy
+decision. It logs failures, bounds cooperative side effects separately from
+execution, and propagates caller cancellation. A wrapper that needs a redacted
+copy of its context or result must copy it explicitly. Built-in logging and
+telemetry read inputs without modifying them and always pass control onward.
 
 An interceptor implements one `intercept(context)` method and declares
 `phases = ("before",)`, `("after",)`, or `("before", "after")`.
 The same object can check/reserve a budget before a call and settle reported usage
 after it; no separate finalizer interface or registration is needed.
 Both phases run in extension declaration order (not reverse stack order).
-`before` returns `Continue`, `Reject`, or `Suspend`; `after` receives `context.result`
-and may only return `Continue`, optionally with artifacts. It cannot undo execution,
+`before` returns `Continue`, `Reject`, or `Wait`; `after` receives `context.result`
+and may only return `Continue`, optionally with extension events. It cannot undo execution,
 change its result, or request retroactive approval.
 
 For example, this illustrative usage-recording interceptor uses the same contract
@@ -188,7 +290,7 @@ for both phases; it is not the built-in model-budget implementation:
 
 ```python
 from typing import ClassVar
-from dura_agent.core.events import ExtensionArtifact, ReasoningEvent
+from dura_agent.core.session.events import ModelCallFinishedEvent
 from dura_agent.core.execution import Continue, InterceptionPhase, InterceptorContext
 
 class UsagePolicy:
@@ -203,20 +305,21 @@ class UsagePolicy:
     async def intercept(self, context: InterceptorContext) -> Continue:
         if context.phase == "before":
             return Continue()
-        if not isinstance(context.result, ReasoningEvent):
+        if not isinstance(context.result, ModelCallFinishedEvent):
             raise TypeError("usage policy requires a model result")
-        return Continue(artifacts=(
-            ExtensionArtifact(name="usage", value={
+        if context.result.outcome == "failed":
+            return Continue()
+        return Continue(events=(
+            context.event("usage.recorded", {
                 "input_tokens": context.result.input_tokens,
                 "output_tokens": context.result.output_tokens,
             }),
         ))
 ```
 
-Local wrappers still represent around-call execution; observers still use detached
-data and isolated failure/timeout handling. These are not durable continuation
-APIs: merging their execution guarantees would let telemetry failures block work
-or let best-effort callbacks silently bypass policy.
+The generic pipeline stores no execution state. The durable interceptor adapters
+read operation state and extension facts, record events and dependencies, and call the next
+step or stop the current pass. A restart rebuilds that state from events.
 
 `ExtensionRegistry.register()` registers a typed configuration model
 and an allowlisted factory returning `Extension`. Profile `extensions` declarations
@@ -236,7 +339,6 @@ extensions:
     config:
       approval:
         approval_tools: [echo]
-        allowed_actors: [operator]
   - id: tool_call_budget
     version: "1"
     config:
@@ -247,12 +349,16 @@ Logging is opt-in and uses the application's standard Python logging handlers;
 it never configures the root logger. Only causal metadata is logged by default,
 not prompts, tool arguments/results or human replies.
 
-Event-commit observers cannot control execution, are invoked only for newly
-committed events, and have isolated failures. Observers can be enabled, disabled or
-reconfigured when resuming a Session without changing its business configuration.
+Event middleware runs only for newly committed events, never during replay.
+`Extension.bind_to_session` defaults to `True`: tools, durable interceptors and
+call/run wrappers bind their identity, version and configuration to the Session.
+Post-commit publication alone does not constrain execution binding.
+Logging and OpenTelemetry explicitly set `bind_to_session=False`, allowing them
+to be enabled, disabled or reconfigured on resume. An extension contributing
+tools or durable interceptors cannot opt out of binding.
 The effective tool catalog is snapshotted at composition and bound to every Session,
 including programmatic assembly: names, versions, descriptions, input schemas,
-execution modes and tool configuration bindings.
+tool configuration bindings.
 Changing the source collection does not change an assembled Runtime; exposed
 definitions are detached copies. Tool-contributing extension identities and versions
 are bound too, as is their declarative Profile configuration.
@@ -260,15 +366,15 @@ are bound too, as is their declarative Profile configuration.
 invocation rejects subsequent definition or argument-model changes.
 Tool authors must still version behavioral changes;
 Python implementations are trusted code, not immutable or sandboxed.
-Control contributions remain durably bound by hook point, interceptor identity,
+Durable contributions remain bound by hook point, interceptor identity,
 version and configuration. Interceptor IDs must be unique within a point;
 the same ID can appear in both call points. Moving an interceptor between points
-invalidates the old Session binding. Call-wrapper extensions also bind their hook
+invalidates the old Session binding. Call/run-wrapper extensions also bind their hook
 point, identity, version and
 Profile configuration; programmatic wrapper authors must bump the extension
 version when behavior or configuration changes. Minimal internal failure
 diagnostics remain outside extension dispatch to avoid recursively invoking a
-failed observer.
+failed logging or telemetry wrapper.
 Interceptors expose their own `id`, `version` and JSON
 `binding`, so programmatic configuration changes also invalidate recovery.
 
@@ -307,7 +413,7 @@ durable execution. A tool-only `Extension` is valid.
 ## Durability boundaries
 
 `RuntimeStore` in `core/storage.py` is one atomic persistence boundary for
-Session records, event history, inbox transitions and run leases. It is not
+Session creation, event history, inbox transitions and run leases. It is not
 a repository per entity, and it does not choose when work runs. Runtime
 acquires, renews and releases leases; the store validates ownership and expiry
 in the same transaction as protected writes, preventing stale workers from
@@ -318,10 +424,28 @@ the SQLite adapter implements both contracts against the same database.
 Session creation atomically commits `SessionStartedEvent(config, binding, metadata)`
 as event zero and initializes query projections. Runtime supplies that business fact;
 SQLite does not synthesize it during inbox promotion. Repeated creation returns the
-original fact, and observers are notified only when the supplied event was committed.
+original fact, and the event pipeline runs only when the supplied event was committed.
 The Session table's configuration and binding are query projections, not another
 source of business truth. `AgentSession.from_history()` reconstructs a Session from
-events alone; Runtime also rejects a query record that disagrees with its creation fact.
+events alone. Both `Runtime.create_session()` and `Runtime.restore()` return an
+`AgentSession`, with direct `session_id`, `config`, `binding` and `metadata` properties.
+`session.history` contains domain events, without log positions or storage timestamps.
+Recording times remain on the envelopes returned by `Runtime.history()`; Session has
+no storage-derived `created_at` or `updated_at`. Even direct construction requires
+history beginning with `SessionStartedEvent`.
+
+`updated = session.apply(*events)` checks and applies an entire batch to a new Session,
+leaving the original unchanged. Replay uses the same transition rules. Runtime
+computes this next state before append, then adopts it after a successful commit
+without projecting the events again. Failed transitions and failed writes do not
+partially advance the current Session. Each interceptor reads the latest committed
+state, including facts and children from preceding interceptors.
+
+`RuntimeStore.read_session_start()` returns the original `SessionStartedEvent` for
+existence and binding checks. The SQLite adapter validates its internal query
+projection against that fact when reading creation; Runtime does not compare
+separate database and domain representations. Raw event history remains readable
+independently of the query projection.
 Inbox promotion and event append are transactional; appends also check the expected
 event index and current run lease. No broker is required.
 This unpublished project defines one current schema, using `session_id` as the
@@ -334,8 +458,8 @@ explicitly by the application, not adapted or deleted by the library.
 SQLite maintains a disposable `scheduling_projection` alongside events and inbox
 entries in the same transaction. It indexes ready times and retains only the
 state needed to schedule work or validate the current waiting request. The
-`SessionProgress` reducer in `core/session/state.py` owns these transitions and is
-also used by full Session replay; the adapter only persists and indexes its output. Ready
+`SessionScheduler` in `core/session/scheduler.py` owns these scheduling transitions and is
+also used by full Session replay; it performs no I/O. The adapter persists and indexes its output. Ready
 polling filters bindings/leases before the SQL limit and does not restore completed
 histories. Reply submission validates and deduplicates against this projection
 inside the store transaction, without a runtime history replay.
@@ -356,16 +480,18 @@ and both fields are required.
 
 - Results written to the ledger but not yet to history are recovered without
   repeating the tool.
-- A claimed call without a durable result becomes **blocked/unknown**, rather
-  than being blindly retried or treated as ordinary model input.
-- `resolve_operation()` records application-authorized reconciliation and its actor
-  and reason before continuing. It does not execute the tool again.
+- A claimed call without a durable result records `ToolCallAwaitingEvent` with its
+  original request event ID in `dependencies` and an error. It stays blocked until
+  the application confirms the outcome; it is not retried or treated as ordinary model input.
+- `resolve_operation()` commits an application-authorized final `Finished` result.
+  It does not execute the tool again or write an intermediate resolution marker.
+  Authorization and operator audit information belong to the application.
 - Lease loss stops dispatch and cancels cooperative asynchronous execution.
   Tool claims verify the owner in the database transaction. Cancellation cannot
   undo an external side effect or stop an already-running synchronous thread.
 
 Cancellation, operation timeout and lease loss join owned execution tasks before
-`run()` returns or releases its lease. Observer cleanup is joined too.
+`run()` returns or releases its lease. Middleware cleanup is joined too.
 `FunctionTool` waits for an already-running synchronous function's thread to finish
 before propagating cancellation. Late output is never accepted as a successful
 timed-out or lease-lost operation. Timeouts bound execution, not cleanup duration:
@@ -373,46 +499,62 @@ callbacks must cooperate with cancellation, and synchronous functions must
 eventually return. A hung callback/thread can delay shutdown indefinitely;
 hard termination requires application-owned process isolation.
 
-Call/run observation uses a separate cooperative callback deadline (at most five
-seconds). Call observation pauses the business deadline while notifying observers;
-slow or failed observation cannot turn a returned business result into a failed
-operation. Actual caller cancellation and lease loss still propagate. Call
-observers receive a detached `CallObservationContext`, with IDs and operation
-metadata but no live Session; every callback receives its own copied data/result.
-Callbacks execute in the invocation task to preserve OTel context scopes. An
-observer that fails or times out receives bounded cancellation cleanup.
+The built-in instrumentation wrappers use `best_effort` scopes with a separate
+cooperative deadline: five seconds by default, capped by the current operation's
+timeout. These scopes pause that task's business deadline while instrumentation
+runs. They log their own failures without replacing the execution result; caller
+cancellation and lease loss still propagate. `try/finally` in each wrapper owns
+cleanup, including closing spans and detaching OTel context. Instrumentation
+stays in the invocation task so context-variable tokens remain valid.
+The complete post-commit pipeline has its own bounded publication time.
 Synchronous exporters must use nonblocking/batch export: asyncio cannot preempt a
 blocked event loop or a callback that indefinitely suppresses cancellation.
 
 There is no universal exactly-once guarantee for external systems. Tools with
 side effects should use backend idempotency and result reconciliation.
-Interrupted model attempts may be issued again. Unexpected execution errors
-and truncated model responses are recorded as blocked operations.
+An abrupt interruption before a model result is staged may require another
+Provider invocation. A staged result is reused. Definitive errors without a
+dispatch or staged result produce a failed `Finished` and propagate to the caller.
+Errors after dispatch or staging, unknown tool outcomes and truncated model
+responses record `Awaiting` with an error and a dependency on the original call request,
+requiring explicit confirmation.
 After an abrupt process crash, another worker must wait for the persisted lease
 to expire; configure `run_lease_seconds` for the desired failover latency.
 
-`run()` performs a bounded number of operations. Outcomes distinguish `busy`,
-`idle`, `completed`, `operation_limit`, `waiting` and `blocked`. One run promotes at
-most one new user message, but it can resume the matching reply of an already
-waiting operation without consuming unrelated user messages.
-The bound is named `max_operations_per_run` in Session configuration and Profiles;
-`RunOutcome.operations_completed` counts completed operations, not tool batches.
+`run()` advances a Session and returns `None`. Read committed results and waits
+through `history()` or the event-derived Session returned by `restore()`.
+It returns without advancing when another run holds the lease or no work is
+runnable, and stops at the operation limit or an unresolved wait. Exceptions
+propagate to the caller. One run promotes at most one new user message, but it can
+consume matching replies for waiting operations without consuming unrelated user
+messages. `max_operations_per_run` in Session configuration and Profiles bounds
+completed operations and newly recorded waits, not tool batches.
 
 `run_ready(limit=...)` discovers and processes a bounded batch of runnable
 sessions. An application worker can call it on startup and after incoming input; the
-library does not start a background service implicitly. Discovery is currently
-based on event replay and pending inbox data, not a separate authoritative
-workflow state table.
-Each result is a `SessionRunSuccess` with `session_id` and `outcome`,
-or a `SessionRunFailure` with `session_id`, `error_type` and `error`.
-Ordinary per-session exceptions are reported and logged without aborting the
-remaining batch; cancellation and discovery failures propagate.
-An interceptor exception produces `InterceptionFailedEvent` and blocks the
-operation before execution, so repeated bounded scans cannot be starved by that
-session. No execution attempt or successful permission decision is fabricated.
-An application may explicitly reconcile that operation as **failed**; marking it
-successful is forbidden. A changed policy requires a new Session, not implicit
-retries or approval bypass.
+library does not start a background service implicitly. Discovery uses the
+disposable scheduling projection of events and pending inbox data; execution
+restores the Session from its event history.
+It returns `None`. Ordinary per-session exceptions are logged with the Session ID
+and traceback without aborting the remaining batch; cancellation and discovery
+failures propagate. Applications that need to handle an individual exception
+directly can call `run(session_id=...)`. A normal return from either command does
+not mean the Session or every call succeeded: durable outcomes remain in events.
+An execution-preventing exception records a failed `ModelCallFinishedEvent` or
+`ToolCallFinishedEvent`, with the error and no dispatch. The same call is not
+retried by the next scan. A failed root model call becomes idle; a failed tool
+returns its failure to the model, and a failed child returns it to its parent.
+The finished call cannot later be rewritten as successful. A changed policy
+requires a new Session binding.
+
+An explicit rejection produces the ordinary failed `ToolCallFinishedEvent`
+or `ModelCallFinishedEvent`.
+The result, any proposed extension facts and failed results for queued children
+commit together. Those children are not dispatched. Their final results point
+to the parent's failed result and do not count against the tool-call budget.
+`attempt_id` belongs to runtime invocation and telemetry context, not durable events.
+Calls awaiting final-result confirmation remain blocked until the application
+records the result through `resolve_operation()`.
 
 ## Host: execution environment
 
@@ -475,7 +617,7 @@ async with host.environment() as environment:
     await runtime.submit_message(
         session_id="s", content="Hello", event_id="request-1"
     )
-    outcome = await runtime.run(session_id="s")
+    await runtime.run(session_id="s")
     history = await runtime.history(session_id="s")
 ```
 
@@ -513,12 +655,12 @@ Skill content versions live in tool bindings rather than a second metadata snaps
 Run IDs, lease owners and per-run history boundaries stay in runtime contexts,
 not the replayable Session.
 
-`ModelSettings` is the shared schema for Session configuration,
-Profile frontmatter and model requests:
+`ModelSettings` belongs to Session configuration in `core/session/models.py`.
+Profile frontmatter and model requests reuse that same schema:
 
 ```python
-from dura_agent.core.model import ModelSettings
 from dura_agent.core.session import AgentSessionConfig
+from dura_agent.core.session.models import ModelSettings
 
 await runtime.create_session(
     session_id="s",
@@ -547,11 +689,12 @@ with different configuration. Profile-bound Sessions use the Profile's config
 and do not accept per-session overrides; model settings participate in the typed
 Session binding.
 
-`ModelProvider.complete(request: ModelRequest)` receives the projected messages,
-tools and Session model settings together. A concrete Provider must honor the
+`ModelProvider.complete(context: CallContext) -> ModelCallFinishedEvent` receives
+explicit Session and operation identity, with selected facts, prompts, tools and
+Session model settings in `context.model_request`. A concrete Provider must honor the
 requested selection/reasoning settings or explicitly reject unsupported values;
 the runtime does not provide model routing. Before/after interceptors see the
-same settings. Interceptors cannot change messages, settings or the bound tool catalog.
+same settings. Interceptors cannot change the selected facts, prompts, settings or tool catalog.
 The durable interception fingerprint includes
 configured model settings, so approval and recovery refer to the same input.
 
@@ -559,7 +702,7 @@ configured model settings, so approval and recovery refer to the same input.
 policy extensions. It is not a maximum-output-token parameter and
 does not itself implement token counting, truncation, compression or budget checks.
 The compression and model-budget extensions remain scaffolds. Provider-reported
-actual response model identity is recorded separately in `ReasoningEvent`.
+actual response model identity is recorded separately in `ModelCallFinishedEvent`.
 
 ### Retries belong to providers and tools
 
@@ -570,56 +713,152 @@ extension point. One runtime invocation may encompass several internal network
 attempts, but their retry counters and delays are not part of the event history.
 Provider-owned logging or telemetry may observe those attempts.
 
-Crash recovery is a separate concern: interrupted model work may be reissued,
-known tool results are reused, and unknown tool outcomes require reconciliation.
+Crash recovery is a separate concern: model work without a staged result may be reissued;
+staged model and tool results are reused. Unknown tool outcomes require reconciliation.
 An error escaping a Provider or Tool is not permission for the Runtime or an
 application scheduler to invoke it again automatically.
 
-## Model request projection and extension artifacts
+## Model request projection
 
-The model path is: commit operation → history projection → before interceptors →
-Provider pipeline → after interceptors → commit result/artifacts. `ModelRequest` holds
-typed messages, the bound tool catalog and Session `ModelSettings`. Incomplete
-tool-call/result pairs are rejected. There is no standalone preparation stage,
-request-preparation event or persisted complete-request payload.
+The model path is: commit request → select context facts → before interceptors →
+Provider message encoding and invocation → stage result event → remaining interceptors →
+commit facts and Finished.
+`ModelRequest` and `ModelProvider` are execution contracts in `core/execution.py`.
+`core/session/models.py` contains `ModelSettings`; the output contract is
+`ModelCallFinishedEvent` in `core/session/events.py`.
 
-The existing `OperationRequestedEvent` fixes the inclusive history boundary.
+`ModelRequest` contains:
+
+| Field | Meaning |
+|---|---|
+| `events` | Ordered `UserMessageEvent`, `ModelCallFinishedEvent` and `ToolCallFinishedEvent` facts selected for this call |
+| `system_prompt` | Instructions from the persisted Session configuration |
+| `prompt` | Explicit task text for a child model call; root calls use their conversation facts |
+| `tools` | Bound tool definitions |
+| `model` | Session `ModelSettings` |
+
+Core does not define chat roles, SDK messages or content blocks. The Provider
+converts these facts and instructions to its own API format, including the placement
+and encoding of tool results. A failed model call remains a failed event with its
+error and no content or tool calls; Core does not turn it into an assistant reply. Providers must
+handle these failures or reject unsupported input explicitly.
+
+Providers construct result candidates with `session_id=context.session_id` and
+`operation_id=context.operation.operation_id`. These identifiers are explicit even
+for child calls with no input events. SDK response objects remain internal to the
+Provider. Runtime validates the result schema and ownership, supplies causality,
+and stages the event before after-call interception. The candidate's event ID and
+output fields survive recovery and the atomic final commit.
+
+`project_model_events()` selects detached copies of committed root-conversation
+facts. It excludes child calls, extension facts, dispatches, waits, Session metadata
+and staged results. It preserves event order and identity without imposing chat
+message adjacency. Request validation still rejects incomplete or duplicate tool
+call/result pairs, uncertain results and mixed-session facts. There is no preparation
+event or persisted complete-request payload. The Provider never receives the mutable
+Session or permission to fetch more history.
+
+`ModelCallRequestedEvent` fixes the inclusive history boundary.
 For each attempt, including after resume, the runtime constructs one request from that
 history prefix, persisted Session configuration and the bound tool catalog.
-Interceptors inspect a detached `context.model_request`; mutations are rejected,
-and passed decisions bind its fingerprint. Waiting replies and later inbox/history
-events cannot change the approved operation's input; they remain available to
-subsequent operations. The same prepared request flows through before interception,
+Interceptors inspect a detached `context.model_request`; mutations are rejected.
+`ModelCallAwaitingEvent` saves the request's `input_fingerprint` when suspending the
+call. Waiting replies and later inbox/history events cannot change that operation's
+input; they remain available to subsequent operations. The fingerprint covers the
+selected facts, both prompts, tools and model settings. The same request flows through before interception,
 the operation handler and after interception; the handler does not project it again.
 Provider execution pins a detached in-memory request before
-entering wrappers and observers, so their changes cannot alter the actual call input.
+entering wrappers, so their changes cannot alter the actual call input.
 After-call interceptors receive the same projected request.
 
-Extensions propose `ExtensionArtifact(name, schema_version, value,
-covers_through_event_index=...)`. The kernel assigns source identity/version,
-operation, hook/phase and causal IDs in `ExtensionArtifactRecordedEvent`.
-Coverage cannot point into future history. These artifacts are business facts in
-Event Source, never an extension-owned parallel store or fabricated chat message.
-They are replayed into `session.artifacts` and supplied as detached snapshots to
-both phases of the interception context.
+## Extension-owned events
 
-One interceptor return contract proposes artifacts in two phases:
+An interceptor can define event names and payloads that only its extension understands.
+`context.event(name, value, data_version=1)` constructs an `ExtensionEvent` with the
+current Session, operation, interceptor identity/version, hook, phase and causal IDs.
+Return these facts in `Continue(events=...)`, `Reject(events=...)` or `Wait(events=...)`.
+Core validates the shared envelope and finite JSON; the extension validates and
+interprets its payload. New event names do not require changing Core's event union
+or installing extension code in the storage adapter.
 
-- Before: `Continue`, `Reject`, or `Suspend` with `artifacts` are committed atomically with
-  the interception decision or input request.
-- After: `Continue(artifacts=...)` is committed with the call
-  result and operation completion. The context includes actual reported usage,
-  projected model input when applicable, and previous artifacts.
+All extension events enter the same Session history. They replay into
+`session.extension_events` and appear as detached `context.events` in both phases.
+An interceptor selects the source, operation and event names it recognizes.
+Extension facts are not automatically included in model input or executed.
+Extensions do not maintain a separate authoritative state store.
+
+Before-interceptor events and child requests commit with any dependency wait in one
+transaction. A rejection's extension facts commit with the failed result
+and failed results for queued children. `Continue()` without proposed facts performs no write.
+After-interceptor facts commit with the final model or tool result and the
+inbox acknowledgement. Uncommitted output from one after interceptor
+is not exposed to another. Optional `covers_through_event_index` cannot refer to
+future history.
+
+Every event has `dependencies`, a tuple of prerequisite event IDs from the same
+Session. All dependencies must finish before processing continues. A call request
+finishes when its `Finished` result commits, including a failed result; an extension
+request finishes when its declared reply commits. Other facts are already satisfied
+when committed. Recording a request or staging a result in the inbox does not
+complete a dependency. The interceptor still decides whether a result grants approval.
+
+`Wait(dependencies=(...))` records those IDs directly on the call's `Awaiting` fact.
+It can wait on several child calls, extension requests, or both. An extension request
+declares its `reply_name` and `reply_version`, so reply admission remains precise:
+
+```python
+from dura_agent.core.execution import Wait
+
+request = context.event(
+    "allocation.requested", {"units": 1},
+    reply_name="allocation.received", reply_version=1,
+)
+return Wait(
+    events=(request,),
+    dependencies=(request.event_id,),
+)
+```
+
+A consumer of that committed event can submit a reply:
+
+```python
+await runtime.submit_event(
+    request.reply("allocation.received", {"units": 1})
+)
+```
+
+The store checks the original Session/operation, source/version, reply name,
+data version and live wait atomically, and deduplicates replies. An accepted reply
+is promoted from the inbox; the waiting interceptor runs again only after every
+dependency finishes. Replies may arrive in any order, including while a child is
+active. Partial progress is durable and survives a restart. The interceptor
+reads its request and reply from `context.events` and decides whether
+to continue, reject, or wait for another explicitly named dependency. Repeating a
+run without a reply does not recreate the request or poll the interceptor.
+Ready-session lookup and projection rebuild include these event waits; unrelated
+messages do not release them. Event waits have no implicit timeout; timed human
+questions use the normal tool-dispatch deadline.
+
+The runtime uses `dependencies=(call_request.event_id,)` for final-result
+confirmation. These waits require an error and cannot claim an interceptor source.
+They are not interceptor `Wait` decisions: neither new user messages nor extension
+replies release them. `resolve_operation()` commits the confirmed `Finished` and
+acknowledges any staged candidate in the same transaction.
 
 For example, a future compressor can persist a summary and covered event position;
 a future budget interceptor can propose a reservation before execution and
-settlement using `context.result.input_tokens`. The built-in algorithms remain
+accounting using `context.result.input_tokens`. The built-in algorithms remain
 unimplemented. These callbacks do not receive a store or append capability and
 must not perform external side effects: a crash before commit can rerun them.
-An after-call interceptor failure blocks the operation. An uncommitted model result is
-preserved in `OperationCompletedEvent.details.uncommitted_result` for reconciliation.
-Every tool result is committed before settlement, referenced by
-`details.committed_result_id`, and cannot be replaced during reconciliation.
+An after-call interceptor failure records the appropriate `Awaiting` event with
+the original request event ID in `dependencies` and the error. The original result
+remains in the inbox, referenced by `details.pending_result_id`; neither `Finished`
+nor partial extension facts commit. The call waits for application confirmation.
+A crash with a staged result and no
+committed result wait resumes the remaining interceptors without repeating the
+Provider or tool. Explicit reconciliation
+preserves a received tool outcome and payload. A model response can be accepted
+unchanged or explicitly rejected; truncated output requires a replacement.
 Pending calls and rejected operations do not invoke after-call interceptors.
 Completed operations do not repeat either phase on replay.
 
@@ -632,13 +871,12 @@ does not enable it. The factory contributes a placeholder to `model_call.interce
 not a tool hook or a generic request-transforming abstraction.
 
 Compression strategies, thresholds and request transformation are **not implemented**.
-Durable before/after interception artifacts are available, but they do not themselves
+Durable before/after extension events are available, but they do not themselves
 compress or change the request. The scaffold neither rewrites
 Session nor deletes event history; Event Source remains authoritative. No
 configuration fields are accepted yet. If explicitly enabled, it raises
-`NotImplementedError` before calling the Provider. Runtime records a
-failure (`InterceptionFailedEvent`) and blocks
-the operation instead of pretending compression succeeded.
+`NotImplementedError` before calling the Provider. Runtime records a failed
+`ModelCallFinishedEvent` with the error and no response, then propagates the exception.
 Leave this extension disabled for normal execution.
 
 ## Model budget scaffold
@@ -651,62 +889,217 @@ contributes to `model_call.interceptors`; the default registry recognizes
 Token/fee limits, accounting, reservations and settlement are **not implemented**.
 No budget configuration fields are accepted yet. If explicitly enabled, the
 placeholder raises `NotImplementedError` before the provider is called. Runtime
-records an interception failure and blocks the operation; it does not pretend
-that a budget check passed. Leave this extension disabled for normal execution.
+records a failed `ModelCallFinishedEvent` with the error and propagates the exception.
+Leave this extension disabled for normal execution.
 The existing Provider usage fields remain usage reporting only.
 The policy can inspect the actual projected request, and the same interception
 contract supports future reservation and settlement without changing Event Source.
 
+## Durable child operations
+
+An interceptor requests children with
+`children=(OperationRequest(key=..., operation=...), ...)`. Creation and waiting
+are separate: `Continue(children=...)` lets later interceptors run, while
+`Wait(dependencies=(child.event_id, ...), children=...)` stops the chain immediately.
+Each `ModelCallRequestedEvent` or `ToolCallRequestedEvent` pins child inputs,
+`parent_event_id`, `child_key` and creator `source_id`. The parent reference points
+to its request event; the parent call ID and input are read from that event.
+The creator's version is resolved from the Session binding using the parent's
+call hook and `source_id`. The parent's corresponding
+`Awaiting` event records the dependencies. Child requests and a wait proposed
+together commit atomically. The request fingerprint covers its event type, call ID,
+input and dependencies. Publication metadata and the parent assignment do not
+change it; Session ownership is checked separately. Parent relationships and the
+shared dependency field are defined with the event protocol in
+`core/session/events.py`; child proposals belong to `core/execution.py`.
+
+The execution handler is the chain's terminal interceptor. It checks all children,
+including those requested by earlier interceptors, and records all unfinished
+request event IDs in one wait. It waits for every child before dispatching or
+consuming the parent. The Session schedules one leaf
+at a time under its existing lease. Waiting parents remain in the event-derived
+execution stack. A tool child uses the same
+before checks, dispatch, durable inbox and final-result pipeline as a root tool call;
+a model child uses normal model execution.
+Each child's `Finished` fact satisfies that dependency. The parent becomes runnable
+only after all its dependencies finish, without rerunning policy checks between
+partial completions.
+Ready-session discovery and projection rebuilding derive this directly, including
+after a crash immediately following the child's final commit.
+
+Child request events can themselves depend on earlier siblings or their creator's
+extension requests. The Session follows those dependencies before executing the
+child. Replies for a queued child's dependencies can arrive while another child
+is active. Unknown, foreign, forward, duplicate and cyclic references are rejected.
+Other facts may record already-completed dependencies but cannot bypass unfinished
+requests. The scheduling projection retains only unresolved requests and waiting
+continuations, not a second copy of the full history.
+
+`context.children` contains detached child state: pending, blocked or completed,
+with the outcome and result when available. `context.child(key)` selects
+the current creator's child. Keys are unique per parent and creator, so different
+interceptors may use the same key. `context.parent` is the actual parent request
+event, or `None` for a root call. `context.source_id` and `context.source_version`
+identify the current interceptor; `context.operation.source_id` identifies the
+child's creator. Consult saved state instead of recreating a request.
+Input, parent and child-result snapshots
+are detached and cannot be changed to replace an already-authorized operation.
+Interceptor versions and configuration remain pinned by the Session binding.
+
+For example, an interceptor can queue a prerequisite and let the rest of the
+chain run. The terminal interceptor handles the dependency check:
+
+```python
+from dura_agent.core.execution import Continue, OperationRequest
+from dura_agent.core.session.events import ToolCallRequestedEvent
+
+async def intercept(context):
+    request = context.operation
+    if not isinstance(request, ToolCallRequestedEvent):
+        return Continue()
+    if request.name != "publish_report" or context.child("prepare") is not None:
+        return Continue()
+    return Continue(children=(
+        OperationRequest(
+            key="prepare",
+            operation=ToolCallRequestedEvent(
+                session_id=context.session_id, name="prepare_data",
+            ),
+        ),
+    ))
+```
+
+`prepare_data` must be registered like any other tool. This example waits only for
+the child to finish. A policy that needs to interpret its success or failure returns
+`Wait` instead, then checks the result when the chain resumes.
+Children do not bypass
+interceptors. A policy must explicitly handle its own derived calls rather than
+recursively applying the same gate; repeated unresolved interceptor call sites
+are rejected using the creator's hook, source ID and child key. Interceptor IDs
+are scoped to their hook. Wait transitions count toward the per-run operation limit so deriving
+children cannot create an unbounded run without completing an operation.
+
+Until a dispatch or staged result exists, each resume runs the before chain in declaration
+order. Interceptors consult their own saved events and children before proposing
+new facts. This prevents duplicate inquiries, reservations and child requests,
+including after a crash between `Continue(children=...)` and terminal execution.
+Budget checks also see calls completed while the parent was waiting.
+Once a tool dispatch or staged result exists, recovery continues consumption or
+result processing without rerunning before checks.
+If a later interceptor rejects the parent, Runtime constructs ordinary failed results
+for its queued children and commits them in the parent's final transaction. Session
+applies the explicit results; it does not synthesize failures or interpret dependencies
+as automatic failure propagation. These children do not invoke a consumer,
+resume an unrelated parent or change the root conversation.
+
+An approved permission inquiry follows this path:
+
+```text
+tool_call_requested(danger_tool)
+  -> [tool_call_requested(ask_user) + tool_call_awaiting(danger_tool)]
+  -> tool_call_dispatched(ask_user)
+  -> tool_call_finished(ask_user)
+  -> tool_call_dispatched(danger_tool)
+  -> tool_call_finished(danger_tool)
+```
+
+The bracketed facts commit together. `ask_user` uses the same dispatch/result protocol
+as every other tool. No event is needed between an interceptor's `Continue` and
+the next interceptor. A refusal skips the parent dispatch and directly produces
+`tool_call_finished(danger_tool, outcome="failed")`.
+
+`OperationHandler.execute` and its committed-call consumer can also return
+`Wait` with child requests; their input includes `OperationContext.children`.
+They use the same event transition, not a saved Python coroutine. Execution
+steps cannot impersonate extension event sources. Step code must be safe to
+re-enter: waiting is durable only after its events commit, and side
+effects still require consumer-owned deduplication. Ordinary `BoundTool` handlers
+continue to return JSON results.
+
+A child result returns to its caller, not automatically to the language model.
+Only root-conversation calls contribute results to the model's selected facts. Derived
+calls remain in the audit stream and return to their continuation without
+altering the root conversation. A model child supplies
+`ModelCallRequestedEvent(session_id=..., prompt="Analyze this material...")`.
+Its `ModelRequest` contains that
+prompt and an empty `events` tuple, so it does not inherit parent conversation,
+approvals or sibling outputs. Child input requires a nonblank text prompt;
+SDK messages and extra fields are rejected. Callers include any needed material in
+the explicit prompt. The request uses the Session's system prompt, model settings
+and tool catalog. Its response, including any proposed tool calls,
+returns to its caller; it does not schedule those calls into the root conversation.
+An ordinary failure returns a final `failed` outcome for the caller to handle.
+An unknown outcome or an error after dispatch or staging leaves the child awaiting
+final-result confirmation and its ancestors suspended. A raw tool reply alone
+cannot resume the parent. A before-interceptor error instead finishes the child as
+failed, allowing its parent to handle that result.
+
 ## Permissions and human input
 
-The built-in `hitl` extension contributes two independent capabilities:
+There is one human: the current user. Permission confirmation authorizes an
+Agent action; it is not an organizational approval workflow with other reviewers,
+roles or approver lists. The built-in `hitl` extension contributes:
 
 - **Approval:** `ApprovalInterceptor` is registered at `tool_call.interceptors`;
   it checks a persisted tool operation and can allow,
-  reject or suspend it for permission. Denial prevents tool execution.
+  reject or derive an `ask_user` child for permission. Denial prevents the
+  original tool's dispatch.
 - **Input:** the model calls `ask_user` with a prompt and optional response JSON
   Schema. This is a tool, not an interceptor matching arbitrary operation names.
 
-The two event flows have distinct domain contracts:
+Both use `ToolCallDispatchedEvent -> ToolCallFinishedEvent`. The Client renders
+`request.arguments` and submits the answer through `submit_tool_result()`.
+A permission child expects `{"approved": true}` or `{"approved": false}`.
+Either is a successful answer; the original interceptor interprets it as
+`Continue` or `Reject`. A failed or expired confirmation never grants permission.
+There are no approval request/response events or submission API in Core.
 
-- `ApprovalRequestedEvent → ApprovalResolvedEvent`: the Client displays the
-  approval and submits `ApprovalResponse(approved=True | False)` through
-  `submit_approval()`. The interceptor then allows or rejects the original
-  operation; an approval is not a tool result.
-- `ToolCallDispatchedEvent → ToolCallFinishedEvent`: for `tool_name="ask_user"`,
-  the Client renders `request.arguments` as a question and submits the answer
-  through `submit_tool_result()`. The answer is that tool call's result and enters
-  model context as a tool message. Core has no question/answer event or input-tool
-  mode: every tool uses exactly the same tool events and submission API.
+HITL first reads `context.child("permission")`, scoped to its interceptor identity.
+An unfinished question keeps the operation waiting; a finished answer allows or
+rejects the operation. It evaluates policy only when no question exists: allow,
+deny, or request an `ask_user` child and wait. The child request stores
+`source_id`, `child_key` and `parent_event_id`, so no extra inquiry event is needed.
+Core resolves the parent request and validates the creator against its hook's
+binding; HITL interprets the boolean answer.
 
-Both return `waiting` without holding a coroutine or run lease open.
-The store atomically checks the pending request, result type, actor and deadline;
-tool answers also validate against the requested JSON Schema. It deduplicates
-replies and stamps their receipt time. After restart, a committed tool result
-resumes after-interceptor settlement without preparing another dispatch or
-writing a second result. If settlement fails, explicit reconciliation must
-preserve the committed result.
+Waiting releases the run lease without keeping a coroutine open.
+The store atomically checks the source Session, pending call/request, JSON Schema
+and deadline. It deduplicates
+replies and stamps their receipt time. After restart, a staged tool result
+continues through the remaining interceptors without preparing another dispatch.
+If processing fails, explicit reconciliation must preserve the received result.
+Once `Finished` commits, the call is not processed again.
 
-The application authenticates the respondent. `actor_id` is a trusted application
-assertion, not authentication.
-Do not expose it as an unrestricted, client-selected identity.
+The application authenticates the user and controls access to Sessions.
+Tool receipts do not contain a client-selected identity or an approver list.
 
 The interceptor's identity, implementation version and configuration binding
-are pinned to the Session. Decisions refer to the exact operation fingerprint.
+are pinned to the Session. Child requests refer to the parent request event.
+Waits and dispatches retain the exact call input fingerprint.
 Control interceptors cannot mutate the operation or replace approved arguments.
 Changing the policy configuration requires an explicit new Session.
-Expired approval requests produce `ApprovalExpiredEvent`; expired tool dispatches
-produce a failed `ToolCallFinishedEvent`. A worker records expiry when
+Expired tool dispatches produce a failed `ToolCallFinishedEvent`, including
+permission questions. A worker records expiry when
 it next processes the request. Replies accepted before the deadline remain valid even when
 processed or retried later. Reply promotion and expiration share a transaction:
 an already accepted reply wins, and a reply delayed until after expiration or
 closure is rejected rather than silently orphaned. Caller-supplied receipt times
 cannot bypass the deadline.
 
-Approval responses are control data, not chat messages. `ask_user` responses
-are tool results, not additional user messages. Neither silently rewrites
-approved tool arguments. Approval rules can also apply to `ask_user`: the
-approval must pass before the tool can publish its question.
+All `ask_user` answers are tool results, not additional user messages. A
+model-requested answer enters the model conversation; an interceptor-requested
+answer returns only to that interceptor. Permission rules can also protect a
+model's `ask_user` call. The permission interceptor recognizes its own confirmation
+child from persisted provenance, preventing recursive confirmation without
+exempting that child from other policies. Explicit deny rules still take precedence.
+
+Every agent has its own Session. Foreground multi-agent and background subagent
+Sessions use the same protocol. The Client may display a background Session's
+request in its parent, root, or another suitable panel. Presentation does not
+transfer ownership: the answer uses the originating `session_id`, tool-call ID
+and request ID. No request is copied into the displaying Session and no additional
+approval state is created there. Session display/propagation policy belongs to
+the Client, not Runtime.
 
 The built-in `hitl` extension owns its configuration, approval interceptor,
 `ask_user` tool and factory in
@@ -719,9 +1112,7 @@ extensions:
     config:
       approval:
         approval_tools: [echo]
-        allowed_actors: [operator]
       input:
-        allowed_actors: [operator]
         timeout_seconds: 3600
 ```
 
@@ -729,8 +1120,9 @@ For programmatic assembly, pass
 `hitl_extension(HitlConfig(...))` in `extensions`, importing both names from
 `dura_agent.extensions.builtin.hitl`. Choose `approval=ApprovalConfig(...)`,
 `input=InputConfig(...)`, or both. At least one capability is required;
-`input: {}` enables `ask_user` with no deadline and any application-authenticated
-respondent. Actor restrictions and deadlines are trusted extension configuration,
+permission configuration also registers `ask_user` for its derived questions.
+`input: {}` uses no deadline; `input.timeout_seconds` applies to both permission
+questions and model-requested questions. Deadlines are extension configuration,
 not model-controlled arguments. The extension does not implement a UI.
 
 Approval and tool-budget interceptors each own a validated, immutable `config`;
@@ -760,48 +1152,33 @@ interceptor and factory. Programmatic callers use
 within a run, not across the whole Session.
 
 Custom interceptors implement the exported `Interceptor` protocol and register
-at `model_call.interceptors` or `tool_call.interceptors`. `Suspend` carries an
-`ApprovalRequest`; asking questions belongs to the `ask_user` tool and its Client executor.
+at `model_call.interceptors` or `tool_call.interceptors`. `Wait` identifies a
+dependency; extension events and child requests are independent parts of the decision.
+Question schemas and permission semantics belong to extensions.
 Multiple interceptors at a point run in declared order, and completed decisions
 are not re-executed after a restart.
 
 ```python
-from dura_agent.core.approval import ApprovalResponse
-from dura_agent.core.events import ApprovalRequestedEvent, ToolCallDispatchedEvent
+from dura_agent.core.session.events import ToolCallDispatchedEvent
 
-outcome = await runtime.run(session_id="s")
+await runtime.run(session_id="s")
 history = await runtime.history(session_id="s")
 request = next(
     entry.event for entry in reversed(history)
-    if isinstance(entry.event, (ApprovalRequestedEvent, ToolCallDispatchedEvent))
+    if isinstance(entry.event, ToolCallDispatchedEvent)
 )
-# The application authenticates this actor and collects the answer.
-if isinstance(request, ApprovalRequestedEvent):
-    await runtime.submit_approval(
-        session_id="s",
-        response=ApprovalResponse(
-            request_id=request.request.request_id,
-            actor_id="operator",
-            approved=True,
-        ),
-    )
-else:
-    # This example expects ask_user; other tool names route to their own executors.
-    assert request.tool_name == "ask_user"
-    await runtime.submit_tool_result(
-        session_id="s",
-        tool_call_id=request.tool_call_id,
-        request_id=request.request.request_id,
-        actor_id="operator",
-        result="east",
-    )
-from dura_agent.core.session.models import SessionRunFailure
-
-for result in await runtime.run_ready():
-    if isinstance(result, SessionRunFailure):
-        print(result.session_id, result.error_type, result.error)
-    else:
-        print(result.session_id, result.outcome.state)
+# The Client collects an answer matching this request's result schema.
+assert request.tool_name == "ask_user"
+answer = "east"  # A permission confirmation instead answers {"approved": True}.
+await runtime.submit_tool_result(
+    session_id=request.session_id,
+    tool_call_id=request.tool_call_id,
+    request_id=request.request.request_id,
+    result=answer,
+)
+await runtime.run_ready()
+for entry in await runtime.history(session_id=request.session_id):
+    print(entry.event)
 ```
 
 ## Profiles and skills
@@ -847,7 +1224,6 @@ extensions:
     config:
       approval:
         approval_tools: [echo]
-        allowed_actors: [operator]
 ---
 You are a helpful assistant.
 ```
@@ -937,7 +1313,7 @@ Invalid arguments become `ToolExecutionError` and a durable failed tool result,
 not an executed side effect or a pending call. Validation rejects delivery before
 any handler consumes the call, just as a rejected approval prevents delivery.
 
-`ToolCall.arguments` and `Operation.arguments` remain JSON in Event Source.
+`ToolCall.arguments` and `ToolCallRequestedEvent.arguments` remain JSON in Event Source.
 Validation receives a detached JSON representation, so defaults and validators
 cannot mutate the original event arguments. Typed instances exist only during
 the invocation; no Python model class or instance is persisted.
@@ -958,7 +1334,7 @@ registers the schema, an optional Python handler, and an optional pure preparer.
 Omitting `handler` means the process has no handler for that tool, so the call waits
 for another consumer; it does not select a different runtime path. Preparation
 defaults to the original arguments. A custom preparer returns `ToolDispatch` with
-delivery arguments, a successful `result_schema`, actor restrictions and a deadline.
+delivery arguments, a successful `result_schema` and a deadline.
 It cannot execute the tool or perform side effects, and may run again if interrupted
 before persistence. All tools publish the same dispatch event.
 
@@ -969,11 +1345,11 @@ tool result. Core does not understand prompts, questions or answers.
 All consumers submit results into the durable inbox. A worker/Client uses
 `submit_tool_result()` with the same Session, call and request IDs. The registered
 Python consumer uses the same store receipt contract after executing its handler;
-it cannot pass an uncommitted result back to the loop. Schema, actor, expiry and
+it must persist the result before the loop processes it. Schema, call identity, expiry and
 duplicate checks are atomic for every consumer. Pass `outcome="failed"` for errors
 or `outcome="unknown"` when effects are uncertain. Only a successful result must
 match the result schema; all payloads must be JSON. Applications authenticate
-consumers before setting `actor_id`.
+consumers and control access to Sessions before accepting submissions.
 
 Consumers must deduplicate delivery before performing side effects. The Python
 consumer uses `tool_executions` to reuse completed results and refuse uncertain
@@ -982,10 +1358,10 @@ An unknown result blocks for explicit reconciliation and never enters model cont
 A deadline closes the wait, not the consumer process, and cannot prove that an
 effect did not occur. Core never automatically redispatches a timed-out call.
 
-Tool-call wrappers and lifecycle observers wrap a registered handler's consumption
+Tool-call wrappers wrap a registered handler's consumption
 of an already-committed call. Client/worker processing is observed through its
-committed events, not a fabricated Python invocation. After-interceptors settle
-every committed tool result through the same path.
+committed events, not a fabricated Python invocation. The remaining interceptors
+process every staged result before `Finished` and their facts commit together.
 
 Worker discovery uses the disposable scheduling index to find outstanding calls
 its registered consumers can handle, even when no result is queued yet. Process
@@ -1006,8 +1382,9 @@ Install the optional adapter with:
 uv sync --extra telemetry
 ```
 
-The adapter contributes observers to model, tool, run and event-commit stages.
-It never contributes interceptors or control wrappers. The application owns
+`GenAITelemetry` is an ordinary wrapper shared by model, tool and run pipelines;
+`EventTelemetry` wraps committed-event publication. They contribute no durable
+interceptors and do not participate in Session binding. The application owns
 tracer/meter providers, exporter configuration, flushing and shutdown; no global
 providers are installed.
 
@@ -1079,8 +1456,14 @@ inference, available request/response model names, `gen_ai.conversation.id`,
 `gen_ai.skill.resource.name`. Durable operation/request-event/attempt IDs remain
 under `dura_agent.*` to connect observations to Event Source.
 
+Event audit spans expose a child's parent request ID as `dura_agent.event.parent_id`.
+They link cached spans for `parent_event_id`, `causation_id` and `dependencies`,
+deduplicated within the same Session. After restart or cache eviction, the durable
+IDs remain available without fabricated span links.
+
 Providers can return `input_tokens`, `output_tokens`, `response_model` and
-`response_id` in `ModelResponse`; these are preserved in `ReasoningEvent`.
+`response_id` directly in `ModelCallFinishedEvent`; the staged and committed event
+preserves the complete output.
 Missing usage is `None`, not zero; reported zero is retained, negative counts are
 rejected. `stop_reason` is exported as the string-array
 `gen_ai.response.finish_reasons`. Unavailable response metadata is omitted.
@@ -1104,14 +1487,16 @@ the runtime does not currently expose those boundaries or measurements.
 
 Exceptions set span status `ERROR` and `error.type` to the qualified exception
 class without its message or stack trace. Returned tool failures/uncertain results
-use `tool_failed`/`tool_unknown`; blocked runs use `agent_blocked`. Caller
-cancellation is not treated as an error: it ends the span with
+use `tool_failed`/`tool_unknown`. Run spans report invocation exceptions, not
+Session status; waiting and blocked calls are represented by their durable event
+audit spans, without a separate run-state attribute. Caller cancellation is not
+treated as an error: it ends the span with
 `dura_agent.cancelled=true`. An operation timeout cancels the local invocation;
 the run records `builtins.TimeoutError`. Success leaves status `UNSET`.
 
 These durations cover **one live invocation**, including retries owned by the
 Provider/tool, not an entire multi-run durable task. A run ends when it returns
-waiting, reaches its operation limit, completes or fails. Tool execution spans
+at a wait, reaches its operation limit, finishes available work or fails. Tool execution spans
 cover a registered consumer's live handling of a committed call, not dispatch
 preparation or a Client waiting for an answer. No live span spans a human wait or survives a process
 restart, and cache/ledger result reuse does not pretend to be a new external effect.
@@ -1119,12 +1504,12 @@ restart, and cache/ledger result reuse does not pretend to be a new external eff
 
 ### Separate durable-event audit signal
 
-`OpenTelemetryObserver` alone remains an event-only observer. The extension also
-registers it to observe newly committed envelopes, not replayed history.
+`EventTelemetry` receives newly committed envelopes through the event pipeline,
+not replayed history.
 Its `dura_agent.event.*` spans are zero-duration records at the commit timestamp,
 **not** GenAI execution spans or latency measurements.
 
-Event spans carry Session, Agent, event, causation, correlation and operation
+Event spans carry Session, event, causation, correlation and operation
 identifiers. This preserves business correlation even after a process restart.
 Observation does not keep a span open across a human wait. Trace linkage is
 secondary to the durable event identifiers: causal span links reference real
@@ -1136,7 +1521,7 @@ exception contents are not exported. The skill and resource **names** used by
 the standard skill refinements are the only selected skill-tool argument fields
 exported as metadata; other arguments are never captured. No content-capture
 option is provided. Names, finish reasons and IDs must not encode user content.
-Observer failures are logged without undoing committed business state.
+Instrumentation failures are logged without undoing committed business state.
 Telemetry is best effort, not an exactly-once audit export: a crash between
 commit and observation can leave telemetry missing. The event history remains
 authoritative.
@@ -1146,27 +1531,25 @@ authoritative.
 ```text
 dura_agent/
 ├── core/                    # Facts, state, contracts and generic mechanisms
-│   ├── events.py            # Owned durable facts, artifacts and codec
 │   ├── profile.py           # AgentProfile, resources and extension configuration
-│   ├── model.py             # Model settings, messages, request/response and Provider
-│   ├── operations.py        # Stable operation identity and input
-│   ├── approval.py          # Interceptor approval requests and decisions
 │   ├── _validation.py       # Shared schema, actor and receipt validation
-│   ├── execution.py         # Operation handler, interceptors and call pipelines
+│   ├── execution.py         # Provider input, call contexts, child proposals and interceptors
+│   ├── pipeline.py          # Generic handlers, wrappers and composition
 │   ├── storage.py           # EventEnvelope log record, RuntimeStore and tool ledger contracts
-│   ├── _async.py            # Private task cleanup helpers, not a domain concept
+│   ├── _async.py            # Task cleanup, execution deadlines and best-effort scopes
 │   ├── tools/               # Core tool mechanism, not concrete tool features
 │   │   ├── contracts.py     # Tool/catalog protocols, dispatch, definitions and errors
 │   │   ├── function.py      # Generic FunctionTool adapter
 │   │   └── registry.py      # ToolRegistry and frozen catalog snapshots
 │   └── session/
-│       ├── models.py        # Persisted Session config/record and run outcomes
-│       └── state.py         # Session and Operation state projected from events
+│       ├── events.py        # Concrete requests, event facts, parent/wait contracts and codec
+│       ├── models.py        # Session/model configuration and execution bindings
+│       ├── agent_session.py # Event-only Session state and checked transitions
+│       └── scheduler.py     # Event-derived call scheduling and dependency readiness
 ├── runtime/
 │   ├── engine.py            # Lease, inbox and run orchestration
 │   ├── loop.py              # Durable operation progression
-│   ├── model_context.py     # Event history -> model messages
-│   ├── observation.py       # Detached observation and independent callback deadlines
+│   ├── model_context.py     # Select bounded facts and build Provider input
 │   └── execution/           # Model/tool invocation and pipeline composition
 ├── host/                    # Scoped environment dependencies, not execution control
 ├── extensions/
@@ -1182,8 +1565,8 @@ dura_agent/
 │       ├── tool_budget/     # Budget configuration, factory and interceptor
 │       ├── model_budget/    # Model-call budget scaffold; not implemented
 │       ├── context_compression/ # Model interceptor scaffold; no compression algorithm
-│       ├── logging/         # Structured event observation
-│       └── opentelemetry/   # GenAI invocation observation and event audit telemetry
+│       ├── logging/         # Structured event logging middleware
+│       └── opentelemetry/   # GenAI invocation and event audit middleware
 ├── profiles/                # File discovery, frontmatter parsing and resolution
 │   ├── documents.py         # File-backed AgentDocument and AgentCatalog
 │   ├── frontmatter.py       # Markdown/YAML parsing
@@ -1210,17 +1593,15 @@ optional OpenTelemetry dependency.
 None is a core/runtime dependency. Profile resource parsing stays in `profiles/`;
 skill interpretation and loading stay in `extensions/builtin/tools/skills/`.
 
-The shared call contribution type separates durable before/after `interceptors`
-from local `control_wrappers` and best-effort `observers`.
-Local call pipelines are not durable
-suspension or retry APIs. `build_operation_handler()` accepts only
-`model_call_observers`, `model_call_wrappers`, `tool_call_observers` and
-`tool_call_wrappers` alongside its execution dependencies, not interceptor collections.
-Composition routes each extension's contributions directly to the local executor
-or durable run loop, without a runtime extension container or stripping fields.
+The shared call contribution type exposes durable before/after `interceptors`
+and per-invocation `wrappers`. Both use `core.pipeline` for composition;
+Runtime's interceptor adapters add event persistence and replay checks.
+`build_operation_handler()` accepts `model_call_wrappers` and `tool_call_wrappers`
+alongside its execution dependencies, not interceptor collections.
+Composition routes each extension's contributions to its execution stage.
 A tool wrapper cannot
 change the invocation inputs handed to the terminal executor. Durable permission
-approval belongs in interceptors, before the local call pipeline; model-initiated
+approval belongs in interceptors, before invocation wrappers; model-initiated
 questions belong in tools such as `ask_user`, executed by the Client.
 
 ## Current limits

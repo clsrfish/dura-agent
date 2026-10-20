@@ -2,24 +2,21 @@ from dataclasses import dataclass, field
 
 from pydantic import JsonValue
 
-from dura_agent.core.events import ReasoningEvent, ToolCallFinishedEvent
-from dura_agent.core.execution import (
-    CallContext,
-    CallObservationContext,
-    EventObserver,
-    Interceptor,
-    LifecycleObserver,
-    PipelineWrapper,
-    RunObserver,
-)
+from dura_agent.core.execution import CallContext, Interceptor, RunContext
+from dura_agent.core.pipeline import PipelineWrapper
+from dura_agent.core.session.events import ModelCallFinishedEvent, ToolCallFinishedEvent
+from dura_agent.core.storage import EventEnvelope
 from dura_agent.core.tools import BoundTool
 
 
 @dataclass(frozen=True, slots=True)
 class CallContributions[ResultT]:
     interceptors: tuple[Interceptor, ...] = ()
-    observers: tuple[LifecycleObserver[CallObservationContext, ResultT], ...] = ()
-    control_wrappers: tuple[PipelineWrapper[CallContext, ResultT], ...] = ()
+    wrappers: tuple[PipelineWrapper[CallContext, ResultT], ...] = ()
+
+    def __post_init__(self) -> None:
+        if any(not callable(wrapper) for wrapper in self.wrappers):
+            raise TypeError("call wrappers must be callable")
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,27 +26,30 @@ class Extension:
     id: str
     version: str
     config: dict[str, JsonValue] = field(default_factory=dict)
+    bind_to_session: bool = True
     tools: tuple[BoundTool, ...] = ()
-    model_call: CallContributions[ReasoningEvent] = field(default_factory=CallContributions)
+    model_call: CallContributions[ModelCallFinishedEvent] = field(default_factory=CallContributions)
     tool_call: CallContributions[ToolCallFinishedEvent] = field(default_factory=CallContributions)
-    run: tuple[RunObserver, ...] = ()
-    event_commit: tuple[EventObserver, ...] = ()
+    run: tuple[PipelineWrapper[RunContext, None], ...] = ()
+    event_commit: tuple[PipelineWrapper[EventEnvelope, None], ...] = ()
 
     def __post_init__(self) -> None:
         if not self.id or not self.version:
             raise ValueError("extension id and version must not be empty")
-        if any(not callable(observer) for observer in self.event_commit):
-            raise TypeError("event observers must be callable")
+        if any(not callable(wrapper) for wrapper in (*self.run, *self.event_commit)):
+            raise TypeError("run and event wrappers must be callable")
+        if not self.bind_to_session and (
+            self.tools or self.model_call.interceptors or self.tool_call.interceptors
+        ):
+            raise ValueError("tools and durable interceptors must bind to the Session")
         if not any(
             (
                 self.tools,
                 self.event_commit,
                 self.model_call.interceptors,
-                self.model_call.observers,
-                self.model_call.control_wrappers,
-                self.tool_call.observers,
+                self.model_call.wrappers,
                 self.tool_call.interceptors,
-                self.tool_call.control_wrappers,
+                self.tool_call.wrappers,
                 self.run,
             )
         ):

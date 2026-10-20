@@ -6,7 +6,3 @@ boundaries; execution defines extension points; storage defines atomic persisten
 Execution, file loading and database implementations stay outside Core so domain
 models do not depend on their implementations.
 """
-
-from dura_agent.core.operations import Operation
-
-__all__ = ["Operation"]

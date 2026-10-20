@@ -1,50 +1,42 @@
 import asyncio
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from execution_helpers import consume_tool
+from execution_helpers import (
+    completed_model_events,
+    consume_tool,
+    model_call_request,
+    model_result,
+    tool_call_request,
+)
 from pydantic import JsonValue
 from tool_arguments import AddArguments, EmptyArguments
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
-from dura_agent.core.events import (
-    Event,
-    OperationCompletedEvent,
-    OperationRequestedEvent,
-    ReasoningEvent,
+from dura_agent.core.execution import (
+    CallContext,
+    Interceptor,
+    ModelProvider,
+    ModelRequest,
+    OperationHandler,
+    RunContext,
+)
+from dura_agent.core.session.agent_session import AgentSession
+from dura_agent.core.session.events import (
+    ModelCallFinishedEvent,
     SessionStartedEvent,
     ToolCallDispatchedEvent,
     ToolCallFinishedEvent,
     UserMessageEvent,
 )
-from dura_agent.core.execution import (
-    Interceptor,
-    LifecycleObserver,
-    OperationHandler,
-    RunContext,
-    RunObserver,
-)
-from dura_agent.core.model import (
-    ModelMessage,
-    ModelProvider,
-    ModelRequest,
-    ModelResponse,
-    ToolModelMessage,
-    UserModelMessage,
-)
-from dura_agent.core.operations import Operation
-from dura_agent.core.session import AgentSessionRecord
 from dura_agent.core.session.models import (
     AgentSessionConfig,
     ExtensionBinding,
-    RunOutcome,
-    RunState,
     SessionBinding,
 )
-from dura_agent.core.session.state import AgentSession
-from dura_agent.core.storage import EventEnvelope, RunLeaseLostError
+from dura_agent.core.storage import RunLeaseLostError
 from dura_agent.core.tools import BoundTool, ToolDispatch, ToolExecutionError, ToolRegistry
 from dura_agent.core.tools.contracts import ToolCall
 from dura_agent.core.tools.function import FunctionTool
@@ -59,18 +51,22 @@ from dura_agent.runtime.execution.handler import build_operation_handler
 
 
 class StubProvider(ModelProvider):
-    def __init__(self, responses: Sequence[ModelResponse]) -> None:
+    def __init__(self, responses: Sequence[ModelCallFinishedEvent]) -> None:
         self._responses = list(responses)
-        self.requests: list[list[ModelMessage]] = []
+        self.requests: list[ModelRequest] = []
 
-    async def complete(self, request: ModelRequest) -> ModelResponse:
-        messages = request.messages
-        tools = request.tools
-        del tools
-        self.requests.append(list(messages))
+    async def complete(self, context: CallContext) -> ModelCallFinishedEvent:
+        request = context.model_request
+        assert request is not None
+        self.requests.append(request)
         if not self._responses:
             raise AssertionError("unexpected model request")
-        return self._responses.pop(0)
+        return self._responses.pop(0).model_copy(
+            update={
+                "session_id": context.session_id,
+                "operation_id": context.operation.operation_id,
+            }
+        )
 
 
 class FailingHeartbeatStore(SqliteRuntimeStore):
@@ -131,58 +127,35 @@ class FailingReleaseStore(SqliteRuntimeStore):
 
 
 def test_session_decides_next_operation_from_history() -> None:
-    empty = AgentSession(
-        record=_session_record(),
-    )
+    empty = _session()
     with_message = AgentSession(
-        record=_session_record(),
         history=[
-            _record(
-                0,
-                SessionStartedEvent(
-                    session_id="session-1", config=AgentSessionConfig(max_operations_per_run=32)
-                ),
+            SessionStartedEvent(
+                session_id="session-1", config=AgentSessionConfig(max_operations_per_run=32)
             ),
-            _record(1, UserMessageEvent(session_id="session-1", content="hello")),
+            UserMessageEvent(session_id="session-1", content="hello"),
         ],
     )
     call = ToolCall(tool_call_id="call-1", name="test", arguments={})
-    with_tool = AgentSession(
-        record=_session_record(),
-        history=[
-            _record(
-                0,
-                SessionStartedEvent(
-                    session_id="session-1", config=AgentSessionConfig(max_operations_per_run=32)
-                ),
-            ),
-            _record(1, UserMessageEvent(session_id="session-1", content="hello")),
-            _record(
-                2,
-                ReasoningEvent(session_id="session-1", content="", tool_calls=(call,)),
-            ),
-        ],
-    )
+    with_tool = AgentSession.from_history(with_message.history)
+    with_tool = with_tool.apply(*completed_model_events("session-1", tool_calls=(call,)))
 
     assert empty.next_operation() is None
     model = with_message.next_operation()
     assert model is not None and model.kind == "model"
-    assert with_tool.next_operation() == Operation(
-        operation_id=call.tool_call_id, kind="tool", name=call.name, arguments=call.arguments
-    )
+    requested = with_tool.next_operation()
+    assert requested.kind == "tool"
+    assert requested.session_id == with_tool.session_id
+    assert requested.operation_id == call.tool_call_id
+    assert requested.name == call.name and requested.arguments == call.arguments
 
 
 def test_next_operation_reuses_active_identity_and_detaches_input() -> None:
     call = ToolCall(tool_call_id="first", name="echo", arguments={"nested": {"text": "original"}})
-    session = AgentSession(
-        record=_session_record(),
-        history=[
-            _record(0, UserMessageEvent(session_id="session-1", content="Run")),
-            _record(
-                1,
-                ReasoningEvent(session_id="session-1", content="", tool_calls=(call,)),
-            ),
-        ],
+    session = _session()
+    session = session.apply(
+        UserMessageEvent(session_id="session-1", content="Run"),
+        *completed_model_events("session-1", tool_calls=(call,)),
     )
     proposed = session.next_operation()
     assert proposed is not None
@@ -191,17 +164,8 @@ def test_next_operation_reuses_active_identity_and_detaches_input() -> None:
     nested["text"] = "changed"
     operation = session.next_operation()
     assert operation is not None and operation.arguments == {"nested": {"text": "original"}}
-    session.apply(
-        _record(
-            2,
-            OperationRequestedEvent(
-                session_id="session-1",
-                operation_id=operation.operation_id,
-                operation=operation,
-            ),
-        )
-    )
-    restored = AgentSession(record=session.record, history=session.history)
+    session = session.apply(operation)
+    restored = AgentSession.from_history(session.history)
     active = restored.next_operation()
     assert active == operation
     active.arguments.clear()
@@ -223,19 +187,20 @@ async def test_single_operation_handler_resumes_remaining_batch_after_restart(
         assert not hasattr(context, "session")
         dispatched.append((operation.kind, operation.operation_id))
         if operation.kind == "model":
-            return ReasoningEvent(
+            return ModelCallFinishedEvent(
                 session_id="session-1",
+                operation_id=operation.operation_id,
                 content="",
                 tool_calls=()
                 if any(
-                    message.role == "assistant" for message in context.call.model_request.messages
+                    isinstance(event, ModelCallFinishedEvent)
+                    for event in context.call.model_request.events
                 )
                 else calls,
             )
         return ToolCallDispatchedEvent(
             session_id="session-1",
             tool_call_id=operation.operation_id,
-            operation_id=operation.operation_id,
             tool_name=operation.name,
             tool_version="1",
             operation_fingerprint=operation.fingerprint,
@@ -247,7 +212,6 @@ async def test_single_operation_handler_resumes_remaining_batch_after_restart(
             session_id=event.session_id,
             tool_call_id=event.tool_call_id,
             request_id=event.request.request_id,
-            actor_id="test",
             outcome="succeeded",
             result=event.request.arguments,
         )
@@ -265,14 +229,14 @@ async def test_single_operation_handler_resumes_remaining_batch_after_restart(
     await runtime.initialize()
     key = {"session_id": "session-1"}
     await runtime.submit_message(**key, content="Run")
-    first = await runtime.run(**key)
-    assert first.state == RunState.OPERATION_LIMIT and first.operations_completed == 2
+    assert await runtime.run(**key) is None
+    assert [kind for kind, _ in dispatched] == ["model", "tool"]
     runtime = assemble()
     session = await runtime.restore(**key)
     next_operation = session.next_operation()
     assert next_operation is not None and next_operation.operation_id == "second"
-    second = await runtime.run(**key)
-    assert second.state == RunState.COMPLETED and second.operations_completed == 2
+    await runtime.run(**key)
+    assert (await runtime.restore(**key)).next_operation() is None
     assert [kind for kind, _ in dispatched] == ["model", "tool", "tool", "model"]
     assert [identifier for kind, identifier in dispatched if kind == "tool"] == ["first", "second"]
     results = [
@@ -286,51 +250,44 @@ async def test_single_operation_handler_resumes_remaining_batch_after_restart(
 def test_session_rejects_duplicate_tool_call_id() -> None:
     call = ToolCall(tool_call_id="call-1", name="test", arguments={})
     session = AgentSession(
-        record=_session_record(),
         history=[
-            _record(
-                0,
-                SessionStartedEvent(
-                    session_id="session-1", config=AgentSessionConfig(max_operations_per_run=32)
-                ),
+            SessionStartedEvent(
+                session_id="session-1", config=AgentSessionConfig(max_operations_per_run=32)
             ),
-            _record(1, UserMessageEvent(session_id="session-1", content="hello")),
-            _record(
-                2,
-                ReasoningEvent(session_id="session-1", content="", tool_calls=(call,)),
-            ),
+            UserMessageEvent(session_id="session-1", content="hello"),
         ],
     )
+    session = session.apply(*completed_model_events("session-1", tool_calls=(call,)))
 
     with pytest.raises(ValueError, match="duplicate tool_call_id"):
-        session.validate_events(
-            (ReasoningEvent(session_id="session-1", content="", tool_calls=(call,)),)
-        )
+        session.apply(*completed_model_events("session-1", tool_calls=(call,)))
 
 
 async def test_runtime_orchestrates_direct_answer(tmp_path: Path) -> None:
-    provider = StubProvider([ModelResponse(content="Hello.")])
+    provider = StubProvider([model_result(content="Hello.")])
     runtime = await _runtime(tmp_path, provider=provider, tools=ToolRegistry())
     await runtime.submit_message(
         session_id="session-1",
         content="Hi",
     )
 
-    completed = await runtime.run(session_id="session-1")
-    duplicate = await runtime.run(session_id="session-1")
+    assert await runtime.run(session_id="session-1") is None
+    session = await runtime.restore(session_id="session-1")
+    assert session.next_operation() is None
+    assert isinstance(session.last_event, ModelCallFinishedEvent)
+    assert session.last_event.content == "Hello."
+    assert await runtime.run(session_id="session-1") is None
+    assert (await runtime.restore(session_id="session-1")).history == session.history
+    assert len(provider.requests) == 1
+    (event,) = provider.requests[0].events
+    assert isinstance(event, UserMessageEvent) and event.content == "Hi"
 
-    assert completed.state == RunState.COMPLETED
-    assert completed.operations_completed == 1
-    assert duplicate.state == RunState.IDLE
-    assert duplicate.operations_completed == 0
-    assert provider.requests == [[UserModelMessage(content="Hi")]]
 
-
-async def test_run_pipeline_observes_only_an_acquired_run(tmp_path: Path) -> None:
+async def test_run_pipeline_wraps_only_an_acquired_run(tmp_path: Path) -> None:
     trace: list[str] = []
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
 
-    async def started(context: RunContext) -> None:
+    async def instrument(context: RunContext, call_next):
         trace.append(f"started:{context.session_id}")
         acquired = await store.acquire_run(
             session_id=context.session_id,
@@ -338,23 +295,17 @@ async def test_run_pipeline_observes_only_an_acquired_run(tmp_path: Path) -> Non
             lease_seconds=60,
         )
         assert not acquired
+        assert await call_next(context) is None
+        trace.append(f"returned:{context.session_id}")
 
-    async def completed(context: RunContext, outcome: RunOutcome) -> None:
-        del context
-        trace.append(f"completed:{outcome.state}")
-
-    observer: RunObserver = LifecycleObserver(
-        started=started,
-        completed=completed,
-    )
     runtime = AgentRuntime(
         store=store,
         operation_handler=build_operation_handler(
-            provider=StubProvider([ModelResponse(content="done")]),
+            provider=StubProvider([model_result(content="done")]),
             tools=ToolRegistry(),
             tool_executions=store,
         ),
-        run_observers=(observer,),
+        run_wrappers=(instrument,),
     )
     await runtime.initialize()
     await runtime.submit_message(
@@ -362,7 +313,7 @@ async def test_run_pipeline_observes_only_an_acquired_run(tmp_path: Path) -> Non
         content="hello",
     )
 
-    outcome = await runtime.run(session_id="session-1")
+    assert await runtime.run(session_id="session-1") is None
     acquired_after = await store.acquire_run(
         session_id="session-1",
         owner="after-run",
@@ -374,12 +325,51 @@ async def test_run_pipeline_observes_only_an_acquired_run(tmp_path: Path) -> Non
             owner="after-run",
         )
 
-    assert outcome.state == RunState.COMPLETED
     assert acquired_after
     assert trace == [
         "started:session-1",
-        "completed:completed",
+        "returned:session-1",
     ]
+
+
+@pytest.mark.parametrize("mutate", [False, True])
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"run_id": "another-run"},
+        {"session_id": "another-session"},
+        {"agent_name": "another-agent"},
+        {"start_event_index": 10},
+    ],
+)
+async def test_run_wrapper_cannot_change_invocation_input(tmp_path: Path, changes, mutate) -> None:
+    store = SqliteRuntimeStore(tmp_path / "runtime.db")
+    provider = StubProvider([])
+
+    async def redirect(context: RunContext, call_next):
+        if mutate:
+            for name, value in changes.items():
+                object.__setattr__(context, name, value)
+        else:
+            context = replace(context, **changes)
+        await call_next(context)
+
+    runtime = AgentRuntime(
+        store=store,
+        operation_handler=build_operation_handler(
+            provider=provider, tools=ToolRegistry(), tool_executions=store
+        ),
+        run_wrappers=(redirect,),
+    )
+    await runtime.initialize()
+    await runtime.submit_message(session_id="session-1", content="hello")
+    history = await runtime.history(session_id="session-1")
+    with pytest.raises(ValueError, match="run wrappers cannot change invocation input"):
+        await runtime.run(session_id="session-1")
+    assert not provider.requests
+    assert await runtime.history(session_id="session-1") == history
+    assert await store.acquire_run(session_id="session-1", owner="next-run", lease_seconds=60)
+    await store.release_run(session_id="session-1", owner="next-run")
 
 
 async def test_heartbeat_failure_releases_run_lease(
@@ -390,25 +380,23 @@ async def test_heartbeat_failure_releases_run_lease(
     store = FailingHeartbeatStore(tmp_path / "runtime.db")
 
     class BlockingProvider(ModelProvider):
-        async def complete(self, request: ModelRequest) -> ModelResponse:
-            messages = request.messages
-            tools = request.tools
-            del messages, tools
-            await store.renew_attempted.wait()
-            return ModelResponse(content="done")
+        async def complete(self, context: CallContext) -> ModelCallFinishedEvent:
 
-    async def completed(context: RunContext, outcome: RunOutcome) -> None:
-        del context, outcome
+            await store.renew_attempted.wait()
+            return ModelCallFinishedEvent(
+                session_id=context.session_id,
+                operation_id=context.operation.operation_id,
+                content="done",
+            )
+
+    async def instrument(context: RunContext, call_next):
+        try:
+            await call_next(context)
+        except Exception as error:
+            trace.append(type(error).__name__)
+            raise
         trace.append("completed")
 
-    async def failed(context: RunContext, error: Exception) -> None:
-        del context
-        trace.append(type(error).__name__)
-
-    observer: RunObserver = LifecycleObserver(
-        completed=completed,
-        failed=failed,
-    )
     runtime = AgentRuntime(
         store=store,
         operation_handler=build_operation_handler(
@@ -416,7 +404,7 @@ async def test_heartbeat_failure_releases_run_lease(
             tools=ToolRegistry(),
             tool_executions=store,
         ),
-        run_observers=(observer,),
+        run_wrappers=(instrument,),
         run_lease_seconds=1,
     )
     await runtime.initialize()
@@ -452,7 +440,7 @@ async def test_cancellation_after_acquire_commit_releases_run(
     runtime = AgentRuntime(
         store=store,
         operation_handler=build_operation_handler(
-            provider=StubProvider([ModelResponse(content="unused")]),
+            provider=StubProvider([model_result(content="unused")]),
             tools=ToolRegistry(),
             tool_executions=store,
         ),
@@ -490,10 +478,8 @@ async def test_release_failure_does_not_mask_action_failure(
     store = FailingReleaseStore(tmp_path / "runtime.db")
 
     class FailingProvider(ModelProvider):
-        async def complete(self, request: ModelRequest) -> ModelResponse:
-            messages = request.messages
-            tools = request.tools
-            del messages, tools
+        async def complete(self, context: CallContext) -> ModelCallFinishedEvent:
+
             raise LookupError("model failure")
 
     runtime = AgentRuntime(
@@ -536,8 +522,8 @@ async def test_runtime_persists_tool_result_before_next_reasoning(
     )
     provider = StubProvider(
         [
-            ModelResponse(content="", tool_calls=(call,)),
-            ModelResponse(content="The answer is 5."),
+            model_result(content="", tool_calls=(call,)),
+            model_result(content="The answer is 5."),
         ]
     )
     tools = ToolRegistry(
@@ -558,35 +544,27 @@ async def test_runtime_persists_tool_result_before_next_reasoning(
         content="What is 2 + 3?",
     )
 
-    result = await runtime.run(session_id="session-1")
+    await runtime.run(session_id="session-1")
     history = await runtime.history(session_id="session-1")
 
-    assert result.state == RunState.COMPLETED
-    assert result.operations_completed == 3
     assert invocations == 1
-    assert isinstance(provider.requests[1][-1], ToolModelMessage)
+    assert isinstance(provider.requests[1].events[-1], ToolCallFinishedEvent)
     assert [record.event.event_type for record in history] == [
         "session_started",
         "user_message",
-        "operation_requested",
-        "operation_started",
-        "reasoning",
-        "operation_completed",
-        "operation_requested",
-        "operation_started",
+        "model_call_requested",
+        "model_call_finished",
+        "tool_call_requested",
         "tool_call_dispatched",
         "tool_call_finished",
-        "operation_completed",
-        "operation_requested",
-        "operation_started",
-        "reasoning",
-        "operation_completed",
+        "model_call_requested",
+        "model_call_finished",
     ]
 
 
 async def test_run_stops_only_at_action_boundary(tmp_path: Path) -> None:
     call = ToolCall(tool_call_id="tool-call-1", name="test", arguments={})
-    provider = StubProvider([ModelResponse(content="", tool_calls=(call,))])
+    provider = StubProvider([model_result(content="", tool_calls=(call,))])
     runtime = await _runtime(
         tmp_path,
         provider=provider,
@@ -598,18 +576,18 @@ async def test_run_stops_only_at_action_boundary(tmp_path: Path) -> None:
         content="Use a tool.",
     )
 
-    outcome = await runtime.run(session_id="session-1")
+    await runtime.run(session_id="session-1")
     session = await runtime.restore(session_id="session-1")
 
-    assert outcome.state == RunState.OPERATION_LIMIT
-    assert outcome.operations_completed == 1
+    assert len(provider.requests) == 1
+    assert isinstance(session.last_event, ModelCallFinishedEvent)
     operation = session.next_operation()
     assert operation is not None and operation.kind == "tool"
 
 
 async def test_session_max_operations_overrides_runtime_default(tmp_path: Path) -> None:
     call = ToolCall(tool_call_id="tool-call-1", name="test", arguments={})
-    provider = StubProvider([ModelResponse(content="", tool_calls=(call,))])
+    provider = StubProvider([model_result(content="", tool_calls=(call,))])
     runtime = await _runtime(
         tmp_path,
         provider=provider,
@@ -625,9 +603,12 @@ async def test_session_max_operations_overrides_runtime_default(tmp_path: Path) 
         content="Use a tool.",
     )
 
-    outcome = await runtime.run(session_id="session-1")
-    assert outcome.state == RunState.OPERATION_LIMIT
-    assert outcome.operations_completed == 1
+    await runtime.run(session_id="session-1")
+    session = await runtime.restore(session_id="session-1")
+    assert len(provider.requests) == 1
+    assert isinstance(session.last_event, ModelCallFinishedEvent)
+    operation = session.next_operation()
+    assert operation is not None and operation.operation_id == call.tool_call_id
 
 
 async def test_session_config_survives_runtime_default_change(
@@ -673,7 +654,7 @@ async def test_queued_message_is_not_promoted_before_pending_tool(
     tmp_path: Path,
 ) -> None:
     call = ToolCall(tool_call_id="tool-call-1", name="test", arguments={})
-    provider = StubProvider([ModelResponse(content="", tool_calls=(call,))])
+    provider = StubProvider([model_result(content="", tool_calls=(call,))])
     runtime = await _runtime(
         tmp_path,
         provider=provider,
@@ -708,8 +689,7 @@ async def test_queued_message_is_not_promoted_before_pending_tool(
         record.event for record in history if isinstance(record.event, UserMessageEvent)
     ]
     assert [event.content for event in user_messages] == ["first"]
-    assert isinstance(history[-2].event, ToolCallFinishedEvent)
-    assert isinstance(history[-1].event, OperationCompletedEvent)
+    assert isinstance(history[-1].event, ToolCallFinishedEvent)
 
 
 async def test_known_tool_failure_is_persisted_as_failed(tmp_path: Path) -> None:
@@ -717,9 +697,7 @@ async def test_known_tool_failure_is_persisted_as_failed(tmp_path: Path) -> None
     await store.initialize()
     session = _session()
     await store.create_session(
-        event=SessionStartedEvent(
-            session_id=session.session_id, config=session.record.config, metadata={}
-        )
+        event=SessionStartedEvent(session_id=session.session_id, config=session.config, metadata={})
     )
     await _acquire_run(store, session)
 
@@ -728,11 +706,8 @@ async def test_known_tool_failure_is_persisted_as_failed(tmp_path: Path) -> None
         raise ToolExecutionError("tool rejected the request")
 
     result = await consume_tool(
-        Operation(
-            kind="tool",
-            operation_id="tool-call-1",
-            name="fail",
-            arguments={},
+        tool_call_request(
+            session_id=session.session_id, operation_id="tool-call-1", name="fail", arguments={}
         ),
         session_id=session.session_id,
         owner="test-run",
@@ -760,7 +735,12 @@ async def test_tool_execution_requires_a_run_owner_before_backend_access(tmp_pat
     store = SqliteRuntimeStore(tmp_path / "uninitialized.db")
     with pytest.raises(ValueError, match="lease owner"):
         await consume_tool(
-            Operation(kind="tool", operation_id="call", name="echo", arguments={"text": "hello"}),
+            tool_call_request(
+                session_id=_session().session_id,
+                operation_id="call",
+                name="echo",
+                arguments={"text": "hello"},
+            ),
             session_id=_session().session_id,
             owner="",
             tools=ToolRegistry(built_in_tools(enabled=("echo",))),
@@ -772,11 +752,23 @@ async def test_tool_execution_requires_a_run_owner_before_backend_access(tmp_pat
 async def test_tool_execution_rejects_model_operations_before_backend_access(
     tmp_path: Path,
 ) -> None:
+    from dura_agent.core.tools import ToolDispatch
+    from dura_agent.runtime.execution.tool_call import perform_tool_call
+
     database = tmp_path / "uninitialized.db"
+    operation = model_call_request(session_id=_session().session_id)
+    dispatched = ToolCallDispatchedEvent(
+        session_id=operation.session_id,
+        tool_call_id=operation.operation_id,
+        tool_name="echo",
+        tool_version="1",
+        operation_fingerprint=operation.fingerprint,
+        request=ToolDispatch(arguments={"text": "hello"}),
+    )
     with pytest.raises(ValueError, match="requires a tool operation"):
-        await consume_tool(
-            Operation(kind="model", name="echo", arguments={"text": "hello"}),
-            session_id=_session().session_id,
+        await perform_tool_call(
+            dispatched,
+            operation=operation,
             owner="test-run",
             tools=ToolRegistry(built_in_tools(enabled=("echo",))),
             tool_executions=SqliteRuntimeStore(database),
@@ -787,21 +779,21 @@ async def test_tool_execution_rejects_model_operations_before_backend_access(
 async def test_tool_budget_counts_durable_results_and_resets_between_runs(tmp_path: Path) -> None:
     provider = StubProvider(
         [
-            ModelResponse(
+            model_result(
                 content="",
                 tool_calls=(
                     ToolCall(tool_call_id="first", name="echo", arguments={"text": "one"}),
                     ToolCall(tool_call_id="second", name="echo", arguments={"text": "two"}),
                 ),
             ),
-            ModelResponse(content="done"),
-            ModelResponse(
+            model_result(content="done"),
+            model_result(
                 content="",
                 tool_calls=(
                     ToolCall(tool_call_id="third", name="echo", arguments={"text": "three"}),
                 ),
             ),
-            ModelResponse(content="done again"),
+            model_result(content="done again"),
         ]
     )
     runtime = await _runtime(
@@ -812,8 +804,8 @@ async def test_tool_budget_counts_durable_results_and_resets_between_runs(tmp_pa
     )
     for message in ("first run", "second run"):
         await runtime.submit_message(session_id="session-1", content=message)
-        outcome = await runtime.run(session_id="session-1")
-        assert outcome.state == RunState.COMPLETED
+        await runtime.run(session_id="session-1")
+        assert (await runtime.restore(session_id="session-1")).next_operation() is None
     results = [
         envelope.event
         for envelope in await runtime.history(session_id="session-1")
@@ -831,22 +823,22 @@ async def test_permission_interceptor_preserves_other_tool_calls(tmp_path: Path)
         tmp_path,
         provider=StubProvider(
             [
-                ModelResponse(
+                model_result(
                     content="",
                     tool_calls=(
                         ToolCall(tool_call_id="blocked", name="blocked", arguments={}),
                         ToolCall(tool_call_id="allowed", name="echo", arguments={"text": "ok"}),
                     ),
                 ),
-                ModelResponse(content="done"),
+                model_result(content="done"),
             ]
         ),
         tools=ToolRegistry(built_in_tools(enabled=("echo",))),
         interceptors=(ApprovalInterceptor(config=ApprovalConfig(denied_tools=("blocked",))),),
     )
     await runtime.submit_message(session_id="session-1", content="run")
-    outcome = await runtime.run(session_id="session-1")
-    assert outcome.state == RunState.COMPLETED
+    await runtime.run(session_id="session-1")
+    assert (await runtime.restore(session_id="session-1")).next_operation() is None
     results = [
         envelope.event
         for envelope in await runtime.history(session_id="session-1")
@@ -895,7 +887,9 @@ async def test_runtime_requires_matching_typed_binding(tmp_path: Path, field: st
     )
     with pytest.raises(ValueError, match="execution binding"):
         await runtime.restore(session_id="unbound")
-    assert await runtime.run_ready() == []
+    history = await runtime.history(session_id="unbound")
+    await runtime.run_ready()
+    assert await runtime.history(session_id="unbound") == history
 
 
 async def test_runtime_pins_call_extension_bindings(tmp_path: Path) -> None:
@@ -921,9 +915,11 @@ async def test_runtime_pins_call_extension_bindings(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="execution binding"):
         await changed.restore(session_id="session-1")
-    assert await changed.run_ready() == []
+    history = await original.history(session_id="session-1")
+    await changed.run_ready()
+    assert await original.history(session_id="session-1") == history
     restored = await original.restore(session_id="session-1")
-    assert restored.record.binding.extensions == (
+    assert restored.binding.extensions == (
         ExtensionBinding(id="retry", version="1", points=("model_call",)),
     )
 
@@ -935,18 +931,13 @@ async def test_builtin_argument_error_is_persisted_as_failed(
     await store.initialize()
     session = _session()
     await store.create_session(
-        event=SessionStartedEvent(
-            session_id=session.session_id, config=session.record.config, metadata={}
-        )
+        event=SessionStartedEvent(session_id=session.session_id, config=session.config, metadata={})
     )
     await _acquire_run(store, session)
 
     result = await consume_tool(
-        Operation(
-            kind="tool",
-            operation_id="tool-call-1",
-            name="echo",
-            arguments={},
+        tool_call_request(
+            session_id=session.session_id, operation_id="tool-call-1", name="echo", arguments={}
         ),
         session_id=session.session_id,
         owner="test-run",
@@ -975,8 +966,8 @@ async def test_concurrent_run_is_rejected_before_tool_recovery(
     call = ToolCall(tool_call_id="tool-call-1", name="blocking", arguments={})
     provider = StubProvider(
         [
-            ModelResponse(content="", tool_calls=(call,)),
-            ModelResponse(content="done"),
+            model_result(content="", tool_calls=(call,)),
+            model_result(content="done"),
         ]
     )
     runtime = await _runtime(
@@ -1004,12 +995,16 @@ async def test_concurrent_run_is_rejected_before_tool_recovery(
     first_run = asyncio.create_task(runtime.run(session_id="session-1"))
     await tool_started.wait()
     await asyncio.sleep(1.2)
-    concurrent = await runtime.run(session_id="session-1")
+    history = await runtime.history(session_id="session-1")
+    assert await runtime.run(session_id="session-1") is None
+    assert await runtime.history(session_id="session-1") == history
+    assert not first_run.done()
     allow_tool_to_finish.set()
-    completed = await first_run
-
-    assert concurrent.state == RunState.BUSY
-    assert completed.state == RunState.COMPLETED
+    assert await first_run is None
+    session = await runtime.restore(session_id="session-1")
+    assert session.next_operation() is None
+    assert len(provider.requests) == 2
+    assert sum(isinstance(event, ToolCallFinishedEvent) for event in session.history) == 1
 
 
 async def test_execution_recovers_uncertain_tool_without_runtime(
@@ -1017,12 +1012,12 @@ async def test_execution_recovers_uncertain_tool_without_runtime(
 ) -> None:
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     await store.initialize()
-    call = Operation(operation_id="tool-call-1", kind="tool", name="side_effect", arguments={})
     session = _session()
+    call = tool_call_request(
+        session_id=session.session_id, operation_id="tool-call-1", name="side_effect", arguments={}
+    )
     await store.create_session(
-        event=SessionStartedEvent(
-            session_id=session.session_id, config=session.record.config, metadata={}
-        )
+        event=SessionStartedEvent(session_id=session.session_id, config=session.config, metadata={})
     )
     await _acquire_run(store, session)
     await store.claim_tool_call(
@@ -1096,23 +1091,11 @@ async def _runtime(
     return runtime
 
 
-def _record(index: int, event: Event) -> EventEnvelope:
-    return EventEnvelope(
-        event_index=index,
-        recorded_at=datetime.now(UTC),
-        event=event,
-    )
-
-
-def _session_record() -> AgentSessionRecord:
-    now = datetime.now(UTC)
-    return AgentSessionRecord(
-        session_id="session-1",
-        created_at=now,
-        updated_at=now,
-        config=AgentSessionConfig(max_operations_per_run=32),
-    )
-
-
 def _session() -> AgentSession:
-    return AgentSession(record=_session_record())
+    return AgentSession.from_history(
+        (
+            SessionStartedEvent(
+                session_id="session-1", config=AgentSessionConfig(max_operations_per_run=32)
+            ),
+        )
+    )

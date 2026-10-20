@@ -3,18 +3,20 @@ from pathlib import Path
 from typing import Literal, TypedDict
 
 import pytest
+from execution_helpers import confirmation_tool, model_result, submit_confirmation
 from pydantic import JsonValue
 from tool_arguments import DeployArguments
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime, create_runtime_for_profile
-from dura_agent.core.approval import ApprovalResponse
-from dura_agent.core.events import ApprovalRequestedEvent, ToolCallFinishedEvent
-from dura_agent.core.execution import LifecycleObserver, RunContext
-from dura_agent.core.model import ModelRequest, ModelResponse
+from dura_agent.core.execution import CallContext, RunContext
 from dura_agent.core.profile import AgentProfile
 from dura_agent.core.session import AgentSessionConfig
-from dura_agent.core.session.models import RunState, SessionRunSuccess
+from dura_agent.core.session.events import (
+    ModelCallFinishedEvent,
+    ToolCallDispatchedEvent,
+    ToolCallFinishedEvent,
+)
 from dura_agent.core.tools import BoundTool, ToolDefinition, ToolRegistry
 from dura_agent.core.tools.contracts import ToolCall
 from dura_agent.core.tools.function import FunctionTool, ToolFunction
@@ -31,16 +33,23 @@ KEY: SessionKey = {"session_id": "session"}
 
 
 class Provider:
-    def __init__(self, *responses: ModelResponse) -> None:
+    def __init__(self, *responses: ModelCallFinishedEvent) -> None:
         self.responses = iter(responses)
         self.calls = 0
         self.tools: list[tuple[ToolDefinition, ...]] = []
 
-    async def complete(self, request: ModelRequest) -> ModelResponse:
+    async def complete(self, context: CallContext) -> ModelCallFinishedEvent:
+        request = context.model_request
+        assert request is not None
         tools = request.tools
         self.calls += 1
         self.tools.append(tuple(tool.model_copy(deep=True) for tool in tools))
-        return next(self.responses)
+        return next(self.responses).model_copy(
+            update={
+                "session_id": context.session_id,
+                "operation_id": context.operation.operation_id,
+            }
+        )
 
 
 def definition(*, name: str = "deploy", version: str = "1") -> ToolDefinition:
@@ -127,9 +136,9 @@ async def test_tool_manifest_is_effective_snapshot_not_user_metadata(
     assert [tool.model_dump(mode="json") for tool in session.binding.tools] == [
         tool.definition.model_dump(mode="json")
     ]
-    record = await store.read_session(**KEY)
-    assert record is not None
-    assert [tool.model_dump(mode="json") for tool in record.binding.tools] == [
+    creation = await store.read_session_start(**KEY)
+    assert creation is not None
+    assert [tool.model_dump(mode="json") for tool in creation.binding.tools] == [
         tool.definition.model_dump(mode="json")
     ]
 
@@ -159,7 +168,7 @@ async def test_same_tools_resume_despite_registration_and_schema_key_order(
     )
     restored = runtime_for(
         restored_store,
-        Provider(ModelResponse(content="Done")),
+        Provider(model_result(content="Done")),
         (
             deploy_tool(reordered, lambda arguments: "deployed"),
             deploy_tool(other, lambda arguments: "inspected"),
@@ -168,7 +177,8 @@ async def test_same_tools_resume_despite_registration_and_schema_key_order(
     )
 
     await restored.restore(**KEY)
-    assert (await restored.run(**KEY)).state == RunState.COMPLETED
+    await restored.run(**KEY)
+    assert (await restored.restore(**KEY)).next_operation() is None
 
 
 @pytest.mark.parametrize("profile", [False, True])
@@ -218,7 +228,7 @@ async def test_changed_tool_definitions_reject_restore_and_ready_work(
 
     with pytest.raises(ValueError, match="execution binding"):
         await second.restore(**KEY)
-    assert await second.run_ready() == []
+    await second.run_ready()
     assert provider.calls == 0
 
 
@@ -239,18 +249,15 @@ async def test_approval_for_v1_cannot_execute_v2(tmp_path: Path, profile: bool) 
     extension = Extension(
         id="hitl",
         version="1",
+        tools=(confirmation_tool(),),
         tool_call=CallContributions(
-            interceptors=(
-                ApprovalInterceptor(
-                    config=ApprovalConfig(approval_tools=("deploy",), allowed_actors=("owner",))
-                ),
-            )
+            interceptors=(ApprovalInterceptor(config=ApprovalConfig(approval_tools=("deploy",))),)
         ),
     )
     original = runtime_for(
         store,
         Provider(
-            ModelResponse(
+            model_result(
                 content="",
                 tool_calls=(
                     ToolCall(tool_call_id="deployment", name="deploy", arguments={"region": "us"}),
@@ -263,13 +270,13 @@ async def test_approval_for_v1_cannot_execute_v2(tmp_path: Path, profile: bool) 
     )
     await original.initialize()
     await original.submit_message(**KEY, content="Deploy")
-    assert (await original.run(**KEY)).state == RunState.WAITING
+    await original.run(**KEY)
     request = next(
         item.event.request
         for item in await original.history(**KEY)
-        if isinstance(item.event, ApprovalRequestedEvent)
+        if isinstance(item.event, ToolCallDispatchedEvent)
     )
-    response = ApprovalResponse(request_id=request.request_id, actor_id="owner", approved=True)
+    response = dict(request_id=request.request_id, approved=True)
     second_store = SqliteRuntimeStore(database)
     changed = runtime_for(
         second_store,
@@ -281,26 +288,31 @@ async def test_approval_for_v1_cannot_execute_v2(tmp_path: Path, profile: bool) 
     with pytest.raises(ValueError, match="execution binding"):
         await changed.restore(**KEY)
     with pytest.raises(ValueError, match="execution binding"):
-        await changed.submit_approval(**KEY, response=response)
-    await original.submit_approval(**KEY, response=response)
+        await submit_confirmation(changed, **KEY, **response)
+    await submit_confirmation(original, **KEY, **response)
     with pytest.raises(ValueError, match="execution binding"):
         await changed.run(**KEY)
-    assert await changed.run_ready() == []
+    await changed.run_ready()
     assert calls == []
 
     unchanged = runtime_for(
         second_store,
-        Provider(ModelResponse(content="Done")),
+        Provider(model_result(content="Done")),
         (deploy_tool(definition(), invoke_v1),),
         profile=profile,
         extensions=(extension,),
     )
     await unchanged.restore(**KEY)
-    assert (await unchanged.run(**KEY)).state == RunState.COMPLETED
+    await unchanged.run(**KEY)
+    assert (await unchanged.restore(**KEY)).next_operation() is None
     assert calls == ["v1"]
     assert (
         sum(
-            isinstance(item.event, ToolCallFinishedEvent) for item in await unchanged.history(**KEY)
+            (
+                isinstance(item.event, ToolCallFinishedEvent)
+                and item.event.tool_call_id == "deployment"
+            )
+            for item in await unchanged.history(**KEY)
         )
         == 1
     )
@@ -314,8 +326,9 @@ async def test_observation_only_changes_preserve_tool_binding(
     first_store = SqliteRuntimeStore(database)
     observed: list[str] = []
 
-    async def started(context: RunContext) -> None:
+    async def instrument(context: RunContext, call_next):
         observed.append(context.run_id)
+        return await call_next(context)
 
     first = runtime_for(
         first_store,
@@ -326,7 +339,8 @@ async def test_observation_only_changes_preserve_tool_binding(
             Extension(
                 id="log",
                 version="1",
-                run=(LifecycleObserver(started=started),),
+                bind_to_session=False,
+                run=(instrument,),
             ),
         ),
     )
@@ -335,23 +349,25 @@ async def test_observation_only_changes_preserve_tool_binding(
     second_store = SqliteRuntimeStore(database)
     second = runtime_for(
         second_store,
-        Provider(ModelResponse(content="Done")),
+        Provider(model_result(content="Done")),
         (deploy_tool(definition(), lambda arguments: "done"),),
         profile=profile,
         extensions=(
             Extension(
                 id="log",
                 version="2",
-                run=(LifecycleObserver(started=started),),
+                bind_to_session=False,
+                run=(instrument,),
             ),
         ),
     )
     await second.restore(**KEY)
-    outcomes = await second.run_ready()
-    assert len(outcomes) == 1
-    assert isinstance(outcomes[0], SessionRunSuccess)
-    assert outcomes[0].outcome.state == RunState.COMPLETED
-    assert observed == [outcomes[0].outcome.run_id]
+    await second.run_ready()
+    assert len(observed) == 1 and observed[0]
+    session = await second.restore(**KEY)
+    assert session.next_operation() is None
+    assert isinstance(session.last_event, ModelCallFinishedEvent)
+    assert session.last_event.content == "Done"
 
 
 def test_registry_snapshot_freezes_only_its_own_catalog_and_definitions() -> None:
@@ -388,14 +404,14 @@ async def test_source_registry_additions_and_replacements_do_not_change_runtime_
     original = definition()
     source = ToolRegistry((deploy_tool(original, deploy),))
     provider = Provider(
-        ModelResponse(
+        model_result(
             content="",
             tool_calls=(
                 ToolCall(tool_call_id="deploy", name="deploy", arguments={"region": "us"}),
                 ToolCall(tool_call_id="added", name="added", arguments={"region": "us"}),
             ),
         ),
-        ModelResponse(content="Done"),
+        model_result(content="Done"),
     )
     runtime = create_runtime(
         store=store,
@@ -411,7 +427,7 @@ async def test_source_registry_additions_and_replacements_do_not_change_runtime_
     )
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Deploy")
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
+    await runtime.run(**KEY)
 
     assert provider.tools == [(original,), (original,)]
     assert calls == ["original"]
@@ -424,9 +440,9 @@ async def test_source_registry_additions_and_replacements_do_not_change_runtime_
         ("succeeded", "deployed"),
         ("failed", "tool not found: added"),
     ]
-    record = await store.read_session(**KEY)
-    assert record is not None
-    assert [tool.model_dump(mode="json") for tool in record.binding.tools] == [
+    creation = await store.read_session_start(**KEY)
+    assert creation is not None
+    assert [tool.model_dump(mode="json") for tool in creation.binding.tools] == [
         original.model_dump(mode="json")
     ]
 
@@ -434,22 +450,24 @@ async def test_source_registry_additions_and_replacements_do_not_change_runtime_
 @pytest.mark.parametrize("profile", [False, True])
 async def test_model_cannot_mutate_runtime_tool_schema(tmp_path: Path, profile: bool) -> None:
     class MutatingProvider(Provider):
-        async def complete(self, request: ModelRequest) -> ModelResponse:
+        async def complete(self, context: CallContext) -> ModelCallFinishedEvent:
+            request = context.model_request
+            assert request is not None
             tools = request.tools
-            response = await super().complete(request)
+            response = await super().complete(context)
             tools[0].input_schema["required"] = []
             return response
 
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     original = definition()
     provider = MutatingProvider(
-        ModelResponse(
+        model_result(
             content="",
             tool_calls=(
                 ToolCall(tool_call_id="deploy", name="deploy", arguments={"region": "us"}),
             ),
         ),
-        ModelResponse(content="Done"),
+        model_result(content="Done"),
     )
     runtime = runtime_for(
         store,
@@ -459,7 +477,7 @@ async def test_model_cannot_mutate_runtime_tool_schema(tmp_path: Path, profile: 
     )
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Deploy")
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
+    await runtime.run(**KEY)
 
     assert provider.tools == [(definition(),), (definition(),)]
     assert original == definition()
@@ -469,9 +487,9 @@ async def test_model_cannot_mutate_runtime_tool_schema(tmp_path: Path, profile: 
         if isinstance(item.event, ToolCallFinishedEvent)
     )
     assert finished.outcome == "succeeded"
-    record = await store.read_session(**KEY)
-    assert record is not None
-    assert [tool.model_dump(mode="json") for tool in record.binding.tools] == [
+    creation = await store.read_session_start(**KEY)
+    assert creation is not None
+    assert [tool.model_dump(mode="json") for tool in creation.binding.tools] == [
         original.model_dump(mode="json")
     ]
 
@@ -496,13 +514,13 @@ async def test_mutated_tool_definition_cannot_execute_pending_approval(
     tool = MutableTool()
     original = tool.definition.model_copy(deep=True)
     provider = Provider(
-        ModelResponse(
+        model_result(
             content="",
             tool_calls=(
                 ToolCall(tool_call_id="deploy", name="deploy", arguments={"region": "us"}),
             ),
         ),
-        ModelResponse(content="Done"),
+        model_result(content="Done"),
     )
     runtime = runtime_for(
         store,
@@ -513,13 +531,10 @@ async def test_mutated_tool_definition_cannot_execute_pending_approval(
             Extension(
                 id="hitl",
                 version="1",
+                tools=(confirmation_tool(),),
                 tool_call=CallContributions(
                     interceptors=(
-                        ApprovalInterceptor(
-                            config=ApprovalConfig(
-                                approval_tools=("deploy",), allowed_actors=("owner",)
-                            )
-                        ),
+                        ApprovalInterceptor(config=ApprovalConfig(approval_tools=("deploy",))),
                     )
                 ),
             ),
@@ -527,11 +542,11 @@ async def test_mutated_tool_definition_cannot_execute_pending_approval(
     )
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Deploy")
-    assert (await runtime.run(**KEY)).state == RunState.WAITING
+    await runtime.run(**KEY)
     request = next(
         item.event.request
         for item in await runtime.history(**KEY)
-        if isinstance(item.event, ApprovalRequestedEvent)
+        if isinstance(item.event, ToolCallDispatchedEvent)
     )
     if change == "schema":
         tool.definition.input_schema["required"] = []
@@ -539,23 +554,18 @@ async def test_mutated_tool_definition_cannot_execute_pending_approval(
         tool.definition = tool.definition.model_copy(
             update={"version": "2"} if change == "version" else {"name": "deploy_v2"}
         )
-    await runtime.submit_approval(
-        **KEY,
-        response=ApprovalResponse(request_id=request.request_id, actor_id="owner", approved=True),
-    )
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
+    await submit_confirmation(runtime, **KEY, **dict(request_id=request.request_id, approved=True))
+    await runtime.run(**KEY)
 
     assert tool.calls == 0
-    assert provider.tools == [(original,), (original,)]
+    assert provider.tools == [(confirmation_tool().definition, original)] * 2
     finished = next(
         item.event
         for item in await runtime.history(**KEY)
-        if isinstance(item.event, ToolCallFinishedEvent)
+        if isinstance(item.event, ToolCallFinishedEvent) and item.event.tool_call_id == "deploy"
     )
     assert finished.outcome == "failed"
     assert finished.result == "tool definition changed after binding: deploy"
-    record = await store.read_session(**KEY)
-    assert record is not None
-    assert [tool.model_dump(mode="json") for tool in record.binding.tools] == [
-        original.model_dump(mode="json")
-    ]
+    creation = await store.read_session_start(**KEY)
+    assert creation is not None
+    assert creation.binding.tools == (confirmation_tool().definition, original)

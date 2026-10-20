@@ -157,7 +157,6 @@ def test_default_factories_validate_json_config_without_imports() -> None:
                 "approval": {
                     "denied_tools": ["shell"],
                     "approval_tools": ["send"],
-                    "allowed_actors": ["bob"],
                 }
             },
         )
@@ -167,34 +166,32 @@ def test_default_factories_validate_json_config_without_imports() -> None:
     assert permissions.tool_call.interceptors[0].binding == {
         "denied_tools": ["shell"],
         "approval_tools": ["send"],
-        "allowed_actors": ["bob"],
     }
     hitl = registry.resolve(
         ExtensionSpec(
             id="hitl",
             version="1",
-            config={
-                "input": {
-                    "allowed_actors": ["bob"],
-                }
-            },
+            config={"input": {}},
         )
     )
     assert hitl.id == "hitl"
     assert hitl.tool_call.interceptors == ()
     assert hitl.tools[0].definition.name == "ask_user"
     assert hitl.tools[0].definition.binding == {
-        "allowed_actors": ["bob"],
         "timeout_seconds": None,
     }
     with pytest.raises(ValueError):
         registry.resolve(
             ExtensionSpec(id="hitl", version="1", config={"approval": {"denied_tools": [1]}})
         )
-    with pytest.raises(ValueError, match="allowed actors"):
+    assert (
         registry.resolve(
             ExtensionSpec(id="hitl", version="1", config={"approval": {"approval_tools": ["send"]}})
         )
+        .tools[0]
+        .definition.name
+        == "ask_user"
+    )
 
 
 @pytest.mark.parametrize("limit", [0, 3])
@@ -209,9 +206,7 @@ def test_tool_call_budget_factory(limit: int) -> None:
 
 def test_builtin_policy_packages_own_their_factories() -> None:
     registry = default_extension_registry()
-    approval = ApprovalConfig(
-        denied_tools=["delete"], approval_tools=["deploy"], allowed_actors=["operator"]
-    )
+    approval = ApprovalConfig(denied_tools=["delete"], approval_tools=["deploy"])
     budget = ToolCallBudgetConfig(limit=2)
     for config, extension in (
         (HitlConfig(approval=approval), hitl_extension(HitlConfig(approval=approval))),
@@ -226,9 +221,10 @@ def test_builtin_policy_packages_own_their_factories() -> None:
         assert registered.tool_call == extension.tool_call
         assert len(extension.tool_call.interceptors) == 1
         assert extension.tool_call.interceptors[0].id in ("hitl.approval", "tool_call_budget")
-        assert extension.tools == ()
-    with pytest.raises(ValueError, match="allowed actors"):
-        hitl_extension(HitlConfig(approval=ApprovalConfig(approval_tools=["deploy"])))
+        assert tuple(tool.definition.name for tool in extension.tools) == (
+            ("ask_user",) if extension.id == "hitl" else ()
+        )
+    assert hitl_extension(HitlConfig(approval=ApprovalConfig(approval_tools=["deploy"]))).tools
 
 
 @pytest.mark.parametrize("config", [{}, {"limit": -1}, {"limit": True}, {"limit": "3"}])

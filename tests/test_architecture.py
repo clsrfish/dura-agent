@@ -3,7 +3,11 @@ import importlib.util
 import subprocess
 import sys
 from collections.abc import Iterable
+from inspect import signature
 from pathlib import Path
+from typing import get_type_hints
+
+import pytest
 
 from dura_agent.core.storage import EventEnvelope
 
@@ -23,12 +27,9 @@ def test_core_is_grouped_by_domain_without_forwarding_modules() -> None:
         "__init__.py",
         "_async.py",
         "_validation.py",
-        "events.py",
         "profile.py",
-        "model.py",
-        "operations.py",
-        "approval.py",
         "execution.py",
+        "pipeline.py",
         "storage.py",
     }
     assert {
@@ -37,18 +38,151 @@ def test_core_is_grouped_by_domain_without_forwarding_modules() -> None:
         "session",
         "tools",
     }
-    from dura_agent.core.events import ExtensionArtifact
-    from dura_agent.core.model import ModelProvider, ModelRequest, ModelResponse, ModelSettings
+    assert {path.name for path in (core / "session").glob("*.py")} == {
+        "__init__.py",
+        "events.py",
+        "models.py",
+        "agent_session.py",
+        "scheduler.py",
+    }
+    assert importlib.util.find_spec("dura_agent.core.events") is None
+    assert importlib.util.find_spec("dura_agent.core.operations") is None
+    assert importlib.util.find_spec("dura_agent.core.model") is None
+    assert importlib.util.find_spec("dura_agent.core.session.state") is None
+    from dura_agent.core.execution import ModelProvider, ModelRequest
     from dura_agent.core.profile import AgentProfile, ExtensionSpec, ResourceDocument
+    from dura_agent.core.session.events import ExtensionEvent, ModelCallFinishedEvent
+    from dura_agent.core.session.models import ModelSettings
     from dura_agent.core.storage import RuntimeStore, ToolExecutionStore
 
     for module, definitions in (
-        ("events", (ExtensionArtifact,)),
-        ("model", (ModelProvider, ModelRequest, ModelResponse, ModelSettings)),
+        ("session.events", (ExtensionEvent, ModelCallFinishedEvent)),
+        ("session.models", (ModelSettings,)),
+        ("execution", (ModelProvider, ModelRequest)),
         ("profile", (AgentProfile, ExtensionSpec, ResourceDocument)),
         ("storage", (EventEnvelope, RuntimeStore, ToolExecutionStore)),
     ):
         assert all(item.__module__ == f"dura_agent.core.{module}" for item in definitions)
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        "profile",
+        "tools",
+        "session",
+        "session.models",
+        "session.events",
+        "execution",
+        "session.agent_session",
+        "session.scheduler",
+        "storage",
+    ],
+)
+def test_fact_based_model_input_has_no_import_cycle(first) -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            f"""
+import importlib
+importlib.import_module("dura_agent.core.{first}")
+from dura_agent.core.session.events import EVENT_ADAPTER
+from dura_agent.core.execution import ModelRequest, ModelProvider
+from dura_agent.core.session.models import ModelSettings
+assert ModelRequest.model_json_schema()["properties"]["events"]
+assert EVENT_ADAPTER.json_schema()["discriminator"]
+""",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_provider_returns_the_core_event_without_an_intermediate_response() -> None:
+    from dura_agent.core import execution
+    from dura_agent.core.execution import CallContext, ModelProvider
+    from dura_agent.core.session.events import ModelCallFinishedEvent
+
+    assert not hasattr(execution, "ModelResponse")
+    assert get_type_hints(ModelProvider.complete) == {
+        "context": CallContext,
+        "return": ModelCallFinishedEvent,
+    }
+    assert not (PACKAGE / "runtime" / "execution" / "model.py").exists()
+
+
+def test_session_boundary_has_no_persistence_record():
+    from dura_agent.core import session
+    from dura_agent.core.session import models
+    from dura_agent.core.session.agent_session import AgentSession
+    from dura_agent.core.session.events import Event, SessionStartedEvent
+    from dura_agent.core.storage import RuntimeStore
+    from dura_agent.runtime import AgentRuntime
+
+    assert not hasattr(session, "AgentSessionRecord")
+    assert not hasattr(models, "AgentSessionRecord")
+    assert set(signature(AgentSession).parameters) == {"history"}
+    assert get_type_hints(AgentSession.__init__, include_extras=True)["history"] == Iterable[Event]
+    assert get_type_hints(AgentSession.apply, include_extras=True) == {
+        "events": Event,
+        "return": AgentSession,
+    }
+    assert (
+        get_type_hints(AgentSession.history.fget, include_extras=True)["return"]
+        == tuple[Event, ...]
+    )
+    for name in ("validate_events", "child_failures", "created_at", "updated_at"):
+        assert not hasattr(AgentSession, name)
+    assert get_type_hints(AgentRuntime.create_session)["return"] is AgentSession
+    assert get_type_hints(AgentRuntime.restore)["return"] is AgentSession
+    assert get_type_hints(RuntimeStore.read_session_start)["return"] == SessionStartedEvent | None
+    assert not hasattr(RuntimeStore, "read_session")
+
+
+def test_session_import_does_not_load_storage_or_execution():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from dura_agent.core.session import agent_session
+from dura_agent.core.session.scheduler import SessionScheduler
+assert not hasattr(agent_session, "SessionProgress")
+assert "dura_agent.core.storage" not in sys.modules
+assert "dura_agent.core.execution" not in sys.modules
+assert not any(
+    name.startswith(("dura_agent.runtime", "dura_agent.adapters")) for name in sys.modules
+)
+assert SessionScheduler.__module__ == "dura_agent.core.session.scheduler"
+""",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_runtime_commands_have_no_parallel_result_models():
+    from dura_agent.core.execution import RunContext
+    from dura_agent.core.pipeline import PipelineWrapper
+    from dura_agent.core.session import models
+    from dura_agent.extensions.contracts import Extension
+    from dura_agent.runtime import AgentRuntime
+
+    for name in (
+        "RunState",
+        "RunOutcome",
+        "SessionRunSuccess",
+        "SessionRunFailure",
+        "SessionRunResult",
+    ):
+        assert not hasattr(models, name)
+    assert get_type_hints(AgentRuntime.run)["return"] is type(None)
+    assert get_type_hints(AgentRuntime.run_ready)["return"] is type(None)
+    assert get_type_hints(Extension)["run"] == tuple[PipelineWrapper[RunContext, None], ...]
 
 
 def test_tool_mechanisms_share_one_core_package() -> None:
@@ -68,26 +202,21 @@ def test_core_has_no_outward_dependencies() -> None:
         allowed=("dura_agent.core",),
     )
     _assert_internal_imports(
-        [PACKAGE / "core" / "_async.py"],
+        [PACKAGE / "core" / "_async.py", PACKAGE / "core" / "pipeline.py"],
         allowed=(),
     )
     _assert_internal_imports(
         (
             PACKAGE / "core" / name
             for name in (
-                "events.py",
-                "approval.py",
-                "operations.py",
-                "model.py",
+                "session/events.py",
+                "session/models.py",
                 "tools/contracts.py",
                 "profile.py",
             )
         ),
         allowed=(
-            "dura_agent.core.events",
-            "dura_agent.core.approval",
-            "dura_agent.core.operations",
-            "dura_agent.core.model",
+            "dura_agent.core.session.events",
             "dura_agent.core.tools.contracts",
             "dura_agent.core._validation",
             "dura_agent.core.session.models",
@@ -95,24 +224,46 @@ def test_core_has_no_outward_dependencies() -> None:
     )
 
 
+def test_pipeline_is_a_standalone_primitive_without_observer_derivatives() -> None:
+    from dura_agent.core import execution, pipeline
+    from dura_agent.extensions.contracts import CallContributions
+
+    assert pipeline.compose_pipeline.__module__ == "dura_agent.core.pipeline"
+    assert not (PACKAGE / "runtime" / "observation.py").exists()
+    assert not any(name.endswith("Observer") for name in vars(execution))
+    assert not hasattr(execution, "CallObservationContext")
+    assert not hasattr(execution, "compose_pipeline")
+    assert set(CallContributions.__dataclass_fields__) == {"interceptors", "wrappers"}
+
+
+def test_interceptors_do_not_have_a_separate_durable_lifecycle() -> None:
+    from dura_agent.core.session import events
+    from dura_agent.core.session.agent_session import OperationState
+
+    assert not any(name.startswith("Interception") for name in vars(events))
+    assert not any(
+        name.startswith("interception_")
+        for name in events.EVENT_ADAPTER.json_schema()["discriminator"]["mapping"]
+    )
+    assert (
+        not {"passed", "rejected", "interception_failed"}
+        & OperationState.__dataclass_fields__.keys()
+    )
+
+
 def test_session_storage_and_execution_depend_on_domain_models() -> None:
     _assert_internal_imports(
         (PACKAGE / "core" / "session").rglob("*.py"),
         allowed=(
-            "dura_agent.core.approval",
-            "dura_agent.core.events",
-            "dura_agent.core.operations",
+            "dura_agent.core.session.events",
             "dura_agent.core.session",
-            "dura_agent.core.model",
             "dura_agent.core.tools.contracts",
-            "dura_agent.core.storage",
         ),
     )
     _assert_internal_imports(
         [PACKAGE / "core" / "storage.py"],
         allowed=(
-            "dura_agent.core.operations",
-            "dura_agent.core.events",
+            "dura_agent.core.session.events",
             "dura_agent.core.tools",
             "dura_agent.core.session",
         ),
@@ -120,12 +271,10 @@ def test_session_storage_and_execution_depend_on_domain_models() -> None:
     _assert_internal_imports(
         [PACKAGE / "core" / "execution.py"],
         allowed=(
-            "dura_agent.core.operations",
-            "dura_agent.core.events",
-            "dura_agent.core.approval",
+            "dura_agent.core.session.events",
             "dura_agent.core.session",
-            "dura_agent.core.model",
             "dura_agent.core.storage",
+            "dura_agent.core.tools.contracts",
         ),
     )
 
@@ -162,17 +311,15 @@ def test_runtime_orchestration_does_not_import_execution_or_features() -> None:
             "dura_agent.core",
             "dura_agent.runtime.engine",
             "dura_agent.runtime.loop",
-            "dura_agent.runtime.observation",
             "dura_agent.runtime.model_context",
         ),
     )
     _assert_internal_imports(
         [PACKAGE / "runtime" / "model_context.py"],
         allowed=(
-            "dura_agent.core.events",
-            "dura_agent.core.model",
+            "dura_agent.core.session.events",
+            "dura_agent.core.execution",
             "dura_agent.core.session",
-            "dura_agent.core.operations",
             "dura_agent.core.tools.contracts",
         ),
     )
@@ -185,7 +332,6 @@ def test_execution_does_not_depend_on_orchestration_or_infrastructure() -> None:
             "dura_agent.core",
             "dura_agent.runtime.execution",
             "dura_agent.runtime.model_context",
-            "dura_agent.runtime.observation",
         ),
     )
     for path in (PACKAGE / "runtime" / "execution").glob("*.py"):
@@ -194,7 +340,41 @@ def test_execution_does_not_depend_on_orchestration_or_infrastructure() -> None:
             isinstance(node, ast.ImportFrom)
             and any(alias.name == "ToolCall" for alias in node.names)
             for node in ast.walk(tree)
-        ), f"internal tool execution must use Operation: {path.name}"
+        ), f"internal tool execution must use concrete request events: {path.name}"
+
+
+def test_call_inputs_are_concrete_session_events():
+    from dura_agent import core
+    from dura_agent.core.execution import (
+        AfterInterception,
+        BeforeInterception,
+        OperationContext,
+        OperationRequest,
+    )
+    from dura_agent.core.session import events
+    from dura_agent.core.session.agent_session import AgentSession, OperationState
+    from dura_agent.core.storage import ToolExecutionStore
+
+    assert not hasattr(core, "Operation")
+    assert not hasattr(events, "Operation")
+    assert not hasattr(OperationState, "operation")
+    assert get_type_hints(AgentSession.next_operation)["return"] == events.CallRequestedEvent | None
+    assert (
+        get_type_hints(ToolExecutionStore.claim_tool_call)["operation"]
+        is events.ToolCallRequestedEvent
+    )
+    assert OperationRequest.model_fields["operation"].annotation == events.CallRequestedEvent
+    assert OperationRequest.__module__ == "dura_agent.core.execution"
+    for name in ("InterceptorReference", "OperationParent"):
+        assert not hasattr(events, name)
+    for request in (events.ModelCallRequestedEvent, events.ToolCallRequestedEvent):
+        assert {"parent_event_id", "child_key", "source_id"} <= request.model_fields.keys()
+        assert not {"parent", "interceptor", "source_version"} & request.model_fields.keys()
+    for waiting in (events.ModelCallAwaitingEvent, events.ToolCallAwaitingEvent):
+        assert "source_id" in waiting.model_fields
+        assert not {"interceptor", "source_version"} & waiting.model_fields.keys()
+    for context in (BeforeInterception, AfterInterception, OperationContext):
+        assert get_type_hints(context)["parent"] == events.CallRequestedEvent | None
 
 
 def test_host_only_assembles_environment_dependencies() -> None:
@@ -202,17 +382,17 @@ def test_host_only_assembles_environment_dependencies() -> None:
         (PACKAGE / "host").rglob("*.py"),
         allowed=(
             "dura_agent.core.storage",
-            "dura_agent.core.model",
+            "dura_agent.core.execution",
             "dura_agent.host",
         ),
     )
     _assert_internal_imports(
         [PACKAGE / "host" / "contracts.py"],
-        allowed=("dura_agent.core.storage", "dura_agent.core.model"),
+        allowed=("dura_agent.core.storage", "dura_agent.core.execution"),
     )
 
 
-def test_extension_infrastructure_and_observers_depend_only_on_contracts() -> None:
+def test_extension_infrastructure_and_middleware_depend_only_on_contracts() -> None:
     _assert_internal_imports(
         (PACKAGE / "extensions").glob("*.py"),
         allowed=(
@@ -269,7 +449,7 @@ def test_profiles_only_load_configuration_not_extension_implementations() -> Non
         allowed=(
             "dura_agent.profiles",
             "dura_agent.core.profile",
-            "dura_agent.core.model",
+            "dura_agent.core.session.models",
         ),
     )
 
@@ -386,7 +566,7 @@ def test_core_profile_can_be_used_without_loading_files_or_extensions() -> None:
             """
 import sys
 from dura_agent.core.profile import AgentProfile, ExtensionSpec, ResourceDocument
-from dura_agent.core.model import ModelSettings
+from dura_agent.core.session.models import ModelSettings
 profile = AgentProfile(
     name="memory", system_prompt="Work", model=ModelSettings(name="chosen"),
     skills=(ResourceDocument(name="writer", content="Write clearly"),),

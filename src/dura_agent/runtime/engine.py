@@ -3,50 +3,41 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Awaitable, Sequence
+from collections.abc import Sequence
 from contextlib import suppress
+from copy import deepcopy
 from typing import Literal
 from uuid import uuid4
 
 from pydantic import JsonValue
 
 from dura_agent.core._async import cancel_and_join
-from dura_agent.core.approval import ApprovalResponse
-from dura_agent.core.events import (
-    ApprovalResolvedEvent,
+from dura_agent.core.execution import (
+    Interceptor,
+    OperationContext,
+    OperationHandler,
+    RunContext,
+    Wait,
+    bind_interceptors,
+)
+from dura_agent.core.pipeline import PipelineWrapper, compose_pipeline
+from dura_agent.core.session import AgentSessionConfig
+from dura_agent.core.session.agent_session import AgentSession
+from dura_agent.core.session.events import (
+    CallResultEvent,
     Event,
     EventId,
-    OperationResolvedEvent,
-    ReasoningEvent,
+    ExtensionEvent,
+    ModelCallFinishedEvent,
     SessionStartedEvent,
     ToolCallDispatchedEvent,
     ToolCallFinishedEvent,
     UserMessageEvent,
 )
-from dura_agent.core.execution import (
-    EventObserver,
-    Interceptor,
-    OperationContext,
-    OperationHandler,
-    RunContext,
-    RunObserver,
-    bind_interceptors,
-)
-from dura_agent.core.session import AgentSessionConfig, AgentSessionRecord
-from dura_agent.core.session.models import (
-    RunOutcome,
-    RunState,
-    SessionBinding,
-    SessionId,
-    SessionRunFailure,
-    SessionRunResult,
-    SessionRunSuccess,
-)
-from dura_agent.core.session.state import AgentSession
+from dura_agent.core.session.models import SessionBinding, SessionId
 from dura_agent.core.storage import EnqueueResult, EventEnvelope, RunLeaseLostError, RuntimeStore
 from dura_agent.core.tools.contracts import ToolDefinition
-from dura_agent.runtime.loop import run_loop
-from dura_agent.runtime.observation import observe
+from dura_agent.runtime.loop import failed_call_events, run_loop
 
 logger = logging.getLogger(__name__)
 
@@ -58,14 +49,14 @@ class AgentRuntime:
         store: RuntimeStore,
         operation_handler: OperationHandler,
         model_tools: tuple[ToolDefinition, ...] = (),
-        run_observers: Sequence[RunObserver] = (),
+        run_wrappers: Sequence[PipelineWrapper[RunContext, None]] = (),
         default_session_config: AgentSessionConfig | None = None,
         default_session_metadata: dict[str, JsonValue] | None = None,
         session_binding: SessionBinding | None = None,
         run_lease_seconds: int = 3600,
         model_call_interceptors: Sequence[Interceptor] = (),
         tool_call_interceptors: Sequence[Interceptor] = (),
-        event_observers: Sequence[EventObserver] = (),
+        event_wrappers: Sequence[PipelineWrapper[EventEnvelope, None]] = (),
         operation_timeout_seconds: float = 300,
     ) -> None:
         if run_lease_seconds < 1:
@@ -77,12 +68,12 @@ class AgentRuntime:
         interceptors = bind_interceptors(
             self._model_call_interceptors, self._tool_call_interceptors
         )
-        self._event_observers = tuple(event_observers)
+        self._event_pipeline = compose_pipeline(_event_terminal, event_wrappers)
         self._operation_timeout_seconds = operation_timeout_seconds
-        self._observation_timeout_seconds = min(operation_timeout_seconds, 5.0)
+        self._event_timeout_seconds = min(operation_timeout_seconds, 5.0)
         self._store = store
         self._operation_handler = operation_handler
-        self._run_observers = tuple(run_observers)
+        self._run_wrappers = tuple(run_wrappers)
         self._default_session_config = default_session_config or AgentSessionConfig(
             max_operations_per_run=32
         )
@@ -115,7 +106,7 @@ class AgentRuntime:
         session_id: SessionId,
         config: AgentSessionConfig | None = None,
         metadata: dict[str, JsonValue] | None = None,
-    ) -> AgentSessionRecord:
+    ) -> AgentSession:
         if (
             self._binding.config is not None
             and config is not None
@@ -132,12 +123,10 @@ class AgentRuntime:
             metadata=session_metadata,
         )
         envelope = await self._store.create_session(event=event)
+        _unwrap_events((envelope,), session_id=session_id, start_index=0)
         if envelope.event.event_id == event.event_id:
-            await self._observe((envelope,))
-        record = await self._store.read_session(session_id=session_id)
-        if record is None:
-            raise LookupError(f"created Session has no query record: {session_id}")
-        return record
+            await self._publish((envelope,))
+        return await self.restore(session_id=session_id)
 
     async def submit_message(
         self,
@@ -164,43 +153,21 @@ class AgentRuntime:
             event=event,
         )
 
-    async def submit_approval(
-        self,
-        *,
-        session_id: SessionId,
-        response: ApprovalResponse,
-        event_id: EventId | None = None,
-    ) -> EnqueueResult:
-        """Accept an application-authenticated actor's reply; identity is not authentication."""
-        record = await self._store.read_session(session_id=session_id)
-        if record is None:
-            raise LookupError(f"agent session does not exist: {session_id}")
-        self._validate_session_binding(record)
-        return await self._store.enqueue(
-            session_id=session_id,
-            event=ApprovalResolvedEvent(
-                session_id=session_id,
-                event_id=event_id or str(uuid4()),
-                response=response,
-            ),
-        )
-
     async def submit_tool_result(
         self,
         *,
         session_id: SessionId,
         tool_call_id: str,
         request_id: str,
-        actor_id: str,
         result: JsonValue,
         outcome: Literal["succeeded", "failed", "unknown"] = "succeeded",
         event_id: EventId | None = None,
     ) -> EnqueueResult:
-        """Accept an authenticated executor's result for a pending tool dispatch."""
-        record = await self._store.read_session(session_id=session_id)
-        if record is None:
+        """Accept a pending call's result; the application owns Session access control."""
+        creation = await self._store.read_session_start(session_id=session_id)
+        if creation is None:
             raise LookupError(f"agent session does not exist: {session_id}")
-        self._validate_session_binding(record)
+        self._validate_session_binding(creation.binding)
         return await self._store.enqueue(
             session_id=session_id,
             event=ToolCallFinishedEvent(
@@ -208,15 +175,13 @@ class AgentRuntime:
                 event_id=event_id or str(uuid4()),
                 tool_call_id=tool_call_id,
                 request_id=request_id,
-                actor_id=actor_id,
                 outcome=outcome,
                 result=result,
             ),
         )
 
-    async def run_ready(self, *, limit: int = 100) -> list[SessionRunResult]:
-        """Process one bounded batch; an application worker calls this after startup or wakeup."""
-        outcomes: list[SessionRunResult] = []
+    async def run_ready(self, *, limit: int = 100) -> None:
+        """Advance a bounded batch, logging per-Session failures without aborting the rest."""
         for session_id in await self._store.ready_sessions(
             limit=limit,
             binding=self._binding,
@@ -227,38 +192,32 @@ class AgentRuntime:
             ),
         ):
             try:
-                record = await self._store.read_session(session_id=session_id)
-                if record is None:
+                creation = await self._store.read_session_start(session_id=session_id)
+                if creation is None:
                     continue
-                if not record.binding.matches(self._binding):
+                if not creation.binding.matches(self._binding):
                     continue
-                outcome = await self.run(session_id=session_id)
-            except Exception as error:
+                await self.run(session_id=session_id)
+            except Exception:
                 logger.exception("ready session failed: %s", session_id)
-                outcomes.append(
-                    SessionRunFailure(
-                        session_id=session_id,
-                        error_type=type(error).__name__,
-                        error=str(error),
-                    )
-                )
-            else:
-                outcomes.append(SessionRunSuccess(session_id=session_id, outcome=outcome))
-        return outcomes
+
+    async def submit_event(self, event: ExtensionEvent) -> EnqueueResult:
+        """Accept an extension reply against its live wait; the extension owns payload semantics."""
+        creation = await self._store.read_session_start(session_id=event.session_id)
+        if creation is None:
+            raise LookupError(f"agent session does not exist: {event.session_id}")
+        self._validate_session_binding(creation.binding)
+        return await self._store.enqueue(session_id=event.session_id, event=event)
 
     async def resolve_operation(
         self,
         *,
         session_id: SessionId,
         operation_id: str,
-        actor_id: str,
-        reason: str,
         outcome: Literal["succeeded", "failed"],
         result: JsonValue,
     ) -> None:
-        """Record application-authorized reconciliation, never re-execute an uncertain tool."""
-        if not actor_id.strip() or not reason.strip():
-            raise ValueError("reconciliation requires an actor and reason")
+        """Commit an application-authorized final result, never re-execute an uncertain tool."""
         owner = str(uuid4())
         if not await self._acquire_run(session_id=session_id, owner=owner):
             raise RuntimeError("session is busy")
@@ -268,58 +227,81 @@ class AgentRuntime:
             state = session.operations.get(operation_id)
             if state is None or not state.blocked:
                 raise ValueError("operation is not blocked")
-            failure = state.interception_failed or state.completed
+            if state.requested.kind == "tool" and state.dispatch is None and outcome != "failed":
+                raise ValueError("an undispatched tool call can only be reconciled as failed")
+            failure = state.failure
             assert failure is not None
-            if state.interception_failed is not None and outcome != "failed":
-                raise ValueError("failed interception can only be reconciled as failed")
-            resolved = OperationResolvedEvent(
+            pending = await self._store.pending_result(
                 session_id=session_id,
                 operation_id=operation_id,
-                actor_id=actor_id,
-                reason=reason,
-                causation_id=failure.event_id,
-                correlation_id=state.requested.correlation_id,
+                owner=owner,
+                lease_seconds=self._run_lease_seconds,
             )
-            events: list[Event] = [resolved]
-            if state.tool_result is not None and state.tool_result.outcome != "unknown":
-                saved = state.tool_result
-                if outcome != saved.outcome or json.dumps(
+            final: ModelCallFinishedEvent | ToolCallFinishedEvent
+            known = (
+                isinstance(pending, ToolCallFinishedEvent) and pending.outcome != "unknown"
+            ) or (
+                isinstance(pending, ModelCallFinishedEvent)
+                and outcome == "succeeded"
+                and pending.stop_reason not in ("max_tokens", "length")
+            )
+            if known:
+                assert pending is not None
+                saved_value = (
+                    pending.result
+                    if isinstance(pending, ToolCallFinishedEvent)
+                    else pending.content
+                    if pending.outcome == "succeeded"
+                    else pending.error
+                )
+                if outcome != pending.outcome or json.dumps(
                     result, sort_keys=True, allow_nan=False
-                ) != json.dumps(saved.result, sort_keys=True, allow_nan=False):
-                    raise ValueError("reconciliation cannot replace a committed tool result")
-            elif state.operation.kind == "tool":
-                events.append(
-                    ToolCallFinishedEvent(
-                        session_id=session_id,
-                        tool_call_id=operation_id,
-                        outcome=outcome,
-                        result=result,
-                        operation_id=operation_id,
-                        causation_id=resolved.event_id,
-                        correlation_id=resolved.correlation_id,
-                    )
+                ) != json.dumps(saved_value, sort_keys=True, allow_nan=False):
+                    raise ValueError("reconciliation cannot replace a received call result")
+                final = pending
+            elif state.requested.kind == "tool":
+                final = ToolCallFinishedEvent(
+                    session_id=session_id,
+                    tool_call_id=operation_id,
+                    outcome=outcome,
+                    result=result,
+                    causation_id=failure.event_id,
+                    correlation_id=state.requested.correlation_id,
                 )
             else:
                 if not isinstance(result, str):
                     raise ValueError("model reconciliation requires a text result")
-                events.append(
-                    ReasoningEvent(
-                        session_id=session_id,
-                        content=result,
-                        operation_id=operation_id,
-                        causation_id=resolved.event_id,
-                        correlation_id=resolved.correlation_id,
-                    )
+                final = ModelCallFinishedEvent(
+                    session_id=session_id,
+                    outcome=outcome,
+                    content=result if outcome == "succeeded" else None,
+                    error=result if outcome == "failed" else None,
+                    operation_id=operation_id,
+                    causation_id=failure.event_id,
+                    correlation_id=state.requested.correlation_id,
                 )
-            session.validate_events(events)
+            events = (
+                failed_call_events(session, final, reason="parent call failed")
+                if outcome == "failed"
+                else (final,)
+            )
+            updated = session.apply(*events)
             envelopes = await self._store.append(
                 session_id=session_id,
                 owner=owner,
                 lease_seconds=self._run_lease_seconds,
                 expected_next_index=session.next_event_index,
                 events=events,
+                consume_result=pending.event_id if pending is not None else None,
             )
-            await self._observe(envelopes)
+            if (
+                _unwrap_events(
+                    envelopes, session_id=session_id, start_index=session.next_event_index
+                )
+                != updated.history[session.next_event_index :]
+            ):
+                raise ValueError("store append returned different events")
+            await self._publish(envelopes)
         except BaseException as error:
             primary_error = error
             raise
@@ -345,20 +327,17 @@ class AgentRuntime:
         self,
         *,
         session_id: SessionId,
-    ) -> RunOutcome:
+    ) -> None:
+        """Advance one Session under a lease; committed events carry its results and waits."""
         run_id = str(uuid4())
         acquired = await self._acquire_run(
             session_id=session_id,
             owner=run_id,
         )
         if not acquired:
-            session = await self.restore(session_id=session_id)
-            return RunOutcome(
-                run_id=run_id,
-                state=RunState.BUSY,
-                operations_completed=0,
-                next_event_index=session.next_event_index,
-            )
+            await self.restore(session_id=session_id)
+            logger.debug("session already has an active run: %s", session_id)
+            return
 
         lease_lost = asyncio.Event()
         heartbeat = asyncio.create_task(
@@ -380,38 +359,33 @@ class AgentRuntime:
                     owner=run_id,
                 )
 
-        async def run_terminal(context: RunContext) -> RunOutcome:
-            outcome = await self._run_acquired(
+        run_context = RunContext(
+            run_id=run_id,
+            session_id=session_id,
+            agent_name=self._binding.profile_name,
+        )
+
+        async def run_terminal(context: RunContext) -> None:
+            if context != run_context:
+                raise ValueError("run wrappers cannot change invocation input")
+            await self._run_acquired(
                 run_id=context.run_id,
                 session_id=context.session_id,
                 lease_lost=lease_lost,
             )
             if lease_lost.is_set():
                 raise RunLeaseLostError(f"run lease lost for {session_id}")
-            return outcome
 
         primary_error: BaseException | None = None
         try:
-            context = RunContext(
-                run_id=run_id,
-                session_id=session_id,
-                agent_name=self._binding.profile_name,
-            )
-            observation = asyncio.create_task(
-                observe(
-                    lambda: run_terminal(context),
-                    context=context,
-                    observers=self._run_observers,
-                    timeout_seconds=self._observation_timeout_seconds,
-                )
-            )
+            pipeline = compose_pipeline(run_terminal, self._run_wrappers)
+            execution = asyncio.ensure_future(pipeline(deepcopy(run_context)))
             try:
-                outcome = await asyncio.shield(observation)
+                await asyncio.shield(execution)
             finally:
-                await cancel_and_join(observation)
+                await cancel_and_join(execution)
             if lease_lost.is_set():
                 raise RunLeaseLostError(f"run lease lost for {session_id}")
-            return outcome
         except BaseException as error:
             primary_error = error
             raise
@@ -483,44 +457,66 @@ class AgentRuntime:
         run_id: str,
         session_id: SessionId,
         lease_lost: asyncio.Event,
-    ) -> RunOutcome:
+    ) -> None:
         session = await self.restore(session_id=session_id)
-        promoted = None
         if session.active_operation is None and session.next_operation() is None:
-            previous_index = session.next_event_index
             promoted = await self._store.promote_next(
                 session_id=session_id,
                 owner=run_id,
                 lease_seconds=self._run_lease_seconds,
             )
             if promoted is not None:
-                session = await self.restore(
-                    session_id=session_id,
-                )
-                await self._observe(
-                    tuple(
-                        envelope
-                        for envelope in session.history
-                        if envelope.event_index >= previous_index
+                session = session.apply(
+                    *_unwrap_events(
+                        (promoted,), session_id=session_id, start_index=session.next_event_index
                     )
                 )
+                await self._publish((promoted,))
 
-        async def record(events: Sequence[Event]) -> None:
+        async def record(events: Sequence[Event], *, consume_result: str | None = None) -> None:
+            nonlocal session
             if lease_lost.is_set():
                 raise RunLeaseLostError(f"run lease lost for {session_id}")
-            session.validate_events(events)
+            updated = session.apply(*events)
             envelopes = await self._store.append(
                 session_id=session_id,
                 owner=run_id,
                 lease_seconds=self._run_lease_seconds,
                 expected_next_index=session.next_event_index,
                 events=events,
+                consume_result=consume_result,
             )
-            for envelope in envelopes:
-                session.apply(envelope)
-            await self._observe(envelopes)
+            if (
+                _unwrap_events(
+                    envelopes, session_id=session_id, start_index=session.next_event_index
+                )
+                != updated.history[session.next_event_index :]
+            ):
+                raise ValueError("store append returned different events")
+            session = updated
+            await self._publish(envelopes)
+
+        async def pending_result(operation_id: str) -> CallResultEvent | None:
+            return await self._store.pending_result(
+                session_id=session_id,
+                operation_id=operation_id,
+                owner=run_id,
+                lease_seconds=self._run_lease_seconds,
+            )
+
+        async def stage_result(event: CallResultEvent) -> CallResultEvent:
+            return await self._store.stage_result(
+                session_id=session_id,
+                owner=run_id,
+                lease_seconds=self._run_lease_seconds,
+                event=event,
+            )
+
+        async def finish_result(result: CallResultEvent, facts: Sequence[Event]) -> None:
+            await record((*facts, result), consume_result=result.event_id)
 
         async def promote_response(request_id: str) -> bool:
+            nonlocal session
             if lease_lost.is_set():
                 raise RunLeaseLostError(f"run lease lost for {session_id}")
             reply = await self._store.promote_next(
@@ -531,18 +527,27 @@ class AgentRuntime:
             )
             if reply is None:
                 return False
-            session.apply(reply)
-            await self._observe((reply,))
+            session = session.apply(
+                *_unwrap_events(
+                    (reply,), session_id=session_id, start_index=session.next_event_index
+                )
+            )
+            await self._publish((reply,))
             return True
 
         async def consume_tool_call(
             event: ToolCallDispatchedEvent,
             invocation: OperationContext,
-        ) -> None:
+        ) -> Wait | None:
             consumer = self._operation_handler.consume_tool_call
             if consumer is None:
-                return
+                return None
+            original = deepcopy(invocation)
             result = await consumer(event, invocation)
+            if invocation != original:
+                raise ValueError("tool consumers cannot mutate their continuation context")
+            if isinstance(result, Wait):
+                return result
             if result is not None:
                 if lease_lost.is_set():
                     raise RunLeaseLostError(f"run lease lost for {session_id}")
@@ -553,9 +558,10 @@ class AgentRuntime:
                 ):
                     raise ValueError("tool consumer returned a result for a different call")
                 await self._store.enqueue(session_id=session_id, event=result)
+            return None
 
-        operations_completed = await run_loop(
-            session,
+        await run_loop(
+            lambda: session,
             run=RunContext(
                 run_id=run_id,
                 session_id=session_id,
@@ -566,6 +572,9 @@ class AgentRuntime:
             consume_tool_call=consume_tool_call,
             model_tools=self._binding.tools,
             record_events=record,
+            pending_result=pending_result,
+            stage_result=stage_result,
+            finish_result=finish_result,
             promote_response=promote_response,
             model_call_interceptors=self._model_call_interceptors,
             tool_call_interceptors=self._tool_call_interceptors,
@@ -574,35 +583,18 @@ class AgentRuntime:
             max_operations=session.max_operations_per_run,
         )
 
-        active = session.active_operation
-        if active is not None and active.blocked:
-            state = RunState.BLOCKED
-        elif active is not None and active.waiting is not None:
-            state = RunState.WAITING
-        elif active is not None or session.next_operation() is not None:
-            state = RunState.OPERATION_LIMIT
-        elif promoted is None and operations_completed == 0:
-            state = RunState.IDLE
-        else:
-            state = RunState.COMPLETED
-
-        return RunOutcome(
-            run_id=run_id,
-            state=state,
-            operations_completed=operations_completed,
-            next_event_index=session.next_event_index,
-        )
-
-    async def _observe(self, envelopes: Sequence[EventEnvelope]) -> None:
+    async def _publish(self, envelopes: Sequence[EventEnvelope]) -> None:
         for envelope in envelopes:
-            for observer in self._event_observers:
-                try:
-                    await _await_observation(
-                        observer(envelope.model_copy(deep=True)),
-                        self._observation_timeout_seconds,
-                    )
-                except Exception:
-                    logger.exception("event observer failed for %s", envelope.event.event_id)
+            execution = asyncio.ensure_future(self._event_pipeline(envelope.model_copy(deep=True)))
+            try:
+                done, _ = await asyncio.wait((execution,), timeout=self._event_timeout_seconds)
+                if not done:
+                    raise TimeoutError("committed event pipeline timed out")
+                execution.result()
+            except Exception:
+                logger.exception("committed event pipeline failed for %s", envelope.event.event_id)
+            finally:
+                await cancel_and_join(execution)
 
     async def _renew_lease(
         self,
@@ -633,23 +625,15 @@ class AgentRuntime:
         *,
         session_id: SessionId,
     ) -> AgentSession:
-        record = await self._store.read_session(
-            session_id=session_id,
-        )
-        if record is None:
+        if await self._store.read_session_start(session_id=session_id) is None:
             raise LookupError(f"agent session does not exist: {session_id}")
-        self._validate_session_binding(record)
         history = await self._store.read_history(
             session_id=session_id,
         )
-        session = AgentSession.from_history(history)
-        if (
-            record.config != session.record.config
-            or not record.binding.matches(session.record.binding)
-            or record.metadata != session.record.metadata
-        ):
-            raise ValueError("Session record differs from its creation fact")
-        self._validate_session_binding(session.record)
+        session = AgentSession.from_history(
+            _unwrap_events(history, session_id=session_id, start_index=0)
+        )
+        self._validate_session_binding(session.binding)
         return session
 
     async def _ensure_session(
@@ -657,7 +641,7 @@ class AgentRuntime:
         *,
         session_id: SessionId,
     ) -> None:
-        existing = await self._store.read_session(
+        existing = await self._store.read_session_start(
             session_id=session_id,
         )
         if existing is None:
@@ -665,10 +649,10 @@ class AgentRuntime:
                 session_id=session_id,
             )
             return
-        self._validate_session_binding(existing)
+        self._validate_session_binding(existing.binding)
 
-    def _validate_session_binding(self, record: AgentSessionRecord) -> None:
-        if not record.binding.matches(self._binding):
+    def _validate_session_binding(self, binding: SessionBinding) -> None:
+        if not binding.matches(self._binding):
             raise ValueError("Session execution binding does not match this runtime")
 
     async def history(
@@ -692,12 +676,16 @@ async def _await_shielded[ResultT](task: asyncio.Task[ResultT]) -> ResultT:
                 return task.result()
 
 
-async def _await_observation(callback: Awaitable[None], timeout_seconds: float) -> None:
-    observation = asyncio.ensure_future(callback)
-    try:
-        done, _ = await asyncio.wait((observation,), timeout=timeout_seconds)
-        if not done:
-            raise TimeoutError("observer callback timed out")
-        observation.result()
-    finally:
-        await cancel_and_join(observation)
+async def _event_terminal(envelope: EventEnvelope) -> None:
+    """The event is already committed; this pipeline only publishes its detached envelope."""
+
+
+def _unwrap_events(
+    envelopes: Sequence[EventEnvelope], *, session_id: SessionId, start_index: int
+) -> tuple[Event, ...]:
+    for index, envelope in enumerate(envelopes, start=start_index):
+        if envelope.event_index != index:
+            raise ValueError(f"expected event index {index}, got {envelope.event_index}")
+        if envelope.event.session_id != session_id:
+            raise ValueError("stored event belongs to a different agent session")
+    return tuple(envelope.event for envelope in envelopes)

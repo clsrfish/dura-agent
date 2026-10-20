@@ -3,15 +3,18 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from execution_helpers import completed_model_events, model_call_request, tool_call_request
 
 from dura_agent.adapters.sqlite import ConcurrencyError, SqliteRuntimeStore
-from dura_agent.core.events import ReasoningEvent, SessionStartedEvent, UserMessageEvent
-from dura_agent.core.model import AssistantModelMessage, UserModelMessage
-from dura_agent.core.operations import Operation
 from dura_agent.core.session import AgentSessionConfig
-from dura_agent.core.session.state import AgentSession
+from dura_agent.core.session.agent_session import AgentSession
+from dura_agent.core.session.events import (
+    ModelCallFinishedEvent,
+    SessionStartedEvent,
+    UserMessageEvent,
+)
 from dura_agent.core.storage import EnqueueResult, RunLeaseLostError
-from dura_agent.runtime.model_context import project_model_messages
+from dura_agent.runtime.model_context import project_model_events
 
 
 @pytest.fixture
@@ -100,7 +103,7 @@ async def test_inbox_event_is_promoted_once(store: SqliteRuntimeStore) -> None:
     assert [item.event_index for item in history] == [0, 1]
 
 
-async def test_session_record_is_stored_separately_from_event_payload(
+async def test_session_start_is_returned_without_repeating_config_in_later_events(
     tmp_path: Path,
 ) -> None:
     database = tmp_path / "runtime.db"
@@ -124,7 +127,7 @@ async def test_session_record_is_stored_separately_from_event_payload(
         lease_seconds=60,
     )
 
-    restored = await store.read_session(
+    restored = await store.read_session_start(
         session_id="session-1",
     )
     with sqlite3.connect(database) as connection:
@@ -138,7 +141,7 @@ async def test_session_record_is_stored_separately_from_event_payload(
         ).fetchone()
 
     assert restored is not None
-    assert restored.created_at == created.recorded_at
+    assert restored == created.event
     assert restored.config == AgentSessionConfig(max_operations_per_run=32)
     assert restored.metadata == {
         "title": "Weather agent",
@@ -175,7 +178,7 @@ async def test_agent_session_restores_complete_history_plus_new_event(
         owner=first_owner,
         lease_seconds=60,
         expected_next_index=len(history),
-        events=[ReasoningEvent(session_id="session-1", content="It is sunny.")],
+        events=completed_model_events("session-1", content="It is sunny."),
     )
     await first_store.release_run(
         session_id="session-1",
@@ -194,22 +197,24 @@ async def test_agent_session_restores_complete_history_plus_new_event(
         owner=restarted_owner,
         lease_seconds=60,
     )
-    session_record = await restarted_store.read_session(
-        session_id="session-1",
-    )
-    assert session_record is not None
-    restored = AgentSession(
-        record=session_record,
-        history=await restarted_store.read_history(
-            session_id="session-1",
-        ),
+    restored = AgentSession.from_history(
+        item.event for item in await restarted_store.read_history(session_id="session-1")
     )
 
-    assert project_model_messages(restored) == [
-        UserModelMessage(content="What is the weather?"),
-        AssistantModelMessage(content="It is sunny."),
-        UserModelMessage(content="And tomorrow?"),
+    events = project_model_events(restored)
+    assert [event.event_type for event in events] == [
+        "user_message",
+        "model_call_finished",
+        "user_message",
     ]
+    assert events[0].content == "What is the weather?"
+    assert events[1].content == "It is sunny."
+    assert events[2].content == "And tomorrow?"
+    assert events == tuple(
+        event
+        for event in restored.history
+        if isinstance(event, UserMessageEvent | ModelCallFinishedEvent)
+    )
 
 
 async def test_append_rejects_stale_expected_index(
@@ -233,7 +238,13 @@ async def test_append_rejects_stale_expected_index(
             owner=owner,
             lease_seconds=60,
             expected_next_index=1,
-            events=[ReasoningEvent(session_id="session-1", content="stale")],
+            events=[
+                ModelCallFinishedEvent(
+                    session_id="session-1",
+                    operation_id="model",
+                    content="stale",
+                )
+            ],
         )
 
 
@@ -287,7 +298,13 @@ async def test_expired_run_cannot_promote_or_append(
             owner=stale_owner,
             lease_seconds=60,
             expected_next_index=2,
-            events=[ReasoningEvent(session_id="session-1", content="stale")],
+            events=[
+                ModelCallFinishedEvent(
+                    session_id="session-1",
+                    operation_id="model",
+                    content="stale",
+                )
+            ],
         )
 
 
@@ -326,21 +343,15 @@ async def test_tool_execution_ids_are_scoped_to_agent_session(
     first = await store.claim_tool_call(
         session_id="session-1",
         owner="test-run",
-        operation=Operation(
-            kind="tool",
-            operation_id="shared-id",
-            name="first",
-            arguments={"value": 1},
+        operation=tool_call_request(
+            session_id="session-1", operation_id="shared-id", name="first", arguments={"value": 1}
         ),
     )
     second = await store.claim_tool_call(
         session_id="session-2",
         owner="test-run",
-        operation=Operation(
-            kind="tool",
-            operation_id="shared-id",
-            name="second",
-            arguments={"value": 2},
+        operation=tool_call_request(
+            session_id="session-2", operation_id="shared-id", name="second", arguments={"value": 2}
         ),
     )
 
@@ -355,7 +366,7 @@ async def test_tool_ledger_rejects_model_operations_before_backend_access(tmp_pa
         await store.claim_tool_call(
             session_id="session",
             owner="owner",
-            operation=Operation(kind="model", name="model"),
+            operation=model_call_request(session_id="session"),
         )
     assert not database.exists()
 
@@ -366,8 +377,8 @@ async def test_tool_operation_claim_pins_input_and_reuses_completed_result(
 ) -> None:
     await _create_session(store)
     owner = await _acquire_run(store, owner="owner")
-    operation = Operation(
-        operation_id="call", kind="tool", name="echo", arguments={"text": "hello"}
+    operation = tool_call_request(
+        session_id="session-1", operation_id="call", name="echo", arguments={"text": "hello"}
     )
     key = {"session_id": "session-1", "owner": owner}
     assert (await store.claim_tool_call(**key, operation=operation)).state == "claimed"

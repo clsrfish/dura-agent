@@ -4,26 +4,21 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from execution_helpers import model_result, submit_confirmation
 from test_event_runtime import KEY, Provider
 from test_reply_atomicity import advance_store_clock
 from tool_arguments import EmptyArguments
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime, create_runtime_for_profile
-from dura_agent.core.approval import ApprovalResponse
-from dura_agent.core.events import (
-    ApprovalExpiredEvent,
-    ApprovalRequestedEvent,
-    ApprovalResolvedEvent,
-    OperationCompletedEvent,
-    OperationStartedEvent,
+from dura_agent.core.execution import CallContext
+from dura_agent.core.profile import AgentProfile, ExtensionSpec
+from dura_agent.core.session.events import (
+    CallAwaitingEvent,
+    ModelCallFinishedEvent,
     ToolCallDispatchedEvent,
     ToolCallFinishedEvent,
 )
-from dura_agent.core.execution import LifecycleObserver
-from dura_agent.core.model import ModelRequest, ModelResponse, ToolModelMessage
-from dura_agent.core.profile import AgentProfile, ExtensionSpec
-from dura_agent.core.session.models import RunState
 from dura_agent.core.tools import BoundTool, ToolDefinition, ToolExecutionError
 from dura_agent.core.tools.contracts import ToolCall, ToolDispatch
 from dura_agent.extensions import Extension
@@ -39,8 +34,8 @@ from dura_agent.extensions.builtin.hitl.tool import AskUserArguments
 from dura_agent.extensions.contracts import CallContributions
 
 
-def question() -> ModelResponse:
-    return ModelResponse(
+def question() -> ModelCallFinishedEvent:
+    return model_result(
         content="",
         tool_calls=(
             ToolCall(
@@ -104,118 +99,115 @@ async def test_input_tool_resumes_as_tool_result_after_restart(
 
     monkeypatch.setattr(AskUserTool, "prepare", counted)
     config = HitlConfig(
-        approval=ApprovalConfig(approval_tools=["ask_user"], allowed_actors=["operator"])
-        if approval
-        else None,
-        input=InputConfig(allowed_actors=["operator"]),
+        approval=ApprovalConfig(approval_tools=["ask_user"]) if approval else None,
+        input=InputConfig(),
     )
     database = tmp_path / "runtime.db"
     provider = Provider(question())
     runtime = assemble(SqliteRuntimeStore(database), provider, config, declarative=declarative)
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Help")
-    assert (await runtime.run(**KEY)).state == RunState.WAITING
+    await runtime.run(**KEY)
     assert len(provider.requests) == 1
     if approval:
         request = await pending(runtime)
-        assert isinstance(request, ApprovalRequestedEvent)
-        assert request.interceptor_id == "hitl.approval"
-        assert invocations == []
+        assert isinstance(request, ToolCallDispatchedEvent)
+        session = await runtime.restore(**KEY)
+        assert session.operations[request.operation_id].requested.source_id == "hitl.approval"
+        assert len(invocations) == 1
         runtime = assemble(
             SqliteRuntimeStore(database), Provider(), config, declarative=declarative
         )
-        await runtime.submit_approval(
-            **KEY,
-            response=ApprovalResponse(
-                request_id=request.request.request_id, actor_id="operator", approved=True
-            ),
+        await submit_confirmation(
+            runtime, **KEY, **dict(request_id=request.request.request_id, approved=True)
         )
-        assert (await runtime.run(**KEY)).state == RunState.WAITING
+        await runtime.run(**KEY)
 
     request = await pending(runtime)
     assert isinstance(request, ToolCallDispatchedEvent)
     assert request.tool_name == "ask_user"
-    assert invocations == [AskUserArguments.model_validate(question().tool_calls[0].arguments)]
-    assert await runtime.run_ready() == []
+    assert invocations[-1] == AskUserArguments.model_validate(question().tool_calls[0].arguments)
+    history = await runtime.history(**KEY)
+    await runtime.run_ready()
+    assert await runtime.history(**KEY) == history
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT count(*) FROM tool_executions").fetchone() == (0,)
 
-    provider = Provider(ModelResponse(content="Done"))
+    provider = Provider(model_result(content="Done"))
     runtime = assemble(SqliteRuntimeStore(database), provider, config, declarative=declarative)
-    for actor, value, message in (
-        ("stranger", {"region": "east"}, "actor"),
-        ("operator", {}, "schema"),
-        ("operator", {"region": "north"}, "schema"),
+    for value, message in (
+        ({}, "schema"),
+        ({"region": "north"}, "schema"),
     ):
         with pytest.raises(ValueError, match=message):
             await runtime.submit_tool_result(
                 **KEY,
                 request_id=request.request.request_id,
-                actor_id=actor,
                 result=value,
                 tool_call_id=request.tool_call_id,
             )
     response = dict(
         request_id=request.request.request_id,
-        actor_id="operator",
         result={"region": "east"},
         tool_call_id=request.tool_call_id,
     )
     assert (await runtime.submit_tool_result(**KEY, **response)).created
     assert not (await runtime.submit_tool_result(**KEY, **response)).created
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
-    assert len(invocations) == 1
+    await runtime.run(**KEY)
+    assert (await runtime.restore(**KEY)).next_operation() is None
+    assert len(invocations) == 1 + approval
     assert not (await runtime.submit_tool_result(**KEY, **response)).created
-    messages = provider.requests[0]
-    assert [message.role for message in messages] == (
-        ["system", "user", "assistant", "tool"] if declarative else ["user", "assistant", "tool"]
-    )
-    assert isinstance(messages[-1], ToolModelMessage)
-    assert messages[-1].result == {"region": "east"}
+    request = provider.requests[0]
+    assert request.system_prompt == ("Help" if declarative else None)
+    assert [event.event_type for event in request.events] == [
+        "user_message",
+        "model_call_finished",
+        "tool_call_finished",
+    ]
+    assert isinstance(request.events[-1], ToolCallFinishedEvent)
+    assert request.events[-1].result == {"region": "east"}
     history = await runtime.history(**KEY)
-    assert sum(isinstance(item.event, ToolCallDispatchedEvent) for item in history) == 1
-    assert sum(isinstance(item.event, ApprovalRequestedEvent) for item in history) == approval
-    assert sum(isinstance(item.event, ApprovalResolvedEvent) for item in history) == approval
+    assert sum(isinstance(item.event, ToolCallDispatchedEvent) for item in history) == 1 + approval
     results = [item.event for item in history if isinstance(item.event, ToolCallFinishedEvent)]
-    assert len(results) == 1 and results[0].tool_call_id == "question"
+    assert len(results) == 1 + approval and results[-1].tool_call_id == "question"
     session = await runtime.restore(**KEY)
-    assert session.operations["question"].operation.arguments == question().tool_calls[0].arguments
+    assert session.operations["question"].requested.arguments == question().tool_calls[0].arguments
 
 
 @pytest.mark.parametrize("deny", [True, False])
 async def test_rejected_approval_never_requests_user_input(tmp_path: Path, deny: bool) -> None:
     config = HitlConfig(
         approval=ApprovalConfig(
-            denied_tools=["ask_user"] if deny else [],
-            approval_tools=["ask_user"],
-            allowed_actors=["operator"],
+            denied_tools=["ask_user"] if deny else [], approval_tools=["ask_user"]
         ),
         input=InputConfig(),
     )
     runtime = assemble(
         SqliteRuntimeStore(tmp_path / "runtime.db"),
-        Provider(question(), ModelResponse(content="Rejected")),
+        Provider(question(), model_result(content="Rejected")),
         config,
     )
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Help")
-    result = await runtime.run(**KEY)
+    await runtime.run(**KEY)
     if not deny:
-        assert result.state == RunState.WAITING
         request = await pending(runtime)
-        await runtime.submit_approval(
-            **KEY,
-            response=ApprovalResponse(
-                request_id=request.request.request_id, actor_id="operator", approved=False
-            ),
+        await submit_confirmation(
+            runtime, **KEY, **dict(request_id=request.request.request_id, approved=False)
         )
-        result = await runtime.run(**KEY)
-    assert result.state == RunState.COMPLETED
+        await runtime.run(**KEY)
+    assert (await runtime.restore(**KEY)).next_operation() is None
     history = await runtime.history(**KEY)
-    assert not any(isinstance(item.event, ToolCallDispatchedEvent) for item in history)
+    assert not any(
+        isinstance(item.event, ToolCallDispatchedEvent) and item.event.tool_call_id == "question"
+        for item in history
+    )
     assert (
         next(
-            item.event for item in history if isinstance(item.event, ToolCallFinishedEvent)
+            item.event
+            for item in history
+            if isinstance(item.event, ToolCallFinishedEvent)
+            and item.event.tool_call_id == "question"
         ).outcome
         == "failed"
     )
@@ -230,11 +222,10 @@ async def test_input_tool_expiry_uses_atomic_reply_receipt(
     runtime = assemble(SqliteRuntimeStore(database), Provider(question()), config)
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Help")
-    assert (await runtime.run(**KEY)).state == RunState.WAITING
+    await runtime.run(**KEY)
     request = await pending(runtime)
     response = dict(
         request_id=request.request.request_id,
-        actor_id="operator",
         result={"region": "east"},
         tool_call_id=request.tool_call_id,
     )
@@ -242,19 +233,17 @@ async def test_input_tool_expiry_uses_atomic_reply_receipt(
         await runtime.submit_tool_result(**KEY, **response)
     assert request.request.expires_at is not None
     advance_store_clock(monkeypatch, request.request.expires_at + timedelta(seconds=1))
-    runtime = assemble(
-        SqliteRuntimeStore(database), Provider(ModelResponse(content="Done")), config
-    )
-    assert (await runtime.run_ready())[0].outcome.state == RunState.COMPLETED
+    runtime = assemble(SqliteRuntimeStore(database), Provider(model_result(content="Done")), config)
+    await runtime.run_ready()
+    assert (await runtime.restore(**KEY)).next_operation() is None
     history = await runtime.history(**KEY)
-    assert not any(isinstance(item.event, ApprovalExpiredEvent) for item in history)
     result = next(item.event for item in history if isinstance(item.event, ToolCallFinishedEvent))
     assert result.outcome == ("succeeded" if accepted else "failed")
     if accepted:
         assert not (await runtime.submit_tool_result(**KEY, **response)).created
     else:
         assert result.result == "tool call expired"
-        with pytest.raises(ValueError, match="no longer pending"):
+        with pytest.raises(ValueError, match="different response"):
             await runtime.submit_tool_result(**KEY, **response)
 
 
@@ -270,7 +259,7 @@ async def test_input_tool_recovers_across_persistence_interruption(
             trigger = any(
                 isinstance(event, ToolCallDispatchedEvent)
                 if phase != "after_result"
-                else isinstance(event, OperationCompletedEvent) and event.operation_id == "question"
+                else isinstance(event, ToolCallFinishedEvent) and event.operation_id == "question"
                 for event in events
             )
             if trigger and not self.interrupted:
@@ -286,49 +275,39 @@ async def test_input_tool_recovers_across_persistence_interruption(
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Help")
     if phase == "after_result":
-        assert (await runtime.run(**KEY)).state == RunState.WAITING
+        await runtime.run(**KEY)
         request = await pending(runtime)
         await runtime.submit_tool_result(
             **KEY,
             request_id=request.request.request_id,
-            actor_id="operator",
             result={"region": "east"},
             tool_call_id=request.tool_call_id,
         )
     with pytest.raises(asyncio.CancelledError):
         await runtime.run(**KEY)
-    provider = Provider(ModelResponse(content="Done"))
+    provider = Provider(model_result(content="Done"))
     runtime = assemble(SqliteRuntimeStore(database), provider, config)
     if phase != "after_result":
-        assert (await runtime.run(**KEY)).state == RunState.WAITING
+        await runtime.run(**KEY)
         request = await pending(runtime)
         await runtime.submit_tool_result(
             **KEY,
             request_id=request.request.request_id,
-            actor_id="operator",
             result={"region": "east"},
             tool_call_id=request.tool_call_id,
         )
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
+    await runtime.run(**KEY)
+    assert (await runtime.restore(**KEY)).next_operation() is None
     events = [item.event for item in await runtime.history(**KEY)]
     assert sum(isinstance(event, ToolCallDispatchedEvent) for event in events) == 1
     assert sum(isinstance(event, ToolCallFinishedEvent) for event in events) == 1
-    if phase == "after_result":
-        assert (
-            sum(
-                isinstance(event, OperationStartedEvent) and event.operation_id == "question"
-                for event in events
-            )
-            == 1
-        )
     assert not any(
-        isinstance(event, OperationCompletedEvent) and event.outcome == "unknown"
-        for event in events
+        isinstance(event, CallAwaitingEvent) and event.error is not None for event in events
     )
 
 
 @pytest.mark.parametrize(
-    "replacement", [InputConfig(allowed_actors=["other"]), InputConfig(timeout_seconds=5)]
+    "replacement", [InputConfig(timeout_seconds=10), InputConfig(timeout_seconds=5)]
 )
 async def test_input_policy_changes_reject_session_restore(tmp_path: Path, replacement) -> None:
     database = tmp_path / "runtime.db"
@@ -403,7 +382,7 @@ async def test_input_tool_defaults_and_configured_expiration() -> None:
     )
     assert request.result_schema == {"type": "string"}
     assert request.arguments == {"prompt": "Reply", "input_schema": {"type": "string"}}
-    assert request.allowed_actors == ()
+    assert "allowed_actors" not in type(request).model_fields
     assert request.expires_at is not None and request.expires_at >= before + timedelta(seconds=60)
 
 
@@ -426,22 +405,26 @@ async def test_custom_input_tool_and_call_observers_share_the_generic_path(tmp_p
                 arguments={"prompt": "How many?"}, result_schema={"type": "integer"}
             )
 
-    async def completed(context, result):
+    async def instrument(context, call_next):
+        result = await call_next(context)
         observed.append(result)
+        return result
 
     class Model(Provider):
-        async def complete(self, request: ModelRequest):
+        async def complete(self, context: CallContext):
+            request = context.model_request
+            assert request is not None
             tools = request.tools
             assert [tool.name for tool in tools] == ["collect_details"]
-            return await super().complete(request)
+            return await super().complete(context)
 
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     provider = Model(
-        ModelResponse(
+        model_result(
             content="",
             tool_calls=(ToolCall(tool_call_id="details", name="collect_details", arguments={}),),
         ),
-        ModelResponse(content="Done"),
+        model_result(content="Done"),
     )
     runtime = create_runtime(
         store=store,
@@ -458,24 +441,21 @@ async def test_custom_input_tool_and_call_observers_share_the_generic_path(tmp_p
                         prepare=CustomInputTool().prepare,
                     ),
                 ),
-                tool_call=CallContributions(observers=(LifecycleObserver(completed=completed),)),
+                tool_call=CallContributions(wrappers=(instrument,)),
             ),
         ),
     )
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Help")
-    assert (await runtime.run(**KEY)).state == RunState.WAITING
+    await runtime.run(**KEY)
     assert invocations == [EmptyArguments()]
     assert observed == []
     request = await pending(runtime)
     await runtime.submit_tool_result(
-        **KEY,
-        request_id=request.request.request_id,
-        actor_id="operator",
-        result=3,
-        tool_call_id=request.tool_call_id,
+        **KEY, request_id=request.request.request_id, result=3, tool_call_id=request.tool_call_id
     )
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
+    await runtime.run(**KEY)
+    assert (await runtime.restore(**KEY)).next_operation() is None
     assert invocations == [EmptyArguments()]
     assert observed == []
     history = await runtime.history(**KEY)
@@ -487,64 +467,54 @@ async def test_invalid_input_tool_arguments_are_failed_results_not_blocked_waits
     tmp_path: Path,
 ) -> None:
     provider = Provider(
-        ModelResponse(
+        model_result(
             content="",
             tool_calls=(ToolCall(tool_call_id="invalid", name="ask_user", arguments={}),),
         ),
-        ModelResponse(content="Done"),
+        model_result(content="Done"),
     )
     runtime = assemble(
         SqliteRuntimeStore(tmp_path / "runtime.db"), provider, HitlConfig(input=InputConfig())
     )
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Help")
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
+    await runtime.run(**KEY)
+    assert (await runtime.restore(**KEY)).next_operation() is None
     history = await runtime.history(**KEY)
-    assert not any(isinstance(item.event, ApprovalRequestedEvent) for item in history)
+    assert not any(isinstance(item.event, ToolCallDispatchedEvent) for item in history)
     result = next(item.event for item in history if isinstance(item.event, ToolCallFinishedEvent))
     assert result.outcome == "failed"
     assert "invalid ask_user arguments" in result.result
 
 
 async def test_client_results_cannot_cross_approval_and_tool_requests(tmp_path: Path) -> None:
-    config = HitlConfig(
-        approval=ApprovalConfig(approval_tools=["ask_user"], allowed_actors=["operator"]),
-        input=InputConfig(),
-    )
+    config = HitlConfig(approval=ApprovalConfig(approval_tools=["ask_user"]), input=InputConfig())
     runtime = assemble(SqliteRuntimeStore(tmp_path / "runtime.db"), Provider(question()), config)
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Help")
     await runtime.run(**KEY)
     approval = await pending(runtime)
-    with pytest.raises(ValueError, match="result type"):
+    with pytest.raises(ValueError, match="different tool call"):
         await runtime.submit_tool_result(
             **KEY,
             tool_call_id="question",
             request_id=approval.request.request_id,
-            actor_id="operator",
             result={"region": "east"},
         )
-    await runtime.submit_approval(
-        **KEY,
-        response=ApprovalResponse(
-            request_id=approval.request.request_id, actor_id="operator", approved=True
-        ),
+    await submit_confirmation(
+        runtime, **KEY, **dict(request_id=approval.request.request_id, approved=True)
     )
     await runtime.run(**KEY)
     request = await pending(runtime)
-    with pytest.raises(ValueError, match="result type"):
-        await runtime.submit_approval(
-            **KEY,
-            response=ApprovalResponse(
-                request_id=request.request.request_id, actor_id="operator", approved=True
-            ),
+    with pytest.raises(ValueError, match="schema"):
+        await submit_confirmation(
+            runtime, **KEY, **dict(request_id=request.request.request_id, approved=True)
         )
     with pytest.raises(ValueError, match="different tool call"):
         await runtime.submit_tool_result(
             **KEY,
             tool_call_id="another",
             request_id=request.request.request_id,
-            actor_id="operator",
             result={"region": "east"},
         )
     await runtime.create_session(session_id="other")
@@ -553,7 +523,6 @@ async def test_client_results_cannot_cross_approval_and_tool_requests(tmp_path: 
             session_id="other",
             tool_call_id="question",
             request_id=request.request.request_id,
-            actor_id="operator",
             result={"region": "east"},
         )
 
@@ -570,18 +539,14 @@ async def test_client_cannot_finish_a_regular_tool_call(tmp_path: Path) -> None:
     await runtime.submit_message(**KEY, content="Help")
     with pytest.raises(LookupError, match="unknown request"):
         await runtime.submit_tool_result(
-            **KEY,
-            tool_call_id="call",
-            request_id="invented",
-            actor_id="operator",
-            result="fake",
+            **KEY, tool_call_id="call", request_id="invented", result="fake"
         )
 
 
 async def test_tool_receipt_is_stamped_and_duplicate_results_are_exact(tmp_path: Path) -> None:
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = assemble(
-        store, Provider(question(), ModelResponse(content="Done")), HitlConfig(input=InputConfig())
+        store, Provider(question(), model_result(content="Done")), HitlConfig(input=InputConfig())
     )
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Help")
@@ -595,9 +560,7 @@ async def test_tool_receipt_is_stamped_and_duplicate_results_are_exact(tmp_path:
             tool_call_id="question",
             outcome="succeeded",
             request_id=request.request.request_id,
-            actor_id="operator",
             result={"region": "east"},
-            operation_id="forged",
             causation_id="forged",
             correlation_id="forged",
             received_at=before - timedelta(days=1),
@@ -610,16 +573,15 @@ async def test_tool_receipt_is_stamped_and_duplicate_results_are_exact(tmp_path:
     session = await runtime.restore(**KEY)
     for update in (
         {"request_id": "another"},
-        {"operation_id": "another"},
+        {"tool_call_id": "another"},
         {"received_at": None},
         {"result": {"region": "invalid"}},
     ):
         with pytest.raises(ValueError):
-            session.validate_events((receipt.event.model_copy(update=update),))
+            session.apply(*(receipt.event.model_copy(update=update),))
     await runtime.run(**KEY)
     for update in (
         {"result": {"region": "west"}},
-        {"actor_id": "another"},
         {"tool_call_id": "another"},
     ):
         with pytest.raises(ValueError, match="different response"):
@@ -630,7 +592,7 @@ async def test_tool_receipt_is_stamped_and_duplicate_results_are_exact(tmp_path:
 @pytest.mark.parametrize("original,conflict", [(True, 1), (1, 1.0)])
 async def test_tool_reply_deduplication_uses_exact_json(tmp_path, original, conflict) -> None:
     provider = Provider(
-        ModelResponse(
+        model_result(
             content="",
             tool_calls=(
                 ToolCall(
@@ -648,9 +610,7 @@ async def test_tool_reply_deduplication_uses_exact_json(tmp_path, original, conf
     await runtime.submit_message(**KEY, content="Help")
     await runtime.run(**KEY)
     request = await pending(runtime)
-    submission = dict(
-        tool_call_id="question", request_id=request.request.request_id, actor_id="operator"
-    )
+    submission = dict(tool_call_id="question", request_id=request.request.request_id)
     receipts = await asyncio.gather(
         *(runtime.submit_tool_result(**KEY, **submission, result=original) for _ in range(2))
     )
@@ -676,7 +636,7 @@ async def test_tool_expiration_wins_against_delayed_client_submission(
     store = DelayedStore(tmp_path / "runtime.db")
     runtime = assemble(
         store,
-        Provider(question(), ModelResponse(content="Done")),
+        Provider(question(), model_result(content="Done")),
         HitlConfig(input=InputConfig(timeout_seconds=60)),
     )
     await runtime.initialize()
@@ -688,19 +648,21 @@ async def test_tool_expiration_wins_against_delayed_client_submission(
             **KEY,
             tool_call_id="question",
             request_id=request.request.request_id,
-            actor_id="operator",
             result={"region": "east"},
         )
     )
     try:
         await asyncio.wait_for(enqueuing.wait(), 2)
         advance_store_clock(monkeypatch, request.request.expires_at + timedelta(seconds=1))
-        assert (await runtime.run(**KEY)).state == RunState.COMPLETED
+        await runtime.run(**KEY)
+        assert (await runtime.restore(**KEY)).next_operation() is None
     finally:
         resume.set()
-    with pytest.raises(ValueError, match="no longer pending"):
+    with pytest.raises(ValueError, match="different response"):
         await submit
-    assert await store.read_response(**KEY, request_id=request.request.request_id) is None
+    assert (
+        await store.read_response(**KEY, request_id=request.request.request_id)
+    ).result == "tool call expired"
     results = [
         e.event for e in await runtime.history(**KEY) if isinstance(e.event, ToolCallFinishedEvent)
     ]
@@ -708,7 +670,7 @@ async def test_tool_expiration_wins_against_delayed_client_submission(
 
 
 @pytest.mark.parametrize("accepted", [False, True])
-async def test_input_settlement_failure_preserves_committed_result(
+async def test_input_interceptor_failure_preserves_received_result(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     accepted: bool,
@@ -752,37 +714,34 @@ async def test_input_settlement_failure_preserves_committed_result(
             **KEY,
             tool_call_id="question",
             request_id=request.request.request_id,
-            actor_id="operator",
             result={"region": "east"},
         )
     else:
         advance_store_clock(monkeypatch, request.request.expires_at + timedelta(seconds=1))
     with pytest.raises(RuntimeError, match="settlement unavailable"):
         await runtime.run(**KEY)
-    runtime = assemble(Provider(ModelResponse(content="Done")))
+    runtime = assemble(Provider(model_result(content="Done")))
     session = await runtime.restore(**KEY)
     assert session.active_operation.blocked
-    saved = session.active_operation.tool_result
+    assert session.active_operation.tool_result is None
+    saved = await store.read_response(**KEY, request_id=request.request.request_id)
     assert saved.outcome == ("succeeded" if accepted else "failed")
-    assert session.active_operation.completed.details == {"committed_result_id": saved.event_id}
+    assert session.active_operation.failure.details == {"pending_result_id": saved.event_id}
     with pytest.raises(ValueError, match="cannot replace"):
         await runtime.resolve_operation(
             **KEY,
             operation_id="question",
-            actor_id="operator",
-            reason="Repair",
             outcome=saved.outcome,
             result="different",
         )
     await runtime.resolve_operation(
         **KEY,
         operation_id="question",
-        actor_id="operator",
-        reason="Settlement handled",
         outcome=saved.outcome,
         result=saved.result,
     )
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
+    await runtime.run(**KEY)
+    assert (await runtime.restore(**KEY)).next_operation() is None
     assert len(calls) == 1
     results = [
         e.event for e in await runtime.history(**KEY) if isinstance(e.event, ToolCallFinishedEvent)

@@ -14,6 +14,7 @@ SCHEDULING_DDL = (
     """CREATE INDEX scheduling_tool_calls
         ON scheduling_projection(updated_at, session_id)
         WHERE json_extract(state_json, '$.waiting.event_type') = 'tool_call_dispatched'
+          AND json_extract(state_json, '$.event_wait') IS NULL
           AND json_extract(state_json, '$.blocked') = 0""",
 )
 
@@ -49,9 +50,19 @@ CREATE INDEX IF NOT EXISTS inbox_events_pending_stream
     WHERE consumed_event_index IS NULL;
 
 CREATE UNIQUE INDEX IF NOT EXISTS inbox_request_response
-    ON inbox_events(session_id, COALESCE(json_extract(event_json, '$.request_id'),
-                                        json_extract(event_json, '$.response.request_id')))
-    WHERE json_extract(event_json, '$.event_type') IN ('approval_resolved', 'tool_call_finished');
+    ON inbox_events(session_id, json_extract(event_json, '$.request_id'))
+    WHERE json_extract(event_json, '$.event_type') = 'tool_call_finished';
+
+CREATE UNIQUE INDEX IF NOT EXISTS inbox_extension_response
+    ON inbox_events(session_id, json_extract(event_json, '$.in_reply_to'))
+    WHERE json_extract(event_json, '$.event_type') = 'extension_event';
+
+CREATE UNIQUE INDEX IF NOT EXISTS inbox_operation_result
+    ON inbox_events(session_id,
+        COALESCE(json_extract(event_json, '$.operation_id'),
+                 json_extract(event_json, '$.tool_call_id')))
+    WHERE json_extract(event_json, '$.event_type')
+        IN ('model_call_finished', 'tool_call_finished');
 
 CREATE TABLE IF NOT EXISTS events (
     session_id TEXT NOT NULL,
@@ -67,7 +78,7 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS events_request
     ON events(session_id, json_extract(event_json, '$.request.request_id'))
     WHERE json_extract(event_json, '$.event_type')
-        IN ('approval_requested', 'tool_call_dispatched');
+        = 'tool_call_dispatched';
 
 {";".join(SCHEDULING_DDL)};
 

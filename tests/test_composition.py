@@ -2,6 +2,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
+from execution_helpers import model_result
 from pydantic import ValidationError
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
@@ -9,57 +10,52 @@ from dura_agent.composition import (
     create_runtime,
     create_runtime_for_profile,
 )
-from dura_agent.core.events import InterceptionRejectedEvent, ToolCallFinishedEvent
 from dura_agent.core.execution import (
     CallContext,
-    LifecycleObserver,
-    RunContext,
-    RunObserver,
-    ToolCallHandler,
-    ToolCallObserver,
-)
-from dura_agent.core.model import (
-    ModelMessage,
     ModelProvider,
     ModelRequest,
-    ModelResponse,
-    SystemModelMessage,
+    RunContext,
 )
+from dura_agent.core.pipeline import PipelineHandler
 from dura_agent.core.profile import AgentProfile, ExtensionSpec
+from dura_agent.core.session.events import ModelCallFinishedEvent, ToolCallFinishedEvent
 from dura_agent.core.tools.contracts import ToolCall
 from dura_agent.extensions.builtin import default_extension_registry
 from dura_agent.extensions.contracts import CallContributions, Extension
 
 
 class StubProvider(ModelProvider):
-    def __init__(self, responses: Sequence[ModelResponse]) -> None:
+    def __init__(self, responses: Sequence[ModelCallFinishedEvent]) -> None:
         self._responses = list(responses)
-        self.requests: list[list[ModelMessage]] = []
+        self.requests: list[ModelRequest] = []
 
-    async def complete(self, request: ModelRequest) -> ModelResponse:
-        messages = request.messages
-        tools = request.tools
-        del tools
-        self.requests.append(list(messages))
+    async def complete(self, context: CallContext) -> ModelCallFinishedEvent:
+        request = context.model_request
+        assert request is not None
+        self.requests.append(request)
         if not self._responses:
             raise AssertionError("unexpected model request")
-        return self._responses.pop(0)
+        return self._responses.pop(0).model_copy(
+            update={
+                "session_id": context.session_id,
+                "operation_id": context.operation.operation_id,
+            }
+        )
 
 
 async def test_create_runtime_wires_run_pipeline(tmp_path: Path) -> None:
     trace: list[str] = []
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
 
-    async def started(context: RunContext) -> None:
+    async def instrument(context: RunContext, call_next):
         trace.append(context.run_id)
-
-    observer: RunObserver = LifecycleObserver(started=started)
+        return await call_next(context)
 
     runtime = create_runtime(
         store=store,
-        provider=StubProvider([ModelResponse(content="done")]),
+        provider=StubProvider([model_result(content="done")]),
         tool_executions=store,
-        extensions=(Extension(id="run-log", version="1", run=(observer,)),),
+        extensions=(Extension(id="run-log", version="1", run=(instrument,)),),
     )
     await runtime.initialize()
     await runtime.submit_message(
@@ -67,9 +63,9 @@ async def test_create_runtime_wires_run_pipeline(tmp_path: Path) -> None:
         content="hello",
     )
 
-    outcome = await runtime.run(session_id="session-1")
-
-    assert trace == [outcome.run_id]
+    assert await runtime.run(session_id="session-1") is None
+    assert len(trace) == 1 and trace[0]
+    assert (await runtime.restore(session_id="session-1")).next_operation() is None
 
 
 async def test_profile_metadata_is_separate_from_execution_binding(tmp_path: Path) -> None:
@@ -106,7 +102,16 @@ async def test_create_runtime_for_profile_applies_max_operations_per_run(
         metadata={},
         max_operations_per_run=1,
     )
-    provider = StubProvider([ModelResponse(content="first reasoning")])
+    provider = StubProvider(
+        [
+            model_result(
+                content="first reasoning",
+                tool_calls=(
+                    ToolCall(tool_call_id="next", name="echo", arguments={"text": "next"}),
+                ),
+            )
+        ]
+    )
     runtime = create_runtime_for_profile(
         store=store,
         provider=provider,
@@ -120,11 +125,14 @@ async def test_create_runtime_for_profile_applies_max_operations_per_run(
         content="hello",
     )
 
-    outcome = await runtime.run(session_id="session-1")
-
-    assert outcome.operations_completed == 1
-    assert isinstance(provider.requests[0][0], SystemModelMessage)
-    assert provider.requests[0][0].content == "Do work."
+    await runtime.run(session_id="session-1")
+    session = await runtime.restore(session_id="session-1")
+    assert session.max_operations_per_run == 1
+    assert len(session.operations) == 1
+    operation = session.next_operation()
+    assert operation is not None and operation.operation_id == "next"
+    assert len(provider.requests) == 1
+    assert provider.requests[0].system_prompt == "Do work."
 
 
 async def test_profile_runtime_rejects_changed_profile_policy(
@@ -213,7 +221,7 @@ async def test_create_runtime_for_profile_executes_builtin_echo_tool(
         store=store,
         provider=StubProvider(
             [
-                ModelResponse(
+                model_result(
                     content="",
                     tool_calls=(
                         ToolCall(
@@ -223,7 +231,7 @@ async def test_create_runtime_for_profile_executes_builtin_echo_tool(
                         ),
                     ),
                 ),
-                ModelResponse(content="done"),
+                model_result(content="done"),
             ]
         ),
         tool_executions=store,
@@ -235,13 +243,19 @@ async def test_create_runtime_for_profile_executes_builtin_echo_tool(
         content="ping",
     )
 
-    outcome = await runtime.run(session_id="session-1")
+    await runtime.run(session_id="session-1")
     history = await runtime.history(session_id="session-1")
     tool_event = next(
         item.event for item in history if isinstance(item.event, ToolCallFinishedEvent)
     )
 
-    assert outcome.operations_completed == 3
+    assert (
+        sum(
+            isinstance(item.event, (ModelCallFinishedEvent, ToolCallFinishedEvent))
+            for item in history
+        )
+        == 3
+    )
     assert tool_event.outcome == "succeeded"
     assert tool_event.result == "pong"
 
@@ -263,7 +277,7 @@ async def test_create_runtime_for_profile_denies_configured_tool(tmp_path: Path)
         store=store,
         provider=StubProvider(
             [
-                ModelResponse(
+                model_result(
                     content="",
                     tool_calls=(
                         ToolCall(
@@ -273,7 +287,7 @@ async def test_create_runtime_for_profile_denies_configured_tool(tmp_path: Path)
                         ),
                     ),
                 ),
-                ModelResponse(content="done"),
+                model_result(content="done"),
             ]
         ),
         tool_executions=store,
@@ -312,32 +326,24 @@ async def test_profile_policy_wraps_caller_tool_extensions(
         max_operations_per_run=6,
     )
 
-    async def started(context: CallContext) -> None:
+    async def instrument(context: CallContext, call_next):
         trace.append(f"started:{context.operation.name}")
-
-    async def completed(
-        context: CallContext,
-        result: ToolCallFinishedEvent,
-    ) -> None:
-        del context
+        result = await call_next(context)
         trace.append(f"completed:{result.outcome}")
+        return result
 
     async def caller_wrapper(
         context: CallContext,
-        call_next: ToolCallHandler,
+        call_next: PipelineHandler[CallContext, ToolCallFinishedEvent],
     ) -> ToolCallFinishedEvent:
         trace.append("caller_wrapper")
         return await call_next(context)
 
-    observer: ToolCallObserver = LifecycleObserver(
-        started=started,
-        completed=completed,
-    )
     runtime = create_runtime_for_profile(
         store=store,
         provider=StubProvider(
             [
-                ModelResponse(
+                model_result(
                     content="",
                     tool_calls=(
                         ToolCall(
@@ -347,7 +353,7 @@ async def test_profile_policy_wraps_caller_tool_extensions(
                         ),
                     ),
                 ),
-                ModelResponse(content="done"),
+                model_result(content="done"),
             ]
         ),
         tool_executions=store,
@@ -357,8 +363,7 @@ async def test_profile_policy_wraps_caller_tool_extensions(
                 id="caller",
                 version="1",
                 tool_call=CallContributions(
-                    observers=(observer,),
-                    control_wrappers=(caller_wrapper,),
+                    wrappers=(instrument, caller_wrapper),
                 ),
             ),
         ),
@@ -373,7 +378,9 @@ async def test_profile_policy_wraps_caller_tool_extensions(
 
     assert trace == []
     assert any(
-        isinstance(item.event, InterceptionRejectedEvent)
+        isinstance(item.event, ToolCallFinishedEvent)
+        and item.event.outcome == "failed"
+        and item.event.request_id is None
         for item in await runtime.history(session_id="session-1")
     )
 
@@ -395,7 +402,7 @@ async def test_create_runtime_for_profile_enforces_tool_call_budget(
         store=store,
         provider=StubProvider(
             [
-                ModelResponse(
+                model_result(
                     content="",
                     tool_calls=(
                         ToolCall(
@@ -405,7 +412,7 @@ async def test_create_runtime_for_profile_enforces_tool_call_budget(
                         ),
                     ),
                 ),
-                ModelResponse(content="done"),
+                model_result(content="done"),
             ]
         ),
         tool_executions=store,
@@ -442,7 +449,7 @@ async def test_tool_call_budget_resets_for_each_run(tmp_path: Path) -> None:
         store=store,
         provider=StubProvider(
             [
-                ModelResponse(
+                model_result(
                     content="",
                     tool_calls=(
                         ToolCall(
@@ -452,8 +459,8 @@ async def test_tool_call_budget_resets_for_each_run(tmp_path: Path) -> None:
                         ),
                     ),
                 ),
-                ModelResponse(content="first done"),
-                ModelResponse(
+                model_result(content="first done"),
+                model_result(
                     content="",
                     tool_calls=(
                         ToolCall(
@@ -463,7 +470,7 @@ async def test_tool_call_budget_resets_for_each_run(tmp_path: Path) -> None:
                         ),
                     ),
                 ),
-                ModelResponse(content="second done"),
+                model_result(content="second done"),
             ]
         ),
         tool_executions=store,
@@ -514,7 +521,7 @@ def test_create_runtime_for_profile_rejects_unknown_builtin(
     with pytest.raises(ValueError, match="unknown built-in tools: missing"):
         create_runtime_for_profile(
             store=store,
-            provider=StubProvider([ModelResponse(content="done")]),
+            provider=StubProvider([model_result(content="done")]),
             tool_executions=store,
             profile=profile,
         )

@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
-from dura_agent.core._validation import validate_actor, validate_schema
+from dura_agent.core._validation import validate_schema
 from dura_agent.core.tools import ToolDefinition
 from dura_agent.core.tools.contracts import ToolDispatch
 
@@ -12,15 +12,7 @@ from dura_agent.core.tools.contracts import ToolDispatch
 class InputConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    allowed_actors: list[str] = Field(default_factory=list)
     timeout_seconds: int | None = Field(default=None, gt=0)
-
-    @field_validator("allowed_actors")
-    @classmethod
-    def check_actors(cls, actors: list[str]) -> list[str]:
-        for actor in actors:
-            validate_actor(actor)
-        return actors
 
 
 class AskUserArguments(BaseModel):
@@ -66,6 +58,5 @@ class AskUserTool:
         return ToolDispatch(
             arguments=arguments.model_dump(mode="json"),
             result_schema=arguments.input_schema,
-            allowed_actors=tuple(self._config.allowed_actors),
             expires_at=datetime.now(UTC) + timedelta(seconds=timeout) if timeout else None,
         )

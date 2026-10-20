@@ -5,27 +5,21 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from execution_helpers import completed_model_events, model_call_request, tool_call_request
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
-from dura_agent.core.events import (
-    ExtensionArtifact,
-    ExtensionArtifactRecordedEvent,
-    InterceptionFailedEvent,
-    InterceptionRejectedEvent,
-    OperationCompletedEvent,
-    OperationRequestedEvent,
-    OperationResolvedEvent,
-    OperationStartedEvent,
-    ReasoningEvent,
+from dura_agent.core.session import AgentSessionConfig
+from dura_agent.core.session.agent_session import AgentSession
+from dura_agent.core.session.events import (
+    ExtensionEvent,
+    ModelCallFinishedEvent,
     SessionStartedEvent,
+    ToolCallAwaitingEvent,
     ToolCallDispatchedEvent,
     ToolCallFinishedEvent,
     UserMessageEvent,
 )
-from dura_agent.core.operations import Operation
-from dura_agent.core.session import AgentSessionConfig
 from dura_agent.core.session.models import ExtensionBinding, SessionBinding
-from dura_agent.core.session.state import AgentSession
 from dura_agent.core.tools.contracts import ToolCall, ToolDispatch
 
 
@@ -81,7 +75,7 @@ async def test_ready_poll_is_indexed_and_does_not_restore_completed_histories(
                 for _ in range(30)
                 for event in (
                     UserMessageEvent(session_id=session_id, content="question"),
-                    ReasoningEvent(session_id=session_id, content="done"),
+                    *completed_model_events(session_id, content="done"),
                 )
             ],
         )
@@ -202,10 +196,9 @@ async def test_waiting_tool_consumers_are_indexed_filtered_and_deduplicated(
     ):
         await create_session(store, session_id, binding=binding)
         assert await store.acquire_run(session_id=session_id, owner="owner", lease_seconds=60)
-        operation = Operation(operation_id="call", kind="tool", name=name, arguments={})
+        operation = tool_call_request(operation_id="call", name=name, arguments={})
         dispatch = ToolCallDispatchedEvent(
             session_id=session_id,
-            operation_id="call",
             tool_call_id="call",
             tool_name=name,
             tool_version="1",
@@ -219,15 +212,11 @@ async def test_waiting_tool_consumers_are_indexed_filtered_and_deduplicated(
             lease_seconds=60,
             expected_next_index=1,
             events=[
-                ReasoningEvent(
-                    session_id=session_id,
-                    content="",
+                *completed_model_events(
+                    session_id,
                     tool_calls=(ToolCall(tool_call_id="call", name=name, arguments={}),),
                 ),
-                OperationRequestedEvent(
-                    session_id=session_id, operation_id="call", operation=operation
-                ),
-                OperationStartedEvent(session_id=session_id, operation_id="call", attempt_id="try"),
+                operation.model_copy(update={"session_id": session_id}),
                 dispatch,
             ],
         )
@@ -258,7 +247,6 @@ async def test_waiting_tool_consumers_are_indexed_filtered_and_deduplicated(
             session_id="worker",
             tool_call_id="call",
             request_id=worker.request.request_id,
-            actor_id="test",
             outcome="succeeded",
             result="done",
         ),
@@ -271,7 +259,6 @@ async def test_waiting_tool_consumers_are_indexed_filtered_and_deduplicated(
             session_id="client",
             tool_call_id="call",
             request_id=client.request.request_id,
-            actor_id="user",
             outcome="succeeded",
             result="answer",
         ),
@@ -344,55 +331,36 @@ async def test_scheduling_projection_matches_core_and_survives_rebuild(tmp_path:
     await store.initialize()
     key = {"session_id": "session"}
     await create_session(store, "session")
-    record = await store.read_session(**key)
-    assert record is not None
-    session = AgentSession.from_history(await store.read_history(**key))
-    first = Operation(operation_id="first", kind="tool", name="effect", arguments={})
-    second = first.model_copy(update={"operation_id": "second"})
-    model = Operation(operation_id="model", kind="model", name="model")
+    creation = await store.read_session_start(**key)
+    assert creation is not None
+    session = AgentSession.from_history(item.event for item in await store.read_history(**key))
+    first = tool_call_request(operation_id="first", name="effect", arguments={})
+    second = tool_call_request(operation_id="second", name="effect", arguments={})
+    second_request = second.model_copy(update={"session_id": "session"})
+    model = model_call_request(operation_id="model")
     events = [
         UserMessageEvent(session_id="session", content="work"),
-        ReasoningEvent(
-            session_id="session",
-            content="",
+        *completed_model_events(
+            "session",
             tool_calls=(
                 ToolCall(tool_call_id="first", name="effect", arguments={}),
                 ToolCall(tool_call_id="second", name="effect", arguments={}),
             ),
         ),
-        OperationRequestedEvent(session_id="session", operation_id="first", operation=first),
-        InterceptionRejectedEvent(
-            session_id="session",
-            operation_id="first",
-            interceptor_id="policy",
-            interceptor_version="1",
-            operation_fingerprint=first.fingerprint,
-            reason="denied",
-        ),
-        OperationStartedEvent(session_id="session", operation_id="first", attempt_id="attempt"),
+        first.model_copy(update={"session_id": "session"}),
         ToolCallFinishedEvent(
             session_id="session",
             tool_call_id="first",
             outcome="failed",
             result="denied",
         ),
-        OperationCompletedEvent(
-            session_id="session",
-            operation_id="first",
-            attempt_id="attempt",
-            outcome="failed",
-        ),
-        OperationRequestedEvent(session_id="session", operation_id="second", operation=second),
-        InterceptionFailedEvent(
+        second_request,
+        ToolCallAwaitingEvent(
             session_id="session",
             operation_id="second",
+            operation_fingerprint=second.fingerprint,
+            dependencies=(second_request.event_id,),
             error="policy unavailable",
-        ),
-        OperationResolvedEvent(
-            session_id="session",
-            operation_id="second",
-            actor_id="operator",
-            reason="abandon",
         ),
         ToolCallFinishedEvent(
             session_id="session",
@@ -400,26 +368,18 @@ async def test_scheduling_projection_matches_core_and_survives_rebuild(tmp_path:
             outcome="failed",
             result="abandoned",
         ),
-        OperationRequestedEvent(session_id="session", operation_id="model", operation=model),
-        ExtensionArtifactRecordedEvent(
+        model.model_copy(update={"session_id": "session"}),
+        ExtensionEvent(
             session_id="session",
             operation_id="model",
             source_id="extension",
             source_version="1",
             hook="model_call",
             phase="interception",
-            artifact=ExtensionArtifact(name="state", value={"counter": 1}),
+            name="state",
+            value={"counter": 1},
         ),
-        OperationStartedEvent(
-            session_id="session", operation_id="model", attempt_id="model-attempt"
-        ),
-        ReasoningEvent(session_id="session", content="done"),
-        OperationCompletedEvent(
-            session_id="session",
-            operation_id="model",
-            attempt_id="model-attempt",
-            outcome="succeeded",
-        ),
+        ModelCallFinishedEvent(session_id="session", operation_id="model", content="done"),
     ]
     for event in events:
         assert await store.acquire_run(**key, owner="owner", lease_seconds=60)
@@ -430,7 +390,7 @@ async def test_scheduling_projection_matches_core_and_survives_rebuild(tmp_path:
             expected_next_index=session.next_event_index,
             events=[event],
         )
-        session.apply(stored)
+        session = session.apply(stored.event)
         await store.release_run(**key, owner="owner")
         active = session.active_operation
         ready = not (active and active.blocked) and session.next_operation() is not None

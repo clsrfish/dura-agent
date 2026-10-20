@@ -1,11 +1,11 @@
-"""GenAI invocation telemetry and separate durable-event audit observations.
+"""GenAI invocation and committed-event telemetry through ordinary pipeline wrappers.
 
 Use ``opentelemetry_extension`` or ``register_opentelemetry`` for standard
-GenAI agent/model/tool spans and metrics. ``OpenTelemetryObserver`` below is
-the event-only audit observer, not GenAI execution instrumentation.
+GenAI agent/model/tool spans and metrics. ``EventTelemetry`` records event-only
+audit spans.
 
 Install the ``telemetry`` extra and inject application-owned tracer and/or
-meter providers into :class:`OpenTelemetryObserver`. Omitted providers are
+meter providers into :class:`EventTelemetry`. Omitted providers are
 local no-ops; this module never installs exporters or changes global providers.
 The application owns provider flushing and shutdown.
 
@@ -15,7 +15,7 @@ not an execution-duration span. No span stays open across approval waits or
 restarts. Only actual previously observed span contexts are linked, using a
 bounded process-local cache scoped to session and agent. After restart, eviction,
 or sampling, durable event/causation/operation IDs still permit correlation but
-missing contexts are not invented. Attaching this observer to a runtime does
+missing contexts are not invented. Attaching this middleware to a runtime does
 not trace replay; explicitly invoking it with historical events would do so.
 
 For event-only audit spans, only IDs, event types, timestamps, versions, operation kinds and
@@ -31,7 +31,6 @@ and must not contain secrets. GenAI metric labels never contain invocation IDs.
 
 from __future__ import annotations
 
-import logging
 from collections import OrderedDict
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -40,23 +39,25 @@ from opentelemetry.context import Context
 from opentelemetry.metrics import MeterProvider, NoOpMeterProvider
 from opentelemetry.trace import Link, NoOpTracerProvider, SpanContext, TracerProvider
 
+from dura_agent.core._async import best_effort
+from dura_agent.core.pipeline import PipelineHandler
+from dura_agent.core.session.events import CallRequestedEvent
 from dura_agent.core.storage import EventEnvelope
-from dura_agent.extensions.builtin.opentelemetry.genai import GenAIObserver, OpenTelemetryConfig
+from dura_agent.extensions.builtin.opentelemetry.genai import GenAITelemetry, OpenTelemetryConfig
 from dura_agent.extensions.contracts import CallContributions, Extension
 
 if TYPE_CHECKING:
     from dura_agent.extensions.registry import ExtensionRegistry
 
 __all__ = [
-    "GenAIObserver",
+    "EventTelemetry",
+    "GenAITelemetry",
     "OpenTelemetryConfig",
-    "OpenTelemetryObserver",
     "opentelemetry_extension",
     "register_opentelemetry",
 ]
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-logger = logging.getLogger(__name__)
 
 
 def opentelemetry_extension(
@@ -67,15 +68,18 @@ def opentelemetry_extension(
 ) -> Extension:
     if tracer_provider is None and meter_provider is None:
         raise ValueError("OpenTelemetry extension requires a tracer or meter provider")
-    observer = GenAIObserver(config, tracer_provider=tracer_provider, meter_provider=meter_provider)
+    telemetry = GenAITelemetry(
+        config, tracer_provider=tracer_provider, meter_provider=meter_provider
+    )
     return Extension(
         id="opentelemetry",
         version="1",
-        model_call=CallContributions(observers=(observer.model_observer(),)),
-        tool_call=CallContributions(observers=(observer.tool_observer(),)),
-        run=(observer.run_observer(),),
+        bind_to_session=False,
+        model_call=CallContributions(wrappers=(telemetry,)),
+        tool_call=CallContributions(wrappers=(telemetry,)),
+        run=(telemetry,),
         event_commit=(
-            OpenTelemetryObserver(
+            EventTelemetry(
                 tracer_provider=tracer_provider,
                 meter_provider=meter_provider,
                 causal_cache_size=config.causal_cache_size,
@@ -104,13 +108,13 @@ def register_opentelemetry(
     registry.register("opentelemetry", "1", OpenTelemetryConfig, build)
 
 
-class OpenTelemetryObserver:
-    """An async event observer with no execution-control or replay responsibilities.
+class EventTelemetry:
+    """Publish audit telemetry before passing a committed envelope to the next wrapper.
 
     Ordinary telemetry failures are suppressed independently for traces and
-    metrics; cancellation and other ``BaseException`` subclasses propagate.
+    metrics; caller cancellation propagates.
     Provider/exporter calls are synchronous: applications should use SDK batch
-    processing for network exporters. Do not share one observer across threads.
+    processing for network exporters. Do not share one instance across threads.
     ``causal_cache_size=0`` disables links without disabling durable ID attributes.
     """
 
@@ -140,61 +144,59 @@ class OpenTelemetryObserver:
             description="Durable operation completion outcomes observed by this process.",
         )
 
-    async def __call__(self, envelope: EventEnvelope) -> None:
-        try:
+    async def __call__(
+        self, envelope: EventEnvelope, call_next: PipelineHandler[EventEnvelope, None]
+    ) -> None:
+        async with best_effort("OpenTelemetry event metrics"):
             self._record_metrics(envelope)
-        except Exception:
-            logger.exception("OpenTelemetry metric observation failed")
-        try:
+        async with best_effort("OpenTelemetry event trace"):
             self._record_span(envelope)
-        except Exception:
-            logger.exception("OpenTelemetry trace observation failed")
+        await call_next(envelope)
 
     def _record_metrics(self, envelope: EventEnvelope) -> None:
         event = envelope.event
         self._events.add(1, {"dura_agent.event.type": event.event_type})
-        if event.event_type == "operation_completed":
+        if event.event_type in ("model_call_finished", "tool_call_finished"):
             self._outcomes.add(1, {"dura_agent.operation.outcome": event.outcome})
 
     def _record_span(self, envelope: EventEnvelope) -> None:
         event = envelope.event
-        attributes: dict[str, str | int] = {
+        attributes: dict[str, str | int | tuple[str, ...]] = {
             "dura_agent.session.id": envelope.event.session_id,
             "dura_agent.event.id": event.event_id,
             "dura_agent.event.type": event.event_type,
             "dura_agent.event.index": envelope.event_index,
-            "dura_agent.event.schema_version": event.schema_version,
             "dura_agent.event.recorded_at": envelope.recorded_at.isoformat(),
         }
         for field, attribute in (
             ("causation_id", "dura_agent.event.causation_id"),
             ("correlation_id", "dura_agent.event.correlation_id"),
             ("operation_id", "dura_agent.operation.id"),
-            ("attempt_id", "dura_agent.operation.attempt_id"),
         ):
             value = getattr(event, field, None)
             if isinstance(value, str):
                 attributes[attribute] = value
-        if event.event_type == "operation_requested":
-            operation = event.operation
-            attributes["dura_agent.operation.id"] = operation.operation_id
-            attributes["dura_agent.operation.kind"] = operation.kind
-        if event.event_type == "operation_completed":
+        if isinstance(event, CallRequestedEvent):
+            attributes["dura_agent.operation.kind"] = event.kind
+            if event.parent_event_id is not None:
+                attributes["dura_agent.event.parent_id"] = event.parent_event_id
+        if event.dependencies:
+            attributes["dura_agent.event.dependencies"] = event.dependencies
+        if event.event_type == "extension_event" and event.in_reply_to is not None:
+            attributes["dura_agent.extension.request_id"] = event.in_reply_to
+        if event.event_type in ("model_call_finished", "tool_call_finished"):
             attributes["dura_agent.operation.outcome"] = event.outcome
         if event.event_type == "tool_call_dispatched":
             attributes["dura_agent.tool.request_id"] = event.request.request_id
-        if event.event_type == "approval_requested":
-            attributes["dura_agent.approval.request_id"] = event.request.request_id
-        if event.event_type == "approval_resolved":
-            attributes["dura_agent.approval.request_id"] = event.response.request_id
-        if event.event_type == "approval_expired":
-            attributes["dura_agent.approval.request_id"] = event.request_id
         if event.event_type == "tool_call_finished" and event.request_id is not None:
             attributes["dura_agent.tool.request_id"] = event.request_id
 
         links: list[Link] = []
-        causation_id = event.causation_id
-        if causation_id is not None:
+        parent_event_id = event.parent_event_id if isinstance(event, CallRequestedEvent) else None
+        causes = (*event.dependencies, event.causation_id, parent_event_id)
+        for causation_id in dict.fromkeys(causes):
+            if causation_id is None:
+                continue
             cause_key = (
                 envelope.event.session_id,
                 causation_id,

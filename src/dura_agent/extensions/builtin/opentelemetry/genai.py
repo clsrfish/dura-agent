@@ -1,4 +1,4 @@
-"""GenAI operation observations; event audit spans remain a separate signal.
+"""GenAI invocation middleware; event audit spans remain a separate signal.
 
 Conventions: semantic-conventions-genai@e07f4ebacb08f56db8c4c882d117720333fbca04
 (development). No messages, arguments, results, or exception text are captured.
@@ -6,6 +6,7 @@ Conventions: semantic-conventions-genai@e07f4ebacb08f56db8c4c882d117720333fbca04
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextvars import Token
 from dataclasses import dataclass
@@ -25,16 +26,14 @@ from opentelemetry.trace import (
 )
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from dura_agent.core.events import ReasoningEvent, ToolCallFinishedEvent
-from dura_agent.core.execution import (
-    CallObservationContext,
-    LifecycleObserver,
-    ModelCallObserver,
-    RunContext,
-    RunObserver,
-    ToolCallObserver,
+from dura_agent.core._async import best_effort
+from dura_agent.core.execution import CallContext, RunContext
+from dura_agent.core.pipeline import PipelineHandler
+from dura_agent.core.session.events import (
+    ModelCallFinishedEvent,
+    ModelCallRequestedEvent,
+    ToolCallFinishedEvent,
 )
-from dura_agent.core.session.models import RunOutcome, RunState
 
 logger = logging.getLogger(__name__)
 _SCOPE = "dura_agent.extensions.builtin.opentelemetry.genai"
@@ -64,7 +63,7 @@ class OpenTelemetryConfig(BaseModel):
 
 
 @dataclass
-class _Observation:
+class _Invocation:
     span: Span | None
     start_time: int
     start_clock: int
@@ -75,12 +74,8 @@ class _Observation:
     token: Token[Context] | None = None
 
 
-class GenAIObserver:
-    """Own only live invocation state, keyed by session, agent, run and operation.
-
-    Run parenting is explicit. Call callbacks share the invocation task and scope
-    downstream instrumentation with a token detached on every terminal callback.
-    """
+class GenAITelemetry:
+    """Wrap calls and runs, ending spans and detaching context when the chain unwinds."""
 
     def __init__(
         self,
@@ -90,7 +85,7 @@ class GenAIObserver:
         meter_provider: MeterProvider | None = None,
     ) -> None:
         self._config = config
-        self._active: dict[Key, _Observation] = {}
+        self._active: dict[Key, _Invocation] = {}
         tracer_provider = tracer_provider if tracer_provider is not None else NoOpTracerProvider()
         meter_provider = meter_provider if meter_provider is not None else NoOpMeterProvider()
         self._tracer = tracer_provider.get_tracer(_SCOPE)
@@ -150,29 +145,57 @@ class GenAIObserver:
             for category in ("inference", "tool")
         }
 
-    def run_observer(self) -> RunObserver:
-        return LifecycleObserver(
-            started=self._run_started,
-            completed=self._run_completed,
-            failed=self._run_failed,
-            cancelled=self._run_cancelled,
-        )
-
-    def model_observer(self) -> ModelCallObserver:
-        return LifecycleObserver(
-            started=self._call_started,
-            completed=self._model_completed,
-            failed=self._call_failed,
-            cancelled=self._call_cancelled,
-        )
-
-    def tool_observer(self) -> ToolCallObserver:
-        return LifecycleObserver(
-            started=self._call_started,
-            completed=self._tool_completed,
-            failed=self._call_failed,
-            cancelled=self._call_cancelled,
-        )
+    async def __call__[
+        ContextT: CallContext | RunContext,
+        ResultT: ModelCallFinishedEvent | ToolCallFinishedEvent | None,
+    ](self, context: ContextT, call_next: PipelineHandler[ContextT, ResultT]) -> ResultT:
+        key = self._key(context)
+        result = None
+        error = None
+        attributes: dict[str, AttributeValue] = {}
+        try:
+            async with best_effort("GenAI invocation start"):
+                if isinstance(context, RunContext):
+                    self._start_run(context)
+                else:
+                    self._start_call(context)
+            result = await call_next(context)
+            return result
+        except asyncio.CancelledError:
+            attributes["dura_agent.cancelled"] = True
+            raise
+        except Exception as failure:
+            error = _error_type(failure)
+            raise
+        finally:
+            async with best_effort("GenAI invocation completion"):
+                if isinstance(result, ModelCallFinishedEvent):
+                    attributes["dura_agent.operation.outcome"] = result.outcome
+                    if result.outcome == "succeeded":
+                        for value, name in (
+                            (result.input_tokens, "gen_ai.usage.input_tokens"),
+                            (result.output_tokens, "gen_ai.usage.output_tokens"),
+                            (result.response_model, "gen_ai.response.model"),
+                            (result.response_id, "gen_ai.response.id"),
+                        ):
+                            if value is not None:
+                                attributes[name] = value
+                        if result.stop_reason is not None:
+                            attributes["gen_ai.response.finish_reasons"] = (result.stop_reason,)
+                    if result.outcome != "succeeded":
+                        error = "model_failed"
+                elif isinstance(result, ToolCallFinishedEvent):
+                    attributes["dura_agent.operation.outcome"] = result.outcome
+                    if result.request_id is not None:
+                        attributes["dura_agent.tool.request_id"] = result.request_id
+                    if result.outcome != "succeeded":
+                        error = f"tool_{result.outcome}"
+                self._finish(
+                    key,
+                    attributes=attributes,
+                    error=error,
+                    usage=result if isinstance(result, ModelCallFinishedEvent) else None,
+                )
 
     def _start(
         self,
@@ -185,7 +208,7 @@ class GenAIObserver:
     ) -> None:
         if key in self._active:
             raise ValueError("duplicate live telemetry invocation")
-        observation = _Observation(None, time_ns(), perf_counter_ns(), metric_attributes, category)
+        observation = _Invocation(None, time_ns(), perf_counter_ns(), metric_attributes, category)
         self._active[key] = observation
         try:
             observation.span = self._tracer.start_span(
@@ -205,7 +228,7 @@ class GenAIObserver:
         name = self._config.agent_name or profile_name
         return {"gen_ai.agent.name": name} if name else {}
 
-    async def _run_started(self, context: RunContext) -> None:
+    def _start_run(self, context: RunContext) -> None:
         attributes = {
             **self._agent_attributes(context.agent_name),
             "gen_ai.operation.name": "invoke_agent",
@@ -228,7 +251,7 @@ class GenAIObserver:
             self._agent_attributes(context.agent_name),
         )
 
-    async def _call_started(self, context: CallObservationContext) -> None:
+    def _start_call(self, context: CallContext) -> None:
         operation = context.operation
         agent_attributes = self._agent_attributes(context.agent_name)
         run_key = (
@@ -239,7 +262,7 @@ class GenAIObserver:
         run = self._active.get(run_key)
         category: Literal["model", "tool"] = operation.kind
         if run is not None:
-            if category == "model":
+            if isinstance(operation, ModelCallRequestedEvent):
                 run.inference_calls += 1
             else:
                 run.tool_calls += 1
@@ -253,8 +276,8 @@ class GenAIObserver:
             attributes["dura_agent.event.id"] = context.event_id
         if context.attempt_id is not None:
             attributes["dura_agent.operation.attempt_id"] = context.attempt_id
-        if category == "model":
-            settings = context.model
+        if isinstance(operation, ModelCallRequestedEvent):
+            settings = context.model_request.model if context.model_request else None
             provider_name = (
                 settings.provider if settings and settings.provider else self._config.provider_name
             )
@@ -299,90 +322,25 @@ class GenAIObserver:
         attributes.update(metric_attributes)
         parent = set_span_in_context(run.span) if run and run.span else None
         self._start(
-            self._call_key(context),
+            self._key(context),
             name,
             category,
             attributes,
             metric_attributes,
             parent,
         )
-        observation = self._active[self._call_key(context)]
+        observation = self._active[self._key(context)]
         if observation.span is not None:
             try:
                 observation.token = attach(set_span_in_context(observation.span))
             except Exception:
                 logger.exception("GenAI call context attachment failed")
 
-    def _call_key(self, context: CallObservationContext) -> Key:
+    def _key(self, context: CallContext | RunContext) -> Key:
         return (
             context.session_id,
             context.run_id or "",
-            context.operation.operation_id,
-        )
-
-    async def _model_completed(
-        self, context: CallObservationContext, result: ReasoningEvent
-    ) -> None:
-        attributes: dict[str, AttributeValue] = {}
-        for value, key in (
-            (result.input_tokens, "gen_ai.usage.input_tokens"),
-            (result.output_tokens, "gen_ai.usage.output_tokens"),
-            (result.response_model, "gen_ai.response.model"),
-            (result.response_id, "gen_ai.response.id"),
-        ):
-            if value is not None:
-                attributes[key] = value
-        if result.stop_reason is not None:
-            attributes["gen_ai.response.finish_reasons"] = (result.stop_reason,)
-        self._finish(self._call_key(context), attributes=attributes, usage=result)
-
-    async def _tool_completed(
-        self, context: CallObservationContext, result: ToolCallFinishedEvent
-    ) -> None:
-        attributes: dict[str, AttributeValue] = {}
-        error = None
-        attributes["dura_agent.operation.outcome"] = result.outcome
-        if result.request_id is not None:
-            attributes["dura_agent.tool.request_id"] = result.request_id
-        if result.outcome != "succeeded":
-            error = f"tool_{result.outcome}"
-        self._finish(self._call_key(context), attributes=attributes, error=error)
-
-    async def _call_failed(self, context: CallObservationContext, error: Exception) -> None:
-        self._finish(self._call_key(context), error=_error_type(error))
-
-    async def _call_cancelled(self, context: CallObservationContext) -> None:
-        self._finish(self._call_key(context), attributes={"dura_agent.cancelled": True})
-
-    async def _run_completed(self, context: RunContext, result: RunOutcome) -> None:
-        self._finish(
-            (
-                context.session_id,
-                context.run_id,
-                "",
-            ),
-            attributes={"dura_agent.run.state": result.state.value},
-            error="agent_blocked" if result.state == RunState.BLOCKED else None,
-        )
-
-    async def _run_failed(self, context: RunContext, error: Exception) -> None:
-        self._finish(
-            (
-                context.session_id,
-                context.run_id,
-                "",
-            ),
-            error=_error_type(error),
-        )
-
-    async def _run_cancelled(self, context: RunContext) -> None:
-        self._finish(
-            (
-                context.session_id,
-                context.run_id,
-                "",
-            ),
-            attributes={"dura_agent.cancelled": True},
+            context.operation.operation_id if isinstance(context, CallContext) else "",
         )
 
     def _finish(
@@ -391,7 +349,7 @@ class GenAIObserver:
         *,
         attributes: dict[str, AttributeValue] | None = None,
         error: str | None = None,
-        usage: ReasoningEvent | None = None,
+        usage: ModelCallFinishedEvent | None = None,
     ) -> None:
         observation = self._active.pop(key, None)
         if observation is None:

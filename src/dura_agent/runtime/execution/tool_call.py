@@ -2,18 +2,19 @@ from __future__ import annotations
 
 from pydantic import JsonValue
 
-from dura_agent.core.events import ToolCallDispatchedEvent, ToolCallFinishedEvent
-from dura_agent.core.operations import Operation
-from dura_agent.core.session.models import SessionId
+from dura_agent.core.session.events import (
+    ToolCallDispatchedEvent,
+    ToolCallFinishedEvent,
+    ToolCallRequestedEvent,
+)
 from dura_agent.core.storage import ToolExecutionStore
 from dura_agent.core.tools import ToolCatalog, ToolDispatch, ToolExecutionError, ToolNotFoundError
 from dura_agent.core.tools.contracts import ToolOutcome
 
 
 async def prepare_tool_call(
-    operation: Operation,
+    operation: ToolCallRequestedEvent,
     *,
-    session_id: SessionId,
     tools: ToolCatalog,
 ) -> ToolCallDispatchedEvent:
     """Publish every tool through the same protocol; preparation never executes a handler."""
@@ -25,8 +26,7 @@ async def prepare_tool_call(
     if tool is not None:
         request = await tool.prepare(operation.arguments)
     return ToolCallDispatchedEvent(
-        session_id=session_id,
-        operation_id=operation.operation_id,
+        session_id=operation.session_id,
         operation_fingerprint=operation.fingerprint,
         tool_call_id=operation.operation_id,
         tool_name=operation.name,
@@ -38,7 +38,7 @@ async def prepare_tool_call(
 async def perform_tool_call(
     event: ToolCallDispatchedEvent,
     *,
-    operation: Operation,
+    operation: ToolCallRequestedEvent,
     owner: str,
     tools: ToolCatalog,
     tool_executions: ToolExecutionStore,
@@ -46,11 +46,11 @@ async def perform_tool_call(
     """Consume a durable call; absence of a registered handler leaves it for another consumer."""
     if not owner:
         raise ValueError("tool execution requires an acquired run lease owner")
-    if operation.kind != "tool":
+    if not isinstance(operation, ToolCallRequestedEvent):
         raise ValueError("tool execution requires a tool operation")
     if (
-        event.operation_id != operation.operation_id
-        or event.tool_call_id != operation.operation_id
+        event.session_id != operation.session_id
+        or event.operation_id != operation.operation_id
         or event.tool_name != operation.name
         or event.operation_fingerprint != operation.fingerprint
     ):
@@ -96,9 +96,7 @@ async def perform_tool_call(
     return ToolCallFinishedEvent(
         session_id=event.session_id,
         tool_call_id=event.tool_call_id,
-        operation_id=event.operation_id,
         request_id=event.request.request_id,
-        actor_id="runtime",
         outcome=outcome,
         result=result,
         causation_id=event.event_id,

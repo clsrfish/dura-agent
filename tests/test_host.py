@@ -4,13 +4,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
+from execution_helpers import confirmation_tool, model_result, submit_confirmation
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
-from dura_agent.core.approval import ApprovalResponse
-from dura_agent.core.events import ApprovalRequestedEvent
-from dura_agent.core.model import ModelRequest, ModelResponse
-from dura_agent.core.session.models import RunState
+from dura_agent.core.execution import CallContext
+from dura_agent.core.session.events import ModelCallFinishedEvent, ToolCallDispatchedEvent
 from dura_agent.core.tools.contracts import ToolCall
 from dura_agent.extensions.builtin.hitl import ApprovalConfig, ApprovalInterceptor
 from dura_agent.extensions.builtin.tools import built_in_tools
@@ -22,15 +21,20 @@ KEY = {"session_id": "session"}
 
 
 class Provider:
-    def __init__(self, *responses: ModelResponse) -> None:
-        self.responses = iter(responses or (ModelResponse(content="done"),))
+    def __init__(self, *responses: ModelCallFinishedEvent) -> None:
+        self.responses = iter(responses or (model_result(content="done"),))
         self.calls = 0
         self.closed = False
 
-    async def complete(self, request: ModelRequest) -> ModelResponse:
+    async def complete(self, context: CallContext) -> ModelCallFinishedEvent:
         assert not self.closed
         self.calls += 1
-        return next(self.responses)
+        return next(self.responses).model_copy(
+            update={
+                "session_id": context.session_id,
+                "operation_id": context.operation.operation_id,
+            }
+        )
 
 
 def factory(store: SqliteRuntimeStore, provider: Provider, trace: list[str]) -> EnvironmentFactory:
@@ -89,8 +93,10 @@ async def test_execution_is_explicitly_assembled_outside_host(tmp_path: Path) ->
         duplicate = await runtime.submit_message(**KEY, content="hello", event_id="input")
         assert first.created and not duplicate.created
         assert provider.calls == 0
-        assert (await runtime.run(**KEY)).state == RunState.COMPLETED
-        assert any(item.event.event_type == "reasoning" for item in await runtime.history(**KEY))
+        await runtime.run(**KEY)
+        assert any(
+            item.event.event_type == "model_call_finished" for item in await runtime.history(**KEY)
+        )
     assert provider.calls == 1
     assert trace == ["open", "close"]
 
@@ -206,7 +212,7 @@ async def test_cancellation_runs_environment_cleanup(tmp_path: Path) -> None:
 
 
 async def test_application_owns_task_lifetime_inside_environment(tmp_path: Path) -> None:
-    provider = Provider(ModelResponse(content="one"), ModelResponse(content="two"))
+    provider = Provider(model_result(content="one"), model_result(content="two"))
     store = SqliteRuntimeStore(tmp_path / "host.db")
     trace: list[str] = []
     async with InProcessHost(factory(store, provider, trace)).environment() as environment:
@@ -219,7 +225,9 @@ async def test_application_owns_task_lifetime_inside_environment(tmp_path: Path)
                 tasks.create_task(runtime.run(session_id=session_id))
                 for session_id in ("one", "two")
             ]
-        assert all(task.result().state == RunState.COMPLETED for task in runs)
+        assert all(task.result() is None for task in runs)
+        for session_id in ("one", "two"):
+            assert (await runtime.restore(session_id=session_id)).next_operation() is None
         assert not provider.closed
     assert provider.closed and provider.calls == 2
 
@@ -230,19 +238,14 @@ async def test_new_environment_resumes_approval_without_host_state(tmp_path: Pat
         Extension(
             id="hitl",
             version="1",
+            tools=(confirmation_tool(),),
             tool_call=CallContributions(
-                interceptors=(
-                    ApprovalInterceptor(
-                        config=ApprovalConfig(
-                            approval_tools=("echo",), allowed_actors=("operator",)
-                        )
-                    ),
-                )
+                interceptors=(ApprovalInterceptor(config=ApprovalConfig(approval_tools=("echo",))),)
             ),
         ),
     )
     provider = Provider(
-        ModelResponse(
+        model_result(
             content="",
             tool_calls=(ToolCall(tool_call_id="echo-1", name="echo", arguments={"text": "ok"}),),
         )
@@ -251,10 +254,12 @@ async def test_new_environment_resumes_approval_without_host_state(tmp_path: Pat
         runtime = assemble(environment, extensions=extensions)
         await runtime.initialize()
         await runtime.submit_message(**KEY, content="echo")
-        assert (await runtime.run(**KEY)).state == RunState.WAITING
+        await runtime.run(**KEY)
         history = await runtime.history(**KEY)
         request = next(
-            item.event.request for item in history if isinstance(item.event, ApprovalRequestedEvent)
+            item.event.request
+            for item in history
+            if isinstance(item.event, ToolCallDispatchedEvent)
         )
     resumed_provider = Provider()
     async with InProcessHost(
@@ -264,9 +269,9 @@ async def test_new_environment_resumes_approval_without_host_state(tmp_path: Pat
         await runtime.initialize()
         assert await runtime.history(**KEY) == history
         assert resumed_provider.calls == 0
-        response = ApprovalResponse(
-            request_id=request.request_id, actor_id="operator", approved=True
-        )
-        assert (await runtime.submit_approval(**KEY, response=response)).created
-        assert not (await runtime.submit_approval(**KEY, response=response)).created
-        assert [item.outcome.state for item in await runtime.run_ready()] == [RunState.COMPLETED]
+        response = dict(request_id=request.request_id, approved=True)
+        assert (await submit_confirmation(runtime, **KEY, **response)).created
+        assert not (await submit_confirmation(runtime, **KEY, **response)).created
+        await runtime.run_ready()
+        assert (await runtime.restore(**KEY)).next_operation() is None
+        assert resumed_provider.calls == 1

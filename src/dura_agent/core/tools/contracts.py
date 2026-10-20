@@ -18,12 +18,7 @@ from pydantic import (
     field_validator,
 )
 
-from dura_agent.core._validation import (
-    validate_actor,
-    validate_receipt,
-    validate_schema,
-    validate_value,
-)
+from dura_agent.core._validation import validate_receipt, validate_schema, validate_value
 
 type ToolOutcome = Literal["succeeded", "failed", "unknown"]
 
@@ -40,7 +35,6 @@ class ToolDispatch(BaseModel):
     request_id: str = Field(default_factory=lambda: str(uuid4()), min_length=1)
     arguments: dict[str, JsonValue]
     result_schema: dict[str, JsonValue] = Field(default_factory=dict)
-    allowed_actors: tuple[str, ...] = ()
     expires_at: AwareDatetime | None = None
 
     _schema = field_validator("result_schema")(validate_schema)
@@ -51,24 +45,14 @@ class ToolDispatch(BaseModel):
         json.dumps(arguments, allow_nan=False)
         return arguments
 
-    @field_validator("allowed_actors")
-    @classmethod
-    def validate_actors(cls, actors: tuple[str, ...]) -> tuple[str, ...]:
-        for actor in actors:
-            validate_actor(actor)
-        return actors
-
     def validate_result(
         self,
         value: JsonValue,
         *,
-        actor_id: str,
         received_at: datetime,
         outcome: ToolOutcome = "succeeded",
     ) -> None:
         validate_receipt(
-            actor_id=actor_id,
-            allowed_actors=self.allowed_actors,
             expires_at=self.expires_at,
             received_at=received_at,
         )

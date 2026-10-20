@@ -1,15 +1,16 @@
 import asyncio
 import sqlite3
+from collections import Counter
+from copy import deepcopy
 from datetime import UTC, datetime
 from typing import ClassVar
 
 import pytest
+from execution_helpers import model_call_request, tool_call_request
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
-from dura_agent.core.approval import ApprovalRequest, ApprovalResponse
-from dura_agent.core.events import ReasoningEvent, SessionStartedEvent
 from dura_agent.core.execution import (
     AfterInterception,
     BeforeInterception,
@@ -18,11 +19,16 @@ from dura_agent.core.execution import (
     InterceptionPhase,
     OperationContext,
 )
-from dura_agent.core.model import ModelResponse
-from dura_agent.core.operations import Operation
-from dura_agent.core.session.models import AgentSessionConfig, RunState, SessionBinding
-from dura_agent.core.session.state import AgentSession
-from dura_agent.core.storage import ToolExecutionClaim
+from dura_agent.core.session.agent_session import AgentSession
+from dura_agent.core.session.events import (
+    ModelCallAwaitingEvent,
+    ModelCallFinishedEvent,
+    ModelCallRequestedEvent,
+    SessionStartedEvent,
+    UserMessageEvent,
+)
+from dura_agent.core.session.models import AgentSessionConfig, SessionBinding
+from dura_agent.core.storage import EventEnvelope, ToolExecutionClaim
 from dura_agent.core.tools import BoundTool, ToolDefinition
 from dura_agent.core.tools.contracts import ToolDispatch
 from dura_agent.extensions import CallContributions, Extension
@@ -30,8 +36,12 @@ from dura_agent.runtime import loop
 
 
 class Provider:
-    async def complete(self, request):
-        return ModelResponse(content="done")
+    async def complete(self, context: CallContext):
+        return ModelCallFinishedEvent(
+            session_id=context.session_id,
+            operation_id=context.operation.operation_id,
+            content="done",
+        )
 
 
 def runtime_for(store, *, extensions=()):
@@ -40,12 +50,305 @@ def runtime_for(store, *, extensions=()):
     )
 
 
+def test_session_owns_configuration_and_events_without_storage_metadata():
+    config = AgentSessionConfig(max_operations_per_run=4, system_prompt="Instructions")
+    binding = SessionBinding(profile_name="example", config=config)
+    creation = SessionStartedEvent(
+        session_id="session", config=config, binding=binding, metadata={"title": "work"}
+    )
+    session = AgentSession.from_history(iter((creation,)))
+    assert not hasattr(session, "record")
+    assert session.session_id == "session"
+    assert session.config == config
+    assert session.binding == binding
+    assert session.metadata == {"title": "work"}
+    assert not hasattr(session, "created_at") and not hasattr(session, "updated_at")
+    assert session.history == (creation,)
+    assert session.next_operation() is None
+    metadata = session.metadata
+    metadata["title"] = "changed"
+    assert session.metadata == {"title": "work"}
+    message = UserMessageEvent(session_id="session", content="Run")
+    updated = session.apply(message)
+    assert session.history == (creation,) and session.next_operation() is None
+    assert updated.history == (creation, message)
+    assert updated.next_operation().kind == "model"
+
+
+@pytest.mark.parametrize("factory", ["constructor", "from_history"])
+@pytest.mark.parametrize("missing", [True, False])
+def test_session_cannot_be_constructed_without_its_creation_fact(factory, missing):
+    history = [] if missing else [UserMessageEvent(session_id="session", content="Run")]
+    with pytest.raises(ValueError, match="creation fact"):
+        if factory == "constructor":
+            AgentSession(history=history)
+        else:
+            AgentSession.from_history(history)
+
+
+def test_session_transition_is_atomic_and_uses_the_replay_rules(monkeypatch):
+    root = model_call_request(operation_id="root")
+    child = model_call_request(
+        operation_id="child",
+        prompt="Child task",
+        parent_event_id=root.event_id,
+        child_key="child",
+    )
+    waiting = ModelCallAwaitingEvent(
+        session_id="session",
+        operation_id=root.operation_id,
+        operation_fingerprint=root.fingerprint,
+        dependencies=(child.event_id,),
+    )
+    original = AgentSession.from_history(
+        (
+            SessionStartedEvent(
+                session_id="session", config=AgentSessionConfig(max_operations_per_run=4)
+            ),
+            root,
+            child,
+            waiting,
+        )
+    )
+    before_operations = deepcopy(original.operations)
+    before_scheduler = original.scheduler.model_dump()
+    before_history = original.history
+    result = ModelCallFinishedEvent(session_id="session", operation_id="child", content="Done")
+    applied = []
+    transition = AgentSession._apply_event
+
+    def apply_one(session, event):
+        applied.append(event.event_id)
+        transition(session, event)
+
+    monkeypatch.setattr(AgentSession, "_apply_event", apply_one)
+    updated = original.apply(result)
+    assert applied == [result.event_id]
+    assert original.history == before_history
+    assert original.scheduler.model_dump() == before_scheduler
+    assert original.operations == before_operations
+    assert updated.operations["child"].finished
+    assert updated.operations["root"].waiting_on is None
+    assert updated.history == (*before_history, result)
+
+    replayed = AgentSession.from_history(updated.history)
+    assert replayed.operations == updated.operations
+    assert replayed.scheduler == updated.scheduler
+    invalid = UserMessageEvent(session_id="session", content="Invalid", dependencies=("missing",))
+    with pytest.raises(ValueError, match="unknown or future"):
+        original.apply(result, invalid)
+    assert original.history == before_history
+    assert original.scheduler.model_dump() == before_scheduler
+    assert original.operations == before_operations
+
+
+def test_session_accepts_events_without_accepting_storage_envelopes():
+    creation = SessionStartedEvent(
+        session_id="session", config=AgentSessionConfig(max_operations_per_run=4)
+    )
+    session = AgentSession.from_history((creation,))
+    envelope = EventEnvelope(
+        event=UserMessageEvent(session_id="session", content="Run"),
+        event_index=1,
+        recorded_at=datetime.now(UTC),
+    )
+    with pytest.raises(TypeError, match="domain events"):
+        session.apply(envelope)
+    assert session.history == (creation,)
+    assert session.apply(envelope.event).history == (creation, envelope.event)
+
+
+@pytest.mark.parametrize("corruption", ["gap", "duplicate", "order", "foreign"])
+async def test_runtime_checks_log_metadata_before_domain_replay(corruption):
+    creation = SessionStartedEvent(
+        session_id="session", config=AgentSessionConfig(max_operations_per_run=4)
+    )
+    history = [
+        EventEnvelope(event=event, event_index=index, recorded_at=datetime.now(UTC))
+        for index, event in enumerate(
+            (creation, UserMessageEvent(session_id="session", content="Run"))
+        )
+    ]
+    if corruption == "order":
+        history.reverse()
+    elif corruption == "foreign":
+        history[1] = history[1].model_copy(
+            update={
+                "event": history[1].event.model_copy(update={"session_id": "another"}),
+            }
+        )
+    else:
+        history[1] = history[1].model_copy(update={"event_index": 2 if corruption == "gap" else 0})
+
+    class EventStore:
+        async def read_session_start(self, *, session_id):
+            return creation
+
+        async def read_history(self, *, session_id, index=0):
+            return history[index:]
+
+    with pytest.raises(ValueError, match=r"event index|different agent session"):
+        await runtime_for(EventStore()).restore(session_id="session")
+
+
+@pytest.mark.parametrize("corruption", ["index", "event", "mutation", "missing"])
+async def test_runtime_checks_append_receipt_before_using_next_session(tmp_path, corruption):
+    calls, observed = [], []
+
+    class CheckedProvider:
+        async def complete(self, context):
+            calls.append(context.operation.event_id)
+            return ModelCallFinishedEvent(
+                session_id=context.session_id,
+                operation_id=context.operation.operation_id,
+                content="Done",
+            )
+
+    class BadReceipt(SqliteRuntimeStore):
+        corrupted = False
+
+        async def append(self, **kwargs):
+            envelopes = await super().append(**kwargs)
+            if not self.corrupted and isinstance(kwargs["events"][0], ModelCallRequestedEvent):
+                self.corrupted = True
+                if corruption == "missing":
+                    return []
+                envelope = envelopes[0]
+                if corruption == "mutation":
+                    object.__setattr__(kwargs["events"][0], "prompt", "injected")
+                    return envelopes
+                if corruption == "index":
+                    return [envelope.model_copy(update={"event_index": envelope.event_index + 1})]
+                return [
+                    envelope.model_copy(
+                        update={
+                            "event": envelope.event.model_copy(update={"prompt": "injected"}),
+                        }
+                    )
+                ]
+            return envelopes
+
+    async def observe(envelope, call_next):
+        observed.append(envelope.event)
+        await call_next(envelope)
+
+    store = BadReceipt(tmp_path / "runtime.db")
+    runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        provider=CheckedProvider(),
+        extensions=(Extension(id="observe", version="1", event_commit=(observe,)),),
+    )
+    await runtime.initialize()
+    await runtime.submit_message(session_id="session", content="Run")
+    with pytest.raises(ValueError, match=r"event index|different events"):
+        await runtime.run(session_id="session")
+    assert not calls
+    assert not any(isinstance(event, ModelCallRequestedEvent) for event in observed)
+    await runtime.run(session_id="session")
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("after_commit", [False, True])
+async def test_failed_append_keeps_current_session_unadvanced(tmp_path, monkeypatch, after_commit):
+    snapshots = []
+    apply_events = AgentSession.apply
+
+    def prepare(session, *events):
+        updated = apply_events(session, *events)
+        if any(isinstance(event, ModelCallRequestedEvent) for event in events):
+            snapshots.append((session, updated))
+        return updated
+
+    class InterruptedStore(SqliteRuntimeStore):
+        interrupted = False
+
+        async def append(self, **kwargs):
+            if not self.interrupted and isinstance(kwargs["events"][0], ModelCallRequestedEvent):
+                self.interrupted = True
+                current, proposed = snapshots[-1]
+                assert current.active_operation is None
+                assert proposed.active_operation is not None
+                assert proposed.next_event_index == current.next_event_index + 1
+                if after_commit:
+                    await super().append(**kwargs)
+                raise RuntimeError("append interrupted")
+            return await super().append(**kwargs)
+
+    monkeypatch.setattr(AgentSession, "apply", prepare)
+    store = InterruptedStore(tmp_path / "runtime.db")
+    runtime = runtime_for(store)
+    await runtime.initialize()
+    await runtime.submit_message(session_id="session", content="Run")
+    with pytest.raises(RuntimeError, match="append interrupted"):
+        await runtime.run(session_id="session")
+    current, proposed = snapshots[0]
+    assert current.active_operation is None and len(current.history) == 2
+    assert proposed.active_operation is not None and len(proposed.history) == 3
+    history = await runtime.history(session_id="session")
+    assert tuple(item.event for item in history) == (
+        proposed.history if after_commit else current.history
+    )
+    await store.rebuild_scheduling_projection()
+    await runtime.run_ready()
+    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert current.active_operation is None and len(current.history) == 2
+
+
+async def test_runtime_does_not_reapply_prepared_requests_after_commit(tmp_path, monkeypatch):
+    applied = Counter()
+    transition = AgentSession._apply_event
+
+    def apply_one(session, event):
+        applied[event.event_id] += 1
+        transition(session, event)
+
+    monkeypatch.setattr(AgentSession, "_apply_event", apply_one)
+    runtime = runtime_for(SqliteRuntimeStore(tmp_path / "runtime.db"))
+    await runtime.initialize()
+    await runtime.submit_message(session_id="session", content="Run")
+    await runtime.run(session_id="session")
+    requests = [
+        envelope.event
+        for envelope in await runtime.history(session_id="session")
+        if isinstance(envelope.event, ModelCallRequestedEvent)
+    ]
+    assert len(requests) == 1
+    assert applied[requests[0].event_id] == 1
+
+
+async def test_runtime_restores_domain_state_from_the_event_stream_alone():
+    config = AgentSessionConfig(max_operations_per_run=4)
+    history = [
+        EventEnvelope(
+            event=SessionStartedEvent(session_id="session", config=config),
+            event_index=0,
+            recorded_at=datetime.now(UTC),
+        )
+    ]
+
+    class EventStore:
+        async def read_session_start(self, *, session_id):
+            assert session_id == "session"
+            return history[0].event
+
+        async def read_history(self, *, session_id, index=0):
+            assert session_id == "session"
+            return history[index:]
+
+    restored = await runtime_for(EventStore()).restore(session_id="session")
+    assert isinstance(restored, AgentSession)
+    assert restored.config == config
+    assert restored.history == tuple(item.event for item in history)
+
+
 async def test_creation_is_an_atomic_idempotent_observable_fact(tmp_path):
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     observed = []
 
-    async def observe(envelope):
+    async def observe(envelope, call_next):
         observed.append(envelope)
+        await call_next(envelope)
 
     runtime = runtime_for(
         store, extensions=(Extension(id="observe", version="1", event_commit=(observe,)),)
@@ -55,7 +358,8 @@ async def test_creation_is_an_atomic_idempotent_observable_fact(tmp_path):
         runtime.create_session(session_id="session", metadata={"title": "work"}),
         runtime.create_session(session_id="session", metadata={"title": "work"}),
     )
-    assert first == second
+    assert isinstance(first, AgentSession) and isinstance(second, AgentSession)
+    assert first.history == second.history
     history = await runtime.history(session_id="session")
     assert len(history) == len(observed) == 1
     assert observed == history
@@ -63,7 +367,8 @@ async def test_creation_is_an_atomic_idempotent_observable_fact(tmp_path):
     assert history[0].event.config == first.config
     assert history[0].event.binding == first.binding
     assert history[0].event.metadata == {"title": "work"}
-    assert first.created_at == history[0].recorded_at
+    assert first.history == (history[0].event,)
+    assert history[0].recorded_at.tzinfo is not None
     await runtime.create_session(session_id="session", metadata={"title": "work"})
     assert len(observed) == 1
     assert await store.ready_sessions() == []
@@ -83,13 +388,14 @@ async def test_creation_failure_leaves_no_session_or_projection(tmp_path, monkey
     monkeypatch.setattr(store, "_insert_event", fail)
     with pytest.raises(RuntimeError, match="cannot commit"):
         await runtime_for(store).create_session(session_id="session")
-    assert await store.read_session(session_id="session") is None
+    assert await store.read_session_start(session_id="session") is None
     assert await store.read_history(session_id="session") == []
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT count(*) FROM scheduling_projection").fetchone() == (0,)
 
 
-async def test_event_history_owns_config_and_detects_corrupt_query_projection(tmp_path):
+@pytest.mark.parametrize("column", ["config_json", "binding_json", "metadata_json"])
+async def test_event_history_owns_config_and_detects_corrupt_query_projection(tmp_path, column):
     database = tmp_path / "runtime.db"
     store = SqliteRuntimeStore(database)
     runtime = runtime_for(store)
@@ -97,27 +403,55 @@ async def test_event_history_owns_config_and_detects_corrupt_query_projection(tm
     config = AgentSessionConfig(max_operations_per_run=4, system_prompt="Original")
     await runtime.create_session(session_id="session", config=config, metadata={"title": "one"})
     await runtime.submit_message(session_id="session", content="hello")
-    assert (await runtime.run(session_id="session")).state == RunState.COMPLETED
+    await runtime.run(session_id="session")
     repeated = await runtime.create_session(
         session_id="session", config=config, metadata={"title": "one"}
     )
-    assert repeated == await store.read_session(session_id="session")
     history = await runtime.history(session_id="session")
-    rebuilt = AgentSession.from_history(history)
-    assert rebuilt.record.config == config
+    assert isinstance(repeated, AgentSession)
+    assert repeated.history == tuple(item.event for item in history)
+    assert await store.read_session_start(session_id="session") == history[0].event
+    rebuilt = AgentSession.from_history(item.event for item in history)
+    assert rebuilt.config == config
     assert rebuilt.metadata == {"title": "one"}
     assert not hasattr(rebuilt, "run_owner")
     assert not hasattr(rebuilt, "run_start_event_index")
+    corrupted = {
+        "config_json": config.model_copy(update={"system_prompt": "Changed"}).model_dump_json(),
+        "binding_json": SessionBinding(profile_name="changed").canonical_json(),
+        "metadata_json": '{"title": "changed"}',
+    }
     with sqlite3.connect(database) as connection:
         connection.execute(
-            "UPDATE agent_sessions SET config_json = ?",
-            (config.model_copy(update={"system_prompt": "Changed"}).model_dump_json(),),
+            f"UPDATE agent_sessions SET {column} = ?",
+            (corrupted[column],),
         )
     with pytest.raises(ValueError, match="creation fact"):
-        await runtime.restore(session_id="session")
-    assert AgentSession.from_history(history).record.config == config
+        await store.read_session_start(session_id="session")
+    assert await store.read_history(session_id="session") == history
+    assert await store.read_history(session_id="session", index=1) == history[1:]
     with pytest.raises(ValueError, match="creation fact"):
-        AgentSession.from_history(history[1:])
+        await runtime.restore(session_id="session")
+    assert AgentSession.from_history(item.event for item in history).config == config
+    with pytest.raises(ValueError, match="creation fact"):
+        AgentSession.from_history(item.event for item in history[1:])
+
+
+async def test_storage_does_not_synthesize_missing_creation_from_the_query_projection(tmp_path):
+    database = tmp_path / "runtime.db"
+    store = SqliteRuntimeStore(database)
+    await store.initialize()
+    await store.create_session(
+        event=SessionStartedEvent(
+            session_id="session", config=AgentSessionConfig(max_operations_per_run=4)
+        )
+    )
+    with sqlite3.connect(database) as connection:
+        connection.execute("DELETE FROM events")
+    with pytest.raises(ValueError, match="creation fact"):
+        await store.read_session_start(session_id="session")
+    with pytest.raises(ValueError, match="creation fact"):
+        await runtime_for(store).restore(session_id="session")
 
 
 async def test_model_request_is_built_once_per_attempt_not_per_wrapper_call(tmp_path, monkeypatch):
@@ -146,7 +480,7 @@ async def test_model_request_is_built_once_per_attempt_not_per_wrapper_call(tmp_
 
     async def repeat(context, call_next):
         assert not hasattr(context, "session")
-        assert not hasattr(context, "run_id")
+        assert context.run_id and context.event_id and context.attempt_id
         seen.append(context.model_request)
         await call_next(context)
         return await call_next(context)
@@ -158,7 +492,7 @@ async def test_model_request_is_built_once_per_attempt_not_per_wrapper_call(tmp_
             Extension(
                 id="inspect",
                 version="1",
-                model_call=CallContributions(interceptors=(Inspect(),), control_wrappers=(repeat,)),
+                model_call=CallContributions(interceptors=(Inspect(),), wrappers=(repeat,)),
             ),
         ),
     )
@@ -185,30 +519,23 @@ def test_claim_states_exclude_invalid_combinations(payload):
         TypeAdapter(ToolExecutionClaim).validate_python(payload)
 
 
-def test_interception_contexts_enforce_phase_and_reply_shape():
-    operation = Operation(kind="tool", name="echo")
-    request = ApprovalRequest(prompt="Reply", allowed_actors=("operator",))
-    response = ApprovalResponse(request_id=request.request_id, actor_id="operator", approved=True)
-    with pytest.raises(ValueError, match="matching request"):
-        BeforeInterception(session_id="session", operation=operation, response=response)
-    with pytest.raises(ValueError, match="matching request"):
-        BeforeInterception(
-            session_id="session", operation=operation, request=request, response=response
-        )
+def test_interception_contexts_enforce_phase_and_continuation_shape():
+    operation = tool_call_request(name="echo")
+    with pytest.raises(TypeError):
+        BeforeInterception(session_id="session", operation=operation, response=True)
     with pytest.raises(TypeError):
         AfterInterception(session_id="session", operation=operation)
-    before = BeforeInterception(
-        session_id="session",
-        operation=operation,
-        request=request,
-        response=response,
-        responded_at=datetime.now(UTC),
-    )
+    before = BeforeInterception(session_id="session", operation=operation)
     assert not hasattr(before, "result")
+    assert before.children == () and before.child("missing") is None
     after = AfterInterception(
         session_id="session",
         operation=operation,
-        result=ReasoningEvent(session_id="session", content="done"),
+        result=ModelCallFinishedEvent(
+            session_id="session",
+            operation_id=operation.operation_id,
+            content="done",
+        ),
     )
     assert not hasattr(after, "response")
     with pytest.raises(ValueError, match="after context"):
@@ -227,7 +554,9 @@ def test_creation_config_cannot_disagree_with_profile_binding():
 def test_model_invocation_requires_the_prepared_request():
     with pytest.raises(ValueError, match="prepared model request"):
         OperationContext(
-            call=CallContext(session_id="session", operation=Operation(kind="model", name="model")),
+            call=CallContext(
+                session_id="session", operation=model_call_request(session_id="session")
+            ),
             run_id="run",
             event_id="event",
             attempt_id="attempt",

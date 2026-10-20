@@ -5,8 +5,7 @@ from typing import Literal
 
 from pydantic import JsonValue
 
-from dura_agent.core.execution import bind_interceptors
-from dura_agent.core.model import ModelProvider
+from dura_agent.core.execution import ModelProvider, bind_interceptors
 from dura_agent.core.profile import AgentProfile
 from dura_agent.core.session import AgentSessionConfig
 from dura_agent.core.session.models import ExtensionBinding, SessionBinding
@@ -45,13 +44,17 @@ def create_runtime(
     )
     extension_bindings: list[ExtensionBinding] = []
     for extension in extensions:
-        points: list[Literal["tools", "model_call", "tool_call"]] = []
+        if not extension.bind_to_session:
+            continue
+        points: list[Literal["tools", "model_call", "tool_call", "run"]] = []
         if extension.tools:
             points.append("tools")
-        if extension.model_call.control_wrappers or extension.model_call.interceptors:
+        if extension.model_call.wrappers or extension.model_call.interceptors:
             points.append("model_call")
-        if extension.tool_call.control_wrappers or extension.tool_call.interceptors:
+        if extension.tool_call.wrappers or extension.tool_call.interceptors:
             points.append("tool_call")
+        if extension.run:
+            points.append("run")
         if points:
             extension_bindings.append(
                 ExtensionBinding(
@@ -72,31 +75,25 @@ def create_runtime(
         provider=provider,
         tools=tools,
         tool_executions=tool_executions,
-        model_call_observers=tuple(
-            item for extension in extensions for item in extension.model_call.observers
-        ),
         model_call_wrappers=tuple(
-            item for extension in extensions for item in extension.model_call.control_wrappers
-        ),
-        tool_call_observers=tuple(
-            item for extension in extensions for item in extension.tool_call.observers
+            item for extension in extensions for item in extension.model_call.wrappers
         ),
         tool_call_wrappers=tuple(
-            item for extension in extensions for item in extension.tool_call.control_wrappers
+            item for extension in extensions for item in extension.tool_call.wrappers
         ),
     )
     return AgentRuntime(
         store=store,
         operation_handler=operation_handler,
         model_tools=tools.definitions(),
-        run_observers=tuple(item for extension in extensions for item in extension.run),
+        run_wrappers=tuple(item for extension in extensions for item in extension.run),
         default_session_config=default_session_config,
         default_session_metadata=default_session_metadata,
         session_binding=binding,
         run_lease_seconds=run_lease_seconds,
         model_call_interceptors=model_interceptors,
         tool_call_interceptors=tool_interceptors,
-        event_observers=tuple(item for extension in extensions for item in extension.event_commit),
+        event_wrappers=tuple(item for extension in extensions for item in extension.event_commit),
         operation_timeout_seconds=operation_timeout_seconds,
     )
 

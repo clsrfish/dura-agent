@@ -12,10 +12,9 @@ from pydantic import JsonValue
 from tool_arguments import EmptyArguments
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
-from dura_agent.core.events import OperationCompletedEvent, ReasoningEvent
-from dura_agent.core.execution import LifecycleObserver, OperationHandler, RunContext
-from dura_agent.core.model import ModelRequest, ModelResponse
-from dura_agent.core.session.models import RunState
+from dura_agent.core._async import best_effort
+from dura_agent.core.execution import CallContext, OperationHandler, RunContext
+from dura_agent.core.session.events import ModelCallFinishedEvent
 from dura_agent.core.storage import RunLeaseLostError
 from dura_agent.core.tools import BoundTool, ToolDefinition, ToolRegistry
 from dura_agent.core.tools.contracts import ToolCall
@@ -54,7 +53,7 @@ class BlockingProvider:
         self.trace: list[str] = []
         self.task: asyncio.Task[Any] | None = None
 
-    async def complete(self, request: ModelRequest) -> ModelResponse:
+    async def complete(self, context: CallContext) -> ModelCallFinishedEvent:
         self.task = asyncio.current_task()
         self.started.set()
         try:
@@ -69,7 +68,9 @@ class BlockingProvider:
             self.trace.append("cleanup finished")
             self.cleaned.set()
         # A callback may swallow cancellation and return executable output too late.
-        return ModelResponse(
+        return ModelCallFinishedEvent(
+            session_id=context.session_id,
+            operation_id=context.operation.operation_id,
             content="late success",
             tool_calls=(ToolCall(tool_call_id="late-call", name="next_tool", arguments={}),),
         )
@@ -112,11 +113,10 @@ async def make_runtime(
 
 async def assert_no_late_success(
     runtime: AgentRuntime, tool_calls: list[dict[str, JsonValue]]
-) -> list[OperationCompletedEvent]:
+) -> list[ModelCallFinishedEvent]:
     events = [envelope.event for envelope in await runtime.history(**KEY)]
-    assert not any(isinstance(event, ReasoningEvent) for event in events)
-    completed = [event for event in events if isinstance(event, OperationCompletedEvent)]
-    assert all(event.outcome != "succeeded" for event in completed)
+    completed = [event for event in events if isinstance(event, ModelCallFinishedEvent)]
+    assert all(event.outcome == "failed" and event.content is None for event in completed)
     assert tool_calls == []
     return completed
 
@@ -217,7 +217,6 @@ async def test_runtime_joins_late_provider_without_persisting_or_dispatching(
         completed = await assert_no_late_success(runtime, tool_calls)
         if cause == "timeout":
             assert len(completed) == 1
-            assert completed[0].outcome == "failed"
             assert "TimeoutError" in (completed[0].error or "")
         else:
             assert completed == []
@@ -226,36 +225,43 @@ async def test_runtime_joins_late_provider_without_persisting_or_dispatching(
 
 
 @pytest.mark.parametrize("cause", ["cancel", "timeout"])
-async def test_run_observer_cleanup_finishes_before_run_continues(
+async def test_run_wrapper_cleanup_finishes_before_run_continues(
     tmp_path: Path, cause: str
 ) -> None:
     started, cleanup_started, finish_cleanup, cleaned = (asyncio.Event() for _ in range(4))
-    observer_task: asyncio.Task[Any] | None = None
+    wrapper_task: asyncio.Task[Any] | None = None
     action_called = asyncio.Event()
 
-    async def observe(context: RunContext) -> None:
-        nonlocal observer_task
-        observer_task = asyncio.current_task()
+    async def instrument(context: RunContext, call_next):
+        nonlocal wrapper_task
+        wrapper_task = asyncio.current_task()
         started.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            cleanup_started.set()
-            await finish_cleanup.wait()
-            cleaned.set()
+        async with best_effort(
+            "run instrumentation", timeout_seconds=0.01 if cause == "timeout" else 30
+        ):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleanup_started.set()
+                await finish_cleanup.wait()
+                cleaned.set()
+        return await call_next(context)
 
-    async def operation(*_: Any) -> ReasoningEvent:
+    async def operation(context) -> ModelCallFinishedEvent:
         assert cleaned.is_set()
         action_called.set()
-        return ReasoningEvent(session_id="session", content="done")
+        return ModelCallFinishedEvent(
+            session_id="session",
+            operation_id=context.call.operation.operation_id,
+            content="done",
+        )
 
     runtime = AgentRuntime(
-        store=SqliteRuntimeStore(tmp_path / "observer.db"),
+        store=SqliteRuntimeStore(tmp_path / "middleware.db"),
         operation_handler=OperationHandler(execute=operation),
-        run_observers=(LifecycleObserver(started=observe),),
+        run_wrappers=(instrument,),
         operation_timeout_seconds=30,
     )
-    runtime._observation_timeout_seconds = 0.01 if cause == "timeout" else 30
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="hello")
     running = asyncio.create_task(runtime.run(**KEY))
@@ -277,18 +283,17 @@ async def test_run_observer_cleanup_finishes_before_run_continues(
                 await asyncio.wait_for(running, 3)
             assert not action_called.is_set()
         else:
-            outcome = await asyncio.wait_for(running, 3)
-            assert outcome.state == RunState.COMPLETED
+            assert await asyncio.wait_for(running, 3) is None
             assert action_called.is_set()
         assert cleaned.is_set()
-        assert observer_task is not None and observer_task.done()
+        assert wrapper_task is not None and wrapper_task.done()
     finally:
         finish_cleanup.set()
         if not running.done():
             running.cancel()
         await asyncio.gather(running, return_exceptions=True)
-        if observer_task is not None:
-            await asyncio.gather(observer_task, return_exceptions=True)
+        if wrapper_task is not None:
+            await asyncio.gather(wrapper_task, return_exceptions=True)
 
 
 @pytest.mark.parametrize("returns_awaitable", [False, True], ids=["value", "awaitable"])

@@ -4,8 +4,8 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from dura_agent.core.model import ModelSettings
 from dura_agent.core.profile import AgentProfile, ExtensionSpec, ResourceDocument
+from dura_agent.core.session.models import ModelSettings
 from dura_agent.profiles.documents import AgentCatalog, AgentDocument
 from dura_agent.profiles.frontmatter import parse_frontmatter
 

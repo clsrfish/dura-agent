@@ -4,22 +4,17 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from execution_helpers import model_result
 from pydantic import BaseModel, ConfigDict
 from test_event_runtime import KEY, Provider
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
-from dura_agent.core.events import (
-    ApprovalRequestedEvent,
-    ApprovalResolvedEvent,
-    OperationCompletedEvent,
-    OperationStartedEvent,
+from dura_agent.core.execution import Continue
+from dura_agent.core.session.events import (
     ToolCallDispatchedEvent,
     ToolCallFinishedEvent,
 )
-from dura_agent.core.execution import Continue
-from dura_agent.core.model import ModelResponse, ToolModelMessage
-from dura_agent.core.session.models import RunState
 from dura_agent.core.tools import BoundTool, FunctionTool, ToolCall, ToolDefinition, ToolDispatch
 from dura_agent.extensions import CallContributions, Extension
 
@@ -51,12 +46,11 @@ class RenderDocument:
                 "required": ["artifact_id"],
                 "additionalProperties": False,
             },
-            allowed_actors=("renderer",),
         )
 
 
 def render_call():
-    return ModelResponse(
+    return model_result(
         content="",
         tool_calls=(
             ToolCall(
@@ -91,8 +85,9 @@ async def test_worker_consumes_the_same_tool_protocol_without_hitl(
                 assert context.result.outcome == outcome
             return Continue()
 
-    async def committed(envelope):
+    async def committed(envelope, call_next):
         observed.append(envelope.event)
+        await call_next(envelope)
 
     database = tmp_path / "runtime.db"
 
@@ -123,7 +118,8 @@ async def test_worker_consumes_the_same_tool_protocol_without_hitl(
     runtime, _ = assemble(Provider(render_call()))
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Render")
-    assert (await runtime.run(**KEY)).state == RunState.WAITING
+    await runtime.run(**KEY)
+    assert (await runtime.restore(**KEY)).active_operation.waiting is not None
     (dispatch,) = [event for event in observed if isinstance(event, ToolCallDispatchedEvent)]
     assert dispatch.tool_name == "render_document"
     assert dispatch.request.arguments == {"document_id": "document", "format": "pdf"}
@@ -134,18 +130,10 @@ async def test_worker_consumes_the_same_tool_protocol_without_hitl(
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT count(*) FROM tool_executions").fetchone() == (0,)
 
-    provider = Provider(ModelResponse(content="Done"))
+    provider = Provider(model_result(content="Done"))
     runtime, store = assemble(provider)
-    submission = dict(
-        **KEY,
-        tool_call_id="render",
-        request_id=dispatch.request.request_id,
-        actor_id="renderer",
-    )
-    for update, message in (
-        ({"actor_id": "intruder", "result": {"artifact_id": "pdf"}}, "actor"),
-        ({"result": {"unexpected": True}}, "schema"),
-    ):
+    submission = dict(**KEY, tool_call_id="render", request_id=dispatch.request.request_id)
+    for update, message in (({"result": {"unexpected": True}}, "schema"),):
         with pytest.raises(ValueError, match=message):
             await runtime.submit_tool_result(**(submission | update))
     result = {"artifact_id": "pdf"} if outcome == "succeeded" else {"error": "renderer offline"}
@@ -153,7 +141,8 @@ async def test_worker_consumes_the_same_tool_protocol_without_hitl(
     assert receipt.created
     assert receipt.event.causation_id == dispatch.event_id
     assert receipt.event.correlation_id == dispatch.correlation_id
-    assert (await runtime.run_ready())[0].outcome.state == RunState.COMPLETED
+    await runtime.run_ready()
+    assert (await runtime.restore(**KEY)).next_operation() is None
     assert phases == ["before", "after"]
     assert tool.prepared == [RenderArguments(document_id="document")]
     assert not (
@@ -170,24 +159,23 @@ async def test_worker_consumes_the_same_tool_protocol_without_hitl(
             result=result,
         )
     events = [entry.event for entry in await runtime.history(**KEY)]
-    assert not any(
-        isinstance(event, (ApprovalRequestedEvent, ApprovalResolvedEvent)) for event in events
-    )
+    assert not any("approval" in event.event_type for event in events)
     assert [event for event in events if isinstance(event, ToolCallFinishedEvent)] == [
         receipt.event
     ]
     assert len([event for event in events if isinstance(event, ToolCallDispatchedEvent)]) == 1
-    assert isinstance(provider.requests[-1][-1], ToolModelMessage)
-    assert provider.requests[-1][-1].result == result
+    assert isinstance(provider.requests[-1].events[-1], ToolCallFinishedEvent)
+    assert provider.requests[-1].events[-1].result == result
     await store.rebuild_scheduling_projection()
-    assert await runtime.run_ready() == []
+    await runtime.run_ready()
+    assert [entry.event for entry in await runtime.history(**KEY)] == events
 
 
-async def test_tool_result_survives_interruption_before_settlement(tmp_path: Path) -> None:
+async def test_tool_result_survives_interruption_before_finished(tmp_path: Path) -> None:
     class InterruptedStore(SqliteRuntimeStore):
         async def append(self, **kwargs):
             if any(
-                isinstance(event, OperationCompletedEvent) and event.operation_id == "render"
+                isinstance(event, ToolCallFinishedEvent) and event.operation_id == "render"
                 for event in kwargs["events"]
             ):
                 raise asyncio.CancelledError()
@@ -225,19 +213,19 @@ async def test_tool_result_survives_interruption_before_settlement(tmp_path: Pat
         **KEY,
         tool_call_id="render",
         request_id=dispatch.request.request_id,
-        actor_id="renderer",
         result={"artifact_id": "pdf"},
     )
     with pytest.raises(asyncio.CancelledError):
         await runtime.run(**KEY)
-    runtime = assemble(SqliteRuntimeStore(database), Provider(ModelResponse(content="Done")))
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
+    runtime = assemble(SqliteRuntimeStore(database), Provider(model_result(content="Done")))
+    await runtime.run(**KEY)
+    assert (await runtime.restore(**KEY)).next_operation() is None
     assert len(tool.prepared) == 1
     events = [item.event for item in await runtime.history(**KEY)]
     assert sum(isinstance(event, ToolCallFinishedEvent) for event in events) == 1
     assert (
         sum(
-            isinstance(event, OperationStartedEvent) and event.operation_id == "render"
+            isinstance(event, ToolCallDispatchedEvent) and event.operation_id == "render"
             for event in events
         )
         == 1
@@ -286,17 +274,16 @@ async def test_function_handler_only_consumes_committed_calls_and_recovers(
                 raise asyncio.CancelledError()
             return await super().enqueue(**kwargs)
 
-        async def promote_next(self, **kwargs):
-            envelope = await super().promote_next(**kwargs)
+        async def pending_result(self, **kwargs):
+            result = await super().pending_result(**kwargs)
             if (
-                envelope is not None
-                and isinstance(envelope.event, ToolCallFinishedEvent)
+                isinstance(result, ToolCallFinishedEvent)
                 and phase == "after_promotion"
                 and not self.interrupted
             ):
                 self.interrupted = True
                 raise asyncio.CancelledError()
-            return envelope
+            return result
 
     database = tmp_path / "runtime.db"
     effects = []
@@ -341,8 +328,9 @@ async def test_function_handler_only_consumes_committed_calls_and_recovers(
     with pytest.raises(asyncio.CancelledError):
         await runtime.run(**KEY)
     assert effects == ([] if phase in ("before_dispatch", "after_dispatch") else ["document"])
-    runtime = assemble(SqliteRuntimeStore(database), Provider(ModelResponse(content="Done")))
-    assert (await runtime.run_ready())[0].outcome.state == RunState.COMPLETED
+    runtime = assemble(SqliteRuntimeStore(database), Provider(model_result(content="Done")))
+    await runtime.run_ready()
+    assert (await runtime.restore(**KEY)).next_operation() is None
     assert effects == ["document"]
     events = [item.event for item in await runtime.history(**KEY)]
     (dispatch,) = [e for e in events if isinstance(e, ToolCallDispatchedEvent)]
@@ -351,10 +339,6 @@ async def test_function_handler_only_consumes_committed_calls_and_recovers(
     assert result.causation_id == dispatch.event_id
     assert result.correlation_id == dispatch.correlation_id
     assert result.operation_id == dispatch.operation_id
-    assert (
-        sum(isinstance(e, OperationStartedEvent) and e.operation_id == "render" for e in events)
-        == 1
-    )
 
 
 async def test_any_tool_consumer_can_return_the_same_result_protocol(tmp_path: Path) -> None:
@@ -364,22 +348,22 @@ async def test_any_tool_consumer_can_return_the_same_result_protocol(tmp_path: P
         effects.append(arguments)
         return {"artifact_id": "unexpected"}
 
-    async def consume(envelope):
+    async def consume(envelope, call_next):
         event = envelope.event
         if isinstance(event, ToolCallDispatchedEvent):
             await runtime.submit_tool_result(
                 **KEY,
                 tool_call_id=event.tool_call_id,
                 request_id=event.request.request_id,
-                actor_id="renderer",
                 result={"artifact_id": "pdf"},
             )
+        await call_next(envelope)
 
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime(
         store=store,
         tool_executions=store,
-        provider=Provider(render_call(), ModelResponse(content="Done")),
+        provider=Provider(render_call(), model_result(content="Done")),
         extensions=(
             Extension(
                 id="rendering",
@@ -400,18 +384,19 @@ async def test_any_tool_consumer_can_return_the_same_result_protocol(tmp_path: P
     )
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Render")
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
+    await runtime.run(**KEY)
+    assert (await runtime.restore(**KEY)).next_operation() is None
     assert effects == []
     assert "execution" not in ToolDefinition.model_fields
     history = await runtime.history(**KEY)
     (result,) = [e.event for e in history if isinstance(e.event, ToolCallFinishedEvent)]
-    assert result.actor_id == "renderer"
+    assert "actor_id" not in type(result).model_fields
     assert result.result == {"artifact_id": "pdf"}
 
 
 async def test_unknown_tool_result_requires_reconciliation_not_reexecution(tmp_path: Path) -> None:
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
-    provider = Provider(render_call(), ModelResponse(content="Done"))
+    provider = Provider(render_call(), model_result(content="Done"))
     runtime = create_runtime(
         store=store,
         tool_executions=store,
@@ -437,29 +422,29 @@ async def test_unknown_tool_result_requires_reconciliation_not_reexecution(tmp_p
         **KEY,
         tool_call_id="render",
         request_id=dispatch.request.request_id,
-        actor_id="renderer",
         outcome="unknown",
         result="Connection lost after sending work",
     )
-    assert (await runtime.run(**KEY)).state == RunState.BLOCKED
+    await runtime.run(**KEY)
     session = await runtime.restore(**KEY)
+    assert session.active_operation.blocked
     assert len(session.pending_tool_calls()) == 1
-    from dura_agent.runtime.model_context import project_model_messages
+    from dura_agent.runtime.model_context import project_model_events
 
     assert not any(
-        isinstance(message, ToolModelMessage) for message in project_model_messages(session)
+        isinstance(event, ToolCallFinishedEvent) for event in project_model_events(session)
     )
-    assert await runtime.run_ready() == []
+    await runtime.run_ready()
+    assert (await runtime.restore(**KEY)).history == session.history
     await runtime.resolve_operation(
         **KEY,
         operation_id="render",
-        actor_id="operator",
-        reason="Confirmed rendered artifact",
         outcome="succeeded",
         result={"artifact_id": "pdf"},
     )
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
-    assert provider.requests[-1][-1].result == {"artifact_id": "pdf"}
+    await runtime.run(**KEY)
+    assert (await runtime.restore(**KEY)).next_operation() is None
+    assert provider.requests[-1].events[-1].result == {"artifact_id": "pdf"}
 
 
 async def test_runtime_rejects_inline_tool_results(tmp_path: Path) -> None:
@@ -467,7 +452,7 @@ async def test_runtime_rejects_inline_tool_results(tmp_path: Path) -> None:
     runtime = create_runtime(
         store=store,
         tool_executions=store,
-        provider=Provider(render_call()),
+        provider=Provider(render_call(), model_result(content="Stopped")),
     )
     original = runtime._operation_handler
 
@@ -487,10 +472,18 @@ async def test_runtime_rejects_inline_tool_results(tmp_path: Path) -> None:
     await runtime.submit_message(**KEY, content="Render")
     with pytest.raises(ValueError, match="must dispatch a call"):
         await runtime.run(**KEY)
-    assert (await runtime.restore(**KEY)).active_operation.blocked
-    assert not any(
-        isinstance(item.event, ToolCallFinishedEvent) for item in await runtime.history(**KEY)
-    )
+    operation = (await runtime.restore(**KEY)).operations["render"]
+    assert operation.dispatch is None
+    assert operation.outcome == "failed"
+    assert "must dispatch a call" in operation.tool_result.result
+    await runtime.run(**KEY)
+    assert (await runtime.restore(**KEY)).next_operation() is None
+    results = [
+        item.event
+        for item in await runtime.history(**KEY)
+        if isinstance(item.event, ToolCallFinishedEvent)
+    ]
+    assert results == [operation.tool_result]
 
 
 async def test_function_result_is_committed_before_after_interceptors(tmp_path: Path) -> None:
@@ -506,13 +499,12 @@ async def test_function_result_is_committed_before_after_interceptors(tmp_path: 
 
         async def intercept(self, context):
             history = await store.read_history(**KEY)
-            (result,) = [
-                item.event for item in history if isinstance(item.event, ToolCallFinishedEvent)
-            ]
+            assert not any(isinstance(item.event, ToolCallFinishedEvent) for item in history)
+            result = await store.read_response(**KEY, request_id=context.result.request_id)
             assert result == context.result
             raise RuntimeError("settlement unavailable")
 
-    provider = Provider(render_call(), ModelResponse(content="Done"))
+    provider = Provider(render_call(), model_result(content="Done"))
     runtime = create_runtime(
         store=store,
         tool_executions=store,
@@ -541,25 +533,24 @@ async def test_function_result_is_committed_before_after_interceptors(tmp_path: 
         await runtime.run(**KEY)
     state = (await runtime.restore(**KEY)).active_operation
     assert state.blocked
-    assert state.completed.details == {"committed_result_id": state.tool_result.event_id}
+    assert state.tool_result is None
+    saved = await store.read_response(**KEY, request_id=state.dispatch.request.request_id)
+    assert state.failure.details == {"pending_result_id": saved.event_id}
     with pytest.raises(ValueError, match="cannot replace"):
         await runtime.resolve_operation(
             **KEY,
             operation_id="render",
-            actor_id="operator",
-            reason="Repair",
             outcome="succeeded",
             result={"artifact_id": "altered"},
         )
     await runtime.resolve_operation(
         **KEY,
         operation_id="render",
-        actor_id="operator",
-        reason="Handled settlement",
         outcome="succeeded",
-        result=state.tool_result.result,
+        result=saved.result,
     )
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
+    await runtime.run(**KEY)
+    assert (await runtime.restore(**KEY)).next_operation() is None
     assert effects == ["document"]
     assert (
         sum(isinstance(e.event, ToolCallFinishedEvent) for e in await runtime.history(**KEY)) == 1

@@ -2,16 +2,15 @@ from inspect import signature
 from pathlib import Path
 
 import pytest
+from execution_helpers import model_result
 from pydantic import BaseModel, ConfigDict
 from test_event_runtime import KEY, Provider
 from tool_arguments import EmptyArguments
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime, create_runtime_for_profile
-from dura_agent.core.events import ToolCallFinishedEvent
-from dura_agent.core.model import ModelResponse
 from dura_agent.core.profile import AgentProfile, ExtensionSpec, ResourceDocument
-from dura_agent.core.session.models import RunState
+from dura_agent.core.session.events import ModelCallFinishedEvent, ToolCallFinishedEvent
 from dura_agent.core.tools import BoundTool, ToolCatalog, ToolDefinition, ToolNotFoundError
 from dura_agent.core.tools.contracts import ToolCall
 from dura_agent.core.tools.function import FunctionTool
@@ -28,8 +27,8 @@ def test_composition_exposes_one_tool_injection_path() -> None:
     assert "extra_tools" not in signature(create_runtime_for_profile).parameters
 
 
-def echo_request(name: str = "echo", arguments=None) -> ModelResponse:
-    return ModelResponse(
+def echo_request(name: str = "echo", arguments=None) -> ModelCallFinishedEvent:
+    return model_result(
         content="",
         tool_calls=(
             ToolCall(tool_call_id="call", name=name, arguments=arguments or {"text": "hi"}),
@@ -54,13 +53,13 @@ async def test_builtin_skill_and_echo_use_the_same_tool_contribution(tmp_path: P
         store=store,
         tool_executions=store,
         provider=Provider(
-            echo_request("load_skill", {"name": "writer"}), ModelResponse(content="OK")
+            echo_request("load_skill", {"name": "writer"}), model_result(content="OK")
         ),
         extensions=(extension,),
     )
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Write")
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
+    await runtime.run(**KEY)
     event = next(
         item.event
         for item in await runtime.history(**KEY)
@@ -68,7 +67,7 @@ async def test_builtin_skill_and_echo_use_the_same_tool_contribution(tmp_path: P
     )
     assert isinstance(event.result, dict) and event.result["content"] == "Write."
     session = await runtime.restore(**KEY)
-    assert [(item.id, item.version) for item in session.record.binding.extensions] == [
+    assert [(item.id, item.version) for item in session.binding.extensions] == [
         ("builtin_tools", "1")
     ]
 
@@ -78,7 +77,7 @@ async def test_builtin_tools_can_be_selected_through_typed_extension_spec(tmp_pa
     runtime = create_runtime_for_profile(
         store=store,
         tool_executions=store,
-        provider=Provider(echo_request(), ModelResponse(content="Done")),
+        provider=Provider(echo_request(), model_result(content="Done")),
         profile=AgentProfile(
             name="worker",
             relative_path="worker.agent.md",
@@ -90,7 +89,11 @@ async def test_builtin_tools_can_be_selected_through_typed_extension_spec(tmp_pa
     )
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="echo")
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
+    await runtime.run(**KEY)
+    session = await runtime.restore(**KEY)
+    assert session.next_operation() is None
+    assert isinstance(session.last_event, ModelCallFinishedEvent)
+    assert session.last_event.outcome == "succeeded"
 
 
 async def test_resource_tool_from_declarative_extension_persists_missing_resource_failure(
@@ -119,13 +122,13 @@ async def test_resource_tool_from_declarative_extension_persists_missing_resourc
         tool_executions=store,
         provider=Provider(
             echo_request("load_skill_resource", {"name": "writer", "path": "missing"}),
-            ModelResponse(content="Not found"),
+            model_result(content="Not found"),
         ),
         extensions=(extension,),
     )
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Load")
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
+    await runtime.run(**KEY)
     event = next(
         item.event
         for item in await runtime.history(**KEY)
@@ -192,7 +195,9 @@ async def test_tool_extension_identity_and_version_are_bound(tmp_path: Path) -> 
     for changed in (assemble("changed", "1"), assemble("original", "2")):
         with pytest.raises(ValueError, match="execution binding"):
             await changed.restore(**KEY)
-        assert await changed.run_ready() == []
+        history = await runtime.history(**KEY)
+        await changed.run_ready()
+        assert await runtime.history(**KEY) == history
 
 
 async def test_tool_factory_configuration_is_bound_even_with_same_definition(
@@ -272,14 +277,14 @@ async def test_execution_accepts_core_catalog_without_concrete_registry(tmp_path
     runtime = AgentRuntime(
         store=store,
         operation_handler=build_operation_handler(
-            provider=Provider(echo_request(), ModelResponse(content="Done")),
+            provider=Provider(echo_request(), model_result(content="Done")),
             tools=catalog,
             tool_executions=store,
         ),
     )
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Echo")
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
+    await runtime.run(**KEY)
     assert any(
         isinstance(item.event, ToolCallFinishedEvent) and item.event.result == "custom"
         for item in await runtime.history(**KEY)

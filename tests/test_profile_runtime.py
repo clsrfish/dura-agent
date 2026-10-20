@@ -2,18 +2,26 @@ from pathlib import Path
 from typing import ClassVar
 
 import pytest
+from execution_helpers import model_result, submit_confirmation
 from pydantic import BaseModel, JsonValue
 from tool_arguments import EmptyArguments
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime_for_profile
-from dura_agent.core.approval import ApprovalResponse
-from dura_agent.core.events import ApprovalRequestedEvent, ToolCallFinishedEvent
-from dura_agent.core.execution import Continue, InterceptionPhase, InterceptorContext
-from dura_agent.core.model import ModelMessage, ModelRequest, ModelResponse, ModelSettings
+from dura_agent.core.execution import (
+    CallContext,
+    Continue,
+    InterceptionPhase,
+    InterceptorContext,
+    ModelRequest,
+)
 from dura_agent.core.profile import AgentProfile, ExtensionSpec, ResourceDocument
-from dura_agent.core.session.models import RunState
-from dura_agent.core.storage import EventEnvelope
+from dura_agent.core.session.events import (
+    ModelCallFinishedEvent,
+    ToolCallDispatchedEvent,
+    ToolCallFinishedEvent,
+)
+from dura_agent.core.session.models import ModelSettings
 from dura_agent.core.tools import BoundTool, ToolDefinition
 from dura_agent.core.tools.contracts import ToolCall
 from dura_agent.core.tools.function import FunctionTool
@@ -30,17 +38,23 @@ class EmptyConfig(BaseModel):
 
 
 class Provider:
-    def __init__(self, *responses: ModelResponse) -> None:
+    def __init__(self, *responses: ModelCallFinishedEvent) -> None:
         self.responses = iter(responses)
         self.tools: list[tuple[ToolDefinition, ...]] = []
-        self.messages: list[tuple[ModelMessage, ...]] = []
+        self.requests: list[ModelRequest] = []
 
-    async def complete(self, request: ModelRequest) -> ModelResponse:
-        messages = request.messages
+    async def complete(self, context: CallContext) -> ModelCallFinishedEvent:
+        request = context.model_request
+        assert request is not None
         tools = request.tools
-        self.messages.append(tuple(messages))
+        self.requests.append(request)
         self.tools.append(tuple(tools))
-        return next(self.responses)
+        return next(self.responses).model_copy(
+            update={
+                "session_id": context.session_id,
+                "operation_id": context.operation.operation_id,
+            }
+        )
 
 
 class Probe:
@@ -83,28 +97,28 @@ async def test_programmatic_profile_persists_configuration_and_replays_without_s
     )
     assert profile.relative_path is None
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
-    provider = Provider(ModelResponse(content="Done"))
+    provider = Provider(model_result(content="Done"))
     runtime = create_runtime_for_profile(
         store=store, tool_executions=store, provider=provider, profile=profile
     )
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Hello")
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
+    await runtime.run(**KEY)
     assert {tool.name for tool in provider.tools[0]} == {"load_skill", "load_skill_resource"}
     restored_profile = AgentProfile.model_validate_json(profile.model_dump_json())
     resumed = create_runtime_for_profile(
         store=store, tool_executions=store, provider=Provider(), profile=restored_profile
     )
     session = await resumed.restore(**KEY)
-    assert session.record.config.model == profile.model
-    assert session.record.config.system_prompt == profile.system_prompt
+    assert session.config.model == profile.model
+    assert session.config.system_prompt == profile.system_prompt
     assert session.metadata["team"] == "research"
-    assert session.record.binding.profile_name == "memory"
+    assert session.binding.profile_name == "memory"
     assert all(
-        EventEnvelope.model_validate_json(item.model_dump_json()) == item
-        for item in session.history
+        type(item).model_validate_json(item.model_dump_json()) == item for item in session.history
     )
-    assert (await resumed.run(**KEY)).state == RunState.IDLE
+    await resumed.run(**KEY)
+    assert (await resumed.restore(**KEY)).history == session.history
     assert not (tmp_path / ".agents").exists()
 
 
@@ -128,13 +142,13 @@ async def test_profile_skill_discovery_loading_and_durable_snapshot(
     profile = _skill_profile(tmp_path)
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     provider = Provider(
-        ModelResponse(
+        model_result(
             content="",
             tool_calls=(
                 ToolCall(tool_call_id="load", name="load_skill", arguments={"name": "writer"}),
             ),
         ),
-        ModelResponse(
+        model_result(
             content="",
             tool_calls=(
                 ToolCall(
@@ -144,7 +158,7 @@ async def test_profile_skill_discovery_loading_and_durable_snapshot(
                 ),
             ),
         ),
-        ModelResponse(content="Done"),
+        model_result(content="Done"),
     )
     runtime = create_runtime_for_profile(
         store=store,
@@ -156,9 +170,9 @@ async def test_profile_skill_discovery_loading_and_durable_snapshot(
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Write")
     (tmp_path / ".agents" / "skills" / "writer" / "template.txt").write_text("Changed template")
-    first = await runtime.run(**KEY)
+    await runtime.run(**KEY)
     if restart:
-        assert first.state == RunState.OPERATION_LIMIT
+        assert (await runtime.restore(**KEY)).next_operation() is not None
         restarted_store = SqliteRuntimeStore(tmp_path / "runtime.db")
         runtime = create_runtime_for_profile(
             store=restarted_store,
@@ -167,9 +181,8 @@ async def test_profile_skill_discovery_loading_and_durable_snapshot(
             profile=profile,
             default_max_operations_per_run=3,
         )
-        assert (await runtime.run(**KEY)).state == RunState.COMPLETED
-    else:
-        assert first.state == RunState.COMPLETED
+        await runtime.run(**KEY)
+    assert (await runtime.restore(**KEY)).next_operation() is None
     definition = provider.tools[0][0]
     assert definition.name == "load_skill"
     assert definition.version == "1"
@@ -177,7 +190,7 @@ async def test_profile_skill_discovery_loading_and_durable_snapshot(
     assert "Write helpful text" in definition.description
     assert "Private instructions." not in definition.description
     assert "Pinned template" not in definition.description
-    assert all("Private instructions." not in str(message) for message in provider.messages[0])
+    assert "Private instructions." not in provider.requests[0].model_dump_json()
     history = await runtime.history(**KEY)
     finished = next(item.event for item in history if isinstance(item.event, ToolCallFinishedEvent))
     assert finished.outcome == "succeeded"
@@ -186,7 +199,7 @@ async def test_profile_skill_discovery_loading_and_durable_snapshot(
     )
     assert isinstance(finished.result, dict)
     assert finished.result["resources"] == ["template.txt"]
-    assert all("Pinned template" not in str(message) for message in provider.messages[1])
+    assert "Pinned template" not in provider.requests[1].model_dump_json()
     resource = next(
         item.event
         for item in history
@@ -199,12 +212,12 @@ async def test_profile_skill_discovery_loading_and_durable_snapshot(
         "path": "template.txt",
         "content": "Pinned template",
     }
-    assert any("Pinned template" in str(message) for message in provider.messages[2])
-    record = await store.read_session(**KEY)
-    assert record is not None
-    assert "agent.skills" not in record.metadata
-    assert record.binding.config == record.config
-    assert [item.model_dump(mode="json") for item in record.binding.interceptors] == []
+    assert "Pinned template" in provider.requests[2].model_dump_json()
+    creation = await store.read_session_start(**KEY)
+    assert creation is not None
+    assert "agent.skills" not in creation.metadata
+    assert creation.binding.config == creation.config
+    assert [item.model_dump(mode="json") for item in creation.binding.interceptors] == []
 
     restored_store = SqliteRuntimeStore(tmp_path / "runtime.db")
     restored = create_runtime_for_profile(
@@ -238,7 +251,7 @@ async def test_profile_approval_precedes_next_extension_and_survives_restart(
                 ExtensionSpec(
                     id="hitl",
                     version="1",
-                    config={"approval": {"approval_tools": ["echo"], "allowed_actors": ["alice"]}},
+                    config={"approval": {"approval_tools": ["echo"]}},
                 ),
                 ExtensionSpec(id="probe", version="1"),
             )
@@ -259,7 +272,7 @@ async def test_profile_approval_precedes_next_extension_and_survives_restart(
         store=store,
         tool_executions=store,
         provider=Provider(
-            ModelResponse(
+            model_result(
                 content="",
                 tool_calls=(
                     ToolCall(tool_call_id="echo", name="echo", arguments={"text": "approved"}),
@@ -271,44 +284,35 @@ async def test_profile_approval_precedes_next_extension_and_survives_restart(
     )
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Echo")
-    assert (await runtime.run(**KEY)).state == RunState.WAITING
-    assert trace == []
+    await runtime.run(**KEY)
+    assert trace == ["ask_user"]
     history = await runtime.history(**KEY)
     assert not any(isinstance(item.event, ToolCallFinishedEvent) for item in history)
     requested = next(
-        item.event for item in history if isinstance(item.event, ApprovalRequestedEvent)
+        item.event for item in history if isinstance(item.event, ToolCallDispatchedEvent)
     )
 
     restored_store = SqliteRuntimeStore(tmp_path / "runtime.db")
     restored = create_runtime_for_profile(
         store=restored_store,
         tool_executions=restored_store,
-        provider=Provider(ModelResponse(content="Done")),
+        provider=Provider(model_result(content="Done")),
         profile=profile,
         extension_registry=registry,
     )
     await restored.restore(**KEY)
-    with pytest.raises(ValueError, match="actor"):
-        await restored.submit_approval(
-            **KEY,
-            response=ApprovalResponse(
-                request_id=requested.request.request_id, actor_id="mallory", approved=True
-            ),
-        )
-    response = ApprovalResponse(
-        request_id=requested.request.request_id, actor_id="alice", approved=True
-    )
-    assert (await restored.submit_approval(**KEY, response=response)).created
-    assert not (await restored.submit_approval(**KEY, response=response)).created
-    assert (await restored.run(**KEY)).state == RunState.COMPLETED
-    assert trace == ["echo"]
+    response = dict(request_id=requested.request.request_id, approved=True)
+    assert (await submit_confirmation(restored, **KEY, **response)).created
+    assert not (await submit_confirmation(restored, **KEY, **response)).created
+    await restored.run(**KEY)
+    assert trace == ["ask_user", "echo"]
     finished = [
         item.event
         for item in await restored.history(**KEY)
         if isinstance(item.event, ToolCallFinishedEvent)
     ]
-    assert len(finished) == 1
-    assert finished[0].result == "approved"
+    assert len(finished) == 2
+    assert finished[-1].result == "approved"
 
 
 @pytest.mark.parametrize("field", ["description", "version", "input_schema"])
@@ -381,7 +385,9 @@ async def test_changed_effective_tool_descriptor_rejects_resume(tmp_path: Path, 
     )
     with pytest.raises(ValueError, match=r"different .*configuration|execution"):
         await resumed.restore(**KEY)
-    assert await resumed.run_ready() == []
+    history = await runtime.history(**KEY)
+    await resumed.run_ready()
+    assert await runtime.history(**KEY) == history
 
 
 async def test_changed_typed_policy_rejects_resume(tmp_path: Path) -> None:
@@ -550,16 +556,17 @@ async def test_custom_profile_extension_registry_needs_no_new_profile_field(tmp_
     runtime = create_runtime_for_profile(
         store=store,
         tool_executions=store,
-        provider=Provider(ModelResponse(content="Done")),
+        provider=Provider(model_result(content="Done")),
         profile=profile,
         extension_registry=registry,
     )
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Run")
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
-    record = await store.read_session(**KEY)
-    assert record is not None
-    assert [item.model_dump(mode="json") for item in record.binding.interceptors] == [
+    await runtime.run(**KEY)
+    assert (await runtime.restore(**KEY)).next_operation() is None
+    creation = await store.read_session_start(**KEY)
+    assert creation is not None
+    assert [item.model_dump(mode="json") for item in creation.binding.interceptors] == [
         {
             "hook": "tool_call",
             "id": "audit",

@@ -1,38 +1,37 @@
 import asyncio
 import hashlib
 import json
+from datetime import UTC, datetime
 from typing import ClassVar
 
 import pytest
+from execution_helpers import (
+    completed_model_events,
+    confirmation_operation,
+    confirmation_tool,
+    model_call_request,
+    submit_confirmation,
+    tool_call_request,
+    wait_for_child,
+)
 from pydantic import ValidationError
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
-from dura_agent.core.approval import ApprovalRequest, ApprovalResponse
-from dura_agent.core.events import (
-    ExtensionArtifact,
-    ExtensionArtifactRecordedEvent,
-    InterceptionFailedEvent,
-    InterceptionPassedEvent,
-    OperationCompletedEvent,
-    OperationRequestedEvent,
-    OperationStartedEvent,
-    ReasoningEvent,
+from dura_agent.core.execution import CallContext, Continue, InterceptionPhase, ModelRequest
+from dura_agent.core.session import AgentSessionConfig
+from dura_agent.core.session.events import (
+    CallAwaitingEvent,
+    CallRequestedEvent,
+    ExtensionEvent,
+    ModelCallFinishedEvent,
+    SessionStartedEvent,
+    ToolCallDispatchedEvent,
     ToolCallFinishedEvent,
     UserMessageEvent,
 )
-from dura_agent.core.execution import Continue, InterceptionPhase, LifecycleObserver, Suspend
-from dura_agent.core.model import (
-    AssistantModelMessage,
-    ModelRequest,
-    ModelResponse,
-    ModelSettings,
-    ToolModelMessage,
-    UserModelMessage,
-)
-from dura_agent.core.session import AgentSessionConfig
-from dura_agent.core.session.models import RunState
-from dura_agent.core.tools.contracts import ToolCall
+from dura_agent.core.session.models import ModelSettings
+from dura_agent.core.tools.contracts import ToolCall, ToolDefinition, ToolDispatch
 from dura_agent.extensions import Extension
 from dura_agent.extensions.builtin.tools import builtin_tools_extension
 from dura_agent.extensions.contracts import CallContributions
@@ -41,7 +40,7 @@ KEY = {"session_id": "session"}
 
 
 def test_request_fingerprint_uses_complete_current_model() -> None:
-    request = ModelRequest(messages=(UserModelMessage(content="Hello"),))
+    request = ModelRequest(events=(UserMessageEvent(**KEY, content="Hello"),))
     payload = request.model_dump(mode="json")
     assert payload["model"] is None
     expected = hashlib.sha256(
@@ -50,13 +49,325 @@ def test_request_fingerprint_uses_complete_current_model() -> None:
     assert request.fingerprint == expected
 
 
+def test_request_uses_existing_facts_without_a_core_message_protocol() -> None:
+    from dura_agent.core import execution
+    from dura_agent.core.session import models
+
+    assert not any(
+        name.endswith("Message") for module in (execution, models) for name in vars(module)
+    )
+    assert set(ModelRequest.model_fields) == {
+        "events",
+        "system_prompt",
+        "prompt",
+        "tools",
+        "model",
+    }
+    mapping = ModelRequest.model_json_schema()["properties"]["events"]["items"]["discriminator"][
+        "mapping"
+    ]
+    assert set(mapping) == {"user_message", "model_call_finished", "tool_call_finished"}
+    with pytest.raises(ValidationError, match="Extra inputs"):
+        ModelRequest.model_validate({"messages": [{"role": "user", "content": "legacy"}]})
+    request = ModelRequest(
+        events=(UserMessageEvent(**KEY, content="Original"),),
+        system_prompt="System instructions",
+    )
+    assert ModelRequest.model_validate_json(request.model_dump_json()) == request
+    with pytest.raises(ValidationError, match="frozen"):
+        request.system_prompt = "Changed"
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        SessionStartedEvent(**KEY, config=AgentSessionConfig(max_operations_per_run=4)),
+        (model_call_request(session_id=KEY["session_id"])).model_copy(update={**KEY}),
+        ExtensionEvent(
+            **KEY,
+            operation_id="model",
+            source_id="policy",
+            source_version="1",
+            hook="model_call",
+            phase="interception",
+            name="private",
+            value="secret",
+        ),
+    ],
+)
+def test_model_input_rejects_runtime_and_extension_facts(event) -> None:
+    with pytest.raises(ValidationError):
+        ModelRequest(events=(event,))
+
+
+@pytest.mark.parametrize("field", ["events", "system_prompt", "prompt", "tools", "model"])
+def test_request_fingerprint_covers_every_input(field) -> None:
+    request = ModelRequest(events=(UserMessageEvent(**KEY, content="Original"),))
+    changed = {
+        "events": (request.events[0].model_copy(update={"content": "Changed"}),),
+        "system_prompt": "Different system instructions",
+        "prompt": "A different task",
+        "tools": (
+            ToolDefinition(name="echo", description="Echo", input_schema={"type": "object"}),
+        ),
+        "model": ModelSettings(name="chosen"),
+    }
+    assert request.model_copy(update={field: changed[field]}).fingerprint != request.fingerprint
+
+
+def test_model_input_preserves_interleaved_facts_without_imposing_chat_order() -> None:
+    call = ModelCallFinishedEvent(
+        **KEY,
+        operation_id="model",
+        content="Working",
+        tool_calls=(ToolCall(tool_call_id="call", name="echo", arguments={}),),
+    )
+    user = UserMessageEvent(**KEY, content="Additional instructions")
+    result = ToolCallFinishedEvent(
+        **KEY, tool_call_id="call", outcome="failed", result="Unavailable"
+    )
+    failure = ModelCallFinishedEvent(
+        **KEY, operation_id="failed-model", outcome="failed", error="Provider unavailable"
+    )
+    request = ModelRequest(events=(call, user, result, failure))
+    assert request.events == (call, user, result, failure)
+    assert request.events[-1].content is None
+    assert request.events[-1].error == "Provider unavailable"
+
+
+@pytest.mark.parametrize("fault", ["foreign", "duplicate_event", "duplicate_call", "unknown"])
+def test_model_input_rejects_inconsistent_facts(fault) -> None:
+    call = ModelCallFinishedEvent(
+        **KEY,
+        operation_id="model",
+        content="",
+        tool_calls=(ToolCall(tool_call_id="call", name="echo", arguments={}),),
+    )
+    result = ToolCallFinishedEvent(**KEY, tool_call_id="call", outcome="succeeded", result="Done")
+    facts = {
+        "foreign": (call, result.model_copy(update={"session_id": "foreign"})),
+        "duplicate_event": (call, result, result),
+        "duplicate_call": (call, result, call.model_copy(update={"event_id": "other"})),
+        "unknown": (call, result.model_copy(update={"outcome": "unknown"})),
+    }
+    with pytest.raises(ValidationError):
+        ModelRequest(events=facts[fault])
+
+
 class Provider:
     def __init__(self):
         self.requests = []
 
-    async def complete(self, request: ModelRequest):
+    async def complete(self, context: CallContext):
+        request = context.model_request
+        assert request is not None
         self.requests.append(request)
-        return ModelResponse(content="done", input_tokens=4, output_tokens=2)
+        return ModelCallFinishedEvent(
+            session_id=context.session_id,
+            operation_id=context.operation.operation_id,
+            content="done",
+            input_tokens=4,
+            output_tokens=2,
+        )
+
+
+@pytest.mark.parametrize("format", ["roles", "content_blocks"])
+async def test_provider_owns_native_message_encoding(tmp_path, format):
+    native_inputs = []
+
+    class NativeProvider:
+        async def complete(self, context: CallContext):
+            request = context.model_request
+            assert request is not None
+            (event,) = request.events
+            assert isinstance(event, UserMessageEvent)
+            assert not hasattr(request, "messages")
+            if format == "roles":
+                native = [
+                    {"role": "system", "content": request.system_prompt},
+                    {"role": "user", "content": event.content},
+                ]
+            else:
+                native = {
+                    "instructions": request.system_prompt,
+                    "input": [{"type": "input_text", "text": event.content}],
+                }
+            native_inputs.append(native)
+            return ModelCallFinishedEvent(
+                session_id=context.session_id,
+                operation_id=context.operation.operation_id,
+                content="done",
+            )
+
+    store = SqliteRuntimeStore(tmp_path / "runtime.db")
+    runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        provider=NativeProvider(),
+        default_session_config=AgentSessionConfig(
+            max_operations_per_run=4, system_prompt="Instructions"
+        ),
+    )
+    await runtime.initialize()
+    await runtime.submit_message(**KEY, content="Hello")
+    await runtime.run(**KEY)
+    assert native_inputs == [
+        [
+            {"role": "system", "content": "Instructions"},
+            {"role": "user", "content": "Hello"},
+        ]
+        if format == "roles"
+        else {"instructions": "Instructions", "input": [{"type": "input_text", "text": "Hello"}]}
+    ]
+
+
+@pytest.mark.parametrize("outcome", ["succeeded", "failed"])
+async def test_provider_result_identity_and_payload_survive_staging_and_commit(tmp_path, outcome):
+    candidates = []
+    observed = []
+
+    class EventProvider:
+        async def complete(self, context: CallContext) -> ModelCallFinishedEvent:
+            assert context.session_id == KEY["session_id"]
+            assert context.model_request is not None
+            assert context.operation.kind == "model"
+            assert context.run_id and context.event_id and context.attempt_id
+            assert not hasattr(context, "session")
+            result = ModelCallFinishedEvent(
+                session_id=context.session_id,
+                operation_id=context.operation.operation_id,
+                outcome=outcome,
+                content="Native output" if outcome == "succeeded" else None,
+                response_id="native-response" if outcome == "succeeded" else None,
+                input_tokens=0 if outcome == "succeeded" else None,
+                error="Provider declined" if outcome == "failed" else None,
+            )
+            candidates.append(result)
+            return result
+
+    class ObserveResult:
+        id, version, binding, phases = "observe-result", "1", {}, ("after",)
+
+        async def intercept(self, context):
+            observed.append(context.result)
+            return Continue(events=(context.event("observed", context.result.outcome),))
+
+    store = SqliteRuntimeStore(tmp_path / "runtime.db")
+    runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        provider=EventProvider(),
+        extensions=(
+            Extension(
+                id="observe-result",
+                version="1",
+                model_call=CallContributions(interceptors=(ObserveResult(),)),
+            ),
+        ),
+    )
+    await runtime.initialize()
+    await runtime.submit_message(**KEY, content="Run")
+    await runtime.run(**KEY)
+    session = await runtime.restore(**KEY)
+    (operation,) = session.operations.values()
+    expected = candidates[0].model_copy(
+        update={
+            "causation_id": operation.requested.event_id,
+            "correlation_id": operation.requested.correlation_id,
+        }
+    )
+    assert operation.model_result == expected
+    assert observed == [expected]
+    assert session.history[-2] == session.extension_events[0]
+    assert session.history[-1] == expected
+    assert session.extension_events[0].value == outcome
+    await runtime.run(**KEY)
+    assert (await runtime.restore(**KEY)).history == session.history
+    assert len(candidates) == 1
+
+
+@pytest.mark.parametrize(
+    "fault,message",
+    [
+        ("session", "different agent session"),
+        ("operation", "result operation_id"),
+        ("kind", "model operation must produce"),
+        ("output", "successful model call requires content"),
+    ],
+)
+async def test_provider_cannot_return_a_foreign_or_invalid_result(tmp_path, fault, message):
+    class InvalidProvider:
+        calls = 0
+
+        async def complete(self, context: CallContext):
+            self.calls += 1
+            result = ModelCallFinishedEvent(
+                session_id=context.session_id,
+                operation_id=context.operation.operation_id,
+                content="done",
+            )
+            if fault == "kind":
+                return ToolCallFinishedEvent(
+                    session_id=context.session_id,
+                    tool_call_id=context.operation.operation_id,
+                    outcome="succeeded",
+                    result="wrong kind",
+                )
+            changes = {
+                "session": {"session_id": "foreign"},
+                "operation": {"operation_id": "foreign"},
+                "output": {"content": None},
+            }
+            return result.model_copy(update=changes[fault])
+
+    class RecordStaging(SqliteRuntimeStore):
+        async def stage_result(self, **kwargs):
+            pytest.fail("invalid provider output must not be staged")
+
+    store = RecordStaging(tmp_path / "runtime.db")
+    provider = InvalidProvider()
+    runtime = create_runtime(store=store, tool_executions=store, provider=provider)
+    await runtime.initialize()
+    await runtime.submit_message(**KEY, content="Run")
+    with pytest.raises(ValueError, match=message):
+        await runtime.run(**KEY)
+    (operation,) = (await runtime.restore(**KEY)).operations.values()
+    assert operation.finished and operation.outcome == "failed"
+    assert operation.model_result.content is None
+    assert operation.model_result.tool_calls == ()
+    assert message in operation.model_result.error
+    history = await runtime.history(**KEY)
+    await runtime.run(**KEY)
+    assert await runtime.history(**KEY) == history
+    assert provider.calls == 1
+
+
+async def test_failed_model_call_remains_a_failure_in_provider_context(tmp_path):
+    class FailOnce(Provider):
+        async def complete(self, context: CallContext):
+            request = context.model_request
+            assert request is not None
+            if not self.requests:
+                self.requests.append(request)
+                raise LookupError("Provider unavailable")
+            return await super().complete(context)
+
+    store = SqliteRuntimeStore(tmp_path / "runtime.db")
+    provider = FailOnce()
+    runtime = create_runtime(store=store, tool_executions=store, provider=provider)
+    await runtime.initialize()
+    await runtime.submit_message(**KEY, content="First request")
+    with pytest.raises(LookupError, match="Provider unavailable"):
+        await runtime.run(**KEY)
+    await runtime.submit_message(**KEY, content="Second request")
+    await runtime.run(**KEY)
+    assert len(provider.requests) == 2
+    first, failure, second = provider.requests[1].events
+    assert first.content == "First request" and second.content == "Second request"
+    assert isinstance(failure, ModelCallFinishedEvent)
+    assert failure.outcome == "failed" and failure.content is None
+    assert failure.error == "LookupError: Provider unavailable"
+    assert failure in [item.event for item in await runtime.history(**KEY)]
 
 
 class Policy:
@@ -70,7 +381,15 @@ class Policy:
         return {}
 
     async def intercept(self, context):
-        return Continue(artifacts=(ExtensionArtifact(name="reserved", value=4),))
+        if any(
+            event.source_id == self.id
+            and event.source_version == self.version
+            and event.operation_id == context.operation.operation_id
+            and event.name == "reserved"
+            for event in context.events
+        ):
+            return Continue()
+        return Continue(events=(context.event(name="reserved", value=4),))
 
 
 async def test_request_boundary_and_artifacts_survive_waiting_and_new_history(
@@ -89,8 +408,8 @@ async def test_request_boundary_and_artifacts_survive_waiting_and_new_history(
             if context.phase == "after":
                 finalized.append(context.model_request)
                 return Continue(
-                    artifacts=(
-                        ExtensionArtifact(
+                    events=(
+                        context.event(
                             name="settled",
                             value={
                                 "input": context.result.input_tokens,
@@ -113,13 +432,14 @@ async def test_request_boundary_and_artifacts_survive_waiting_and_new_history(
             if context.operation.operation_id != first_operation_id:
                 return Continue()
             observed.append(context.model_request)
-            assert context.model_request.messages == (UserModelMessage(content="original"),)
-            assert context.artifacts[0].artifact.name == "reserved"
-            assert len(context.artifacts) == (2 if context.response else 1)
-            if context.response is None:
-                return Suspend(
-                    request=ApprovalRequest(prompt="Proceed?", allowed_actors=("operator",)),
-                    artifacts=(ExtensionArtifact(name="waiting", value=True),),
+            assert context.model_request.events == (original,)
+            assert context.events[0].name == "reserved"
+            assert len(context.events) == (2 if context.child("confirmation") else 1)
+            if context.child("confirmation") is None:
+                return wait_for_child(
+                    events=(context.event(name="waiting", value=True),),
+                    key="confirmation",
+                    operation=confirmation_operation("Proceed?"),
                 )
             return Continue()
 
@@ -129,6 +449,7 @@ async def test_request_boundary_and_artifacts_survive_waiting_and_new_history(
         id="model-controls",
         version="1",
         model_call=CallContributions(interceptors=(Budget(), Gate())),
+        tools=(confirmation_tool(),),
     )
 
     def assemble():
@@ -138,14 +459,15 @@ async def test_request_boundary_and_artifacts_survive_waiting_and_new_history(
 
     runtime = assemble()
     await runtime.initialize()
-    await runtime.submit_message(**KEY, content="original")
-    assert (await runtime.run(**KEY)).state == RunState.WAITING
+    original = (await runtime.submit_message(**KEY, content="original")).event
+    await runtime.run(**KEY)
     assert not provider.requests
     session = await runtime.restore(**KEY)
     active = session.active_operation
+    active = session.operations[session.parent_request(active.requested).operation_id]
     requested_index = active.requested_event_index
-    requested = active.waiting
-    # Even later committed history must not change the already-approved operation.
+    requested = session.active_operation.waiting
+    # Later committed history must not change the waiting operation's input.
     assert await store.acquire_run(**KEY, owner="writer", lease_seconds=60)
     await store.append(
         **KEY,
@@ -157,27 +479,29 @@ async def test_request_boundary_and_artifacts_survive_waiting_and_new_history(
     await store.release_run(**KEY, owner="writer")
     runtime = assemble()
     await runtime.submit_message(**KEY, content="queued input")
-    await runtime.submit_approval(
-        **KEY,
-        response=ApprovalResponse(
-            request_id=requested.request.request_id, actor_id="operator", approved=True
-        ),
+    await submit_confirmation(
+        runtime, **KEY, **dict(request_id=requested.request.request_id, approved=True)
     )
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
-    assert len(approved) == 1
-    assert observed[0] == observed[1] == approved[0]
-    assert provider.requests == finalized == approved
+    await runtime.run(**KEY)
+    assert len(approved) == 2
+    assert observed == approved == [approved[0], approved[0]]
+    assert provider.requests == finalized == [approved[0]]
     history = await runtime.history(**KEY)
-    passed = [item.event for item in history if isinstance(item.event, InterceptionPassedEvent)]
-    assert len(passed) == 2
-    assert all(event.model_request_fingerprint == approved[0].fingerprint for event in passed)
+    scheduled = [
+        item.event
+        for item in history
+        if isinstance(item.event, CallAwaitingEvent)
+        and item.event.operation_id == active.requested.operation_id
+    ]
+    assert len(scheduled) == 1
+    assert all(event.input_fingerprint == approved[0].fingerprint for event in scheduled)
     restored = await runtime.restore(**KEY)
-    restored_operation = restored.operations[active.operation.operation_id]
+    restored_operation = restored.operations[active.requested.operation_id]
     assert restored_operation.requested_event_index == requested_index
-    artifacts = restored.artifacts
+    artifacts = restored.extension_events
     assert [event.phase for event in artifacts] == ["interception", "interception", "completion"]
-    assert [event.artifact.name for event in artifacts] == ["reserved", "waiting", "settled"]
-    assert all(event.operation_id == active.operation.operation_id for event in artifacts)
+    assert [event.name for event in artifacts] == ["reserved", "waiting", "settled"]
+    assert all(event.operation_id == active.requested.operation_id for event in artifacts)
     assert all(event.causation_id and event.correlation_id for event in artifacts)
     for item in history:
         assert item.event.event_type != "model_request_prepared"
@@ -187,29 +511,32 @@ async def test_request_boundary_and_artifacts_survive_waiting_and_new_history(
     assert "runtime.model_preparers" not in restored.metadata
 
     # Later user messages remain available; approval data never enters model context.
-    from dura_agent.runtime.model_context import project_model_messages
+    from dura_agent.runtime.model_context import project_model_events
 
-    messages = project_model_messages(restored)
-    assert any(getattr(message, "content", "") == "later committed input" for message in messages)
-    assert all("Proceed?" not in getattr(message, "content", "") for message in messages)
-    assert "session" in await store.ready_sessions()
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
-    assert len(provider.requests) == 2
-    assert provider.requests[1].messages[-1].content == "queued input"
+    events = project_model_events(restored)
     assert any(
-        getattr(message, "content", "") == "later committed input"
-        for message in provider.requests[1].messages
+        isinstance(event, UserMessageEvent) and event.content == "later committed input"
+        for event in events
     )
+    assert all("Proceed?" not in event.model_dump_json() for event in events)
     assert all(
-        "Proceed?" not in getattr(message, "content", "")
-        for message in provider.requests[1].messages
+        not isinstance(event, (ModelCallFinishedEvent, ToolCallFinishedEvent))
+        or restored.operations[event.operation_id].requested.parent_event_id is None
+        for event in events
     )
+    assert "session" in await store.ready_sessions()
+    await runtime.run(**KEY)
+    assert len(provider.requests) == 2
+    assert provider.requests[1].events[-1].content == "queued input"
+    assert any(
+        isinstance(event, UserMessageEvent) and event.content == "later committed input"
+        for event in provider.requests[1].events
+    )
+    assert all("Proceed?" not in event.model_dump_json() for event in provider.requests[1].events)
     assert finalized == provider.requests
 
 
-@pytest.mark.parametrize(
-    "interrupt_at", [OperationRequestedEvent, InterceptionPassedEvent, OperationStartedEvent]
-)
+@pytest.mark.parametrize("interrupt_at", [CallRequestedEvent, ExtensionEvent])
 async def test_restart_reconstructs_request_at_operation_boundary(tmp_path, interrupt_at):
     provider = Provider()
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
@@ -222,9 +549,10 @@ async def test_restart_reconstructs_request_at_operation_boundary(tmp_path, inte
             decisions.append(context.model_request)
             return await super().intercept(context)
 
-    async def interrupt(envelope):
+    async def interrupt(envelope, call_next):
         if isinstance(envelope.event, interrupt_at):
             raise asyncio.CancelledError
+        await call_next(envelope)
 
     control = Extension(
         id="policy", version="1", model_call=CallContributions(interceptors=(Track(),))
@@ -243,7 +571,7 @@ async def test_restart_reconstructs_request_at_operation_boundary(tmp_path, inte
         ),
     )
     await runtime.initialize()
-    await runtime.submit_message(**KEY, content="original")
+    original = (await runtime.submit_message(**KEY, content="original")).event
     with pytest.raises(asyncio.CancelledError):
         await runtime.run(**KEY)
     assert not provider.requests
@@ -251,21 +579,36 @@ async def test_restart_reconstructs_request_at_operation_boundary(tmp_path, inte
         store=store, tool_executions=store, provider=provider, extensions=(control,)
     )
     await resumed.submit_message(**KEY, content="later inbox")
-    assert (await resumed.run(**KEY)).state == RunState.COMPLETED
-    assert provider.requests == decisions
-    assert provider.requests[0].messages == (UserModelMessage(content="original"),)
-    assert len((await resumed.restore(**KEY)).artifacts) == 1
+    await resumed.run(**KEY)
+    assert len(provider.requests) == 1
+    assert decisions == provider.requests * (2 if interrupt_at is ExtensionEvent else 1)
+    assert provider.requests[0].events == (original,)
+    assert len((await resumed.restore(**KEY)).extension_events) == 1
 
 
 async def test_changed_history_fails_fingerprint_check_without_execution(tmp_path):
+    from dura_agent.core.execution import Wait
     from dura_agent.runtime.model_context import build_model_request
+
+    class WaitingPolicy(Policy):
+        phases: ClassVar[tuple[InterceptionPhase, ...]] = ("before",)
+
+        async def intercept(self, context):
+            request = context.event(
+                "confirmation.requested", {}, reply_name="confirmed", reply_version=1
+            )
+            return Wait(
+                events=(request,),
+                dependencies=(request.event_id,),
+            )
 
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     provider = Provider()
 
-    async def interrupt(envelope):
-        if isinstance(envelope.event, InterceptionPassedEvent):
+    async def interrupt(envelope, call_next):
+        if isinstance(envelope.event, CallAwaitingEvent):
             raise asyncio.CancelledError
+        await call_next(envelope)
 
     runtime = create_runtime(
         store=store,
@@ -275,7 +618,7 @@ async def test_changed_history_fails_fingerprint_check_without_execution(tmp_pat
             Extension(
                 id="policy",
                 version="1",
-                model_call=CallContributions(interceptors=(Policy(),)),
+                model_call=CallContributions(interceptors=(WaitingPolicy(),)),
             ),
             Extension(
                 id="interrupt",
@@ -289,26 +632,28 @@ async def test_changed_history_fails_fingerprint_check_without_execution(tmp_pat
     with pytest.raises(asyncio.CancelledError):
         await runtime.run(**KEY)
     session = await runtime.restore(**KEY)
-    original_artifacts = list(session.artifacts)
-    proposal = ExtensionArtifactRecordedEvent(
+    original_artifacts = list(session.extension_events)
+    proposal = ExtensionEvent(
         session_id="session",
-        operation_id=session.active_operation.operation.operation_id,
+        operation_id=session.active_operation.requested.operation_id,
         source_id="policy",
         source_version="1",
         hook="model_call",
         phase="interception",
-        artifact=ExtensionArtifact(name="uncommitted", value=1),
+        name="uncommitted",
+        value=1,
     )
-    session.validate_events((proposal,))
-    session.validate_events((proposal,))
-    assert session.artifacts == original_artifacts
-    object.__setattr__(session.record.config, "system_prompt", "changed")
+    reply = session.extension_events[-1].reply("confirmed", True)
+    session.apply(*(reply, proposal))
+    session.apply(*(reply, proposal))
+    assert session.extension_events == original_artifacts
+    object.__setattr__(session.config, "system_prompt", "changed")
     with pytest.raises(ValueError, match="model request changed"):
-        build_model_request(session.active_operation.operation, session, ())
+        build_model_request(session.active_operation.requested, session, ())
     assert not provider.requests
 
 
-async def test_wrappers_observers_and_provider_cannot_mutate_pinned_request(tmp_path):
+async def test_wrappers_and_provider_cannot_mutate_pinned_request(tmp_path):
     approved = []
     finalizations = []
     requests = []
@@ -325,25 +670,27 @@ async def test_wrappers_observers_and_provider_cannot_mutate_pinned_request(tmp_
             return Continue()
 
     class MutatingProvider:
-        async def complete(self, request):
+        async def complete(self, context: CallContext):
+            request = context.model_request
+            assert request is not None
             requests.append(request.model_copy(deep=True))
             request.tools[0].input_schema["provider"] = True
-            request.messages[2].tool_calls[0].arguments["text"] = "provider"
-            request.messages[3].result["text"] = "provider"
-            return ModelResponse(content="done")
-
-    async def observer(context):
-        object.__setattr__(context.model, "name", "observer")
-        context.operation.arguments["observer"] = True
+            request.events[1].tool_calls[0].arguments["text"] = "provider"
+            request.events[2].result["text"] = "provider"
+            return ModelCallFinishedEvent(
+                session_id=context.session_id,
+                operation_id=context.operation.operation_id,
+                content="done",
+            )
 
     async def wrapper(context, call_next):
         assert not hasattr(context, "session")
-        assert not hasattr(context, "run_id")
+        assert context.run_id and context.event_id and context.attempt_id
         assert context.model_request == approved[0]
         await call_next(context)
         result = await call_next(context)
         context.model_request.tools[0].input_schema["wrapper"] = True
-        context.model_request.messages[2].tool_calls[0].arguments["text"] = "wrapper"
+        context.model_request.events[1].tool_calls[0].arguments["text"] = "wrapper"
         return result
 
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
@@ -361,8 +708,7 @@ async def test_wrappers_observers_and_provider_cannot_mutate_pinned_request(tmp_
                 version="1",
                 model_call=CallContributions(
                     interceptors=(Inspect(),),
-                    control_wrappers=(wrapper,),
-                    observers=(LifecycleObserver(started=observer),),
+                    wrappers=(wrapper,),
                 ),
             ),
         ),
@@ -371,6 +717,20 @@ async def test_wrappers_observers_and_provider_cannot_mutate_pinned_request(tmp_
     await runtime.create_session(**KEY)
     session = await runtime.restore(**KEY)
     assert await store.acquire_run(**KEY, owner="writer", lease_seconds=60)
+    echo = tool_call_request(
+        session_id=KEY["session_id"],
+        operation_id="echo",
+        name="echo",
+        arguments={"text": "original"},
+    )
+    dispatch = ToolCallDispatchedEvent(
+        session_id="session",
+        tool_call_id=echo.operation_id,
+        tool_name=echo.name,
+        tool_version="1",
+        operation_fingerprint=echo.fingerprint,
+        request=ToolDispatch(arguments=echo.arguments),
+    )
     await store.append(
         **KEY,
         owner="writer",
@@ -378,38 +738,48 @@ async def test_wrappers_observers_and_provider_cannot_mutate_pinned_request(tmp_
         expected_next_index=session.next_event_index,
         events=[
             UserMessageEvent(session_id="session", content="original"),
-            ReasoningEvent(
-                session_id="session",
-                content="",
+            *completed_model_events(
+                "session",
                 tool_calls=(
                     ToolCall(tool_call_id="echo", name="echo", arguments={"text": "original"}),
                 ),
             ),
+            echo.model_copy(update={"session_id": "session"}),
+            dispatch,
             ToolCallFinishedEvent(
                 session_id="session",
                 tool_call_id="echo",
+                request_id=dispatch.request.request_id,
+                received_at=datetime.now(UTC),
                 outcome="succeeded",
                 result={"text": "original"},
             ),
         ],
     )
     await store.release_run(**KEY, owner="writer")
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
+    await runtime.run(**KEY)
     assert requests == [approved[0], approved[0]]
     assert finalizations == approved
     assert requests[0].model == settings
     restored = await runtime.restore(**KEY)
-    assert restored.record.config.model == settings
-    assert restored.record.config.system_prompt == "system"
+    assert restored.config.model == settings
+    assert restored.config.system_prompt == "system"
     original_call = next(
-        item.event
-        for item in restored.history
-        if isinstance(item.event, ReasoningEvent) and item.event.tool_calls
+        event
+        for event in restored.history
+        if isinstance(event, ModelCallFinishedEvent) and event.tool_calls
     )
     assert original_call.tool_calls[0].arguments == {"text": "original"}
+    from dura_agent.runtime.model_context import project_model_events
+
+    selected = project_model_events(restored)
+    selected[1].tool_calls[0].arguments["text"] = "projection"
+    selected[2].result["text"] = "projection"
+    assert original_call.tool_calls[0].arguments == {"text": "original"}
+    assert restored.operations["echo"].tool_result.result == {"text": "original"}
 
 
-@pytest.mark.parametrize("mutate", ["tools", "messages"])
+@pytest.mark.parametrize("mutate", ["tools", "events"])
 async def test_interceptors_cannot_mutate_nested_request_data(tmp_path, mutate):
     class Mutate(Policy):
         phases: ClassVar[tuple[InterceptionPhase, ...]] = ("before",)
@@ -418,7 +788,7 @@ async def test_interceptors_cannot_mutate_nested_request_data(tmp_path, mutate):
             if mutate == "tools":
                 context.model_request.tools[0].input_schema["changed"] = True
             else:
-                object.__setattr__(context.model_request.messages[0], "content", "changed")
+                object.__setattr__(context.model_request.events[0], "content", "changed")
             return Continue()
 
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
@@ -442,10 +812,47 @@ async def test_interceptors_cannot_mutate_nested_request_data(tmp_path, mutate):
         await runtime.run(**KEY)
     assert not provider.requests
     events = [item.event for item in await runtime.history(**KEY)]
-    assert not any(isinstance(event, InterceptionPassedEvent) for event in events)
+    assert all(
+        event.content is None for event in events if isinstance(event, ModelCallFinishedEvent)
+    )
     assert (
         next(event for event in events if isinstance(event, UserMessageEvent)).content == "original"
     )
+
+
+async def test_model_result_cannot_be_rebound_to_the_current_operation(tmp_path):
+    async def wrong_operation(context, call_next):
+        result = await call_next(context)
+        return result.model_copy(update={"operation_id": "another-operation"})
+
+    store = SqliteRuntimeStore(tmp_path / "runtime.db")
+    provider = Provider()
+    runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        provider=provider,
+        extensions=(
+            Extension(
+                id="wrong-operation",
+                version="1",
+                model_call=CallContributions(wrappers=(wrong_operation,)),
+            ),
+        ),
+    )
+    await runtime.initialize()
+    await runtime.submit_message(**KEY, content="original")
+    with pytest.raises(ValueError, match="result operation_id does not match"):
+        await runtime.run(**KEY)
+    session = await runtime.restore(**KEY)
+    assert session.active_operation is None
+    (operation,) = session.operations.values()
+    assert operation.model_result.operation_id == operation.requested.operation_id
+    assert operation.outcome == "failed" and operation.model_result.content is None
+    assert "result operation_id does not match" in operation.model_result.error
+    assert "another-operation" not in session.operations
+    await runtime.run(**KEY)
+    assert (await runtime.restore(**KEY)).history == session.history
+    assert len(provider.requests) == 1
 
 
 async def test_future_artifact_does_not_commit_decision_or_call_model(tmp_path):
@@ -454,9 +861,7 @@ async def test_future_artifact_does_not_commit_decision_or_call_model(tmp_path):
 
         async def intercept(self, context):
             return Continue(
-                artifacts=(
-                    ExtensionArtifact(name="bad", value="bad", covers_through_event_index=100000),
-                ),
+                events=(context.event(name="bad", value="bad", covers_through_event_index=100000),)
             )
 
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
@@ -478,11 +883,9 @@ async def test_future_artifact_does_not_commit_decision_or_call_model(tmp_path):
     with pytest.raises(ValueError, match="future"):
         await runtime.run(**KEY)
     events = [item.event for item in await runtime.history(**KEY)]
-    assert not any(
-        isinstance(event, InterceptionPassedEvent | ExtensionArtifactRecordedEvent)
-        for event in events
-    )
-    assert any(isinstance(event, InterceptionFailedEvent) for event in events)
+    assert not any(isinstance(event, ExtensionEvent) for event in events)
+    failure = next(event for event in events if isinstance(event, ModelCallFinishedEvent))
+    assert failure.error is not None and failure.content is None
     assert not provider.requests
 
 
@@ -512,24 +915,34 @@ async def test_failed_after_interceptor_preserves_result_without_reexecution(tmp
     with pytest.raises(ValueError, match="invalid settlement"):
         await runtime.run(**KEY)
     events = [item.event for item in await runtime.history(**KEY)]
-    completion = next(event for event in events if isinstance(event, OperationCompletedEvent))
-    assert completion.details["uncommitted_result"]["content"] == "done"
-    assert completion.details["uncommitted_result"]["input_tokens"] == 4
-    assert not any(isinstance(event, ReasoningEvent) for event in events)
-    assert (await runtime.run(**KEY)).state == RunState.BLOCKED
+    completion = next(event for event in events if isinstance(event, CallAwaitingEvent))
+    assert await store.acquire_run(**KEY, owner="inspect", lease_seconds=60)
+    saved = await store.pending_result(
+        **KEY, operation_id=completion.operation_id, owner="inspect", lease_seconds=60
+    )
+    await store.release_run(**KEY, owner="inspect")
+    assert completion.details == {"pending_result_id": saved.event_id}
+    assert saved.content == "done" and saved.input_tokens == 4
+    assert not any(isinstance(event, ModelCallFinishedEvent) for event in events)
+    await runtime.run(**KEY)
+    assert (await runtime.restore(**KEY)).active_operation.blocked
     assert len(provider.requests) == 1
 
 
-def test_request_rejects_broken_tool_pairs_and_non_json_artifacts():
-    call = AssistantModelMessage(
-        content="", tool_calls=(ToolCall(tool_call_id="call", name="echo", arguments={}),)
+def test_request_rejects_broken_tool_pairs_and_non_json_extension_events():
+    call = ModelCallFinishedEvent(
+        **KEY,
+        operation_id="model",
+        content="",
+        tool_calls=(ToolCall(tool_call_id="call", name="echo", arguments={}),),
     )
     with pytest.raises(ValidationError, match="missing tool results"):
-        ModelRequest(messages=(call,))
+        ModelRequest(events=(call,))
     with pytest.raises(ValidationError, match="unmatched tool result"):
         ModelRequest(
-            messages=(
-                ToolModelMessage(
+            events=(
+                ToolCallFinishedEvent(
+                    **KEY,
                     tool_call_id="unknown",
                     outcome="succeeded",
                     result="done",
@@ -537,4 +950,13 @@ def test_request_rejects_broken_tool_pairs_and_non_json_artifacts():
             )
         )
     with pytest.raises(ValidationError):
-        ExtensionArtifact(name="bad", value=float("nan"))
+        ExtensionEvent(
+            session_id="session",
+            operation_id="operation",
+            source_id="policy",
+            source_version="1",
+            hook="model_call",
+            phase="interception",
+            name="bad",
+            value=float("nan"),
+        )

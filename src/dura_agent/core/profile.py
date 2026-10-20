@@ -4,7 +4,7 @@ from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
-from dura_agent.core.model import ModelSettings
+from dura_agent.core.session.models import ModelSettings
 
 
 class ExtensionSpec(BaseModel):

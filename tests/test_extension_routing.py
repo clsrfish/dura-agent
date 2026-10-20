@@ -2,31 +2,26 @@ from pathlib import Path
 from typing import ClassVar
 
 import pytest
+from execution_helpers import (
+    confirmation_operation,
+    confirmation_tool,
+    model_result,
+    submit_confirmation,
+    wait_for_child,
+)
 from test_event_runtime import KEY, Provider, effect_tool, requested_call
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
-from dura_agent.core.approval import ApprovalRequest, ApprovalResponse, validate_approval
-from dura_agent.core.events import (
-    ApprovalRequestedEvent,
-    ExtensionArtifact,
-    ExtensionArtifactRecordedEvent,
-    InterceptionPassedEvent,
-    OperationCompletedEvent,
-    OperationStartedEvent,
-    ReasoningEvent,
+from dura_agent.core.execution import Continue, InterceptionPhase, Reject
+from dura_agent.core.session.events import (
+    CallAwaitingEvent,
+    CallRequestedEvent,
+    ExtensionEvent,
+    ModelCallFinishedEvent,
     ToolCallDispatchedEvent,
     ToolCallFinishedEvent,
 )
-from dura_agent.core.execution import (
-    Continue,
-    InterceptionPhase,
-    LifecycleObserver,
-    Reject,
-    Suspend,
-)
-from dura_agent.core.model import ModelResponse
-from dura_agent.core.session.models import RunState
 from dura_agent.core.tools import ToolRegistry
 from dura_agent.core.tools.contracts import ToolCall
 from dura_agent.extensions import Extension
@@ -58,8 +53,19 @@ class Probe:
 def test_contribution_validation_is_owned_by_extension_assembly() -> None:
     with pytest.raises(ValueError, match="at least one contribution"):
         Extension(id="empty", version="1")
-    with pytest.raises(TypeError, match="event observers must be callable"):
+    with pytest.raises(TypeError, match="run and event wrappers must be callable"):
         Extension(id="invalid", version="1", event_commit=(object(),))
+
+
+@pytest.mark.parametrize("contribution", ["tools", "interceptors"])
+def test_durable_contributions_cannot_opt_out_of_session_binding(contribution) -> None:
+    values = (
+        {"tools": (effect_tool([]),)}
+        if contribution == "tools"
+        else {"tool_call": CallContributions(interceptors=(Probe([], "tool"),))}
+    )
+    with pytest.raises(ValueError, match="must bind"):
+        Extension(id="invalid", version="1", bind_to_session=False, **values)
 
 
 async def test_contribution_routing_order_and_scoped_ids(tmp_path: Path) -> None:
@@ -78,40 +84,41 @@ async def test_contribution_routing_order_and_scoped_ids(tmp_path: Path) -> None
         trace.append("tool:after")
         return result
 
-    async def run_started(context):
+    async def run_wrapper(context, call_next):
         trace.append("run:start")
-
-    async def run_completed(context, result):
+        result = await call_next(context)
         trace.append("run:end")
+        return result
 
-    async def observed(event):
+    async def observed(event, call_next):
         committed.append(event.event.event_id)
+        await call_next(event)
 
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     effects = []
     runtime = create_runtime(
         store=store,
         tool_executions=store,
-        provider=Provider(requested_call("call"), ModelResponse(content="Done")),
+        provider=Provider(requested_call("call"), model_result(content="Done")),
         extensions=(
             Extension(
                 id="policy",
                 version="1",
                 tools=(effect_tool(effects),),
                 model_call=CallContributions(
-                    interceptors=(Probe(trace, "model"),), control_wrappers=(model_wrapper,)
+                    interceptors=(Probe(trace, "model"),), wrappers=(model_wrapper,)
                 ),
                 tool_call=CallContributions(
-                    interceptors=(Probe(trace, "tool"),), control_wrappers=(tool_wrapper,)
+                    interceptors=(Probe(trace, "tool"),), wrappers=(tool_wrapper,)
                 ),
-                run=(LifecycleObserver(started=run_started, completed=run_completed),),
+                run=(run_wrapper,),
                 event_commit=(observed,),
             ),
         ),
     )
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Run")
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
+    await runtime.run(**KEY)
     assert trace == [
         "run:start",
         "model:intercept",
@@ -130,7 +137,7 @@ async def test_contribution_routing_order_and_scoped_ids(tmp_path: Path) -> None
     assert committed == [item.event.event_id for item in history]
     session = await runtime.restore(**KEY)
     assert len(trace) == 11
-    assert [item.model_dump(mode="json") for item in session.record.binding.interceptors] == [
+    assert [item.model_dump(mode="json") for item in session.binding.interceptors] == [
         {
             "hook": hook,
             "id": "shared-policy",
@@ -140,9 +147,11 @@ async def test_contribution_routing_order_and_scoped_ids(tmp_path: Path) -> None
         }
         for hook in ("model_call", "tool_call")
     ]
-    passed = [item.event for item in history if isinstance(item.event, InterceptionPassedEvent)]
-    assert len(passed) == 3
-    assert {item.interceptor_id for item in passed} == {"shared-policy"}
+    assert len([item for item in history if isinstance(item.event, CallRequestedEvent)]) == 3
+    assert not any(
+        item.event.event_type.startswith("interception_") or isinstance(item.event, ExtensionEvent)
+        for item in history
+    )
 
 
 @pytest.mark.parametrize("hook", ["model_call", "tool_call"])
@@ -163,25 +172,26 @@ async def test_interceptor_suspension_resumes_before_local_call_after_restart(
             return {}
 
         async def intercept(self, context):
+            if context.parent is not None and context.operation.source_id == self.id:
+                return Continue()
             if context.phase == "after":
                 trace.append("settle")
                 assert context.result is not None
-                return Continue(artifacts=(ExtensionArtifact(name="settled", value=True),))
+                return Continue(events=(context.event(name="settled", value=True),))
             trace.append(f"gate:{context.operation.kind}")
             assert f"{context.operation.kind}_call" == hook
-            if context.response is not None:
-                validate_approval(context.request, context.response, now=context.responded_at)
+            if context.child("confirmation") is not None:
                 return Continue()
-            return Suspend(
-                request=ApprovalRequest(prompt="Approve operation?", allowed_actors=("operator",))
+            return wait_for_child(
+                key="confirmation", operation=confirmation_operation("Approve operation?")
             )
 
     async def wrap(context, call_next):
         trace.append("execute")
         return await call_next(context)
 
-    point = CallContributions(interceptors=(Gate(),), control_wrappers=(wrap,))
-    extension = Extension(id="gate", version="1", **{hook: point})
+    point = CallContributions(interceptors=(Gate(),), wrappers=(wrap,))
+    extension = Extension(id="gate", version="1", tools=(confirmation_tool(),), **{hook: point})
     database = tmp_path / "runtime.db"
 
     def assemble(provider):
@@ -199,34 +209,38 @@ async def test_interceptor_suspension_resumes_before_local_call_after_restart(
     first = assemble(Provider() if hook == "model_call" else Provider(requested_call("call")))
     await first.initialize()
     await first.submit_message(**KEY, content="Run")
-    assert (await first.run(**KEY)).state == RunState.WAITING
+    await first.run(**KEY)
     assert trace == [f"gate:{hook.removesuffix('_call')}"]
     assert effects == []
     history = await first.history(**KEY)
     requested = next(
-        item.event for item in history if isinstance(item.event, ApprovalRequestedEvent)
+        item.event for item in history if isinstance(item.event, ToolCallDispatchedEvent)
     )
+    session = await first.restore(**KEY)
+    parent_id = session.parent_request(
+        session.operations[requested.operation_id].requested
+    ).operation_id
     assert not any(
-        isinstance(item.event, OperationStartedEvent)
-        and item.event.operation_id == requested.operation_id
+        isinstance(item.event, (ModelCallFinishedEvent, ToolCallDispatchedEvent))
+        and item.event.operation_id == parent_id
         for item in history
     )
-    resumed = assemble(Provider(ModelResponse(content="Done")))
+    resumed = assemble(Provider(model_result(content="Done")))
     await resumed.restore(**KEY)
     assert len(trace) == 1
-    await resumed.submit_approval(
-        **KEY,
-        response=ApprovalResponse(
-            request_id=requested.request.request_id, actor_id="operator", approved=True
-        ),
+    await submit_confirmation(
+        resumed, **KEY, **dict(request_id=requested.request.request_id, approved=True)
     )
-    assert (await resumed.run(**KEY)).state == RunState.COMPLETED
+    await resumed.run(**KEY)
+    assert (await resumed.restore(**KEY)).next_operation() is None
     assert trace == [f"gate:{hook.removesuffix('_call')}"] * 2 + ["execute", "settle"]
-    artifacts = (await resumed.restore(**KEY)).artifacts
+    artifacts = (await resumed.restore(**KEY)).extension_events
     assert len(artifacts) == 1
     assert artifacts[0].source_id == "gate"
     assert artifacts[0].phase == "completion"
-    assert (await resumed.run(**KEY)).state == RunState.IDLE
+    history = await resumed.history(**KEY)
+    await resumed.run(**KEY)
+    assert await resumed.history(**KEY) == history
     assert trace.count("settle") == 1
     assert effects == (["effect"] if hook == "tool_call" else [])
     assert (
@@ -234,7 +248,8 @@ async def test_interceptor_suspension_resumes_before_local_call_after_restart(
             [
                 item
                 for item in await resumed.history(**KEY)
-                if isinstance(item.event, ApprovalRequestedEvent)
+                if isinstance(item.event, ToolCallDispatchedEvent)
+                and item.event.tool_name == "ask_user"
             ]
         )
         == 1
@@ -269,16 +284,22 @@ async def test_model_rejection_prevents_provider_and_wrappers(tmp_path: Path) ->
             Extension(
                 id="reject",
                 version="1",
-                model_call=CallContributions(
-                    interceptors=(RejectModel(),), control_wrappers=(forbidden,)
-                ),
+                model_call=CallContributions(interceptors=(RejectModel(),), wrappers=(forbidden,)),
             ),
         ),
     )
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Run")
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
+    await runtime.run(**KEY)
     assert provider.requests == []
+    session = await runtime.restore(**KEY)
+    operation = next(iter(session.operations.values()))
+    assert operation.failure is None
+    assert operation.outcome == "failed" and operation.finished
+    assert operation.model_result.content is None
+    assert operation.model_result.error == "model disallowed"
+    await runtime.run_ready()
+    assert (await runtime.restore(**KEY)).history == session.history
 
 
 @pytest.mark.parametrize("kind", ["interceptor", "wrapper"])
@@ -292,7 +313,7 @@ async def test_moving_control_to_another_hook_invalidates_session(tmp_path: Path
         options = (
             {"interceptors": (Probe([], hook.removesuffix("_call")),)}
             if kind == "interceptor"
-            else {"control_wrappers": (wrap,)}
+            else {"wrappers": (wrap,)}
         )
         point = CallContributions(**options)
         return create_runtime(
@@ -341,14 +362,12 @@ def test_local_operation_handler_cannot_silently_ignore_interceptors(tmp_path: P
         )
 
 
-def test_observer_only_contributions_are_direct_sequences() -> None:
-    async def observed(envelope):
-        pass
+def test_run_and_event_contributions_use_the_same_pipeline_contract() -> None:
+    async def wrapper(context, call_next):
+        return await call_next(context)
 
-    observer = LifecycleObserver()
-    extension = Extension(id="observation", version="1", run=(observer,), event_commit=(observed,))
-    assert extension.run == (observer,)
-    assert extension.event_commit == (observed,)
+    extension = Extension(id="middleware", version="1", run=(wrapper,), event_commit=(wrapper,))
+    assert extension.run == extension.event_commit == (wrapper,)
 
 
 @pytest.mark.parametrize("phases", [(), ("before", "before"), ("unknown",)])
@@ -378,7 +397,7 @@ async def test_after_interceptor_failure_preserves_result_and_discards_artifacts
             assert context.phase == "after"
             assert context.model_request is not None
             assert context.result.content == "Done"
-            return Continue(artifacts=(ExtensionArtifact(name="first", value=True),))
+            return Continue(events=(context.event(name="first", value=True),))
 
     class InvalidSettlement(Settlement):
         id = "invalid"
@@ -387,15 +406,15 @@ async def test_after_interceptor_failure_preserves_result_and_discards_artifacts
             if failure == "reject":
                 return Reject(reason="too late")
             if failure == "suspend":
-                return Suspend(
-                    request=ApprovalRequest(prompt="too late", allowed_actors=("operator",))
+                return wait_for_child(
+                    key="confirmation", operation=confirmation_operation("too late")
                 )
             if failure == "mutation":
                 object.__setattr__(context.result, "content", "mutated")
                 return Continue()
             return Continue(
-                artifacts=(
-                    ExtensionArtifact(
+                events=(
+                    context.event(
                         name="future",
                         value=True,
                         covers_through_event_index=context.source_event_index + 1,
@@ -403,7 +422,7 @@ async def test_after_interceptor_failure_preserves_result_and_discards_artifacts
                 )
             )
 
-    provider = Provider(ModelResponse(content="Done", input_tokens=4))
+    provider = Provider(model_result(content="Done", input_tokens=4))
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime = create_runtime(
         store=store,
@@ -424,14 +443,17 @@ async def test_after_interceptor_failure_preserves_result_and_discards_artifacts
     with pytest.raises((TypeError, ValueError), match=r"Continue|mutate|future"):
         await runtime.run(**KEY)
     history = [item.event for item in await runtime.history(**KEY)]
-    assert not any(
-        isinstance(event, (ReasoningEvent, ExtensionArtifactRecordedEvent, InterceptionPassedEvent))
-        for event in history
+    assert not any(isinstance(event, ModelCallFinishedEvent | ExtensionEvent) for event in history)
+    completed = next(event for event in history if isinstance(event, CallAwaitingEvent))
+    assert await store.acquire_run(**KEY, owner="inspect", lease_seconds=60)
+    saved = await store.pending_result(
+        **KEY, operation_id=completed.operation_id, owner="inspect", lease_seconds=60
     )
-    completed = next(event for event in history if isinstance(event, OperationCompletedEvent))
-    assert completed.details["uncommitted_result"]["content"] == "Done"
-    assert completed.details["uncommitted_result"]["input_tokens"] == 4
-    assert (await runtime.run(**KEY)).state == RunState.BLOCKED
+    await store.release_run(**KEY, owner="inspect")
+    assert completed.details == {"pending_result_id": saved.event_id}
+    assert saved.content == "Done" and saved.input_tokens == 4
+    await runtime.run(**KEY)
+    assert (await runtime.restore(**KEY)).active_operation.blocked
     assert len(provider.requests) == 1
 
 
@@ -460,10 +482,12 @@ async def test_interceptor_phase_selection_is_bound_to_session(tmp_path):
         changed = assemble(phases)
         with pytest.raises(ValueError, match="execution binding"):
             await changed.restore(**KEY)
-        assert await changed.run_ready() == []
+        history = await original.history(**KEY)
+        await changed.run_ready()
+        assert await original.history(**KEY) == history
 
 
-async def test_completion_artifacts_and_result_commit_together_before_observation(tmp_path):
+async def test_completion_events_and_result_commit_together_before_publication(tmp_path):
     calls = []
     commits = []
 
@@ -472,22 +496,23 @@ async def test_completion_artifacts_and_result_commit_together_before_observatio
 
         async def intercept(self, context):
             calls.append(context.phase)
-            return Continue(artifacts=(ExtensionArtifact(name=context.phase, value=True),))
+            return Continue(events=(context.event(name=context.phase, value=True),))
 
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
 
-    async def observed(envelope):
+    async def observed(envelope, call_next):
         event = envelope.event
-        if isinstance(event, ExtensionArtifactRecordedEvent) and event.phase == "completion":
+        if isinstance(event, ExtensionEvent) and event.phase == "completion":
             history = [item.event for item in await store.read_history(**KEY)]
-            assert any(isinstance(item, ReasoningEvent) for item in history)
-            assert isinstance(history[-1], OperationCompletedEvent)
+            assert any(isinstance(item, ModelCallFinishedEvent) for item in history)
+            assert isinstance(history[-1], ModelCallFinishedEvent)
             commits.append(event)
+        await call_next(envelope)
 
     runtime = create_runtime(
         store=store,
         tool_executions=store,
-        provider=Provider(ModelResponse(content="Done")),
+        provider=Provider(model_result(content="Done")),
         extensions=(
             Extension(
                 id="policy",
@@ -499,11 +524,13 @@ async def test_completion_artifacts_and_result_commit_together_before_observatio
     )
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="run")
-    assert (await runtime.run(**KEY)).state == RunState.COMPLETED
+    await runtime.run(**KEY)
     assert calls == ["before", "after"]
     assert len(commits) == 1
-    assert len((await runtime.restore(**KEY)).artifacts) == 2
-    assert (await runtime.run(**KEY)).state == RunState.IDLE
+    assert len((await runtime.restore(**KEY)).extension_events) == 2
+    history = await runtime.history(**KEY)
+    await runtime.run(**KEY)
+    assert await runtime.history(**KEY) == history
     assert calls == ["before", "after"]
 
 
@@ -517,7 +544,7 @@ async def test_after_phase_waits_for_input_tool_result_and_survives_restart(tmp_
             calls.append(context.phase)
             if context.phase == "after":
                 assert isinstance(context.result, ToolCallFinishedEvent)
-                return Continue(artifacts=(ExtensionArtifact(name="answered", value=True),))
+                return Continue(events=(context.event(name="answered", value=True),))
             return Continue()
 
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
@@ -528,20 +555,18 @@ async def test_after_phase_waits_for_input_tool_result_and_survives_restart(tmp_
             tool_executions=store,
             provider=provider,
             extensions=(
-                hitl_extension(HitlConfig(input=InputConfig(allowed_actors=("operator",)))),
+                hitl_extension(HitlConfig(input=InputConfig())),
                 Extension(
                     id="policy",
                     version="1",
-                    tool_call=CallContributions(
-                        interceptors=(Policy([], "tool"),),
-                    ),
+                    tool_call=CallContributions(interceptors=(Policy([], "tool"),)),
                 ),
             ),
         )
 
     runtime = assemble(
         Provider(
-            ModelResponse(
+            model_result(
                 content="",
                 tool_calls=(
                     ToolCall(
@@ -553,25 +578,22 @@ async def test_after_phase_waits_for_input_tool_result_and_survives_restart(tmp_
     )
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="run")
-    assert (await runtime.run(**KEY)).state == RunState.WAITING
+    await runtime.run(**KEY)
     assert calls == ["before"]
     request = next(
         item.event
         for item in await runtime.history(**KEY)
         if isinstance(item.event, ToolCallDispatchedEvent)
     )
-    resumed = assemble(Provider(ModelResponse(content="Done")))
+    resumed = assemble(Provider(model_result(content="Done")))
     await resumed.submit_tool_result(
-        **KEY,
-        tool_call_id="question",
-        request_id=request.request.request_id,
-        actor_id="operator",
-        result="here",
+        **KEY, tool_call_id="question", request_id=request.request.request_id, result="here"
     )
-    assert (await resumed.run(**KEY)).state == RunState.COMPLETED
+    await resumed.run(**KEY)
+    assert (await resumed.restore(**KEY)).next_operation() is None
     assert calls == ["before", "after"]
-    assert [event.artifact.name for event in (await resumed.restore(**KEY)).artifacts] == [
-        "answered"
-    ]
-    assert (await resumed.run(**KEY)).state == RunState.IDLE
+    assert [event.name for event in (await resumed.restore(**KEY)).extension_events] == ["answered"]
+    history = await resumed.history(**KEY)
+    await resumed.run(**KEY)
+    assert await resumed.history(**KEY) == history
     assert calls == ["before", "after"]

@@ -3,16 +3,25 @@ from pathlib import Path
 from typing import ClassVar
 
 import pytest
+from execution_helpers import (
+    confirmation_operation,
+    confirmation_tool,
+    submit_confirmation,
+    wait_for_child,
+)
 from pydantic import ValidationError
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime, create_runtime_for_profile
-from dura_agent.core.approval import ApprovalRequest, ApprovalResponse
-from dura_agent.core.events import ApprovalRequestedEvent, InterceptionPassedEvent
-from dura_agent.core.execution import Continue, InterceptionPhase, Suspend
-from dura_agent.core.model import ModelRequest, ModelResponse, ModelSettings
+from dura_agent.core.execution import CallContext, Continue, InterceptionPhase, ModelRequest
+from dura_agent.core.profile import AgentProfile
 from dura_agent.core.session import AgentSessionConfig
-from dura_agent.core.session.models import RunState
+from dura_agent.core.session.events import (
+    CallAwaitingEvent,
+    ModelCallFinishedEvent,
+    ToolCallDispatchedEvent,
+)
+from dura_agent.core.session.models import ModelSettings
 from dura_agent.extensions import Extension
 from dura_agent.extensions.contracts import CallContributions
 from dura_agent.profiles import load_agent_profile
@@ -22,11 +31,21 @@ class Provider:
     def __init__(self):
         self.requests: list[ModelRequest] = []
 
-    async def complete(self, request: ModelRequest) -> ModelResponse:
+    async def complete(self, context: CallContext) -> ModelCallFinishedEvent:
+        request = context.model_request
+        assert request is not None
         self.requests.append(request)
-        return ModelResponse(
-            content="done", response_model=request.model.name if request.model else None
+        return ModelCallFinishedEvent(
+            session_id=context.session_id,
+            operation_id=context.operation.operation_id,
+            content="done",
+            response_model=request.model.name if request.model else None,
         )
+
+
+def test_profile_and_execution_reuse_session_model_settings_schema():
+    for contract in (AgentProfile, AgentSessionConfig, ModelRequest):
+        assert contract.model_fields["model"].annotation == ModelSettings | None
 
 
 async def test_sessions_store_independent_settings_and_metadata_and_restore_original_defaults(
@@ -70,11 +89,12 @@ async def test_sessions_store_independent_settings_and_metadata_and_restore_orig
     for name, settings, limit in (("one", original, 8), ("two", other, 4)):
         key = {"session_id": name}
         session = await resumed.restore(**key)
-        assert session.record.config.model == settings
-        assert session.record.config.max_operations_per_run == limit
-        assert session.record.metadata["title"]
+        assert session.config.model == settings
+        assert session.config.max_operations_per_run == limit
+        assert session.metadata["title"]
         await resumed.submit_message(**key, content="run")
-        assert (await resumed.run(**key)).state == RunState.COMPLETED
+        await resumed.run(**key)
+        assert (await resumed.restore(**key)).next_operation() is None
         assert provider.requests[-1].model == settings
     with sqlite3.connect(database) as connection:
         assert connection.execute(
@@ -113,15 +133,16 @@ async def test_model_settings_are_checked_before_approval_and_reused_after_resta
                 return Continue()
             observations.append(context.model_request)
             assert context.model_request.model == settings
-            if context.response:
+            if context.child("confirmation"):
                 return Continue()
-            return Suspend(request=ApprovalRequest(prompt="Proceed?", allowed_actors=("operator",)))
+            return wait_for_child(key="confirmation", operation=confirmation_operation("Proceed?"))
 
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     provider = Provider()
     extension = Extension(
         id="gate",
         version="1",
+        tools=(confirmation_tool(),),
         model_call=CallContributions(
             interceptors=(Gate(),),
         ),
@@ -140,33 +161,29 @@ async def test_model_settings_are_checked_before_approval_and_reused_after_resta
     runtime = assemble(settings)
     await runtime.initialize()
     await runtime.submit_message(**key, content="run")
-    assert (await runtime.run(**key)).state == RunState.WAITING
+    await runtime.run(**key)
     assert not provider.requests
     requested = next(
         item.event
         for item in await runtime.history(**key)
-        if isinstance(item.event, ApprovalRequestedEvent)
+        if isinstance(item.event, ToolCallDispatchedEvent)
     )
     resumed = assemble(ModelSettings(name="different-default"))
-    await resumed.submit_approval(
-        **key,
-        response=ApprovalResponse(
-            request_id=requested.request.request_id,
-            actor_id="operator",
-            approved=True,
-        ),
+    await submit_confirmation(
+        resumed, **key, **dict(request_id=requested.request.request_id, approved=True)
     )
-    assert (await resumed.run(**key)).state == RunState.COMPLETED
+    await resumed.run(**key)
+    assert (await resumed.restore(**key)).next_operation() is None
     assert provider.requests == [observations[0]]
     assert observations[0] == observations[1]
     assert finalizations == provider.requests
-    passed = next(
+    waiting = next(
         item.event
         for item in await runtime.history(**key)
-        if isinstance(item.event, InterceptionPassedEvent)
+        if isinstance(item.event, CallAwaitingEvent) and item.event.input_fingerprint is not None
     )
-    assert passed.model_request_fingerprint == provider.requests[0].fingerprint
-    assert provider.requests[0].messages[0].content == "run"
+    assert waiting.input_fingerprint == provider.requests[0].fingerprint
+    assert provider.requests[0].events[0].content == "run"
     assert (
         provider.requests[0].fingerprint
         != provider.requests[0]
@@ -240,15 +257,17 @@ async def test_profile_model_settings_are_shared_typed_config_and_bound(tmp_path
     await runtime.initialize()
     key = {"session_id": "session"}
     await runtime.submit_message(**key, content="run")
-    assert (await runtime.restore(**key)).record.config.model == profile.model
-    assert (await runtime.restore(**key)).record.metadata["team"] == "research"
+    assert (await runtime.restore(**key)).config.model == profile.model
+    assert (await runtime.restore(**key)).metadata["team"] == "research"
     changed = profile.model_copy(
         update={"model": profile.model.model_copy(update={"context_window_tokens": 32000})}
     )
     with pytest.raises(ValueError, match="execution binding"):
         await assemble(changed).restore(**key)
-    assert await assemble(changed).run_ready() == []
-    assert (await runtime.run(**key)).state == RunState.COMPLETED
+    await assemble(changed).run_ready()
+    assert not provider.requests
+    await runtime.run(**key)
+    assert (await runtime.restore(**key)).next_operation() is None
     assert provider.requests[0].model == profile.model
 
 

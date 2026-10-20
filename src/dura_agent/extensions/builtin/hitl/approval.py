@@ -1,18 +1,30 @@
 from __future__ import annotations
 
+import json
 from typing import ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
-from dura_agent.core.approval import ApprovalRequest, validate_approval
 from dura_agent.core.execution import (
     Continue,
     InterceptionPhase,
     InterceptorContext,
     InterceptorDecision,
+    OperationRequest,
     Reject,
-    Suspend,
+    Wait,
 )
+from dura_agent.core.session.events import (
+    ToolCallFinishedEvent,
+    ToolCallRequestedEvent,
+)
+from dura_agent.extensions.builtin.hitl.tool import AskUserArguments
+
+
+class PermissionAnswer(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    approved: bool = Field(strict=True)
 
 
 class ApprovalConfig(BaseModel):
@@ -20,24 +32,16 @@ class ApprovalConfig(BaseModel):
 
     denied_tools: tuple[str, ...] = ()
     approval_tools: tuple[str, ...] = ()
-    allowed_actors: tuple[str, ...] = ()
 
-    @field_validator("denied_tools", "approval_tools", "allowed_actors", mode="before")
+    @field_validator("denied_tools", "approval_tools", mode="before")
     @classmethod
     def freeze_json_arrays(cls, value: object) -> object:
         # Profiles supply JSON arrays, including during strict registry validation.
         return tuple(value) if isinstance(value, list) else value
 
-    @model_validator(mode="after")
-    def require_actors(self) -> ApprovalConfig:
-        if self.approval_tools and not self.allowed_actors:
-            raise ValueError("approval tools require allowed actors")
-        ApprovalRequest.validate_actors(self.allowed_actors)
-        return self
-
 
 class ApprovalInterceptor(BaseModel):
-    """Tool-call hook policy; deny takes precedence over approval."""
+    """Ask the current human for permission through an ordinary child tool call."""
 
     phases: ClassVar[tuple[InterceptionPhase, ...]] = ("before",)
 
@@ -55,23 +59,54 @@ class ApprovalInterceptor(BaseModel):
         if context.phase != "before":
             raise ValueError("approval requires before interception")
         operation = context.operation
+        if not isinstance(operation, ToolCallRequestedEvent):
+            raise ValueError("approval requires a tool call request")
+        child = context.child("permission")
+        if child is not None:
+            if (
+                not isinstance(child.operation, ToolCallRequestedEvent)
+                or child.operation.name != "ask_user"
+            ):
+                raise ValueError("permission requires an ask_user child tool")
+            if not child.finished:
+                return Wait(dependencies=(child.operation.event_id,))
+            if child.outcome != "succeeded":
+                return Reject(reason=f"permission confirmation failed for tool: {operation.name}")
+            result = child.result
+            if not isinstance(result, ToolCallFinishedEvent):
+                raise TypeError("permission confirmation requires a tool result")
+            if result.outcome != "succeeded":
+                return Reject(reason=f"permission confirmation failed for tool: {operation.name}")
+            answer = PermissionAnswer.model_validate(result.result, strict=True)
+            return (
+                Continue()
+                if answer.approved
+                else Reject(reason=f"approval denied for tool: {operation.name}")
+            )
         if operation.name in self.config.denied_tools:
             return Reject(reason=f"tool is denied: {operation.name}")
+        parent = context.parent
+        if (
+            parent is not None
+            and parent.kind == "tool"
+            and operation.source_id == self.id
+            and operation.child_key == "permission"
+            and operation.name == "ask_user"
+        ):
+            return Continue()
         if operation.name not in self.config.approval_tools:
             return Continue()
-        request = context.request
-        if request is None:
-            if context.response is not None:
-                raise ValueError("response requires the original pending request")
-            request = ApprovalRequest(
-                prompt=f"Approve tool {operation.name}?",
-                allowed_actors=self.config.allowed_actors,
-            )
-        if request.allowed_actors != self.config.allowed_actors:
-            raise ValueError("pending request does not match the permission policy")
-        if context.response is None:
-            return Suspend(request=request)
-        validate_approval(request, context.response, now=context.responded_at)
-        if context.response.approved:
-            return Continue()
-        return Reject(reason=f"approval denied for tool: {operation.name}")
+        arguments = AskUserArguments(
+            prompt=(
+                f"Allow tool {operation.name} with arguments "
+                f"{json.dumps(operation.arguments, sort_keys=True, allow_nan=False)}?"
+            ),
+            input_schema=PermissionAnswer.model_json_schema(),
+        ).model_dump(mode="json")
+        question = ToolCallRequestedEvent(
+            session_id=context.session_id, name="ask_user", arguments=arguments
+        )
+        return Wait(
+            dependencies=(question.event_id,),
+            children=(OperationRequest(key="permission", operation=question),),
+        )
