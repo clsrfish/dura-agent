@@ -3,8 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Sequence
-from contextlib import suppress
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from typing import Literal
 from uuid import uuid4
@@ -27,7 +27,7 @@ from dura_agent.core.session.events import (
 )
 from dura_agent.core.session.models import SessionBinding, SessionId
 from dura_agent.core.tools.contracts import ToolDefinition
-from dura_agent.runtime._async import cancel_and_join
+from dura_agent.runtime._async import cancel_and_join, wait_until_done
 from dura_agent.runtime.contracts import (
     CallContext,
     OperationHandler,
@@ -218,14 +218,9 @@ class AgentRuntime:
     ) -> None:
         """Commit an application-authorized final result, never re-execute an uncertain tool."""
         owner = str(uuid4())
-        if not await self._acquire_run(session_id=session_id, owner=owner):
-            raise RuntimeError("session is busy")
-        lease_lost = asyncio.Event()
-        heartbeat = asyncio.create_task(
-            self._renew_lease(session_id=session_id, owner=owner, lease_lost=lease_lost)
-        )
-        primary_error: BaseException | None = None
-        try:
+        async with self._run_lease(session_id=session_id, owner=owner) as lease_lost:
+            if lease_lost is None:
+                raise RuntimeError("session is busy")
             session = await self.restore(session_id=session_id)
             state = session.calls.get(operation_id)
             if state is None or not state.blocked:
@@ -287,47 +282,13 @@ class AgentRuntime:
                 if outcome == "failed"
                 else (final,)
             )
-            updated = session.apply(*events)
-            if lease_lost.is_set():
-                raise RunLeaseLostError(f"run lease lost for {session_id}")
-            envelopes = await self._store.append(
-                session_id=session_id,
+            await self._commit(
+                session,
+                events,
                 owner=owner,
-                lease_seconds=self._run_lease_seconds,
-                expected_next_index=session.next_event_index,
-                events=events,
+                lease_lost=lease_lost,
                 consume_result=pending.event_id if pending is not None else None,
             )
-            if (
-                _unwrap_events(
-                    envelopes, session_id=session_id, start_index=session.next_event_index
-                )
-                != updated.history[session.next_event_index :]
-            ):
-                raise ValueError("store append returned different events")
-            await self._publish(envelopes)
-            if lease_lost.is_set():
-                raise RunLeaseLostError(f"run lease lost for {session_id}")
-        except BaseException as error:
-            primary_error = error
-            raise
-        finally:
-            release = asyncio.create_task(
-                self._release_run(session_id=session_id, owner=owner, heartbeat=heartbeat)
-            )
-            try:
-                await asyncio.shield(release)
-            except asyncio.CancelledError:
-                try:
-                    await _await_shielded(release)
-                except Exception:
-                    logger.exception("reconciliation lease cleanup failed during cancellation")
-                if primary_error is None:
-                    raise
-            except Exception:
-                if primary_error is None:
-                    raise
-                logger.exception("reconciliation lease cleanup failed; preserving primary error")
 
     async def run(
         self,
@@ -336,94 +297,40 @@ class AgentRuntime:
     ) -> None:
         """Advance one Session under a lease; committed events carry its results and waits."""
         run_id = str(uuid4())
-        acquired = await self._acquire_run(
-            session_id=session_id,
-            owner=run_id,
-        )
-        if not acquired:
-            await self.restore(session_id=session_id)
-            logger.debug("session already has an active run: %s", session_id)
-            return
-
-        lease_lost = asyncio.Event()
-        heartbeat = asyncio.create_task(
-            self._renew_lease(
+        async with self._run_lease(session_id=session_id, owner=run_id) as lease_lost:
+            if lease_lost is None:
+                await self.restore(session_id=session_id)
+                logger.debug("session already has an active run: %s", session_id)
+                return
+            run_context = RunContext(
+                run_id=run_id,
                 session_id=session_id,
-                owner=run_id,
-                lease_lost=lease_lost,
+                agent_name=self._binding.profile_name,
             )
-        )
 
-        run_context = RunContext(
-            run_id=run_id,
-            session_id=session_id,
-            agent_name=self._binding.profile_name,
-        )
+            async def run_terminal(context: RunContext) -> None:
+                if context != run_context:
+                    raise ValueError("run wrappers cannot change invocation input")
+                await self._run_acquired(
+                    run_id=context.run_id,
+                    session_id=context.session_id,
+                    lease_lost=lease_lost,
+                )
+                if lease_lost.is_set():
+                    raise RunLeaseLostError(f"run lease lost for {session_id}")
 
-        async def run_terminal(context: RunContext) -> None:
-            if context != run_context:
-                raise ValueError("run wrappers cannot change invocation input")
-            await self._run_acquired(
-                run_id=context.run_id,
-                session_id=context.session_id,
-                lease_lost=lease_lost,
-            )
-            if lease_lost.is_set():
-                raise RunLeaseLostError(f"run lease lost for {session_id}")
-
-        primary_error: BaseException | None = None
-        try:
             pipeline = compose_pipeline(run_terminal, self._run_wrappers)
             execution = asyncio.ensure_future(pipeline(deepcopy(run_context)))
             try:
                 await asyncio.shield(execution)
             finally:
                 await cancel_and_join(execution)
-            if lease_lost.is_set():
-                raise RunLeaseLostError(f"run lease lost for {session_id}")
-        except BaseException as error:
-            primary_error = error
-            raise
-        finally:
-            cleanup_task = asyncio.create_task(
-                self._release_run(session_id=session_id, owner=run_id, heartbeat=heartbeat)
-            )
-            try:
-                await asyncio.shield(cleanup_task)
-            except asyncio.CancelledError:
-                try:
-                    await _await_shielded(cleanup_task)
-                except Exception:
-                    logger.exception(
-                        "run lease cleanup failed while cancellation was pending for %s",
-                        session_id,
-                    )
-                if primary_error is None:
-                    raise
-            except Exception:
-                if primary_error is None:
-                    raise
-                logger.exception(
-                    "run lease release failed for %s; preserving primary error",
-                    session_id,
-                )
 
-    async def _release_run(
-        self, *, session_id: SessionId, owner: str, heartbeat: asyncio.Task[None]
-    ) -> None:
-        try:
-            heartbeat.cancel()
-            with suppress(asyncio.CancelledError):
-                await heartbeat
-        finally:
-            await self._store.release_run(session_id=session_id, owner=owner)
-
-    async def _acquire_run(
-        self,
-        *,
-        session_id: SessionId,
-        owner: str,
-    ) -> bool:
+    @asynccontextmanager
+    async def _run_lease(
+        self, *, session_id: SessionId, owner: str
+    ) -> AsyncIterator[asyncio.Event | None]:
+        """Own acquisition, heartbeat and joined release for every Session command."""
         acquisition = asyncio.create_task(
             self._store.acquire_run(
                 session_id=session_id,
@@ -431,32 +338,54 @@ class AgentRuntime:
                 lease_seconds=self._run_lease_seconds,
             )
         )
+        acquired = False
+        heartbeat = None
+        lease_lost = asyncio.Event()
+        primary_error: BaseException | None = None
         try:
-            return await asyncio.shield(acquisition)
-        except asyncio.CancelledError as cancellation:
+            cancellation = await wait_until_done(acquisition)
             try:
-                acquired = await _await_shielded(acquisition)
+                acquired = acquisition.result()
             except Exception as error:
+                if cancellation is not None:
+                    logger.exception("run lease acquisition failed during cancellation")
+                    raise cancellation from error
+                raise
+            if cancellation is not None:
+                raise cancellation
+            if acquired:
+                heartbeat = asyncio.create_task(
+                    self._renew_lease(session_id=session_id, owner=owner, lease_lost=lease_lost)
+                )
+            yield lease_lost if acquired else None
+            if acquired and lease_lost.is_set():
+                raise RunLeaseLostError(f"run lease lost for {session_id}")
+        except BaseException as error:
+            primary_error = error
+            raise
+        finally:
+
+            async def release() -> None:
+                try:
+                    if heartbeat is not None:
+                        await cancel_and_join(heartbeat)
+                finally:
+                    if acquired:
+                        await self._store.release_run(session_id=session_id, owner=owner)
+
+            cleanup = asyncio.create_task(release())
+            cancellation = await wait_until_done(cleanup)
+            try:
+                cleanup.result()
+            except Exception:
+                if primary_error is None and cancellation is None:
+                    raise
                 logger.exception(
-                    "run lease acquisition failed while cancellation was pending for %s",
+                    "run lease cleanup failed for %s; preserving primary error or cancellation",
                     session_id,
                 )
-                raise cancellation from error
-            if acquired:
-                release = asyncio.create_task(
-                    self._store.release_run(
-                        session_id=session_id,
-                        owner=owner,
-                    )
-                )
-                try:
-                    await _await_shielded(release)
-                except Exception:
-                    logger.exception(
-                        "run lease compensation failed after cancellation for %s",
-                        session_id,
-                    )
-            raise cancellation
+            if primary_error is None and cancellation is not None:
+                raise cancellation
 
     async def _run_acquired(
         self,
@@ -482,26 +411,13 @@ class AgentRuntime:
 
         async def record(events: Sequence[Event], *, consume_result: str | None = None) -> None:
             nonlocal session
-            if lease_lost.is_set():
-                raise RunLeaseLostError(f"run lease lost for {session_id}")
-            updated = session.apply(*events)
-            envelopes = await self._store.append(
-                session_id=session_id,
+            session = await self._commit(
+                session,
+                events,
                 owner=run_id,
-                lease_seconds=self._run_lease_seconds,
-                expected_next_index=session.next_event_index,
-                events=events,
+                lease_lost=lease_lost,
                 consume_result=consume_result,
             )
-            if (
-                _unwrap_events(
-                    envelopes, session_id=session_id, start_index=session.next_event_index
-                )
-                != updated.history[session.next_event_index :]
-            ):
-                raise ValueError("store append returned different events")
-            session = updated
-            await self._publish(envelopes)
 
         async def pending_result(operation_id: str) -> CallResultEvent | None:
             return await self._store.pending_result(
@@ -590,6 +506,36 @@ class AgentRuntime:
             max_operations=session.max_operations_per_run,
         )
 
+    async def _commit(
+        self,
+        session: AgentSession,
+        events: Sequence[Event],
+        *,
+        owner: str,
+        lease_lost: asyncio.Event,
+        consume_result: str | None = None,
+    ) -> AgentSession:
+        if lease_lost.is_set():
+            raise RunLeaseLostError(f"run lease lost for {session.session_id}")
+        updated = session.apply(*events)
+        envelopes = await self._store.append(
+            session_id=session.session_id,
+            owner=owner,
+            lease_seconds=self._run_lease_seconds,
+            expected_next_index=session.next_event_index,
+            events=events,
+            consume_result=consume_result,
+        )
+        if (
+            _unwrap_events(
+                envelopes, session_id=session.session_id, start_index=session.next_event_index
+            )
+            != updated.history[session.next_event_index :]
+        ):
+            raise ValueError("store append returned different events")
+        await self._publish(envelopes)
+        return updated
+
     async def _publish(self, envelopes: Sequence[EventEnvelope]) -> None:
         for envelope in envelopes:
             execution = asyncio.ensure_future(self._event_pipeline(envelope.model_copy(deep=True)))
@@ -672,15 +618,6 @@ class AgentRuntime:
             session_id=session_id,
             index=index,
         )
-
-
-async def _await_shielded[ResultT](task: asyncio.Task[ResultT]) -> ResultT:
-    while True:
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            if task.done():
-                return task.result()
 
 
 async def _event_terminal(envelope: EventEnvelope) -> None:

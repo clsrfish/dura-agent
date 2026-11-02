@@ -244,7 +244,8 @@ async def test_reconciliation_cleans_heartbeat_and_preserves_pending_result(tmp_
     await store.release_run(session_id="session", owner="next")
 
 
-async def test_reconciliation_joins_release_despite_repeated_cancellation(tmp_path):
+@pytest.mark.parametrize("command", ["run", "resolve"])
+async def test_session_commands_join_release_despite_repeated_cancellation(tmp_path, command):
     class CleanupStore(SqliteRuntimeStore):
         pause_release = False
 
@@ -263,7 +264,9 @@ async def test_reconciliation_joins_release_despite_repeated_cancellation(tmp_pa
     runtime, _, call, saved = await blocked_model(store)
     store.pause_release = True
     task = asyncio.create_task(
-        runtime.resolve_operation(
+        runtime.run(session_id="session")
+        if command == "run"
+        else runtime.resolve_operation(
             session_id="session",
             operation_id=call.requested.operation_id,
             outcome="succeeded",
@@ -284,9 +287,8 @@ async def test_reconciliation_joins_release_despite_repeated_cancellation(tmp_pa
         store.proceed.set()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 3)
-    assert (await runtime.restore(session_id="session")).calls[
-        call.requested.operation_id
-    ].result == saved
+    result = (await runtime.restore(session_id="session")).calls[call.requested.operation_id].result
+    assert result == (None if command == "run" else saved)
     assert await store.acquire_run(session_id="session", owner="next", lease_seconds=60)
     await store.release_run(session_id="session", owner="next")
 
@@ -310,7 +312,7 @@ async def test_reconciliation_release_error_does_not_mask_invalid_replacement(tm
             outcome="failed",
             result="Replacement",
         )
-    assert "reconciliation lease cleanup failed" in caplog.text
+    assert "run lease cleanup failed" in caplog.text
     assert "release offline" in caplog.text
     store.fail_release = False
     assert await store.acquire_run(session_id="session", owner="next", lease_seconds=60)

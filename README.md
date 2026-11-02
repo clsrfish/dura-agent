@@ -437,6 +437,10 @@ a repository per entity, and it does not choose when work runs. Runtime
 acquires, renews and releases leases; the store validates ownership and expiry
 in the same transaction as protected writes, preventing stale workers from
 committing. Splitting lease checks from writes would lose that guarantee.
+Run and final confirmation enter the same Runtime lease scope: acquisition,
+heartbeat and joined release have one owner. Commands do not each implement
+their own cancellation and cleanup protocol. Both use the same event commit
+boundary to validate the batch, append it, verify the returned facts and publish.
 `ToolExecutionStore` is the separate contract for durable tool claims/results;
 the SQLite adapter implements both contracts against the same database.
 
