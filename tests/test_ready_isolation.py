@@ -65,7 +65,7 @@ async def test_broken_interceptor_cannot_starve_healthy_session(
     assert failure.exc_info[0] is RuntimeError
     assert str(failure.exc_info[1]) == "policy unavailable"
     healthy = await runtime.restore(session_id="good")
-    assert healthy.next_operation() is None
+    assert healthy.next_call() is None
     assert isinstance(healthy.last_event, ModelCallFinishedEvent)
     assert healthy.last_event.content == "Healthy"
     assert len(provider.requests) == 1
@@ -154,7 +154,7 @@ async def test_run_ready_logs_infrastructure_failure_without_a_synthetic_event(
     assert await runtime.run_ready() is None
     assert await runtime.history(session_id="bad") == history
     healthy = await runtime.restore(session_id="good")
-    assert healthy.next_operation() is None
+    assert healthy.next_call() is None
     assert isinstance(healthy.last_event, ModelCallFinishedEvent)
     assert healthy.last_event.content == "Healthy"
     assert len(provider.requests) == 1

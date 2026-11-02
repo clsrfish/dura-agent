@@ -83,7 +83,7 @@ class SessionBinding(BaseModel):
     extensions: tuple[ExtensionBinding, ...] = ()
 
     def canonical_json(self) -> str:
-        """Use exact JSON equality for both in-memory checks and indexed storage queries."""
+        """Compare execution requirements using a deterministic JSON representation."""
         return json.dumps(
             self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"), allow_nan=False
         )

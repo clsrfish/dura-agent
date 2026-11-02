@@ -10,18 +10,14 @@ from dura_agent.composition import (
     create_runtime,
     create_runtime_for_profile,
 )
-from dura_agent.core.execution import (
-    CallContext,
-    ModelProvider,
-    ModelRequest,
-    RunContext,
-)
-from dura_agent.core.pipeline import PipelineHandler
+from dura_agent.core.execution import ModelRequest
 from dura_agent.core.profile import AgentProfile, ExtensionSpec
 from dura_agent.core.session.events import ModelCallFinishedEvent, ToolCallFinishedEvent
 from dura_agent.core.tools.contracts import ToolCall
 from dura_agent.extensions.builtin import default_extension_registry
 from dura_agent.extensions.contracts import CallContributions, Extension
+from dura_agent.runtime.contracts import CallContext, ModelProvider, RunContext
+from dura_agent.runtime.pipeline import PipelineHandler
 
 
 class StubProvider(ModelProvider):
@@ -65,7 +61,7 @@ async def test_create_runtime_wires_run_pipeline(tmp_path: Path) -> None:
 
     assert await runtime.run(session_id="session-1") is None
     assert len(trace) == 1 and trace[0]
-    assert (await runtime.restore(session_id="session-1")).next_operation() is None
+    assert (await runtime.restore(session_id="session-1")).next_call() is None
 
 
 async def test_profile_metadata_is_separate_from_execution_binding(tmp_path: Path) -> None:
@@ -128,8 +124,8 @@ async def test_create_runtime_for_profile_applies_max_operations_per_run(
     await runtime.run(session_id="session-1")
     session = await runtime.restore(session_id="session-1")
     assert session.max_operations_per_run == 1
-    assert len(session.operations) == 1
-    operation = session.next_operation()
+    assert len(session.calls) == 1
+    operation = session.next_call()
     assert operation is not None and operation.operation_id == "next"
     assert len(provider.requests) == 1
     assert provider.requests[0].system_prompt == "Do work."

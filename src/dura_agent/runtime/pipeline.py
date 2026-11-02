@@ -1,4 +1,4 @@
-"""Composable asynchronous call chains, independent of agent execution."""
+"""Application call chains for execution and instrumentation."""
 
 from collections.abc import Awaitable, Callable, Sequence
 

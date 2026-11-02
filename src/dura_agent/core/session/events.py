@@ -1,4 +1,4 @@
-"""Business facts with Session ownership; log metadata belongs to core.storage."""
+"""Business facts with Session ownership, independent of technical log metadata."""
 
 from __future__ import annotations
 
@@ -239,8 +239,8 @@ class ToolCallFinishedEvent(DurableEvent):
     """A call's result, including rejection before dispatch.
 
     Consumers identify the dispatched request and their receipt; undispatched
-    calls have no request or receipt. An unknown receipt may be staged in the inbox,
-    but cannot be committed as Finished; it blocks the call for reconciliation.
+    calls have no request or receipt. An unknown receipt cannot become a Finished
+    fact; the call requires confirmation of its final outcome.
     """
 
     event_type: Literal["tool_call_finished"] = "tool_call_finished"

@@ -1,4 +1,4 @@
-"""Persistence contracts for session history, inbox, leases and tool execution records."""
+"""Application persistence ports for event logs, inboxes, leases and execution records."""
 
 from __future__ import annotations
 
@@ -131,7 +131,7 @@ class RuntimeStore(Protocol):
         binding: SessionBinding | None = None,
         unhandled_tools: tuple[str, ...] | None = None,
     ) -> list[SessionId]:
-        """Find indexed work; consumer exclusions are transient process wiring.
+        """Find ready work; consumer exclusions are transient process wiring.
 
         None polls only messages, receipts and expirations. A tuple also discovers
         unconsumed calls, except tools this process delegates to another consumer.

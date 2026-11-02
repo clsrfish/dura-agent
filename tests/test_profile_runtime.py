@@ -8,13 +8,7 @@ from tool_arguments import EmptyArguments
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime_for_profile
-from dura_agent.core.execution import (
-    CallContext,
-    Continue,
-    InterceptionPhase,
-    InterceptorContext,
-    ModelRequest,
-)
+from dura_agent.core.execution import Continue, InterceptionPhase, InterceptorContext, ModelRequest
 from dura_agent.core.profile import AgentProfile, ExtensionSpec, ResourceDocument
 from dura_agent.core.session.events import (
     ModelCallFinishedEvent,
@@ -22,13 +16,15 @@ from dura_agent.core.session.events import (
     ToolCallFinishedEvent,
 )
 from dura_agent.core.session.models import ModelSettings
-from dura_agent.core.tools import BoundTool, ToolDefinition
+from dura_agent.core.tools import ToolDefinition
 from dura_agent.core.tools.contracts import ToolCall
-from dura_agent.core.tools.function import FunctionTool
 from dura_agent.extensions.builtin import default_extension_registry
 from dura_agent.extensions.builtin.tools.skills import SkillCatalog
 from dura_agent.extensions.contracts import CallContributions, Extension
 from dura_agent.profiles import load_agent_profile
+from dura_agent.runtime.contracts import CallContext
+from dura_agent.runtime.tools import BoundTool
+from dura_agent.runtime.tools.function import FunctionTool
 
 KEY = {"session_id": "session"}
 
@@ -172,7 +168,7 @@ async def test_profile_skill_discovery_loading_and_durable_snapshot(
     (tmp_path / ".agents" / "skills" / "writer" / "template.txt").write_text("Changed template")
     await runtime.run(**KEY)
     if restart:
-        assert (await runtime.restore(**KEY)).next_operation() is not None
+        assert (await runtime.restore(**KEY)).next_call() is not None
         restarted_store = SqliteRuntimeStore(tmp_path / "runtime.db")
         runtime = create_runtime_for_profile(
             store=restarted_store,
@@ -182,7 +178,7 @@ async def test_profile_skill_discovery_loading_and_durable_snapshot(
             default_max_operations_per_run=3,
         )
         await runtime.run(**KEY)
-    assert (await runtime.restore(**KEY)).next_operation() is None
+    assert (await runtime.restore(**KEY)).next_call() is None
     definition = provider.tools[0][0]
     assert definition.name == "load_skill"
     assert definition.version == "1"
@@ -563,7 +559,7 @@ async def test_custom_profile_extension_registry_needs_no_new_profile_field(tmp_
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Run")
     await runtime.run(**KEY)
-    assert (await runtime.restore(**KEY)).next_operation() is None
+    assert (await runtime.restore(**KEY)).next_call() is None
     creation = await store.read_session_start(**KEY)
     assert creation is not None
     assert [item.model_dump(mode="json") for item in creation.binding.interceptors] == [

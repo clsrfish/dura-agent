@@ -11,16 +11,7 @@ from uuid import uuid4
 
 from pydantic import JsonValue
 
-from dura_agent.core._async import cancel_and_join
-from dura_agent.core.execution import (
-    Interceptor,
-    OperationContext,
-    OperationHandler,
-    RunContext,
-    Wait,
-    bind_interceptors,
-)
-from dura_agent.core.pipeline import PipelineWrapper, compose_pipeline
+from dura_agent.core.execution import Interceptor, Wait
 from dura_agent.core.session import AgentSessionConfig
 from dura_agent.core.session.agent_session import AgentSession
 from dura_agent.core.session.events import (
@@ -35,9 +26,17 @@ from dura_agent.core.session.events import (
     UserMessageEvent,
 )
 from dura_agent.core.session.models import SessionBinding, SessionId
-from dura_agent.core.storage import EnqueueResult, EventEnvelope, RunLeaseLostError, RuntimeStore
 from dura_agent.core.tools.contracts import ToolDefinition
+from dura_agent.runtime._async import cancel_and_join
+from dura_agent.runtime.contracts import (
+    CallContext,
+    OperationHandler,
+    RunContext,
+    bind_interceptors,
+)
 from dura_agent.runtime.loop import failed_call_events, run_loop
+from dura_agent.runtime.pipeline import PipelineWrapper, compose_pipeline
+from dura_agent.runtime.storage import EnqueueResult, EventEnvelope, RunLeaseLostError, RuntimeStore
 
 logger = logging.getLogger(__name__)
 
@@ -221,10 +220,14 @@ class AgentRuntime:
         owner = str(uuid4())
         if not await self._acquire_run(session_id=session_id, owner=owner):
             raise RuntimeError("session is busy")
+        lease_lost = asyncio.Event()
+        heartbeat = asyncio.create_task(
+            self._renew_lease(session_id=session_id, owner=owner, lease_lost=lease_lost)
+        )
         primary_error: BaseException | None = None
         try:
             session = await self.restore(session_id=session_id)
-            state = session.operations.get(operation_id)
+            state = session.calls.get(operation_id)
             if state is None or not state.blocked:
                 raise ValueError("operation is not blocked")
             if state.requested.kind == "tool" and state.dispatch is None and outcome != "failed":
@@ -242,7 +245,6 @@ class AgentRuntime:
                 isinstance(pending, ToolCallFinishedEvent) and pending.outcome != "unknown"
             ) or (
                 isinstance(pending, ModelCallFinishedEvent)
-                and outcome == "succeeded"
                 and pending.stop_reason not in ("max_tokens", "length")
             )
             if known:
@@ -286,6 +288,8 @@ class AgentRuntime:
                 else (final,)
             )
             updated = session.apply(*events)
+            if lease_lost.is_set():
+                raise RunLeaseLostError(f"run lease lost for {session_id}")
             envelopes = await self._store.append(
                 session_id=session_id,
                 owner=owner,
@@ -302,12 +306,14 @@ class AgentRuntime:
             ):
                 raise ValueError("store append returned different events")
             await self._publish(envelopes)
+            if lease_lost.is_set():
+                raise RunLeaseLostError(f"run lease lost for {session_id}")
         except BaseException as error:
             primary_error = error
             raise
         finally:
             release = asyncio.create_task(
-                self._store.release_run(session_id=session_id, owner=owner)
+                self._release_run(session_id=session_id, owner=owner, heartbeat=heartbeat)
             )
             try:
                 await asyncio.shield(release)
@@ -348,17 +354,6 @@ class AgentRuntime:
             )
         )
 
-        async def cleanup() -> None:
-            try:
-                heartbeat.cancel()
-                with suppress(asyncio.CancelledError):
-                    await heartbeat
-            finally:
-                await self._store.release_run(
-                    session_id=session_id,
-                    owner=run_id,
-                )
-
         run_context = RunContext(
             run_id=run_id,
             session_id=session_id,
@@ -390,7 +385,9 @@ class AgentRuntime:
             primary_error = error
             raise
         finally:
-            cleanup_task = asyncio.create_task(cleanup())
+            cleanup_task = asyncio.create_task(
+                self._release_run(session_id=session_id, owner=run_id, heartbeat=heartbeat)
+            )
             try:
                 await asyncio.shield(cleanup_task)
             except asyncio.CancelledError:
@@ -410,6 +407,16 @@ class AgentRuntime:
                     "run lease release failed for %s; preserving primary error",
                     session_id,
                 )
+
+    async def _release_run(
+        self, *, session_id: SessionId, owner: str, heartbeat: asyncio.Task[None]
+    ) -> None:
+        try:
+            heartbeat.cancel()
+            with suppress(asyncio.CancelledError):
+                await heartbeat
+        finally:
+            await self._store.release_run(session_id=session_id, owner=owner)
 
     async def _acquire_run(
         self,
@@ -459,7 +466,7 @@ class AgentRuntime:
         lease_lost: asyncio.Event,
     ) -> None:
         session = await self.restore(session_id=session_id)
-        if session.active_operation is None and session.next_operation() is None:
+        if session.active_call is None and session.next_call() is None:
             promoted = await self._store.promote_next(
                 session_id=session_id,
                 owner=run_id,
@@ -537,7 +544,7 @@ class AgentRuntime:
 
         async def consume_tool_call(
             event: ToolCallDispatchedEvent,
-            invocation: OperationContext,
+            invocation: CallContext,
         ) -> Wait | None:
             consumer = self._operation_handler.consume_tool_call
             if consumer is None:

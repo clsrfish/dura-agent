@@ -10,25 +10,18 @@ from uuid import uuid4
 
 from pydantic import JsonValue
 
-from dura_agent.core._async import business_deadline, cancel_and_join
 from dura_agent.core.execution import (
     AfterInterception,
     BeforeInterception,
-    CallContext,
-    ChildOperationState,
     Continue,
     Interceptor,
     InterceptorContext,
     ModelRequest,
-    OperationContext,
-    OperationHandler,
-    OperationResult,
     Reject,
-    RunContext,
     Wait,
 )
-from dura_agent.core.pipeline import PipelineHandler, PipelineWrapper, compose_pipeline
-from dura_agent.core.session.agent_session import AgentSession, OperationState
+from dura_agent.core.session.agent_session import AgentSession
+from dura_agent.core.session.call import Call
 from dura_agent.core.session.events import (
     EVENT_ADAPTER,
     CallAwaitingEvent,
@@ -43,9 +36,18 @@ from dura_agent.core.session.events import (
     ToolCallDispatchedEvent,
     ToolCallFinishedEvent,
 )
-from dura_agent.core.storage import RunLeaseLostError
-from dura_agent.core.tools.contracts import ToolDefinition, ToolExecutionError
+from dura_agent.core.tools import ToolDefinition
+from dura_agent.runtime._async import business_deadline, cancel_and_join
+from dura_agent.runtime.contracts import (
+    CallContext,
+    OperationHandler,
+    OperationResult,
+    RunContext,
+)
 from dura_agent.runtime.model_context import build_model_request
+from dura_agent.runtime.pipeline import PipelineHandler, PipelineWrapper, compose_pipeline
+from dura_agent.runtime.storage import RunLeaseLostError
+from dura_agent.runtime.tools import ToolExecutionError
 
 
 async def run_loop(
@@ -53,9 +55,7 @@ async def run_loop(
     *,
     run: RunContext,
     execute_operation: OperationHandler,
-    consume_tool_call: Callable[
-        [ToolCallDispatchedEvent, OperationContext], Awaitable[Wait | None]
-    ],
+    consume_tool_call: Callable[[ToolCallDispatchedEvent, CallContext], Awaitable[Wait | None]],
     record_events: Callable[[Sequence[Event]], Awaitable[None]],
     pending_result: Callable[[str], Awaitable[CallResultEvent | None]],
     stage_result: Callable[[CallResultEvent], Awaitable[CallResultEvent]],
@@ -78,9 +78,9 @@ async def run_loop(
     while operations_processed < max_operations:
         session = current_session()
         _check_lease(session, lease_lost)
-        active = session.active_operation
+        active = session.active_call
         if active is None:
-            operation = session.next_operation()
+            operation = session.next_call()
             if operation is None:
                 break
             previous = session.last_event
@@ -95,23 +95,24 @@ async def run_loop(
                 )
             )
             session = current_session()
-            active = session.operations[operation.operation_id]
+            active = session.calls[operation.operation_id]
         if active.blocked:
             break
         if active.finished:
             raise ValueError("a finished operation cannot remain active")
-        for request_id in session.scheduler.reply_dependencies:
+        for request in session.pending_event_requests:
+            request_id = request.event_id
             await promote_response(request_id)
         session = current_session()
-        active = session.active_operation
+        active = session.active_call
         assert active is not None
-        if active.waiting_on is not None:
+        if active.dependency_wait is not None:
             break
         saved_result = await pending_result(active.requested.operation_id)
-        waiting = active.waiting
+        waiting = active.pending_dispatch
         if waiting is not None and saved_result is None:
             try:
-                dependency = execute_operation.pending_dependency(_child_states(session, active))
+                dependency = execute_operation.pending_dependency(_child_calls(session, active))
                 if dependency is not None:
                     await _record_decision(session, active, dependency, record_events)
                     operations_processed += 1
@@ -120,17 +121,15 @@ async def run_loop(
                     partial(
                         consume_tool_call,
                         waiting.model_copy(deep=True),
-                        OperationContext(
-                            call=CallContext(
-                                operation=active.requested.model_copy(deep=True),
-                                session_id=session.session_id,
-                            ),
+                        CallContext(
+                            operation=active.requested.model_copy(deep=True),
+                            session_id=session.session_id,
                             run_id=run.run_id,
                             agent_name=run.agent_name,
                             event_id=waiting.event_id,
                             attempt_id=str(uuid4()),
                             parent=deepcopy(session.parent_request(active.requested)),
-                            children=_child_states(session, active),
+                            children=_child_calls(session, active),
                         ),
                     ),
                     session,
@@ -182,7 +181,7 @@ async def run_loop(
             raise
         except Exception as error:
             session = current_session()
-            active = session.operations[active.requested.operation_id]
+            active = session.calls[active.requested.operation_id]
             failure_cause = session.last_event or active.requested
             if saved_result is not None or active.dispatch is not None:
                 await record_events(
@@ -214,7 +213,7 @@ async def run_loop(
             operations_processed += 1
             continue
         session = current_session()
-        active = session.operations[active.requested.operation_id]
+        active = session.calls[active.requested.operation_id]
         operation = active.requested
         cause = session.last_event or active.requested
         result: OperationResult | None = None
@@ -225,20 +224,16 @@ async def run_loop(
             if saved_result is not None:
                 result = saved_result
             else:
-                invocation = OperationContext(
-                    call=CallContext(
-                        operation=operation.model_copy(deep=True),
-                        session_id=session.session_id,
-                        model_request=model_request.model_copy(deep=True)
-                        if model_request
-                        else None,
-                    ),
+                invocation = CallContext(
+                    operation=operation.model_copy(deep=True),
+                    session_id=session.session_id,
+                    model_request=model_request.model_copy(deep=True) if model_request else None,
                     run_id=run.run_id,
                     agent_name=run.agent_name,
                     event_id=active.requested.event_id,
                     attempt_id=str(uuid4()),
                     parent=deepcopy(session.parent_request(active.requested)),
-                    children=_child_states(session, active),
+                    children=_child_calls(session, active),
                 )
                 try:
                     output = await _await_with_lease(
@@ -380,7 +375,7 @@ async def run_loop(
 
 
 def _awaiting_result(
-    state: OperationState,
+    state: Call,
     *,
     error: str,
     cause: Event,
@@ -401,7 +396,7 @@ def _awaiting_result(
 
 
 def _failed_events(
-    session: AgentSession, state: OperationState, *, error: str, cause: Event
+    session: AgentSession, state: Call, *, error: str, cause: Event
 ) -> tuple[Event, ...]:
     result = (
         ModelCallFinishedEvent(
@@ -449,8 +444,8 @@ def failed_call_events(
             causation_id=result.event_id,
             correlation_id=result.correlation_id,
         )
-        for request in session.operations[result.operation_id].children
-        if not session.operations[request.operation_id].finished
+        for request in session.calls[result.operation_id].children
+        if not session.calls[request.operation_id].finished
     )
     return result, *children
 
@@ -500,7 +495,7 @@ async def _intercept_before(
             call_next: PipelineHandler[str, Continue | Reject | Wait],
         ) -> Continue | Reject | Wait:
             session = current_session()
-            current = session.operations[operation_id]
+            current = session.calls[operation_id]
             context = _before_context(session, current, interceptor.id, model_request, run)
             if context.source_version != interceptor.version:
                 raise ValueError("interceptor implementation does not match Session binding")
@@ -525,7 +520,7 @@ async def _intercept_before(
 
     async def execute(operation_id: str) -> Continue | Reject | Wait:
         session = current_session()
-        current = session.operations[operation_id]
+        current = session.calls[operation_id]
         decision = await terminal.intercept(
             _before_context(session, current, None, model_request, run)
         )
@@ -543,7 +538,7 @@ async def _intercept_before(
 
 def _before_context(
     session: AgentSession,
-    state: OperationState,
+    state: Call,
     source_id: str | None,
     model_request: ModelRequest | None,
     run: RunContext,
@@ -556,7 +551,7 @@ def _before_context(
         source_event_id=cause.event_id,
         correlation_id=state.requested.correlation_id,
         parent=deepcopy(session.parent_request(state.requested)),
-        children=_child_states(session, state),
+        children=_child_calls(session, state),
         tool_calls_completed=_tool_calls_completed(session, run),
         model_request=model_request.model_copy(deep=True) if model_request else None,
         events=tuple(event.model_copy(deep=True) for event in session.extension_events),
@@ -571,27 +566,14 @@ def _before_context(
     )
 
 
-def _child_states(session: AgentSession, state: OperationState) -> tuple[ChildOperationState, ...]:
-    results: list[ChildOperationState] = []
-    for requested in state.children:
-        assert requested.child_key is not None
-        child = session.operations[requested.operation_id]
-        results.append(
-            ChildOperationState(
-                key=requested.child_key,
-                operation=child.requested.model_copy(deep=True),
-                status="completed" if child.finished else "blocked" if child.blocked else "pending",
-                outcome=child.outcome,
-                result=child.result.model_copy(deep=True) if child.result is not None else None,
-                source_id=requested.source_id,
-            )
-        )
-    return tuple(results)
+def _child_calls(session: AgentSession, call: Call) -> tuple[Call, ...]:
+    calls = session.calls
+    return tuple(calls[request.operation_id] for request in call.children)
 
 
 async def _record_decision(
     session: AgentSession,
-    state: OperationState,
+    state: Call,
     decision: Continue | Reject | Wait,
     record_events: Callable[[Sequence[Event]], Awaitable[None]],
     source_id: str | None = None,
@@ -623,32 +605,14 @@ async def _record_decision(
         )
     )
     for request in decision.children:
-        if request.operation.session_id != session.session_id:
-            raise ValueError("child request belongs to a different Session")
-        ancestor = state.requested
-        while (parent := session.parent_request(ancestor)) is not None:
-            if (
-                source_id is not None
-                and ancestor.source_id == source_id
-                and parent.kind == state.requested.kind
-                and ancestor.child_key == request.key
-            ):
-                raise ValueError("recursive interceptor child dependency")
-            ancestor = parent
-        child = request.operation.model_copy(
-            deep=True,
-            update={
-                "parent_event_id": state.requested.event_id,
-                "child_key": request.key,
-                "source_id": source_id,
-                "causation_id": cause.event_id,
-                "correlation_id": state.requested.correlation_id,
-            },
+        child = state.request_child(
+            request.request,
+            key=request.key,
+            source_id=source_id,
+        ).model_copy(
+            update={"causation_id": cause.event_id},
         )
-        validated = EVENT_ADAPTER.validate_python(child.model_dump(mode="python"), strict=True)
-        if not isinstance(validated, CallRequestedEvent):
-            raise ValueError("children must be concrete call requests")
-        events.append(validated)
+        events.append(child)
     if isinstance(decision, Wait):
         events.append(
             (ModelCallAwaitingEvent if state.requested.kind == "model" else ToolCallAwaitingEvent)(
@@ -774,9 +738,9 @@ def _tool_calls_completed(session: AgentSession, run: RunContext) -> int:
     for index, event in enumerate(session.history):
         if index < run.start_event_index or not isinstance(event, ToolCallFinishedEvent):
             continue
-        parent = session.parent_request(session.operations[event.operation_id].requested)
+        parent = session.parent_request(session.calls[event.operation_id].requested)
         if parent is not None:
-            parent_result = session.operations[parent.operation_id].result
+            parent_result = session.calls[parent.operation_id].result
             if parent_result is not None and event.causation_id == parent_result.event_id:
                 # Queued children closed by a failed parent never ran their own chain.
                 continue

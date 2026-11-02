@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
-from dura_agent.core.execution import CallContext, Continue, Reject
+from dura_agent.core.execution import Continue, Reject
 from dura_agent.core.session.agent_session import AgentSession
 from dura_agent.core.session.events import (
     CallAwaitingEvent,
@@ -16,8 +16,7 @@ from dura_agent.core.session.events import (
     ToolCallFinishedEvent,
 )
 from dura_agent.core.session.models import AgentSessionConfig, ModelSettings
-from dura_agent.core.tools import BoundTool, ToolCall, ToolDispatch
-from dura_agent.core.tools.function import FunctionTool
+from dura_agent.core.tools import ToolCall, ToolDispatch
 from dura_agent.extensions import Extension
 from dura_agent.extensions.builtin.hitl import (
     ApprovalConfig,
@@ -26,7 +25,10 @@ from dura_agent.extensions.builtin.hitl import (
     hitl_extension,
 )
 from dura_agent.extensions.contracts import CallContributions
+from dura_agent.runtime.contracts import CallContext
 from dura_agent.runtime.model_context import project_model_events
+from dura_agent.runtime.tools import BoundTool
+from dura_agent.runtime.tools.function import FunctionTool
 
 
 class Arguments(BaseModel):
@@ -90,9 +92,9 @@ def call():
 
 async def pending(runtime, session_id="session"):
     session = await runtime.restore(session_id=session_id)
-    active = session.active_operation
-    assert active is not None and active.waiting is not None
-    return active.waiting
+    active = session.active_call
+    assert active is not None and active.pending_dispatch is not None
+    return active.pending_dispatch
 
 
 async def answer(runtime, request, approved=True):
@@ -115,12 +117,12 @@ async def test_permission_is_a_child_tool_result_for_the_same_session(tmp_path, 
     request = await pending(runtime)
     assert request.tool_name == "ask_user" and request.operation_id != "effect"
     session = await runtime.restore(session_id="session")
-    child = session.operations[request.operation_id]
-    assert child.requested.parent_event_id == session.operations["effect"].requested.event_id
-    assert session.parent_request(child.requested) == session.operations["effect"].requested
+    child = session.calls[request.operation_id]
+    assert child.requested.parent_event_id == session.calls["effect"].requested.event_id
+    assert session.parent_request(child.requested) == session.calls["effect"].requested
     assert child.requested.source_id == "hitl.approval"
     assert child.requested.child_key == "permission"
-    assert session.operations["effect"].dispatch is None
+    assert session.calls["effect"].dispatch is None
     assert not calls
     assert not any(event.event_type.startswith("approval_") for event in session.history)
     waiting_index = session.next_event_index
@@ -134,7 +136,7 @@ async def test_permission_is_a_child_tool_result_for_the_same_session(tmp_path, 
                     tool_call_id="effect",
                     tool_name="effect",
                     tool_version="1",
-                    operation_fingerprint=session.operations["effect"].requested.fingerprint,
+                    operation_fingerprint=session.calls["effect"].requested.fingerprint,
                     request=ToolDispatch(arguments={}),
                 ),
             )
@@ -144,38 +146,35 @@ async def test_permission_is_a_child_tool_result_for_the_same_session(tmp_path, 
     assert (await answer(runtime, request, approved)).created
     assert not (await answer(runtime, request, approved)).created
     await runtime.run_ready()
-    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert (await runtime.restore(session_id="session")).next_call() is None
     assert calls == (["effect"] if approved else [])
     session = await runtime.restore(session_id="session")
     events = project_model_events(session)
     results = [event for event in events if isinstance(event, ToolCallFinishedEvent)]
     assert len(results) == 1 and results[0].tool_call_id == "effect"
     assert results[0].outcome == ("succeeded" if approved else "failed")
-    assert session.scheduler.parents == [] and session.scheduler.pending_tools == 0
-    child_result = session.operations[request.operation_id].result
+    assert session.waiting_calls == () and session.pending_tool_calls() == ()
+    child_result = session.calls[request.operation_id].result
     assert child_result.outcome == "succeeded"
     assert child_result.result == {"approved": approved}
     assert not (await answer(runtime, request, approved)).created
     assert not any(event.event_type == "operation_resumed" for event in session.history)
     assert session.extension_events == []
-    parent = session.operations["effect"]
+    parent = session.calls["effect"]
     completed_index = next(
         index
         for index, event in enumerate(session.history)
-        if event == session.operations[request.operation_id].result
+        if event == session.calls[request.operation_id].result
     )
     resumed = AgentSession.from_history(session.history[: completed_index + 1])
-    assert resumed.active_operation.requested.operation_id == "effect"
-    assert resumed.active_operation.waiting_on is None
-    assert resumed.scheduler.parents == []
+    assert resumed.active_call.requested.operation_id == "effect"
+    assert resumed.active_call.dependency_wait is None
+    assert resumed.waiting_calls == ()
     if not approved:
         assert parent.dispatch is None
         assert parent.failure is None
         assert parent.tool_result.request_id is None
-    assert (
-        len([state for state in session.operations.values() if state.requested.parent_event_id])
-        == 1
-    )
+    assert len([state for state in session.calls.values() if state.requested.parent_event_id]) == 1
     flow = [
         (event.event_type, event.operation_id)
         for event in session.history
@@ -273,9 +272,7 @@ async def test_permission_recovers_at_every_continuation_boundary(tmp_path, stag
         await runtime.run(session_id="session")
         session = await runtime.restore(session_id="session")
         root_model = next(
-            s.requested.operation_id
-            for s in session.operations.values()
-            if s.requested.kind == "model"
+            s.requested.operation_id for s in session.calls.values() if s.requested.kind == "model"
         )
         store.interrupted = False
         await answer(runtime, await pending(runtime))
@@ -285,38 +282,36 @@ async def test_permission_recovers_at_every_continuation_boundary(tmp_path, stag
     session = await runtime.restore(session_id="session")
     if stage == "before_child_completed":
         assert (
-            session.active_operation.requested.parent_event_id
-            == session.operations["effect"].requested.event_id
+            session.active_call.requested.parent_event_id
+            == session.calls["effect"].requested.event_id
         )
-        assert session.active_operation.result is None
-        assert session.active_operation.failure is None
+        assert session.active_call.result is None
+        assert session.active_call.failure is None
         assert (
             await runtime._store.read_response(
                 session_id="session",
-                request_id=session.active_operation.waiting.request.request_id,
+                request_id=session.active_call.pending_dispatch.request.request_id,
             )
             is not None
         )
-        assert session.operations["effect"].waiting_on is not None
+        assert session.calls["effect"].dependency_wait is not None
     elif stage == "child_completed":
-        assert session.active_operation.requested.operation_id == "effect"
-        assert session.active_operation.waiting_on is None
-        assert session.scheduler.parents == []
-    await runtime._store.rebuild_scheduling_projection()
+        assert session.active_call.requested.operation_id == "effect"
+        assert session.active_call.dependency_wait is None
+        assert session.waiting_calls == ()
     await runtime.run_ready()
-    active = (await runtime.restore(session_id="session")).active_operation
+    active = (await runtime.restore(session_id="session")).active_call
     if active is not None:
-        assert active.waiting is not None
-        await answer(runtime, active.waiting)
+        assert active.pending_dispatch is not None
+        await answer(runtime, active.pending_dispatch)
         await runtime.run_ready()
-    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert (await runtime.restore(session_id="session")).next_call() is None
     assert calls == ["effect"]
     session = await runtime.restore(session_id="session")
-    children = [s for s in session.operations.values() if s.requested.parent_event_id]
+    children = [s for s in session.calls.values() if s.requested.parent_event_id]
     assert len(children) == 1
     assert children[0].finished
-    assert session.operations["effect"].waiting_on is None
-    await runtime._store.rebuild_scheduling_projection()
+    assert session.calls["effect"].dependency_wait is None
     assert not await runtime._store.ready_sessions()
 
 
@@ -338,7 +333,7 @@ async def test_display_in_parent_does_not_change_request_ownership(tmp_path):
         )
     await answer(runtime, request)
     await runtime.run(session_id="background")
-    assert (await runtime.restore(session_id="background")).next_operation() is None
+    assert (await runtime.restore(session_id="background")).next_call() is None
     assert len(await runtime.history(session_id="parent")) == 1
 
 
@@ -358,7 +353,7 @@ async def test_consumer_can_derive_and_resume_an_ordinary_child(tmp_path):
             return wait_for_child(
                 key="question",
                 operation=tool_call_request(
-                    session_id=context.call.session_id,
+                    session_id=context.session_id,
                     name="ask_user",
                     arguments={"prompt": "What value?"},
                 ),
@@ -384,7 +379,7 @@ async def test_consumer_can_derive_and_resume_an_ordinary_child(tmp_path):
         result="answer",
     )
     await runtime.run_ready()
-    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert (await runtime.restore(session_id="session")).next_call() is None
     assert received == ["answer"]
 
 
@@ -448,8 +443,7 @@ async def test_nested_and_sequential_dependencies_return_only_to_their_callers(t
     for _ in range(2):
         await runtime.run(session_id="session")
         session = await runtime.restore(session_id="session")
-        assert len(session.scheduler.parents) == 2
-        await store.rebuild_scheduling_projection()
+        assert len(session.waiting_calls) == 2
         assert not await store.ready_sessions()
         request = await pending(runtime)
         await runtime.submit_tool_result(
@@ -459,10 +453,10 @@ async def test_nested_and_sequential_dependencies_return_only_to_their_callers(t
             result="key",
         )
     await runtime.run_ready()
-    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert (await runtime.restore(session_id="session")).next_call() is None
     assert calls == ["effect"] and steps == ["first", "first", "second"]
     session = await runtime.restore(session_id="session")
-    assert len([s for s in session.operations.values() if s.requested.parent_event_id]) == 4
+    assert len([s for s in session.calls.values() if s.requested.parent_event_id]) == 4
     assert [
         event.tool_call_id
         for event in project_model_events(session)
@@ -512,8 +506,8 @@ async def test_parent_waits_for_child_finished_result(tmp_path, failure):
     else:
         await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
-    assert session.active_operation.blocked and not calls
-    assert session.operations["effect"].dispatch is None
+    assert session.active_call.blocked and not calls
+    assert session.calls["effect"].dispatch is None
     await runtime.run_ready()
     assert (await runtime.restore(session_id="session")).history == session.history
     assert not any(
@@ -526,26 +520,25 @@ async def test_parent_waits_for_child_finished_result(tmp_path, failure):
         result={"approved": True},
     )
     session = await runtime.restore(session_id="session")
-    assert session.active_operation.requested.operation_id == "effect"
-    assert session.active_operation.waiting_on is None
-    assert session.scheduler.pending_tools == 1 and not session.scheduler.model_pending
+    assert session.active_call.requested.operation_id == "effect"
+    assert session.active_call.dependency_wait is None
+    assert len(session.pending_tool_calls()) == 1 and not session.model_pending
     finished_index = next(
         index
         for index, event in enumerate(session.history)
         if isinstance(event, ToolCallFinishedEvent) and event.operation_id == request.operation_id
     )
     resolving = AgentSession.from_history(session.history[:finished_index])
-    assert resolving.active_operation.requested.operation_id == request.operation_id
-    assert resolving.active_operation.blocked
-    assert not resolving.active_operation.finished
-    assert resolving.operations["effect"].waiting_on is not None
+    assert resolving.active_call.requested.operation_id == request.operation_id
+    assert resolving.active_call.blocked
+    assert not resolving.active_call.finished
+    assert resolving.calls["effect"].dependency_wait is not None
     resolving = resolving.apply(session.history[finished_index])
-    assert resolving.active_operation.requested.operation_id == "effect"
-    assert resolving.active_operation.waiting_on is None
+    assert resolving.active_call.requested.operation_id == "effect"
+    assert resolving.active_call.dependency_wait is None
     assert not any(event.event_type.endswith("_resolved") for event in session.history)
-    await store.rebuild_scheduling_projection()
     await runtime.run_ready()
-    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert (await runtime.restore(session_id="session")).next_call() is None
     assert calls == ["effect"]
 
 
@@ -575,7 +568,7 @@ async def test_other_policy_can_reject_a_permission_child(tmp_path):
     await runtime.initialize()
     await runtime.submit_message(session_id="session", content="Work")
     await runtime.run(session_id="session")
-    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert (await runtime.restore(session_id="session")).next_call() is None
     assert not calls
     assert not any(
         isinstance(e.event, ToolCallDispatchedEvent)
@@ -615,19 +608,19 @@ async def test_recursive_interceptor_dependency_fails_without_bypassing_policy(t
     with pytest.raises(ValueError, match="recursive interceptor"):
         await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
-    parent = session.active_operation
+    parent = session.active_call
     assert parent.requested.operation_id == "effect"
-    assert parent.waiting_on is None and not session.scheduler.parents
+    assert parent.dependency_wait is None and not session.waiting_calls
     (request,) = parent.children
-    child = session.operations[request.operation_id]
+    child = session.calls[request.operation_id]
     assert child.finished and child.outcome == "failed"
     assert child.dispatch is None
     with pytest.raises(ValueError, match="child call site already exists"):
         await runtime.run(session_id="session")
     await runtime.run_ready()
-    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert (await runtime.restore(session_id="session")).next_call() is None
     session = await runtime.restore(session_id="session")
-    assert session.operations["effect"].outcome == "failed"
+    assert session.calls["effect"].outcome == "failed"
     assert not effects
     assert not any(isinstance(event, ToolCallDispatchedEvent) for event in session.history)
 
@@ -708,26 +701,25 @@ async def test_nested_creator_identity_is_scoped_by_parent_hook(tmp_path, tool_v
     else:
         await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
-    children = [state for state in session.operations.values() if state.requested.parent_event_id]
+    children = [state for state in session.calls.values() if state.requested.parent_event_id]
     analysis, question = children
     assert [(child.requested.source_id, child.requested.child_key) for child in children] == [
         ("shared", "check"),
         ("shared", "check"),
     ]
-    assert analysis.requested.parent_event_id == session.operations["effect"].requested.event_id
+    assert analysis.requested.parent_event_id == session.calls["effect"].requested.event_id
     assert question.requested.parent_event_id == analysis.requested.event_id
     assert session.parent_request(question.requested) == analysis.requested
     assert not effects
     if recursive:
         assert question.outcome == "failed" and question.dispatch is None
         assert "recursive interceptor" in question.result.result
-        assert session.operations["effect"].dispatch is None
+        assert session.calls["effect"].dispatch is None
         return
 
     request = await pending(runtime)
     runtime = build(model_result(content="Analysis"), model_result(content="Done"))
     store = SqliteRuntimeStore(database)
-    await store.rebuild_scheduling_projection()
     assert not await store.ready_sessions()
     restored = await runtime.restore(session_id="session")
     assert restored.history == session.history
@@ -739,11 +731,8 @@ async def test_nested_creator_identity_is_scoped_by_parent_hook(tmp_path, tool_v
     )
     await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
-    assert session.next_operation() is None and effects == ["effect"]
-    assert (
-        len([state for state in session.operations.values() if state.requested.parent_event_id])
-        == 2
-    )
+    assert session.next_call() is None and effects == ["effect"]
+    assert len([state for state in session.calls.values() if state.requested.parent_event_id]) == 2
     assert all(
         event.source_id == "shared"
         and event.source_version == ("1" if event.hook == "model_call" else tool_version)
@@ -783,8 +772,8 @@ async def test_parent_request_context_is_detached_and_cannot_be_mutated(tmp_path
     with pytest.raises(ValueError, match="cannot mutate"):
         await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
-    parent = session.operations["effect"]
-    child = session.operations[parent.children[0].operation_id]
+    parent = session.calls["effect"]
+    child = session.calls[parent.children[0].operation_id]
     assert parent.requested.arguments == {} and parent.dispatch is None
     assert child.finished if phase == "before" else child.blocked
     assert all(
@@ -835,7 +824,7 @@ async def test_completed_child_key_cannot_be_requested_again(tmp_path):
     with pytest.raises(ValueError, match="call site already exists"):
         await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
-    assert len(session.operations["effect"].children) == 1
+    assert len(session.calls["effect"].children) == 1
 
 
 @pytest.mark.parametrize("child_kind", ["tool", "model"])
@@ -856,19 +845,19 @@ async def test_execution_steps_resume_with_explicit_child_results(tmp_path, chil
     observed = []
 
     async def execute(context):
-        if context.call.operation.kind == "tool" and context.call.operation.name == "effect":
+        if context.operation.kind == "tool" and context.operation.name == "effect":
             child = context.child("prerequisite")
             if child is None:
                 return wait_for_child(
                     key="prerequisite",
                     operation=(
                         model_call_request(
-                            session_id=context.call.session_id,
+                            session_id=context.session_id,
                             prompt="Question?" if child_kind == "tool" else "Independent question",
                         )
                         if child_kind == "model"
                         else tool_call_request(
-                            session_id=context.call.session_id,
+                            session_id=context.session_id,
                             name="ask_user" if child_kind == "tool" else "model",
                             arguments={
                                 "prompt": "Question?"
@@ -894,10 +883,10 @@ async def test_execution_steps_resume_with_explicit_child_results(tmp_path, chil
             result="answer",
         )
         await runtime.run(session_id="session")
-    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert (await runtime.restore(session_id="session")).next_call() is None
     assert calls == ["effect"] and len(observed) == 1
     session = await runtime.restore(session_id="session")
-    assert "not-scheduled" not in session.operations
+    assert "not-scheduled" not in session.calls
     assert [
         event.tool_call_id
         for event in project_model_events(session)
@@ -939,7 +928,11 @@ async def test_model_child_has_a_definitive_outcome_after_rejection_or_resolutio
 
     responses = [call()]
     if outcome != "rejected":
-        responses.append(model_result(content="Provisional analysis"))
+        responses.append(
+            model_result(outcome="failed", error="Recovered analysis")
+            if outcome == "failed"
+            else model_result(content="Provisional analysis")
+        )
     responses.append(model_result(content="Done"))
     calls = []
     runtime = assemble(
@@ -964,15 +957,15 @@ async def test_model_child_has_a_definitive_outcome_after_rejection_or_resolutio
         with pytest.raises(RuntimeError, match="Model settlement unavailable"):
             await runtime.run(session_id="session")
         session = await runtime.restore(session_id="session")
-        assert session.active_operation.blocked and not observed and not calls
+        assert session.active_call.blocked and not observed and not calls
         await runtime.resolve_operation(
             session_id="session",
-            operation_id=session.active_operation.requested.operation_id,
+            operation_id=session.active_call.requested.operation_id,
             outcome=outcome,
             result="Provisional analysis" if outcome == "succeeded" else "Recovered analysis",
         )
         await runtime.run_ready()
-    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert (await runtime.restore(session_id="session")).next_call() is None
     assert len(observed) == 1
     assert observed[0].outcome == ("failed" if outcome == "rejected" else outcome)
     assert calls == (["effect"] if outcome == "succeeded" else [])
@@ -1067,7 +1060,7 @@ async def test_model_child_request_survives_its_own_child_and_restart(tmp_path):
         result="Proceed",
     )
     await runtime.run_ready()
-    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert (await runtime.restore(session_id="session")).next_call() is None
     assert calls == ["effect"]
     assert len(requests) == 2
     assert requests[0].fingerprint == requests[1].fingerprint == provider.requests[0].fingerprint
@@ -1077,7 +1070,7 @@ async def test_model_child_request_survives_its_own_child_and_restart(tmp_path):
     assert provider.requests[0].model == settings
     assert [tool.name for tool in provider.requests[0].tools] == ["ask_user", "effect"]
     session = await runtime.restore(session_id="session")
-    assert "ignored" not in session.operations
+    assert "ignored" not in session.calls
     assert len(provider.requests) == 2
     assert [
         event.tool_call_id
@@ -1130,10 +1123,10 @@ async def test_child_model_requires_explicit_provider_neutral_input(tmp_path, ar
         await runtime.run(session_id="session")
     assert len(provider.requests) == 1
     session = await runtime.restore(session_id="session")
-    assert session.operations["analysis"].outcome == "failed"
-    assert session.active_operation.requested.operation_id == "effect"
+    assert session.calls["analysis"].outcome == "failed"
+    assert session.active_call.requested.operation_id == "effect"
     await runtime.run(session_id="session")
-    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert (await runtime.restore(session_id="session")).next_call() is None
     assert len(provider.requests) == 2 and not effects
     assert all(request.prompt is None for request in provider.requests)
 
@@ -1173,8 +1166,8 @@ async def test_child_request_cannot_be_reassigned_from_another_session(tmp_path,
     with pytest.raises(ValueError, match="different Session"):
         await runtime.run(session_id="session")
     restored = await runtime.restore(session_id="session")
-    assert restored.operations["effect"].outcome == "failed"
-    assert "child" not in restored.operations
+    assert restored.calls["effect"].outcome == "failed"
+    assert "child" not in restored.calls
     assert all(event.session_id == "session" for event in restored.history)
     assert len(provider.requests) == 1 and not effects
 
@@ -1209,8 +1202,8 @@ async def test_child_input_is_revalidated_before_publication(tmp_path):
     with pytest.raises(ValueError, match="prompt"):
         await runtime.run(session_id="session")
     restored = await runtime.restore(session_id="session")
-    assert restored.operations["effect"].outcome == "failed"
-    assert "child" not in restored.operations
+    assert restored.calls["effect"].outcome == "failed"
+    assert "child" not in restored.calls
     assert len(provider.requests) == 1 and not effects
 
 
@@ -1251,7 +1244,7 @@ async def test_child_validation_and_consumer_failures_return_to_the_caller(tmp_p
     await runtime.initialize()
     await runtime.submit_message(session_id="session", content="Work")
     await runtime.run(session_id="session")
-    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert (await runtime.restore(session_id="session")).next_call() is None
     assert outcomes == ["failed"] and not calls
     dispatched = [
         e.event.tool_name
@@ -1278,7 +1271,7 @@ async def test_child_identity_cannot_capture_another_pending_model_tool_call(tmp
     await runtime.submit_message(session_id="session", content="Work")
     await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
-    parent = session.active_operation.requested
+    parent = session.active_call.requested
     with pytest.raises(ValueError, match="reuses a tool call identity"):
         session.apply(
             *(
@@ -1297,4 +1290,4 @@ async def test_child_identity_cannot_capture_another_pending_model_tool_call(tmp
                 ),
             )
         )
-    assert "reserved" not in session.operations
+    assert "reserved" not in session.calls

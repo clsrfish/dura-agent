@@ -22,12 +22,12 @@ from dura_agent.core.session.events import (
     ToolCallDispatchedEvent,
     ToolCallFinishedEvent,
 )
-from dura_agent.core.tools import ToolRegistry
 from dura_agent.core.tools.contracts import ToolCall
 from dura_agent.extensions import Extension
 from dura_agent.extensions.builtin.hitl import HitlConfig, InputConfig, hitl_extension
 from dura_agent.extensions.contracts import CallContributions
 from dura_agent.runtime.execution.handler import build_operation_handler
+from dura_agent.runtime.tools import ToolRegistry
 
 
 class Probe:
@@ -217,9 +217,7 @@ async def test_interceptor_suspension_resumes_before_local_call_after_restart(
         item.event for item in history if isinstance(item.event, ToolCallDispatchedEvent)
     )
     session = await first.restore(**KEY)
-    parent_id = session.parent_request(
-        session.operations[requested.operation_id].requested
-    ).operation_id
+    parent_id = session.parent_request(session.calls[requested.operation_id].requested).operation_id
     assert not any(
         isinstance(item.event, (ModelCallFinishedEvent, ToolCallDispatchedEvent))
         and item.event.operation_id == parent_id
@@ -232,7 +230,7 @@ async def test_interceptor_suspension_resumes_before_local_call_after_restart(
         resumed, **KEY, **dict(request_id=requested.request.request_id, approved=True)
     )
     await resumed.run(**KEY)
-    assert (await resumed.restore(**KEY)).next_operation() is None
+    assert (await resumed.restore(**KEY)).next_call() is None
     assert trace == [f"gate:{hook.removesuffix('_call')}"] * 2 + ["execute", "settle"]
     artifacts = (await resumed.restore(**KEY)).extension_events
     assert len(artifacts) == 1
@@ -293,7 +291,7 @@ async def test_model_rejection_prevents_provider_and_wrappers(tmp_path: Path) ->
     await runtime.run(**KEY)
     assert provider.requests == []
     session = await runtime.restore(**KEY)
-    operation = next(iter(session.operations.values()))
+    operation = next(iter(session.calls.values()))
     assert operation.failure is None
     assert operation.outcome == "failed" and operation.finished
     assert operation.model_result.content is None
@@ -453,7 +451,7 @@ async def test_after_interceptor_failure_preserves_result_and_discards_artifacts
     assert completed.details == {"pending_result_id": saved.event_id}
     assert saved.content == "Done" and saved.input_tokens == 4
     await runtime.run(**KEY)
-    assert (await runtime.restore(**KEY)).active_operation.blocked
+    assert (await runtime.restore(**KEY)).active_call.blocked
     assert len(provider.requests) == 1
 
 
@@ -590,7 +588,7 @@ async def test_after_phase_waits_for_input_tool_result_and_survives_restart(tmp_
         **KEY, tool_call_id="question", request_id=request.request.request_id, result="here"
     )
     await resumed.run(**KEY)
-    assert (await resumed.restore(**KEY)).next_operation() is None
+    assert (await resumed.restore(**KEY)).next_call() is None
     assert calls == ["before", "after"]
     assert [event.name for event in (await resumed.restore(**KEY)).extension_events] == ["answered"]
     history = await resumed.history(**KEY)

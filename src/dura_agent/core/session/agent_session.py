@@ -1,14 +1,16 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
-from copy import copy
-from dataclasses import dataclass, field, replace
+import json
+from collections.abc import Iterable, Iterator
+from copy import copy, deepcopy
 
 from pydantic import JsonValue
 
+from dura_agent.core.session.call import Call, pending_requests
 from dura_agent.core.session.events import (
     CallAwaitingEvent,
     CallRequestedEvent,
+    CallResultEvent,
     DurableEvent,
     Event,
     ExtensionEvent,
@@ -18,154 +20,176 @@ from dura_agent.core.session.events import (
     ToolCallDispatchedEvent,
     ToolCallFinishedEvent,
     ToolCallRequestedEvent,
+    UserMessageEvent,
     validate_call_origin,
     validate_dependencies,
 )
 from dura_agent.core.session.models import AgentSessionConfig, SessionBinding, SessionId
-from dura_agent.core.session.scheduler import SessionScheduler
-from dura_agent.core.tools.contracts import ToolCall, ToolOutcome
-
-OPERATION_FACTS = (
-    ExtensionEvent,
-    ModelCallFinishedEvent,
-    ToolCallDispatchedEvent,
-    ToolCallFinishedEvent,
-    CallAwaitingEvent,
-)
-
-
-@dataclass
-class OperationState:
-    """Project one operation; a blocked call stays blocked until its final result."""
-
-    requested: CallRequestedEvent
-    requested_event_index: int
-    children: list[CallRequestedEvent] = field(default_factory=list)
-    waits: list[CallAwaitingEvent] = field(default_factory=list)
-    waiting_on: CallRequestedEvent | CallAwaitingEvent | None = None
-    dispatch: ToolCallDispatchedEvent | None = None
-    tool_result: ToolCallFinishedEvent | None = None
-    model_result: ModelCallFinishedEvent | None = None
-
-    @property
-    def waiting(self) -> ToolCallDispatchedEvent | None:
-        if self.waiting_on is not None or self.blocked or self.finished:
-            return None
-        if self.dispatch is not None and self.tool_result is None:
-            return self.dispatch
-        return None
-
-    @property
-    def result(self) -> ModelCallFinishedEvent | ToolCallFinishedEvent | None:
-        return self.tool_result if self.requested.kind == "tool" else self.model_result
-
-    @property
-    def outcome(self) -> ToolOutcome | None:
-        if self.result is not None:
-            return self.result.outcome
-        return None
-
-    @property
-    def finished(self) -> bool:
-        return self.result is not None
-
-    @property
-    def failure(self) -> CallAwaitingEvent | None:
-        return next(
-            (event for event in reversed(self.waits) if event.error is not None),
-            None,
-        )
-
-    @property
-    def blocked(self) -> bool:
-        return self.failure is not None and not self.finished
+from dura_agent.core.tools.contracts import ToolCall
 
 
 class AgentSession:
-    """Domain state rebuilt from its creation fact and subsequent ordered events.
+    """Event-backed aggregate for call ownership and cross-call dependencies.
 
-    It neither invokes models or tools nor owns a run lease.
+    Calls own their lifecycle rules. Session owns event ordering, identities and
+    which call may progress. Only event history is retained between queries.
     """
 
-    def __init__(
-        self,
-        *,
-        history: Iterable[Event],
-    ) -> None:
+    def __init__(self, *, history: Iterable[Event]) -> None:
         events = tuple(event.model_copy(deep=True) for event in history)
-        creation = events[0] if events else None
-        if not isinstance(creation, SessionStartedEvent):
+        if not events or not isinstance(events[0], SessionStartedEvent):
             raise ValueError("Session history must start with its creation fact")
-        self._creation = creation
         self._history: list[Event] = []
-        self._events_by_id: dict[str, Event] = {}
-        self._tool_calls: dict[str, ToolCall] = {}
-        self._pending_tool_calls: dict[str, ToolCall] = {}
-        self._finished_tool_call_ids: set[str] = set()
-        self.scheduler = SessionScheduler()
-        self._request_ids: set[str] = set()
-        self.operations: dict[str, OperationState] = {}
-        self.extension_events: list[ExtensionEvent] = []
-        self._extension_events_by_id: dict[str, ExtensionEvent] = {}
         for event in events:
             self._apply_event(event)
 
     @property
+    def _start(self) -> SessionStartedEvent:
+        event = self._history[0]
+        assert isinstance(event, SessionStartedEvent)
+        return event
+
+    @property
     def session_id(self) -> SessionId:
-        return self._creation.session_id
+        return self._start.session_id
 
     @property
     def config(self) -> AgentSessionConfig:
-        return self._creation.config
+        return self._start.config.model_copy(deep=True)
 
     @property
     def binding(self) -> SessionBinding:
-        return self._creation.binding
+        return self._start.binding.model_copy(deep=True)
 
     @property
     def metadata(self) -> dict[str, JsonValue]:
-        return dict(self._creation.metadata)
+        return deepcopy(self._start.metadata)
 
     @property
     def history(self) -> tuple[Event, ...]:
-        return tuple(self._history)
+        return tuple(event.model_copy(deep=True) for event in self._history)
 
     @property
     def next_event_index(self) -> int:
-        return self.scheduler.next_event_index
+        return len(self._history)
+
+    @property
+    def calls(self) -> dict[str, Call]:
+        history = tuple(event.model_copy(deep=True) for event in self._history)
+        return {
+            event.operation_id: Call(event, history)
+            for event in history
+            if isinstance(event, CallRequestedEvent)
+        }
+
+    @staticmethod
+    def _current_call(calls: dict[str, Call]) -> Call | None:
+        current = next(
+            (
+                call
+                for call in reversed(calls.values())
+                if call.requested.parent_event_id is None and not call.finished
+            ),
+            None,
+        )
+        visited: set[str] = set()
+        while current is not None:
+            identity = current.requested.operation_id
+            if identity in visited:
+                raise ValueError("cyclic call dependencies")
+            visited.add(identity)
+            if current.blocked:
+                return current
+            prerequisite = next(
+                (event for event in current.dependencies if isinstance(event, CallRequestedEvent)),
+                None,
+            )
+            if prerequisite is None:
+                return current
+            current = calls[prerequisite.operation_id]
+        return None
+
+    @property
+    def active_call(self) -> Call | None:
+        return self._current_call(self.calls)
+
+    @property
+    def extension_events(self) -> list[ExtensionEvent]:
+        return [
+            event.model_copy(deep=True)
+            for event in self._history
+            if isinstance(event, ExtensionEvent)
+        ]
+
+    @property
+    def pending_requests(self) -> tuple[CallRequestedEvent | ExtensionEvent, ...]:
+        return tuple(event.model_copy(deep=True) for event in pending_requests(self._history))
+
+    @property
+    def pending_event_requests(self) -> tuple[ExtensionEvent, ...]:
+        dependencies = {
+            event.event_id
+            for call in self.calls.values()
+            if not call.finished
+            for event in call.dependencies
+        }
+        return tuple(
+            event
+            for event in self.pending_requests
+            if isinstance(event, ExtensionEvent) and event.event_id in dependencies
+        )
+
+    @property
+    def waiting_calls(self) -> tuple[Call, ...]:
+        return tuple(call for call in self.calls.values() if call.dependency_wait is not None)
+
+    @property
+    def model_pending(self) -> bool:
+        root_calls = {
+            event.operation_id
+            for event in self._history
+            if isinstance(event, CallRequestedEvent) and event.parent_event_id is None
+        }
+        for event in reversed(self._history):
+            if isinstance(event, UserMessageEvent):
+                return True
+            if isinstance(event, CallResultEvent) and event.operation_id in root_calls:
+                return isinstance(event, ToolCallFinishedEvent)
+        return False
 
     @property
     def last_event(self) -> Event | None:
-        if not self._history:
-            return None
-        return self._history[-1]
+        return self._history[-1].model_copy(deep=True) if self._history else None
 
     def apply(self, *events: Event) -> AgentSession:
-        """Return the checked next Session without changing this one.
-
-        A batch uses the same transition rules as replay. Runtime may adopt the result
-        after committing the events; a failed transition or write leaves this Session intact.
-        """
+        """Prepare a checked next Session; the original remains unchanged."""
         updated = copy(self)
         updated._history = list(self._history)
-        updated._events_by_id = dict(self._events_by_id)
-        updated._tool_calls = dict(self._tool_calls)
-        updated._pending_tool_calls = dict(self._pending_tool_calls)
-        updated._finished_tool_call_ids = set(self._finished_tool_call_ids)
-        updated._request_ids = set(self._request_ids)
-        updated.scheduler = self.scheduler.model_copy(deep=True)
-        updated.operations = {
-            operation_id: replace(state, children=list(state.children), waits=list(state.waits))
-            for operation_id, state in self.operations.items()
-        }
-        updated.extension_events = list(self.extension_events)
-        updated._extension_events_by_id = dict(self._extension_events_by_id)
         for event in events:
             updated._apply_event(event.model_copy(deep=True))
         return updated
 
     def pending_tool_calls(self) -> tuple[ToolCall, ...]:
-        return tuple(self._pending_tool_calls.values())
+        finished = {
+            event.tool_call_id
+            for event in self._history
+            if isinstance(event, ToolCallFinishedEvent)
+        }
+        return tuple(
+            call.model_copy(deep=True)
+            for call in self._model_tool_calls()
+            if call.tool_call_id not in finished
+        )
+
+    def _model_tool_calls(self) -> Iterator[ToolCall]:
+        root_models = {
+            event.operation_id
+            for event in self._history
+            if isinstance(event, ModelCallRequestedEvent) and event.parent_event_id is None
+        }
+        for event in self._history:
+            if isinstance(event, ModelCallFinishedEvent) and event.operation_id in root_models:
+                yield from event.tool_calls
 
     def parent_request(self, operation: CallRequestedEvent) -> CallRequestedEvent | None:
         if operation.session_id != self.session_id:
@@ -173,98 +197,153 @@ class AgentSession:
         validate_call_origin(operation)
         if operation.parent_event_id is None:
             return None
-        parent = self._events_by_id.get(operation.parent_event_id)
+        parent = next(
+            (event for event in self._history if event.event_id == operation.parent_event_id),
+            None,
+        )
         if not isinstance(parent, CallRequestedEvent):
             raise ValueError("child references an unknown or non-request parent event")
-        return parent
+        return parent.model_copy(deep=True)
+
+    def validate_reply(self, event: ToolCallFinishedEvent | ExtensionEvent) -> None:
+        """Check a submitted answer without committing it to history."""
+        if event.session_id != self.session_id:
+            raise ValueError("reply belongs to a different Session")
+        if isinstance(event, ExtensionEvent):
+            request = next(
+                (
+                    request
+                    for request in self.pending_event_requests
+                    if request.event_id == event.in_reply_to
+                ),
+                None,
+            )
+            if request is None or any(
+                dependency in {request.event_id for request in self.pending_requests}
+                for dependency in event.dependencies
+            ):
+                raise ValueError("extension event does not match a pending wait")
+            request.validate_reply(event)
+            return
+        active = self.active_call
+        waiting = active.pending_dispatch if active is not None else None
+        if (
+            waiting is None
+            or waiting.request.request_id != event.request_id
+            or waiting.operation_id != event.operation_id
+        ):
+            raise ValueError("request is no longer pending")
 
     def _apply_event(self, event: Event) -> None:
-        def state_for(operation_id: str) -> OperationState:
-            state = self.operations.get(operation_id)
-            if state is None:
-                raise ValueError("event references unknown operation")
-            return state
-
         if not isinstance(event, DurableEvent):
             raise TypeError("Session transitions require domain events")
+        if not self._history:
+            if not isinstance(event, SessionStartedEvent):
+                raise ValueError("Session history must start with its creation fact")
+            validate_dependencies(event.dependencies)
+            if event.dependencies:
+                raise ValueError("event dependency references an unknown or future event")
+            self._history.append(event)
+            return
+        calls = self.calls
+        current = self._current_call(calls)
+        active = current.requested.operation_id if current is not None else None
+        requests = {request.event_id: request for request in pending_requests(self._history)}
+
+        def pending_dependencies(fact: DurableEvent) -> tuple[str, ...]:
+            return tuple(key for key in fact.dependencies if key in requests)
+
+        def call_for(operation_id: str) -> Call:
+            call = calls.get(operation_id)
+            if call is None:
+                raise ValueError("event references unknown operation")
+            return call
+
         if event.session_id != self.session_id:
             raise ValueError("event belongs to a different agent session")
-        if event.event_id in self._events_by_id:
+        event_ids = {fact.event_id for fact in self._history}
+        if event.event_id in event_ids:
             raise ValueError("duplicate event_id")
         validate_dependencies(event.dependencies)
-        for dependency in event.dependencies:
-            if dependency not in self._events_by_id:
-                raise ValueError("event dependency references an unknown or future event")
-        if not isinstance(event, CallRequestedEvent | CallAwaitingEvent) and (
-            self.scheduler.pending_dependencies(event)
+        if any(dependency not in event_ids for dependency in event.dependencies):
+            raise ValueError("event dependency references an unknown or future event")
+        if not isinstance(event, CallRequestedEvent | CallAwaitingEvent) and pending_dependencies(
+            event
         ):
             raise ValueError("event dependencies must finish before committing this fact")
-        if isinstance(event, SessionStartedEvent) and self.next_event_index != 0:
+        if isinstance(event, SessionStartedEvent):
             raise ValueError("Session creation must be the first event")
         if isinstance(event, ExtensionEvent):
             covered = event.covers_through_event_index
             if covered is not None and covered >= self.next_event_index:
                 raise ValueError("extension event references future history")
             if event.in_reply_to is not None:
-                request = self._extension_events_by_id.get(event.in_reply_to)
-                if request is None:
+                request = next(
+                    (fact for fact in self._history if fact.event_id == event.in_reply_to), None
+                )
+                if not isinstance(request, ExtensionEvent):
                     raise ValueError("extension input references an unknown request")
-                request.validate_reply(event)
-                self.scheduler.validate_reply(event)
+                self.validate_reply(event)
         child_output = (
-            isinstance(event, ModelCallFinishedEvent | ToolCallFinishedEvent)
-            and state_for(event.operation_id).requested.parent_event_id is not None
+            isinstance(event, CallResultEvent)
+            and call_for(event.operation_id).requested.parent_event_id is not None
         )
         if isinstance(event, ModelCallFinishedEvent) and not child_output:
-            known: set[str] = set()
-            for call in event.tool_calls:
-                if (
-                    call.tool_call_id in known
-                    or call.tool_call_id in self._tool_calls
-                    or call.tool_call_id in self.operations
-                ):
-                    raise ValueError(f"duplicate tool_call_id: {call.tool_call_id}")
-                known.add(call.tool_call_id)
+            known = {call.tool_call_id for call in self._model_tool_calls()}
+            for proposed in event.tool_calls:
+                if proposed.tool_call_id in known or proposed.tool_call_id in calls:
+                    raise ValueError(f"duplicate tool_call_id: {proposed.tool_call_id}")
+                known.add(proposed.tool_call_id)
         elif isinstance(event, ToolCallFinishedEvent):
-            if not child_output and event.tool_call_id not in self._tool_calls:
+            if not child_output and not any(
+                call.tool_call_id == event.tool_call_id for call in self._model_tool_calls()
+            ):
                 raise ValueError(f"tool result references unknown call: {event.tool_call_id}")
-            if event.tool_call_id in self._finished_tool_call_ids:
+            if call_for(event.operation_id).finished:
                 raise ValueError(f"tool call already finished: {event.tool_call_id}")
         if isinstance(event, CallRequestedEvent):
-            requested_id = event.operation_id
-            if requested_id in self.operations:
+            if event.operation_id in calls:
                 raise ValueError("duplicate operation_id")
+            suggested_tool = next(
+                (
+                    call
+                    for call in self._model_tool_calls()
+                    if call.tool_call_id == event.operation_id
+                ),
+                None,
+            )
+            if (
+                suggested_tool is not None
+                and event.parent_event_id is None
+                and (
+                    not isinstance(event, ToolCallRequestedEvent)
+                    or event.name != suggested_tool.name
+                    or json.dumps(event.arguments, sort_keys=True, allow_nan=False)
+                    != json.dumps(suggested_tool.arguments, sort_keys=True, allow_nan=False)
+                )
+            ):
+                raise ValueError("call request refers to different operation input")
             parent = self.parent_request(event)
             source_version = None
             if parent is not None:
-                caller = state_for(parent.operation_id)
-                if (
-                    self.scheduler.active_operation_id != parent.operation_id
-                    or caller.blocked
-                    or caller.finished
-                    or caller.waiting_on is not None
-                ):
+                caller = call_for(parent.operation_id)
+                if active != parent.operation_id:
                     raise ValueError("child does not match a runnable parent operation")
+                caller.validate_child_request(event)
                 if event.source_id is not None:
                     source_version = self.binding.interceptor_version(
                         hook="model_call" if parent.kind == "model" else "tool_call",
                         source_id=event.source_id,
                         phase="before",
                     )
-                    if caller.dispatch is not None:
-                        raise ValueError(
-                            "before-interceptors cannot create children after dispatch"
-                        )
                 if any(
-                    child.child_key == event.child_key and child.source_id == event.source_id
-                    for child in caller.children
+                    call.tool_call_id == event.operation_id for call in self._model_tool_calls()
                 ):
-                    raise ValueError("child call site already exists")
-                if requested_id in self._tool_calls:
                     raise ValueError("child operation reuses a tool call identity")
-                caller.children.append(event)
-            for dependency in self.scheduler.pending_dependencies(event):
-                prerequisite = self.scheduler.requests[dependency]
+            elif active is not None:
+                raise ValueError("cannot request an operation while another is active")
+            for dependency in pending_dependencies(event):
+                prerequisite = requests[dependency]
                 if parent is None:
                     raise ValueError("a root call cannot depend on an unfinished call")
                 if isinstance(prerequisite, CallRequestedEvent):
@@ -277,21 +356,11 @@ class AgentSession:
                     or prerequisite.source_version != source_version
                 ):
                     raise ValueError("child request requires its creator's extension request")
-            self.operations[requested_id] = OperationState(
-                requested=event,
-                requested_event_index=self.next_event_index,
-                waiting_on=event if self.scheduler.pending_dependencies(event) else None,
-            )
         elif isinstance(event, CallAwaitingEvent):
-            caller = state_for(event.operation_id)
-            if self.scheduler.active_operation_id != event.operation_id or caller.waiting_on:
+            caller = call_for(event.operation_id)
+            if active != event.operation_id or caller.dependency_wait:
                 raise ValueError("only a runnable active operation can wait")
-            if event.error is not None:
-                if event.source_id is not None or event.dependencies != (
-                    caller.requested.event_id,
-                ):
-                    raise ValueError("final-result wait must refer to its own call request")
-            else:
+            if event.error is None:
                 source_version = (
                     self.binding.interceptor_version(
                         hook="model_call" if caller.requested.kind == "model" else "tool_call",
@@ -301,13 +370,13 @@ class AgentSession:
                     if event.source_id is not None
                     else None
                 )
-                pending = self.scheduler.pending_dependencies(event)
+                pending = pending_dependencies(event)
                 if not pending:
                     raise ValueError("a wait requires at least one unfinished dependency")
                 for dependency in pending:
-                    prerequisite = self.scheduler.requests[dependency]
+                    prerequisite = requests[dependency]
                     if isinstance(prerequisite, CallRequestedEvent):
-                        child = state_for(prerequisite.operation_id)
+                        child = call_for(prerequisite.operation_id)
                         if child.requested not in caller.children or child.finished:
                             raise ValueError("operation must wait for an unfinished direct child")
                     elif (
@@ -317,176 +386,31 @@ class AgentSession:
                         or prerequisite.source_version != source_version
                     ):
                         raise ValueError("event wait requires its own unanswered request event")
-            self._apply_operation_fact(caller, event)
-        elif (
-            isinstance(event, ModelCallFinishedEvent | ToolCallFinishedEvent)
-            and self.scheduler.active_operation_id != event.operation_id
-        ):
-            child = state_for(event.operation_id)
-            parent = self.parent_request(child.requested)
-            if (
-                parent is None
-                or child.dispatch is not None
-                or child.children
-                or event.outcome != "failed"
-            ):
-                raise ValueError("only a queued child can fail outside the active call")
-            caller = state_for(parent.operation_id)
-            parent_result = caller.result
-            if parent_result is None or parent_result.outcome != "failed":
-                raise ValueError("queued child failure requires a failed parent result")
-            if event.causation_id != parent_result.event_id:
-                raise ValueError("queued child failure must be caused by its failed parent")
-            child.waiting_on = None
-            self._apply_operation_fact(child, event)
-        elif isinstance(event, OPERATION_FACTS):
-            operation_id = event.operation_id
-            operation = state_for(operation_id)
-            if self.scheduler.active_operation_id not in (operation_id, None) and not (
+            caller.validate_fact(event)
+        elif isinstance(event, CallResultEvent) and active != event.operation_id:
+            call = call_for(event.operation_id)
+            call.validate_parent_failure(event)
+            call.validate_fact(event)
+        elif isinstance(event, ExtensionEvent | ToolCallDispatchedEvent | CallResultEvent):
+            call = call_for(event.operation_id)
+            if active not in (event.operation_id, None) and not (
                 isinstance(event, ExtensionEvent) and event.phase == "input"
             ):
                 raise ValueError("event does not belong to the active operation")
-            if (
-                isinstance(event, ToolCallDispatchedEvent)
-                or (
-                    isinstance(event, ModelCallFinishedEvent | ToolCallFinishedEvent)
-                    and event.outcome != "failed"
-                )
-            ) and any(not state_for(child.operation_id).finished for child in operation.children):
-                raise ValueError("execution must wait for pending child operations")
-            if isinstance(event, ToolCallDispatchedEvent):
-                request_id = event.request.request_id
-                if request_id in self._request_ids:
-                    raise ValueError("duplicate request")
-                self._request_ids.add(request_id)
-            self._apply_operation_fact(operation, event)
-
-        if isinstance(event, ModelCallFinishedEvent) and not child_output:
-            for call in event.tool_calls:
-                self._tool_calls[call.tool_call_id] = call
-                self._pending_tool_calls[call.tool_call_id] = call
-        elif isinstance(event, ToolCallFinishedEvent):
-            self._finished_tool_call_ids.add(event.tool_call_id)
-            if not child_output:
-                self._pending_tool_calls.pop(event.tool_call_id)
-        elif isinstance(event, ExtensionEvent):
-            self.extension_events.append(event)
-            self._extension_events_by_id[event.event_id] = event
-        for operation_id in self.scheduler.apply(event):
-            caller = state_for(operation_id)
-            if caller.waiting_on is not None and self.scheduler.pending_dependencies(
-                caller.waiting_on
+            if isinstance(event, ToolCallDispatchedEvent) and any(
+                isinstance(fact, ToolCallDispatchedEvent)
+                and fact.request.request_id == event.request.request_id
+                for fact in self._history
             ):
-                raise ValueError("resumption requires all event dependencies to finish")
-            caller.waiting_on = None
+                raise ValueError("duplicate request")
+            call.validate_fact(event)
         self._history.append(event)
-        self._events_by_id[event.event_id] = event
 
-    @staticmethod
-    def _apply_operation_fact(operation: OperationState, event: Event) -> None:
-        if not isinstance(event, ExtensionEvent) and not event.event_type.startswith(
-            f"{operation.requested.kind}_call_"
-        ):
-            raise ValueError("event does not match the call kind")
-        if operation.result is not None:
-            raise ValueError("operation already completed")
-        if operation.blocked and not isinstance(
-            event, ToolCallFinishedEvent | ModelCallFinishedEvent
-        ):
-            raise ValueError("a blocked operation requires a final result")
-        if operation.waiting_on is not None and not (
-            (isinstance(event, ExtensionEvent) and event.phase == "input")
-            or (
-                isinstance(operation.waiting_on, CallAwaitingEvent)
-                and operation.waiting_on.error is not None
-                and isinstance(event, ModelCallFinishedEvent | ToolCallFinishedEvent)
-            )
-        ):
-            raise ValueError("operation must receive its dependency before continuing")
-        if (
-            isinstance(event, ToolCallDispatchedEvent | CallAwaitingEvent)
-            and event.operation_fingerprint != operation.requested.fingerprint
-        ):
-            raise ValueError("event refers to different operation input")
-        if isinstance(event, ModelCallFinishedEvent | ToolCallFinishedEvent):
-            if event.outcome == "unknown":
-                raise ValueError("an uncertain receipt cannot finish a call")
-            if (
-                isinstance(event, ToolCallFinishedEvent)
-                and operation.dispatch is None
-                and event.outcome != "failed"
-            ):
-                raise ValueError("an undispatched tool call can only finish as failed")
-        if isinstance(event, ExtensionEvent):
-            expected_hook = f"{operation.requested.kind}_call"
-            if event.hook != expected_hook:
-                raise ValueError("extension event hook does not match operation")
-            if (
-                event.phase == "completion"
-                and operation.requested.kind == "tool"
-                and operation.dispatch is None
-            ):
-                raise ValueError("tool completion facts require a dispatched call")
-        elif isinstance(event, CallAwaitingEvent):
-            operation.waiting_on = event
-            operation.waits.append(event)
-        elif isinstance(event, ToolCallDispatchedEvent):
-            if (
-                operation.requested.kind != "tool"
-                or event.tool_call_id != operation.requested.operation_id
-                or event.tool_name != operation.requested.name
-                or operation.waiting is not None
-                or operation.dispatch is not None
-            ):
-                raise ValueError("request does not match the tool operation")
-            operation.dispatch = event
-        elif isinstance(event, ToolCallFinishedEvent):
-            request = operation.dispatch
-            if (
-                operation.requested.kind != "tool"
-                or event.tool_call_id != operation.requested.operation_id
-                or (operation.tool_result is not None)
-            ):
-                raise ValueError("tool result does not match the pending dispatch")
-            if event.request_id is not None:
-                if (
-                    request is None
-                    or event.request_id != request.request.request_id
-                    or event.received_at is None
-                ):
-                    raise ValueError("tool result does not match the pending dispatch")
-                expired = (
-                    event.outcome == "failed"
-                    and request.request.expires_at is not None
-                    and event.received_at >= request.request.expires_at
-                )
-                if not expired:
-                    request.request.validate_result(
-                        event.result, received_at=event.received_at, outcome=event.outcome
-                    )
-            elif request is not None and not operation.blocked:
-                raise ValueError("a dispatched tool result requires its receipt")
-            operation.tool_result = event
-            operation.waiting_on = None
-        elif isinstance(event, ModelCallFinishedEvent):
-            if operation.requested.kind != "model" or operation.model_result is not None:
-                raise ValueError("model result does not match the operation")
-            operation.model_result = event
-            operation.waiting_on = None
-
-    @property
-    def active_operation(self) -> OperationState | None:
-        if self.scheduler.active_operation_id is None:
-            return None
-        return self.operations[self.scheduler.active_operation_id]
-
-    def next_operation(self) -> CallRequestedEvent | None:
-        """Derive a candidate without executing it, prioritizing existing operations.
-
-        A new operation's identity becomes durable when its Requested event is committed.
-        """
-        if self.active_operation is not None:
-            return self.active_operation.requested.model_copy(deep=True)
+    def next_call(self) -> CallRequestedEvent | None:
+        """Propose the current or next call; its request must commit before execution."""
+        active = self.active_call
+        if active is not None:
+            return active.requested.model_copy(deep=True)
         pending = self.pending_tool_calls()
         if pending:
             call = pending[0]
@@ -496,7 +420,7 @@ class AgentSession:
                 name=call.name,
                 arguments=call.arguments,
             ).model_copy(deep=True)
-        if self.scheduler.model_pending:
+        if self.model_pending:
             return ModelCallRequestedEvent(session_id=self.session_id)
         return None
 
@@ -506,5 +430,4 @@ class AgentSession:
 
     @classmethod
     def from_history(cls, history: Iterable[Event]) -> AgentSession:
-        """Restore business state solely from its creation fact and subsequent events."""
         return cls(history=history)

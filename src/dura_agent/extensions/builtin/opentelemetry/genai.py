@@ -26,14 +26,14 @@ from opentelemetry.trace import (
 )
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from dura_agent.core._async import best_effort
-from dura_agent.core.execution import CallContext, RunContext
-from dura_agent.core.pipeline import PipelineHandler
 from dura_agent.core.session.events import (
     ModelCallFinishedEvent,
     ModelCallRequestedEvent,
     ToolCallFinishedEvent,
 )
+from dura_agent.runtime._async import best_effort
+from dura_agent.runtime.contracts import CallContext, RunContext
+from dura_agent.runtime.pipeline import PipelineHandler
 
 logger = logging.getLogger(__name__)
 _SCOPE = "dura_agent.extensions.builtin.opentelemetry.genai"

@@ -18,8 +18,9 @@ from pydantic import ValidationError
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
-from dura_agent.core.execution import CallContext, Continue, InterceptionPhase, ModelRequest
+from dura_agent.core.execution import Continue, InterceptionPhase, ModelRequest
 from dura_agent.core.session import AgentSessionConfig
+from dura_agent.core.session.agent_session import AgentSession
 from dura_agent.core.session.events import (
     CallAwaitingEvent,
     CallRequestedEvent,
@@ -35,6 +36,7 @@ from dura_agent.core.tools.contracts import ToolCall, ToolDefinition, ToolDispat
 from dura_agent.extensions import Extension
 from dura_agent.extensions.builtin.tools import builtin_tools_extension
 from dura_agent.extensions.contracts import CallContributions
+from dura_agent.runtime.contracts import CallContext
 
 KEY = {"session_id": "session"}
 
@@ -269,7 +271,7 @@ async def test_provider_result_identity_and_payload_survive_staging_and_commit(t
     await runtime.submit_message(**KEY, content="Run")
     await runtime.run(**KEY)
     session = await runtime.restore(**KEY)
-    (operation,) = session.operations.values()
+    (operation,) = session.calls.values()
     expected = candidates[0].model_copy(
         update={
             "causation_id": operation.requested.event_id,
@@ -331,7 +333,7 @@ async def test_provider_cannot_return_a_foreign_or_invalid_result(tmp_path, faul
     await runtime.submit_message(**KEY, content="Run")
     with pytest.raises(ValueError, match=message):
         await runtime.run(**KEY)
-    (operation,) = (await runtime.restore(**KEY)).operations.values()
+    (operation,) = (await runtime.restore(**KEY)).calls.values()
     assert operation.finished and operation.outcome == "failed"
     assert operation.model_result.content is None
     assert operation.model_result.tool_calls == ()
@@ -463,10 +465,10 @@ async def test_request_boundary_and_artifacts_survive_waiting_and_new_history(
     await runtime.run(**KEY)
     assert not provider.requests
     session = await runtime.restore(**KEY)
-    active = session.active_operation
-    active = session.operations[session.parent_request(active.requested).operation_id]
+    active = session.active_call
+    active = session.calls[session.parent_request(active.requested).operation_id]
     requested_index = active.requested_event_index
-    requested = session.active_operation.waiting
+    requested = session.active_call.pending_dispatch
     # Later committed history must not change the waiting operation's input.
     assert await store.acquire_run(**KEY, owner="writer", lease_seconds=60)
     await store.append(
@@ -496,7 +498,7 @@ async def test_request_boundary_and_artifacts_survive_waiting_and_new_history(
     assert len(scheduled) == 1
     assert all(event.input_fingerprint == approved[0].fingerprint for event in scheduled)
     restored = await runtime.restore(**KEY)
-    restored_operation = restored.operations[active.requested.operation_id]
+    restored_operation = restored.calls[active.requested.operation_id]
     assert restored_operation.requested_event_index == requested_index
     artifacts = restored.extension_events
     assert [event.phase for event in artifacts] == ["interception", "interception", "completion"]
@@ -521,7 +523,7 @@ async def test_request_boundary_and_artifacts_survive_waiting_and_new_history(
     assert all("Proceed?" not in event.model_dump_json() for event in events)
     assert all(
         not isinstance(event, (ModelCallFinishedEvent, ToolCallFinishedEvent))
-        or restored.operations[event.operation_id].requested.parent_event_id is None
+        or restored.calls[event.operation_id].requested.parent_event_id is None
         for event in events
     )
     assert "session" in await store.ready_sessions()
@@ -635,7 +637,7 @@ async def test_changed_history_fails_fingerprint_check_without_execution(tmp_pat
     original_artifacts = list(session.extension_events)
     proposal = ExtensionEvent(
         session_id="session",
-        operation_id=session.active_operation.requested.operation_id,
+        operation_id=session.active_call.requested.operation_id,
         source_id="policy",
         source_version="1",
         hook="model_call",
@@ -647,9 +649,14 @@ async def test_changed_history_fails_fingerprint_check_without_execution(tmp_pat
     session.apply(*(reply, proposal))
     session.apply(*(reply, proposal))
     assert session.extension_events == original_artifacts
-    object.__setattr__(session.config, "system_prompt", "changed")
+    history = session.history
+    creation = history[0]
+    changed_creation = creation.model_copy(
+        update={"config": session.config.model_copy(update={"system_prompt": "changed"})}
+    )
+    corrupted = AgentSession.from_history((changed_creation, *history[1:]))
     with pytest.raises(ValueError, match="model request changed"):
-        build_model_request(session.active_operation.requested, session, ())
+        build_model_request(corrupted.active_call.requested, corrupted, ())
     assert not provider.requests
 
 
@@ -776,7 +783,7 @@ async def test_wrappers_and_provider_cannot_mutate_pinned_request(tmp_path):
     selected[1].tool_calls[0].arguments["text"] = "projection"
     selected[2].result["text"] = "projection"
     assert original_call.tool_calls[0].arguments == {"text": "original"}
-    assert restored.operations["echo"].tool_result.result == {"text": "original"}
+    assert restored.calls["echo"].tool_result.result == {"text": "original"}
 
 
 @pytest.mark.parametrize("mutate", ["tools", "events"])
@@ -844,12 +851,12 @@ async def test_model_result_cannot_be_rebound_to_the_current_operation(tmp_path)
     with pytest.raises(ValueError, match="result operation_id does not match"):
         await runtime.run(**KEY)
     session = await runtime.restore(**KEY)
-    assert session.active_operation is None
-    (operation,) = session.operations.values()
+    assert session.active_call is None
+    (operation,) = session.calls.values()
     assert operation.model_result.operation_id == operation.requested.operation_id
     assert operation.outcome == "failed" and operation.model_result.content is None
     assert "result operation_id does not match" in operation.model_result.error
-    assert "another-operation" not in session.operations
+    assert "another-operation" not in session.calls
     await runtime.run(**KEY)
     assert (await runtime.restore(**KEY)).history == session.history
     assert len(provider.requests) == 1
@@ -925,7 +932,7 @@ async def test_failed_after_interceptor_preserves_result_without_reexecution(tmp
     assert saved.content == "done" and saved.input_tokens == 4
     assert not any(isinstance(event, ModelCallFinishedEvent) for event in events)
     await runtime.run(**KEY)
-    assert (await runtime.restore(**KEY)).active_operation.blocked
+    assert (await runtime.restore(**KEY)).active_call.blocked
     assert len(provider.requests) == 1
 
 

@@ -13,17 +13,10 @@ from test_event_runtime import KEY, Provider
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
 from dura_agent.core.session.events import CallRequestedEvent, ToolCallFinishedEvent
-from dura_agent.core.tools import (
-    BoundTool,
-    FunctionTool,
-    Tool,
-    ToolCall,
-    ToolDefinition,
-    ToolExecutionError,
-    ToolRegistry,
-)
+from dura_agent.core.tools import ToolCall, ToolDefinition
 from dura_agent.core.tools.contracts import ToolDispatch
 from dura_agent.extensions import Extension
+from dura_agent.runtime.tools import BoundTool, FunctionTool, Tool, ToolExecutionError, ToolRegistry
 
 
 class Address(BaseModel):
@@ -267,7 +260,7 @@ async def test_typed_tool_failure_and_success_are_durable_json_facts(tmp_path: P
 def test_static_types_preserve_argument_model_through_protocol_and_binding(tmp_path: Path) -> None:
     source = """
 from pydantic import BaseModel, JsonValue
-from dura_agent.core.tools import Tool, BoundTool, FunctionTool, ToolRegistry
+from dura_agent.runtime.tools import Tool, BoundTool, FunctionTool, ToolRegistry
 from dura_agent.extensions import Extension
 
 class Text(BaseModel):

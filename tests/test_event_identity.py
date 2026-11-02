@@ -30,9 +30,9 @@ from dura_agent.core.session.events import (
     ToolCallRequestedEvent,
     UserMessageEvent,
 )
-from dura_agent.core.storage import EventEnvelope, RunLeaseLostError
 from dura_agent.core.tools import ToolCall, ToolDispatch
-from dura_agent.runtime import AgentRuntime
+from dura_agent.runtime.engine import AgentRuntime
+from dura_agent.runtime.storage import EventEnvelope, RunLeaseLostError
 
 KEY = {"session_id": "session"}
 
@@ -160,17 +160,15 @@ def test_queued_children_finish_only_with_their_failed_parent() -> None:
     with pytest.raises(ValueError, match="caused by its failed parent"):
         session.apply(*(failed, skipped.model_copy(update={"causation_id": "wrong"})))
     failed_parent = session.apply(failed)
-    assert not failed_parent.operations[child.operation_id].finished
+    assert not failed_parent.calls[child.operation_id].finished
     assert failed_parent.history == (*session.history, failed)
     updated = session.apply(failed, skipped)
     restored = AgentSession.from_history((*facts, failed, skipped))
     assert updated.history == restored.history
-    assert not session.operations[operation.operation_id].finished
-    assert all(
-        state.finished and state.outcome == "failed" for state in restored.operations.values()
-    )
-    assert restored.active_operation is None
-    assert restored.scheduler.pending_tools == 0 and not restored.scheduler.model_pending
+    assert not session.calls[operation.operation_id].finished
+    assert all(state.finished and state.outcome == "failed" for state in restored.calls.values())
+    assert restored.active_call is None
+    assert restored.pending_tool_calls() == () and not restored.model_pending
 
 
 def test_model_finished_defines_the_output_protocol() -> None:
@@ -427,10 +425,10 @@ import sys
 import dura_agent.core.session.events as events
 assert not hasattr(events, "EventEnvelope")
 assert not any(name.startswith((
-    "dura_agent.core.storage", "dura_agent.runtime", "dura_agent.adapters",
+    "dura_agent.runtime.storage", "dura_agent.runtime", "dura_agent.adapters",
 )) for name in sys.modules)
-from dura_agent.core.storage import EventEnvelope
-assert EventEnvelope.__module__ == "dura_agent.core.storage"
+from dura_agent.runtime.storage import EventEnvelope
+assert EventEnvelope.__module__ == "dura_agent.runtime.storage"
 """,
         ],
         capture_output=True,
@@ -449,7 +447,7 @@ def test_session_rejects_foreign_fact_without_changing_projection() -> None:
     with pytest.raises(ValueError, match="different agent session"):
         session.apply(foreign)
     assert session.history == (creation,)
-    assert session.next_operation() is None
+    assert session.next_call() is None
 
 
 def test_result_wait_must_refer_to_its_own_call_request() -> None:
@@ -471,7 +469,7 @@ def test_result_wait_must_refer_to_its_own_call_request() -> None:
                 ),
             )
         )
-    assert session.active_operation.failure is None
+    assert session.active_call.failure is None
 
 
 async def initialized_store(tmp_path: Path) -> SqliteRuntimeStore:
@@ -517,7 +515,7 @@ async def test_store_rejects_foreign_input_and_batch_before_writing(tmp_path: Pa
         assert connection.execute("SELECT count(*) FROM inbox_events").fetchone() == (0,)
 
 
-async def test_history_read_and_rebuild_reject_misfiled_payload(tmp_path: Path) -> None:
+async def test_history_and_readiness_reject_misfiled_payload(tmp_path: Path) -> None:
     store = await initialized_store(tmp_path)
     event = UserMessageEvent(**KEY, content="hello")
     await store.append(
@@ -530,8 +528,9 @@ async def test_history_read_and_rebuild_reject_misfiled_payload(tmp_path: Path) 
         )
     with pytest.raises(ValueError, match="different agent session"):
         await store.read_history(**KEY)
+    await store.release_run(**KEY, owner="owner")
     with pytest.raises(ValueError, match="different agent session"):
-        await store.rebuild_scheduling_projection()
+        await store.ready_sessions()
 
 
 async def test_inbox_promotion_rejects_misfiled_payload_atomically(tmp_path: Path) -> None:
@@ -555,13 +554,9 @@ async def test_inbox_promotion_rejects_misfiled_payload_atomically(tmp_path: Pat
 
 
 def test_no_secondary_identity_in_domain_or_runtime_api() -> None:
-    from dura_agent.core.execution import (
-        AfterInterception,
-        BeforeInterception,
-        CallContext,
-        RunContext,
-    )
+    from dura_agent.core.execution import AfterInterception, BeforeInterception
     from dura_agent.core.session import events
+    from dura_agent.runtime.contracts import CallContext, RunContext
 
     assert not hasattr(events, "AgentId")
     for model in (UserMessageEvent, SessionStartedEvent):
@@ -589,7 +584,6 @@ async def test_schema_keys_and_session_config_have_one_identity(tmp_path: Path) 
     with sqlite3.connect(tmp_path / "identity.db") as connection:
         for table, expected_key in (
             ("agent_sessions", ["session_id"]),
-            ("scheduling_projection", ["session_id"]),
             ("events", ["session_id", "event_index"]),
             ("tool_executions", ["session_id", "tool_call_id"]),
             ("inbox_events", ["inbox_index"]),

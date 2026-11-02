@@ -4,8 +4,9 @@ import json
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, create_model
 
-from dura_agent.core.tools import BoundTool, ToolDefinition, ToolExecutionError
+from dura_agent.core.tools import ToolDefinition
 from dura_agent.extensions.builtin.tools.skills.catalog import SkillCatalog
+from dura_agent.runtime.tools import BoundTool, ToolExecutionError
 
 
 class LoadSkillArguments(BaseModel):

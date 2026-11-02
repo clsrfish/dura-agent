@@ -1,24 +1,4 @@
-SCHEDULING_DDL = (
-    """CREATE TABLE scheduling_projection (
-        session_id TEXT NOT NULL,
-        state_json TEXT NOT NULL,
-        ready_at TEXT,
-        updated_at TEXT NOT NULL,
-        PRIMARY KEY (session_id),
-        FOREIGN KEY (session_id)
-            REFERENCES agent_sessions(session_id)
-    )""",
-    """CREATE INDEX scheduling_ready
-        ON scheduling_projection(ready_at, updated_at, session_id)
-        WHERE ready_at IS NOT NULL""",
-    """CREATE INDEX scheduling_tool_calls
-        ON scheduling_projection(updated_at, session_id)
-        WHERE json_extract(state_json, '$.waiting.event_type') = 'tool_call_dispatched'
-          AND json_extract(state_json, '$.event_wait') IS NULL
-          AND json_extract(state_json, '$.blocked') = 0""",
-)
-
-SCHEMA_SQL = f"""
+SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
 BEGIN IMMEDIATE;
 
@@ -79,8 +59,6 @@ CREATE INDEX IF NOT EXISTS events_request
     ON events(session_id, json_extract(event_json, '$.request.request_id'))
     WHERE json_extract(event_json, '$.event_type')
         = 'tool_call_dispatched';
-
-{";".join(SCHEDULING_DDL)};
 
 CREATE INDEX IF NOT EXISTS inbox_pending_kind
     ON inbox_events(session_id, json_extract(event_json, '$.event_type'), inbox_index)

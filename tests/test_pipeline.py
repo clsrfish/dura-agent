@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from dura_agent.core.pipeline import PipelineHandler, compose_pipeline
+from dura_agent.runtime.pipeline import PipelineHandler, compose_pipeline
 
 
 async def test_empty_pipeline_calls_terminal() -> None:

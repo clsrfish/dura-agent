@@ -1,26 +1,25 @@
-"""Operation contexts, interceptor proposals and execution contracts."""
+"""Call inputs, child-call proposals and interceptor policy contracts."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Literal, Protocol, Self
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
+from dura_agent.core.session.call import Call
 from dura_agent.core.session.events import (
     CallRequestedEvent,
     EventId,
     ExtensionEvent,
     ModelCallFinishedEvent,
-    ToolCallDispatchedEvent,
     ToolCallFinishedEvent,
     UserMessageEvent,
     validate_dependencies,
 )
-from dura_agent.core.session.models import InterceptorBinding, ModelSettings, SessionId
+from dura_agent.core.session.models import ModelSettings
 from dura_agent.core.tools.contracts import ToolDefinition
 
 ModelInputEvent = Annotated[
@@ -86,30 +85,20 @@ class ModelRequest(BaseModel):
         return self
 
 
-class ModelProvider(Protocol):
-    async def complete(self, context: CallContext) -> ModelCallFinishedEvent:
-        """Encode model_request and return a candidate owned by this Session and operation.
-
-        Reject unsupported model settings. Runtime supplies causality and owns staging
-        and commitment; returning an event does not commit it.
-        """
-        ...
-
-
-class OperationRequest(BaseModel):
+class ChildCallRequest(BaseModel):
     """Propose a concrete child request without deciding whether its parent must wait."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     key: str = Field(min_length=1)
-    operation: CallRequestedEvent = Field(discriminator="event_type")
+    request: CallRequestedEvent = Field(discriminator="event_type")
 
 
 class _Decision(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     events: tuple[ExtensionEvent, ...] = ()
-    children: tuple[OperationRequest, ...] = ()
+    children: tuple[ChildCallRequest, ...] = ()
 
 
 class Continue(_Decision):
@@ -133,22 +122,6 @@ class Wait(_Decision):
     @classmethod
     def validate_dependency_ids(cls, value: tuple[EventId, ...]) -> tuple[EventId, ...]:
         return validate_dependencies(value)
-
-
-@dataclass(frozen=True, kw_only=True)
-class ChildOperationState:
-    """Detached child state, including work that has not produced a final result yet."""
-
-    key: str
-    operation: CallRequestedEvent
-    status: Literal["pending", "blocked", "completed"]
-    outcome: Literal["succeeded", "failed", "unknown"] | None = None
-    result: ModelCallFinishedEvent | ToolCallFinishedEvent | None = None
-    source_id: str | None = None
-
-    @property
-    def finished(self) -> bool:
-        return self.status == "completed"
 
 
 InterceptorDecision = Annotated[Continue | Reject | Wait, Field(discriminator="kind")]
@@ -214,18 +187,18 @@ class _InterceptionContext:
 @dataclass(frozen=True, kw_only=True)
 class BeforeInterception(_InterceptionContext):
     phase: Literal["before"] = "before"
-    children: tuple[ChildOperationState, ...] = ()
+    children: tuple[Call, ...] = ()
 
     def __post_init__(self) -> None:
         if self.phase != "before":
             raise ValueError("before context requires the before phase")
 
-    def child(self, key: str) -> ChildOperationState | None:
+    def child(self, key: str) -> Call | None:
         return next(
             (
                 child
                 for child in self.children
-                if child.key == key and child.source_id == self.source_id
+                if child.requested.child_key == key and child.requested.source_id == self.source_id
             ),
             None,
         )
@@ -270,109 +243,3 @@ class Interceptor(Protocol):
         ...
 
     async def intercept(self, context: InterceptorContext) -> InterceptorDecision: ...
-
-
-def bind_interceptors(
-    model_call: Sequence[Interceptor], tool_call: Sequence[Interceptor]
-) -> tuple[InterceptorBinding, ...]:
-    bindings: list[InterceptorBinding] = []
-    for hook, interceptors in (("model_call", model_call), ("tool_call", tool_call)):
-        if len({item.id for item in interceptors}) != len(interceptors):
-            raise ValueError(f"interceptor ids must be unique within {hook}")
-        for item in interceptors:
-            if (
-                not item.phases
-                or len(set(item.phases)) != len(item.phases)
-                or any(phase not in ("before", "after") for phase in item.phases)
-            ):
-                raise ValueError("interceptor phases must be unique before/after values")
-            bindings.append(
-                InterceptorBinding(
-                    hook="model_call" if hook == "model_call" else "tool_call",
-                    id=item.id,
-                    version=item.version,
-                    config=item.binding,
-                    phases=item.phases,
-                )
-            )
-    return tuple(bindings)
-
-
-@dataclass(frozen=True, slots=True)
-class CallContext:
-    """Detached invocation data; Providers and wrappers have no Session or lease capability."""
-
-    operation: CallRequestedEvent
-    session_id: SessionId
-    model_request: ModelRequest | None = None
-    run_id: str | None = None
-    agent_name: str | None = None
-    event_id: str | None = None
-    attempt_id: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class OperationContext:
-    """Runtime-owned invocation input, rebuilt for each attempt without storing a snapshot."""
-
-    call: CallContext
-    run_id: str
-    event_id: str
-    attempt_id: str
-    agent_name: str | None = None
-    parent: CallRequestedEvent | None = None
-    children: tuple[ChildOperationState, ...] = ()
-
-    def child(self, key: str) -> ChildOperationState | None:
-        return next(
-            (child for child in self.children if child.key == key and child.source_id is None),
-            None,
-        )
-
-    def __post_init__(self) -> None:
-        operation = self.call.operation
-        if (operation.kind == "model") != (self.call.model_request is not None):
-            raise ValueError("only model operations require a prepared model request")
-
-
-@dataclass(frozen=True, slots=True)
-class RunContext:
-    run_id: str
-    session_id: SessionId
-    agent_name: str | None = None
-    start_event_index: int = 0
-
-
-type OperationResult = ModelCallFinishedEvent | ToolCallFinishedEvent | ToolCallDispatchedEvent
-
-
-type ToolCallConsumer = Callable[
-    [ToolCallDispatchedEvent, OperationContext], Awaitable[ToolCallFinishedEvent | Wait | None]
-]
-
-
-@dataclass(frozen=True, slots=True)
-class OperationHandler:
-    """The terminal interceptor; dependency checks precede execution and consumption."""
-
-    execute: Callable[
-        [OperationContext], Awaitable[ModelCallFinishedEvent | ToolCallDispatchedEvent | Wait]
-    ]
-    consume_tool_call: ToolCallConsumer | None = None
-    unhandled_tools: tuple[str, ...] = ()
-
-    def pending_dependency(self, children: Sequence[ChildOperationState]) -> Wait | None:
-        dependencies = tuple(child.operation.event_id for child in children if not child.finished)
-        return Wait(dependencies=dependencies) if dependencies else None
-
-    async def intercept(self, context: BeforeInterception) -> Continue | Wait:
-        return self.pending_dependency(context.children) or Continue()
-
-    async def __call__(
-        self,
-        context: OperationContext,
-    ) -> ModelCallFinishedEvent | ToolCallDispatchedEvent | Wait:
-        waiting = self.pending_dependency(context.children)
-        if waiting is not None:
-            return waiting
-        return await self.execute(context)

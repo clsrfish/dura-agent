@@ -11,15 +11,16 @@ from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime, create_runtime_for_profile
 from dura_agent.core.profile import AgentProfile, ExtensionSpec, ResourceDocument
 from dura_agent.core.session.events import ModelCallFinishedEvent, ToolCallFinishedEvent
-from dura_agent.core.tools import BoundTool, ToolCatalog, ToolDefinition, ToolNotFoundError
+from dura_agent.core.tools import ToolDefinition
 from dura_agent.core.tools.contracts import ToolCall
-from dura_agent.core.tools.function import FunctionTool
 from dura_agent.extensions import Extension
 from dura_agent.extensions.builtin import default_extension_registry
 from dura_agent.extensions.builtin.tools import builtin_tools_extension
 from dura_agent.extensions.builtin.tools.echo import EchoArguments
-from dura_agent.runtime import AgentRuntime
+from dura_agent.runtime.engine import AgentRuntime
 from dura_agent.runtime.execution.handler import build_operation_handler
+from dura_agent.runtime.tools import BoundTool, ToolCatalog, ToolNotFoundError
+from dura_agent.runtime.tools.function import FunctionTool
 
 
 def test_composition_exposes_one_tool_injection_path() -> None:
@@ -91,7 +92,7 @@ async def test_builtin_tools_can_be_selected_through_typed_extension_spec(tmp_pa
     await runtime.submit_message(**KEY, content="echo")
     await runtime.run(**KEY)
     session = await runtime.restore(**KEY)
-    assert session.next_operation() is None
+    assert session.next_call() is None
     assert isinstance(session.last_event, ModelCallFinishedEvent)
     assert session.last_event.outcome == "succeeded"
 

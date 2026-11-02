@@ -5,7 +5,6 @@ import pytest
 from jsonschema import validate
 
 from dura_agent.core.profile import ResourceDocument
-from dura_agent.core.tools import BoundTool, ToolExecutionError
 from dura_agent.extensions.builtin.tools.skills import (
     FileSystemSkillSource,
     LoadSkillResourceTool,
@@ -16,6 +15,7 @@ from dura_agent.extensions.builtin.tools.skills import (
     SkillResource,
 )
 from dura_agent.profiles import load_agent_catalog, load_agent_profile
+from dura_agent.runtime.tools import BoundTool, ToolExecutionError
 
 
 def _skill(root: Path, name: str, body: str = "Secret skill instructions") -> Path:

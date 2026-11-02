@@ -7,9 +7,6 @@ from execution_helpers import model_result
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
-from dura_agent.core._async import best_effort, business_deadline
-from dura_agent.core.execution import CallContext
-from dura_agent.core.pipeline import compose_pipeline
 from dura_agent.core.session.events import (
     CallAwaitingEvent,
     ModelCallFinishedEvent,
@@ -18,6 +15,9 @@ from dura_agent.core.session.events import (
 from dura_agent.core.tools.contracts import ToolCall
 from dura_agent.extensions import CallContributions, Extension
 from dura_agent.extensions.builtin.tools import builtin_tools_extension
+from dura_agent.runtime._async import best_effort, business_deadline
+from dura_agent.runtime.contracts import CallContext
+from dura_agent.runtime.pipeline import compose_pipeline
 
 KEY = {"session_id": "session"}
 
@@ -296,6 +296,6 @@ async def test_slow_completion_instrumentation_preserves_persisted_success(tmp_p
         isinstance(event, CallAwaitingEvent) and event.error is not None for event in events
     )
     assert cleanups == ["model", "model", "tool", "tool", "model", "model"]
-    assert (await runtime.restore(**KEY)).active_operation is None
+    assert (await runtime.restore(**KEY)).active_call is None
     await runtime.run(**KEY)
     assert [item.event for item in await runtime.history(**KEY)] == events

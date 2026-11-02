@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from test_child_operations import Provider, assemble, call, pending
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
-from dura_agent.core.execution import Continue, OperationRequest, Reject, Wait
+from dura_agent.core.execution import ChildCallRequest, Continue, Reject, Wait
 from dura_agent.core.session.events import (
     EVENT_ADAPTER,
     CallAwaitingEvent,
@@ -135,8 +135,11 @@ async def test_unknown_extension_protocol_survives_restart_and_drives_the_chain(
     assert EVENT_ADAPTER.validate_json(request.model_dump_json()) == request
     assert checks == ["effect"] and not effects
     session = await runtime.restore(session_id="session")
-    assert session.active_operation.requested.operation_id == "effect"
-    assert session.active_operation.dispatch is None and not session.scheduler.parents
+    assert session.active_call.requested.operation_id == "effect"
+    assert session.active_call.dispatch is None
+    assert session.active_call.children == ()
+    assert session.waiting_calls == (session.active_call,)
+    assert session.pending_event_requests == (request,)
     before = session.next_event_index
     await runtime.run(session_id="session")
     assert (await runtime.restore(session_id="session")).next_event_index == before
@@ -149,16 +152,14 @@ async def test_unknown_extension_protocol_survives_restart_and_drives_the_chain(
     assert checks == ["effect"]
     await runtime.run_ready()
     assert (await runtime.restore(session_id="session")).history == session.history
-    await store.rebuild_scheduling_projection()
     assert not await store.ready_sessions()
     reply = reply_to(request, units)
     assert (await runtime.submit_event(reply)).created
     assert not (await runtime.submit_event(reply_to(request, units))).created
     assert await store.ready_sessions() == ["session"]
-    await store.rebuild_scheduling_projection()
     assert await store.ready_sessions() == ["session"]
     await runtime.run_ready()
-    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert (await runtime.restore(session_id="session")).next_call() is None
     assert effects == (["effect"] if units else [])
     assert checks == ["effect", "effect"]
     assert not (await runtime.submit_event(reply_to(request, units))).created
@@ -227,7 +228,7 @@ async def test_extension_reply_goes_to_its_source_session_and_not_the_display_se
     assert (await runtime.submit_event(reply_to(request))).created
 
 
-async def test_event_submission_does_not_replay_history_and_uses_indexed_reply_lookup(tmp_path):
+async def test_concurrent_event_submissions_deduplicate_inside_store_transaction(tmp_path):
     class NoReplayStore(SqliteRuntimeStore):
         reads_forbidden = False
 
@@ -301,7 +302,7 @@ async def test_extension_events_and_wait_recover_at_commit_boundaries(tmp_path, 
         request = await request_event(runtime)
         await runtime.submit_event(reply_to(request))
     await runtime.run_ready()
-    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert (await runtime.restore(session_id="session")).next_call() is None
     assert effects == ["effect"]
     assert (
         len(
@@ -335,7 +336,7 @@ async def test_each_policy_recognizes_only_its_own_event_protocol(tmp_path):
         assert not effects
         await runtime.submit_event(reply_to(request))
     await runtime.run_ready()
-    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert (await runtime.restore(session_id="session")).next_call() is None
     assert first.checks == ["effect", "effect", "effect"]
     assert second.checks == ["effect", "effect"]
     assert effects == ["effect"]
@@ -363,11 +364,11 @@ async def test_invalid_extension_payload_fails_in_its_extension_not_in_core(tmp_
     assert (await runtime.submit_event(reply_to(request, "not an integer"))).created
     with pytest.raises(ValidationError, match="units"):
         await runtime.run(session_id="session")
-    parent = (await runtime.restore(session_id="session")).operations["effect"]
+    parent = (await runtime.restore(session_id="session")).calls["effect"]
     assert parent.outcome == "failed" and parent.dispatch is None
     assert "units" in parent.tool_result.result
     await runtime.run(session_id="session")
-    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert (await runtime.restore(session_id="session")).next_call() is None
     assert not effects
 
 
@@ -401,8 +402,8 @@ async def test_terminal_execution_waits_for_all_children_created_by_earlier_inte
             return Continue(
                 events=(context.event("prepared", {}),),
                 children=(
-                    OperationRequest(key="first", operation=first),
-                    OperationRequest(key="second", operation=second),
+                    ChildCallRequest(key="first", request=first),
+                    ChildCallRequest(key="second", request=second),
                 ),
             )
 
@@ -444,9 +445,9 @@ async def test_terminal_execution_waits_for_all_children_created_by_earlier_inte
             request = await pending(runtime)
             assert request.request.arguments["prompt"] == key
             session = await runtime.restore(session_id="session")
-            assert session.operations["effect"].dispatch is None
-            parent = session.operations["effect"]
-            assert parent.waiting_on.dependencies == tuple(
+            assert session.calls["effect"].dispatch is None
+            parent = session.calls["effect"]
+            assert parent.dependency_wait.dependencies == tuple(
                 child.event_id for child in parent.children
             )
             assert len(parent.waits) == 1
@@ -459,9 +460,7 @@ async def test_terminal_execution_waits_for_all_children_created_by_earlier_inte
                             tool_name="effect",
                             tool_version="1",
                             request=ToolDispatch(arguments={}),
-                            operation_fingerprint=session.operations[
-                                "effect"
-                            ].requested.fingerprint,
+                            operation_fingerprint=session.calls["effect"].requested.fingerprint,
                         ),
                     )
                 )
@@ -476,9 +475,9 @@ async def test_terminal_execution_waits_for_all_children_created_by_earlier_inte
     assert trace == ["prepare", "following"] * (1 if reject else 2)
     assert model_budget_counts == [0, 1 if reject else 2]
     session = await runtime.restore(session_id="session")
-    assert all(child.finished for child in session.operations.values())
-    assert session.scheduler.requests == {}
-    assert len(session.operations["effect"].children) == 2
+    assert all(child.finished for child in session.calls.values())
+    assert session.pending_requests == ()
+    assert len(session.calls["effect"].children) == 2
     assert [event.name for event in session.extension_events] == ["prepared"]
     if reject:
         assert not any(isinstance(event, ToolCallDispatchedEvent) for event in session.history)
@@ -496,9 +495,9 @@ async def test_rejection_result_and_child_cancellation_recover_atomically(tmp_pa
                 return Continue()
             return Continue(
                 children=(
-                    OperationRequest(
+                    ChildCallRequest(
                         key="data",
-                        operation=tool_call_request(
+                        request=tool_call_request(
                             session_id=context.session_id,
                             name="ask_user",
                             arguments={"prompt": "Data?"},
@@ -537,8 +536,8 @@ async def test_rejection_result_and_child_cancellation_recover_atomically(tmp_pa
     with pytest.raises(asyncio.CancelledError):
         await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
-    parent = session.operations["effect"]
-    child = session.operations[parent.children[0].operation_id]
+    parent = session.calls["effect"]
+    child = session.calls[parent.children[0].operation_id]
     committed = stage == "after_commit"
     assert bool(parent.tool_result) == bool(child.result) == committed
     assert bool(session.extension_events) == committed
@@ -547,11 +546,10 @@ async def test_rejection_result_and_child_cancellation_recover_atomically(tmp_pa
     runtime = runtime_for(
         SqliteRuntimeStore(database), effects, model_result(content="Done"), policies=policies
     )
-    await runtime._store.rebuild_scheduling_projection()
     await runtime.run_ready()
     session = await runtime.restore(session_id="session")
-    parent = session.operations["effect"]
-    child = session.operations[parent.children[0].operation_id]
+    parent = session.calls["effect"]
+    child = session.calls[parent.children[0].operation_id]
     assert parent.finished and child.finished
     assert checks == ["effect"] * (2 if stage == "before_commit" else 1)
     assert [event.name for event in session.extension_events] == ["disabled"]
@@ -574,9 +572,9 @@ async def test_restart_after_continue_keeps_children_pending_until_terminal_inte
                 return Continue()
             return Continue(
                 children=(
-                    OperationRequest(
+                    ChildCallRequest(
                         key="data",
-                        operation=tool_call_request(
+                        request=tool_call_request(
                             session_id=context.session_id,
                             name="ask_user",
                             arguments={"prompt": "Data?"},
@@ -605,9 +603,9 @@ async def test_restart_after_continue_keeps_children_pending_until_terminal_inte
     with pytest.raises(asyncio.CancelledError):
         await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
-    assert session.active_operation.requested.operation_id == "effect"
-    assert len(session.active_operation.children) == 1
-    assert session.active_operation.dispatch is None and not effects
+    assert session.active_call.requested.operation_id == "effect"
+    assert len(session.active_call.children) == 1
+    assert session.active_call.dispatch is None and not effects
     runtime = runtime_for(
         SqliteRuntimeStore(database), effects, model_result(content="Done"), policies=(Prepare(),)
     )
@@ -620,10 +618,10 @@ async def test_restart_after_continue_keeps_children_pending_until_terminal_inte
         result="Data",
     )
     await runtime.run_ready()
-    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert (await runtime.restore(session_id="session")).next_call() is None
     assert effects == ["effect"]
     session = await runtime.restore(session_id="session")
-    assert len(session.operations["effect"].children) == 1
+    assert len(session.calls["effect"].children) == 1
 
 
 @pytest.mark.parametrize("limit", [1, 2])
@@ -636,9 +634,9 @@ async def test_budget_rechecks_waiting_work_but_does_not_reject_started_calls(tm
                 return Continue()
             return Continue(
                 children=(
-                    OperationRequest(
+                    ChildCallRequest(
                         key="data",
-                        operation=tool_call_request(
+                        request=tool_call_request(
                             session_id=context.session_id,
                             name="ask_user",
                             arguments={"prompt": "Data?"},
@@ -666,11 +664,11 @@ async def test_budget_rechecks_waiting_work_but_does_not_reject_started_calls(tm
         result="Data",
     )
     await runtime.run(session_id="session")
-    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert (await runtime.restore(session_id="session")).next_call() is None
     session = await runtime.restore(session_id="session")
-    question = session.operations[request.operation_id]
+    question = session.calls[request.operation_id]
     assert question.outcome == "succeeded"
-    parent = session.operations["effect"]
+    parent = session.calls["effect"]
     if limit == 1:
         assert parent.outcome == "failed"
         assert "used=1" in parent.tool_result.result
@@ -709,13 +707,13 @@ async def test_invalid_extension_output_cannot_commit_partial_facts(tmp_path, fa
     with pytest.raises(ValueError):
         await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
-    assert session.active_operation is None
-    operation = session.operations["effect"]
+    assert session.active_call is None
+    operation = session.calls["effect"]
     assert operation.outcome == "failed" and operation.dispatch is None
     assert operation.tool_result.result
     assert session.extension_events == []
     await runtime.run(session_id="session")
-    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert (await runtime.restore(session_id="session")).next_call() is None
 
 
 @pytest.mark.parametrize("phase", ["before", "after"])
@@ -751,7 +749,7 @@ async def test_live_interceptor_version_must_match_the_saved_binding(tmp_path, p
         await runtime.run(session_id="session")
     target.version = "1"
     session = await runtime.restore(session_id="session")
-    operation = session.operations["effect"]
+    operation = session.calls["effect"]
     assert not invoked and not session.extension_events
     if phase == "before":
         assert not effects and operation.dispatch is None
@@ -784,9 +782,9 @@ async def test_failed_before_chain_finishes_queued_children(tmp_path):
         async def intercept(self, context):
             return Continue(
                 children=(
-                    OperationRequest(
+                    ChildCallRequest(
                         key="question",
-                        operation=tool_call_request(
+                        request=tool_call_request(
                             session_id=context.session_id,
                             name="ask_user",
                             arguments={"prompt": "Go?"},
@@ -812,16 +810,15 @@ async def test_failed_before_chain_finishes_queued_children(tmp_path):
         SqliteRuntimeStore(database), [], model_result(content="Done"), policies=policies
     )
     session = await runtime.restore(session_id="session")
-    parent = session.operations["effect"]
+    parent = session.calls["effect"]
     assert parent.finished and not parent.blocked
     assert parent.dispatch is None
     assert parent.tool_result.outcome == "failed"
     assert parent.tool_result.result == "RuntimeError: Policy unavailable"
     assert all(
-        session.operations[request.operation_id].result.outcome == "failed"
+        session.calls[request.operation_id].result.outcome == "failed"
         for request in parent.children
     )
-    await runtime._store.rebuild_scheduling_projection()
     with pytest.raises(ValueError, match="not blocked"):
         await runtime.resolve_operation(
             session_id="session",
@@ -831,11 +828,11 @@ async def test_failed_before_chain_finishes_queued_children(tmp_path):
         )
     await runtime.run_ready()
     session = await runtime.restore(session_id="session")
-    assert all(operation.finished for operation in session.operations.values())
-    parent = session.operations["effect"]
+    assert all(operation.finished for operation in session.calls.values())
+    parent = session.calls["effect"]
     assert parent.dispatch is None
     assert len(parent.children) == 1
-    child = session.operations[parent.children[0].operation_id]
+    child = session.calls[parent.children[0].operation_id]
     assert child.result.outcome == "failed"
     assert child.result.causation_id == parent.tool_result.event_id
     assert child.dispatch is None
@@ -869,5 +866,5 @@ async def test_model_event_wait_pins_input_and_does_not_consume_queued_user_mess
     )
     await runtime.submit_event(reply_to(request))
     await runtime.run_ready()
-    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert (await runtime.restore(session_id="session")).next_call() is None
     assert [event.content for event in provider.requests[0].events] == ["Original"]

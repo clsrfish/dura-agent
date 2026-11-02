@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sqlite3
 from pathlib import Path
@@ -13,8 +14,8 @@ from dura_agent.core.session.events import (
     SessionStartedEvent,
     UserMessageEvent,
 )
-from dura_agent.core.storage import EnqueueResult, RunLeaseLostError
 from dura_agent.runtime.model_context import project_model_events
+from dura_agent.runtime.storage import EnqueueResult, RunLeaseLostError
 
 
 @pytest.fixture
@@ -44,7 +45,6 @@ async def test_initialization_uses_one_schema_and_preserves_current_data(tmp_pat
             "events",
             "inbox_events",
             "tool_executions",
-            "scheduling_projection",
         }
         assert connection.execute("PRAGMA user_version").fetchone() == (0,)
         before = list(connection.iterdump())
@@ -74,6 +74,94 @@ async def test_event_id_is_the_inbox_idempotency_key(
 
     assert first == EnqueueResult(event=event, created=True)
     assert duplicate == EnqueueResult(event=event, created=False)
+
+
+@pytest.mark.parametrize("collision", ["creation", "request", "result", "foreign"])
+async def test_message_ids_already_in_history_are_rejected_without_blocking_the_inbox(
+    store, collision
+):
+    await _create_session(store)
+    owner = await _acquire_run(store, owner="writer")
+    events = completed_model_events("session-1", content="Done")
+    await store.append(
+        session_id="session-1",
+        owner=owner,
+        lease_seconds=60,
+        expected_next_index=1,
+        events=events,
+    )
+    await store.release_run(session_id="session-1", owner=owner)
+    history = await store.read_history(session_id="session-1")
+    if collision == "foreign":
+        foreign = await store.create_session(
+            event=SessionStartedEvent(
+                session_id="foreign", config=AgentSessionConfig(max_operations_per_run=10)
+            )
+        )
+        collision_id = foreign.event.event_id
+    else:
+        collision_id = history[{"creation": 0, "request": 1, "result": 2}[collision]].event.event_id
+    invalid = UserMessageEvent(session_id="session-1", event_id=collision_id, content="Rejected")
+    valid = UserMessageEvent(session_id="session-1", content="Continue")
+    rejected, accepted = await asyncio.gather(
+        store.enqueue(session_id="session-1", event=invalid),
+        store.enqueue(session_id="session-1", event=valid),
+        return_exceptions=True,
+    )
+    assert isinstance(rejected, ValueError) and "already committed" in str(rejected)
+    assert isinstance(accepted, EnqueueResult) and accepted.created
+    assert await store.read_history(session_id="session-1") == history
+    owner = await _acquire_run(store, owner="worker")
+    promoted = await store.promote_next(session_id="session-1", owner=owner, lease_seconds=60)
+    assert promoted.event == valid
+    assert await store.promote_next(session_id="session-1", owner=owner, lease_seconds=60) is None
+    before_retry = await store.read_history(session_id="session-1")
+    duplicate = await store.enqueue(
+        session_id="session-1", event=valid.model_copy(update={"content": "Ignored retry"})
+    )
+    assert duplicate == EnqueueResult(event=valid, created=False)
+    assert await store.read_history(session_id="session-1") == before_retry
+    await store.release_run(session_id="session-1", owner=owner)
+
+
+async def test_message_cannot_reuse_a_staged_result_id(store):
+    await _create_session(store)
+    owner = await _acquire_run(store, owner="writer")
+    request = model_call_request(session_id="session-1")
+    await store.append(
+        session_id="session-1",
+        owner=owner,
+        lease_seconds=60,
+        expected_next_index=1,
+        events=(request,),
+    )
+    result = ModelCallFinishedEvent(
+        session_id="session-1", operation_id=request.operation_id, content="Actual result"
+    )
+    await store.stage_result(session_id="session-1", owner=owner, lease_seconds=60, event=result)
+    with pytest.raises(ValueError, match="different event type"):
+        await store.enqueue(
+            session_id="session-1",
+            event=UserMessageEvent(
+                session_id="session-1", event_id=result.event_id, content="Invalid"
+            ),
+        )
+    saved = await store.pending_result(
+        session_id="session-1",
+        operation_id=request.operation_id,
+        owner=owner,
+        lease_seconds=60,
+    )
+    assert saved == result
+    await store.append(
+        session_id="session-1",
+        owner=owner,
+        lease_seconds=60,
+        expected_next_index=2,
+        events=(result,),
+        consume_result=result.event_id,
+    )
+    await store.release_run(session_id="session-1", owner=owner)
 
 
 async def test_inbox_event_is_promoted_once(store: SqliteRuntimeStore) -> None:

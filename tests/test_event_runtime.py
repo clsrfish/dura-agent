@@ -25,7 +25,6 @@ from dura_agent.adapters.sqlite import ConcurrencyError, SqliteRuntimeStore
 from dura_agent.adapters.sqlite.schema import SCHEMA_SQL
 from dura_agent.composition import create_runtime, create_runtime_for_profile
 from dura_agent.core.execution import (
-    CallContext,
     Continue,
     InterceptionPhase,
     InterceptorContext,
@@ -33,7 +32,6 @@ from dura_agent.core.execution import (
     Reject,
     Wait,
 )
-from dura_agent.core.pipeline import PipelineHandler
 from dura_agent.core.profile import AgentProfile
 from dura_agent.core.session import AgentSessionConfig
 from dura_agent.core.session.events import (
@@ -46,12 +44,14 @@ from dura_agent.core.session.events import (
     ToolCallFinishedEvent,
     UserMessageEvent,
 )
-from dura_agent.core.storage import EventEnvelope, RunLeaseLostError
-from dura_agent.core.tools import BoundTool
 from dura_agent.core.tools.contracts import ToolCall
-from dura_agent.core.tools.function import FunctionTool
 from dura_agent.extensions.builtin.hitl import HitlConfig, InputConfig, hitl_extension
 from dura_agent.extensions.contracts import CallContributions, Extension
+from dura_agent.runtime.contracts import CallContext
+from dura_agent.runtime.pipeline import PipelineHandler
+from dura_agent.runtime.storage import EventEnvelope, RunLeaseLostError
+from dura_agent.runtime.tools import BoundTool
+from dura_agent.runtime.tools.function import FunctionTool
 
 KEY = {"session_id": "session"}
 
@@ -147,8 +147,8 @@ async def test_approval_restart_duplicate_reply_and_causal_history(tmp_path: Pat
     assert request.operation_id != "call"
     session = await runtime.restore(**KEY)
     assert (
-        session.operations[request.operation_id].requested.parent_event_id
-        == session.operations["call"].requested.event_id
+        session.calls[request.operation_id].requested.parent_event_id
+        == session.calls["call"].requested.event_id
     )
 
     # A fresh adapter/runtime recovers without retaining the original coroutine.
@@ -190,7 +190,7 @@ async def test_approval_restart_duplicate_reply_and_causal_history(tmp_path: Pat
     assert submitted.created and not duplicate.created
     assert await store.ready_sessions() == ["session"]
     await resumed.run_ready()
-    assert (await resumed.restore(**KEY)).next_operation() is None
+    assert (await resumed.restore(**KEY)).next_call() is None
     assert calls == ["effect"]
     assert not (await submit_confirmation(resumed, **KEY, **reply)).created
     before = await resumed.history(**KEY)
@@ -257,7 +257,7 @@ async def test_result_ledger_recovers_after_event_append_interruption(tmp_path: 
         extensions=(Extension(id="test_tools", version="1", tools=(effect_tool(calls),)),),
     )
     await restarted.run(**KEY)
-    assert (await restarted.restore(**KEY)).next_operation() is None
+    assert (await restarted.restore(**KEY)).next_call() is None
     assert calls == ["effect"]
 
 
@@ -346,9 +346,9 @@ async def test_model_result_survives_every_finished_commit_boundary(tmp_path, ph
         assert await resumed.history(**KEY) == history
     assert len(provider.requests) == 1 and not resumed_provider.requests
     session = await resumed.restore(**KEY)
-    assert session.next_operation() is None
+    assert session.next_call() is None
     results = [event for event in session.history if isinstance(event, ModelCallFinishedEvent)]
-    (operation,) = session.operations.values()
+    (operation,) = session.calls.values()
     assert results == [
         response.model_copy(
             update={
@@ -361,7 +361,6 @@ async def test_model_result_survives_every_finished_commit_boundary(tmp_path, ph
     assert len(session.extension_events) == 1
     assert session.extension_events[0].value == 4
     assert not any(event.event_type.startswith("operation_") for event in session.history)
-    await store.rebuild_scheduling_projection()
     assert await store.ready_sessions() == []
 
 
@@ -385,7 +384,7 @@ async def test_staging_error_preserves_any_committed_model_result(tmp_path, comm
     with pytest.raises(RuntimeError, match="staging unavailable"):
         await runtime.run(**KEY)
     session = await runtime.restore(**KEY)
-    (operation,) = session.operations.values()
+    (operation,) = session.calls.values()
     if committed:
         assert operation.blocked and not operation.finished
         assert operation.failure.dependencies[0] == operation.requested.event_id
@@ -399,7 +398,7 @@ async def test_staging_error_preserves_any_committed_model_result(tmp_path, comm
             result=response.content,
         )
         restored = await runtime.restore(**KEY)
-        assert restored.operations[operation.requested.operation_id].model_result == store.candidate
+        assert restored.calls[operation.requested.operation_id].model_result == store.candidate
         assert store.candidate == response.model_copy(
             update={
                 "operation_id": operation.requested.operation_id,
@@ -422,7 +421,6 @@ async def test_staging_error_preserves_any_committed_model_result(tmp_path, comm
     await runtime.run(**KEY)
     assert await runtime.history(**KEY) == history
     assert len(provider.requests) == 1
-    await store.rebuild_scheduling_projection()
     assert await store.ready_sessions() == []
 
 
@@ -528,7 +526,7 @@ async def test_uncertain_tool_blocks_until_explicit_reconciliation(tmp_path: Pat
     await store.release_run(**KEY, owner="interrupted")
     await runtime.run(**KEY)
     session = await runtime.restore(**KEY)
-    assert session.active_operation.blocked
+    assert session.active_call.blocked
     assert calls == []
     await runtime.run_ready()
     assert (await runtime.restore(**KEY)).history == session.history
@@ -539,7 +537,7 @@ async def test_uncertain_tool_blocks_until_explicit_reconciliation(tmp_path: Pat
         result={"done": True},
     )
     await runtime.run(**KEY)
-    assert (await runtime.restore(**KEY)).next_operation() is None
+    assert (await runtime.restore(**KEY)).next_call() is None
     assert calls == []
 
 
@@ -553,7 +551,7 @@ async def test_truncated_model_is_not_completed(tmp_path: Path) -> None:
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Run")
     await runtime.run(**KEY)
-    assert (await runtime.restore(**KEY)).active_operation.blocked
+    assert (await runtime.restore(**KEY)).active_call.blocked
     history = await runtime.history(**KEY)
     completion = history[-1].event
     assert isinstance(completion, CallAwaitingEvent)
@@ -575,7 +573,7 @@ async def test_truncated_tool_arguments_never_become_executable(tmp_path: Path) 
     await runtime.submit_message(**KEY, content="Run")
     await runtime.run(**KEY)
     session = await runtime.restore(**KEY)
-    active = session.active_operation
+    active = session.active_call
     assert active is not None
     assert active.blocked
     assert session.pending_tool_calls() == ()
@@ -668,7 +666,7 @@ async def test_telemetry_failure_cannot_undo_committed_history(
     await runtime.submit_message(**KEY, content="Run")
     await runtime.run(**KEY)
     assert "committed event pipeline failed" in caplog.text
-    assert (await runtime.restore(**KEY)).next_operation() is None
+    assert (await runtime.restore(**KEY)).next_call() is None
 
 
 async def test_input_response_deduplication_is_transactional(tmp_path: Path) -> None:
@@ -690,9 +688,9 @@ async def test_input_response_deduplication_is_transactional(tmp_path: Path) -> 
     await runtime.submit_message(**KEY, content="Run")
     await runtime.run(**KEY)
     session = await runtime.restore(**KEY)
-    active = session.active_operation
-    assert active is not None and active.waiting is not None
-    reply = dict(request_id=active.waiting.request.request_id, approved=True)
+    active = session.active_call
+    assert active is not None and active.pending_dispatch is not None
+    reply = dict(request_id=active.pending_dispatch.request.request_id, approved=True)
     results = await asyncio.gather(
         *(submit_confirmation(runtime, **KEY, **reply) for _ in range(8))
     )
@@ -799,16 +797,16 @@ async def test_tool_wrapper_cannot_replace_approved_input(tmp_path: Path) -> Non
     await runtime.submit_message(**KEY, content="Run")
     await runtime.run(**KEY)
     session = await runtime.restore(**KEY)
-    active = session.active_operation
-    assert active is not None and active.waiting is not None
+    active = session.active_call
+    assert active is not None and active.pending_dispatch is not None
     await submit_confirmation(
-        runtime, **KEY, **dict(request_id=active.waiting.request.request_id, approved=True)
+        runtime, **KEY, **dict(request_id=active.pending_dispatch.request.request_id, approved=True)
     )
     with pytest.raises(ValueError, match="cannot change"):
         await runtime.run(**KEY)
     assert calls == []
     await runtime.run(**KEY)
-    assert (await runtime.restore(**KEY)).active_operation.blocked
+    assert (await runtime.restore(**KEY)).active_call.blocked
 
 
 async def test_approval_survives_real_process_exit(tmp_path: Path) -> None:
@@ -840,7 +838,7 @@ async def main():
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Run")
     await runtime.run(**KEY)
-    assert (await runtime.restore(**KEY)).active_operation.waiting is not None
+    assert (await runtime.restore(**KEY)).active_call.pending_dispatch is not None
 
 asyncio.run(main())
 """
@@ -869,13 +867,13 @@ asyncio.run(main())
         ),
     )
     session = await runtime.restore(**KEY)
-    active = session.active_operation
-    assert active is not None and active.waiting is not None
-    response = dict(request_id=active.waiting.request.request_id, approved=True)
+    active = session.active_call
+    assert active is not None and active.pending_dispatch is not None
+    response = dict(request_id=active.pending_dispatch.request.request_id, approved=True)
     await submit_confirmation(runtime, **KEY, **response)
     await submit_confirmation(runtime, **KEY, **response)
     await runtime.run_ready()
-    assert (await runtime.restore(**KEY)).next_operation() is None
+    assert (await runtime.restore(**KEY)).next_call() is None
     assert calls == ["effect"]
 
 
@@ -908,20 +906,20 @@ async def test_ready_discovery_does_not_promote_chat_while_waiting(tmp_path: Pat
     await runtime.run_ready()
     assert await runtime.history(**KEY) == history
     session = await runtime.restore(**KEY)
-    active = session.active_operation
-    assert active is not None and active.waiting is not None
+    active = session.active_call
+    assert active is not None and active.pending_dispatch is not None
     await submit_confirmation(
-        runtime, **KEY, **dict(request_id=active.waiting.request.request_id, approved=True)
+        runtime, **KEY, **dict(request_id=active.pending_dispatch.request.request_id, approved=True)
     )
     await runtime.run_ready()
     session = await runtime.restore(**KEY)
-    assert session.next_operation() is None
+    assert session.next_call() is None
     assert isinstance(session.last_event, ModelCallFinishedEvent)
     assert session.last_event.content == "First done"
     assert await store.ready_sessions() == ["session"]
     await runtime.run_ready()
     session = await runtime.restore(**KEY)
-    assert session.next_operation() is None
+    assert session.next_call() is None
     assert isinstance(session.last_event, ModelCallFinishedEvent)
     assert session.last_event.content == "Second done"
     assert await store.ready_sessions() == []
@@ -970,9 +968,9 @@ async def test_expired_approval_records_rejection_without_tool_execution(
     advance_store_clock(monkeypatch, expires_at + timedelta(seconds=1))
     assert await store.ready_sessions() == ["session"]
     await runtime.run_ready()
-    assert (await runtime.restore(**KEY)).next_operation() is None
+    assert (await runtime.restore(**KEY)).next_call() is None
     session = await runtime.restore(**KEY)
-    rejected = session.operations["call"]
+    rejected = session.calls["call"]
     assert rejected.outcome == "failed" and rejected.tool_result.outcome == "failed"
     assert rejected.dispatch is None
     assert calls == []
@@ -1011,8 +1009,8 @@ async def test_hitl_input_preserves_complete_model_tool_facts(
     await runtime.submit_message(**KEY, content="Run")
     await runtime.run(**KEY)
     session = await runtime.restore(**KEY)
-    active = session.active_operation
-    assert active is not None and active.waiting is not None
+    active = session.active_call
+    assert active is not None and active.pending_dispatch is not None
     if interleaved_input:
         assert await store.acquire_run(**KEY, owner="writer", lease_seconds=60)
         await store.append(
@@ -1026,11 +1024,11 @@ async def test_hitl_input_preserves_complete_model_tool_facts(
     await runtime.submit_tool_result(
         **KEY,
         tool_call_id="question",
-        request_id=active.waiting.request.request_id,
+        request_id=active.pending_dispatch.request.request_id,
         result="Brief summary",
     )
     await runtime.run(**KEY)
-    assert (await runtime.restore(**KEY)).next_operation() is None
+    assert (await runtime.restore(**KEY)).next_call() is None
     assert [event.event_type for event in provider.requests[-1].events] == [
         "user_message",
         "model_call_finished",
@@ -1136,7 +1134,7 @@ async def test_ready_batch_limit_applies_after_profile_filter(tmp_path: Path) ->
     await runtime.submit_message(**KEY, content="My work")
     await runtime.run_ready(limit=1)
     session = await runtime.restore(session_id="oldest")
-    assert session.next_operation() is None
+    assert session.next_call() is None
     assert isinstance(session.last_event, ModelCallFinishedEvent)
     assert session.last_event.content == "Done"
     assert await store.ready_sessions() == ["session"]
@@ -1177,9 +1175,9 @@ async def test_queued_reply_retry_remains_idempotent_after_expiry(
     await runtime.submit_message(**KEY, content="Run")
     await runtime.run(**KEY)
     session = await runtime.restore(**KEY)
-    active = session.active_operation
-    assert active is not None and active.waiting is not None
-    response = dict(request_id=active.waiting.request.request_id, approved=True)
+    active = session.active_call
+    assert active is not None and active.pending_dispatch is not None
+    response = dict(request_id=active.pending_dispatch.request.request_id, approved=True)
     accepted = await submit_confirmation(runtime, **KEY, **response)
 
     from test_reply_atomicity import advance_store_clock

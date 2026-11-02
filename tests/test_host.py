@@ -8,14 +8,14 @@ from execution_helpers import confirmation_tool, model_result, submit_confirmati
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
-from dura_agent.core.execution import CallContext
 from dura_agent.core.session.events import ModelCallFinishedEvent, ToolCallDispatchedEvent
 from dura_agent.core.tools.contracts import ToolCall
 from dura_agent.extensions.builtin.hitl import ApprovalConfig, ApprovalInterceptor
 from dura_agent.extensions.builtin.tools import built_in_tools
 from dura_agent.extensions.contracts import CallContributions, Extension
 from dura_agent.host import Environment, EnvironmentFactory, Host, InProcessHost
-from dura_agent.runtime import AgentRuntime
+from dura_agent.runtime.contracts import CallContext
+from dura_agent.runtime.engine import AgentRuntime
 
 KEY = {"session_id": "session"}
 
@@ -227,7 +227,7 @@ async def test_application_owns_task_lifetime_inside_environment(tmp_path: Path)
             ]
         assert all(task.result() is None for task in runs)
         for session_id in ("one", "two"):
-            assert (await runtime.restore(session_id=session_id)).next_operation() is None
+            assert (await runtime.restore(session_id=session_id)).next_call() is None
         assert not provider.closed
     assert provider.closed and provider.calls == 2
 
@@ -273,5 +273,5 @@ async def test_new_environment_resumes_approval_without_host_state(tmp_path: Pat
         assert (await submit_confirmation(runtime, **KEY, **response)).created
         assert not (await submit_confirmation(runtime, **KEY, **response)).created
         await runtime.run_ready()
-        assert (await runtime.restore(**KEY)).next_operation() is None
+        assert (await runtime.restore(**KEY)).next_call() is None
         assert resumed_provider.calls == 1

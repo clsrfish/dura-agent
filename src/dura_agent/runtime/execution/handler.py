@@ -4,13 +4,6 @@ from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import replace
 
-from dura_agent.core.execution import (
-    CallContext,
-    ModelProvider,
-    OperationContext,
-    OperationHandler,
-)
-from dura_agent.core.pipeline import PipelineWrapper, compose_pipeline
 from dura_agent.core.session.events import (
     ModelCallFinishedEvent,
     ModelCallRequestedEvent,
@@ -18,9 +11,15 @@ from dura_agent.core.session.events import (
     ToolCallFinishedEvent,
     ToolCallRequestedEvent,
 )
-from dura_agent.core.storage import ToolExecutionStore
-from dura_agent.core.tools import ToolCatalog, ToolNotFoundError
+from dura_agent.runtime.contracts import (
+    CallContext,
+    ModelProvider,
+    OperationHandler,
+)
 from dura_agent.runtime.execution.tool_call import perform_tool_call, prepare_tool_call
+from dura_agent.runtime.pipeline import PipelineWrapper, compose_pipeline
+from dura_agent.runtime.storage import ToolExecutionStore
+from dura_agent.runtime.tools import ToolCatalog, ToolNotFoundError
 
 
 def build_operation_handler(
@@ -32,9 +31,11 @@ def build_operation_handler(
     tool_call_wrappers: Sequence[PipelineWrapper[CallContext, ToolCallFinishedEvent]] = (),
 ) -> OperationHandler:
     async def handle_operation(
-        invocation: OperationContext,
+        invocation: CallContext,
     ) -> ModelCallFinishedEvent | ToolCallDispatchedEvent:
-        expected = _call_context(invocation, invocation.event_id)
+        expected = replace(deepcopy(invocation), parent=None, children=())
+        if expected.operation.session_id != expected.session_id:
+            raise ValueError("invocation input must belong to the same Session")
         operation = expected.operation
         request = expected.model_request
 
@@ -56,9 +57,14 @@ def build_operation_handler(
 
     async def consume_tool_call(
         event: ToolCallDispatchedEvent,
-        invocation: OperationContext,
+        invocation: CallContext,
     ) -> ToolCallFinishedEvent | None:
-        expected = _call_context(invocation, event.event_id)
+        expected = replace(deepcopy(invocation), event_id=event.event_id, parent=None, children=())
+        owner = invocation.run_id
+        if owner is None:
+            raise ValueError("tool execution requires an acquired run lease owner")
+        if expected.operation.session_id != expected.session_id:
+            raise ValueError("invocation input must belong to the same Session")
         operation = expected.operation
         if (
             not isinstance(operation, ToolCallRequestedEvent)
@@ -75,7 +81,7 @@ def build_operation_handler(
             return await perform_tool_call(
                 event,
                 operation=operation,
-                owner=invocation.run_id,
+                owner=owner,
                 tools=tools,
                 tool_executions=tool_executions,
             )
@@ -86,7 +92,7 @@ def build_operation_handler(
             result = await perform_tool_call(
                 event.model_copy(deep=True),
                 operation=operation.model_copy(deep=True),
-                owner=invocation.run_id,
+                owner=owner,
                 tools=tools,
                 tool_executions=tool_executions,
             )
@@ -112,16 +118,4 @@ def build_operation_handler(
             for definition in tools.definitions()
             if not tools.get(definition.name).has_handler
         ),
-    )
-
-
-def _call_context(invocation: OperationContext, event_id: str) -> CallContext:
-    if invocation.call.operation.session_id != invocation.call.session_id:
-        raise ValueError("invocation input must belong to the same Session")
-    return replace(
-        deepcopy(invocation.call),
-        run_id=invocation.run_id,
-        agent_name=invocation.agent_name,
-        event_id=event_id,
-        attempt_id=invocation.attempt_id,
     )

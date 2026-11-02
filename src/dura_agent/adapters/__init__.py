@@ -1,1 +1,1 @@
-"""Concrete infrastructure adapters implementing core storage and model contracts."""
+"""Infrastructure adapters implementing application ports and domain capabilities."""

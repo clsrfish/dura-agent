@@ -7,8 +7,8 @@ from inspect import isawaitable
 
 from pydantic import BaseModel, JsonValue
 
-from dura_agent.core._async import cancel_and_join, wait_until_done
 from dura_agent.core.tools.contracts import ToolDefinition
+from dura_agent.runtime._async import cancel_and_join, wait_until_done
 
 logger = logging.getLogger(__name__)
 

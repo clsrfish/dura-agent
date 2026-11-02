@@ -7,7 +7,6 @@ from unittest.mock import AsyncMock
 import pytest
 from execution_helpers import confirmation_tool, model_result
 from test_event_runtime import KEY, Provider, effect_tool, requested_call
-from test_sqlite_scheduling import forbid_replay
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
@@ -79,7 +78,7 @@ async def test_expiration_wins_against_reply_delayed_before_enqueue(tmp_path, mo
         await asyncio.wait_for(enqueuing.wait(), 2)
         advance_store_clock(monkeypatch, expires_at + timedelta(seconds=1))
         await runtime.run(**KEY)
-        assert (await runtime.restore(**KEY)).next_operation() is None
+        assert (await runtime.restore(**KEY)).next_call() is None
     finally:
         resume.set()
     with pytest.raises(ValueError, match="different response"):
@@ -92,7 +91,7 @@ async def test_expiration_wins_against_reply_delayed_before_enqueue(tmp_path, mo
     await runtime.run_ready()
     assert await runtime.history(**KEY) == history
     session = await runtime.restore(**KEY)
-    assert session.operations[request.operation_id].tool_result.result == "tool call expired"
+    assert session.calls[request.operation_id].tool_result.result == "tool call expired"
 
 
 async def test_accepted_reply_wins_when_worker_resumes_after_expiry(tmp_path, monkeypatch):
@@ -119,12 +118,12 @@ async def test_accepted_reply_wins_when_worker_resumes_after_expiry(tmp_path, mo
     finally:
         resume.set()
     assert await worker is None
-    assert (await runtime.restore(**KEY)).next_operation() is None
+    assert (await runtime.restore(**KEY)).next_call() is None
     assert calls == ["effect"]
     duplicate = await runtime.submit_tool_result(**KEY, **response)
     assert not duplicate.created and duplicate.event == accepted.event
     session = await runtime.restore(**KEY)
-    assert session.operations[request.operation_id].tool_result.result == {"approved": True}
+    assert session.calls[request.operation_id].tool_result.result == {"approved": True}
 
 
 async def test_store_rejects_expired_reply_even_with_forged_receipt_time(tmp_path, monkeypatch):
@@ -169,14 +168,10 @@ async def test_store_stamps_reply_and_rejects_conflicting_duplicates(tmp_path):
 
 
 @pytest.mark.parametrize("reply", [True, False])
-async def test_reply_and_expiration_transactions_never_restore_history(
-    tmp_path, monkeypatch, reply
-):
+async def test_reply_and_expiration_are_atomic_across_history_reads(tmp_path, monkeypatch, reply):
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     expires_at = datetime.now(UTC) + timedelta(minutes=1)
     _, _, request, response = await waiting_runtime(store, expires_at)
-    await store.rebuild_scheduling_projection()
-    read = forbid_replay(monkeypatch, store)
     assert await store.ready_sessions(limit=1) == []
     if reply:
         event = ToolCallFinishedEvent(session_id="session", **response, outcome="succeeded")
@@ -184,7 +179,6 @@ async def test_reply_and_expiration_transactions_never_restore_history(
         duplicate = await store.enqueue(**KEY, event=event)
         assert not duplicate.created and duplicate.event == result.event
         assert await store.ready_sessions(limit=1) == ["session"]
-        await store.rebuild_scheduling_projection()
     advance_store_clock(monkeypatch, expires_at + timedelta(seconds=1))
     assert await store.acquire_run(**KEY, owner="worker", lease_seconds=60)
     event = await store.pending_result(
@@ -196,16 +190,14 @@ async def test_reply_and_expiration_transactions_never_restore_history(
         assert event == result.event
     await store.release_run(**KEY, owner="worker")
     assert await store.ready_sessions(limit=1) == ["session"]
-    assert read.await_count == 0
 
 
-async def test_runtime_valid_and_duplicate_replies_never_restore_history(tmp_path, monkeypatch):
+async def test_runtime_reply_submission_delegates_atomic_acceptance_to_store(tmp_path, monkeypatch):
     store = SqliteRuntimeStore(tmp_path / "runtime.db")
     runtime, _, request, response = await waiting_runtime(
         store, datetime.now(UTC) + timedelta(minutes=1)
     )
     next_index = (await runtime.restore(**KEY)).next_event_index
-    read = forbid_replay(monkeypatch, store)
     restore = AsyncMock(side_effect=AssertionError("runtime.restore must not run"))
     monkeypatch.setattr(runtime, "restore", restore)
     accepted = await runtime.submit_tool_result(**KEY, **response, event_id="accepted")
@@ -230,7 +222,7 @@ async def test_runtime_valid_and_duplicate_replies_never_restore_history(tmp_pat
     assert not (await runtime.submit_tool_result(**KEY, **response)).created
     with pytest.raises(ValueError, match="different response"):
         await runtime.submit_tool_result(**KEY, **{**response, "result": {"approved": False}})
-    assert read.await_count == restore.await_count == 0
+    assert restore.await_count == 0
 
 
 async def test_runtime_unknown_and_nonpending_replies_use_indexed_request_lookup(
@@ -249,7 +241,6 @@ async def test_runtime_unknown_and_nonpending_replies_use_indexed_request_lookup
     store = TracedStore(database)
     expires_at = datetime.now(UTC) + timedelta(minutes=1)
     runtime, _, _, response = await waiting_runtime(store, expires_at)
-    read = forbid_replay(monkeypatch, store)
     restore = AsyncMock(side_effect=AssertionError("runtime.restore must not run"))
     monkeypatch.setattr(runtime, "restore", restore)
     queries.clear()
@@ -263,7 +254,7 @@ async def test_runtime_unknown_and_nonpending_replies_use_indexed_request_lookup
     assert expired is not None and expired.outcome == "failed"
     with pytest.raises(ValueError, match="different response"):
         await runtime.submit_tool_result(**KEY, **response)
-    assert read.await_count == restore.await_count == 0
+    assert restore.await_count == 0
     lookups = [query for query in queries if "SELECT 1 FROM events" in query]
     assert len(lookups) == 1
     with sqlite3.connect(database) as connection:

@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
-from dura_agent.core.tools import BoundTool
 from dura_agent.extensions.builtin.hitl.approval import ApprovalConfig, ApprovalInterceptor
 from dura_agent.extensions.builtin.hitl.tool import AskUserTool, InputConfig
 from dura_agent.extensions.contracts import CallContributions, Extension
+from dura_agent.runtime.tools import BoundTool
 
 __all__ = [
     "ApprovalConfig",

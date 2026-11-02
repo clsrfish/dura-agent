@@ -39,12 +39,12 @@ from opentelemetry.context import Context
 from opentelemetry.metrics import MeterProvider, NoOpMeterProvider
 from opentelemetry.trace import Link, NoOpTracerProvider, SpanContext, TracerProvider
 
-from dura_agent.core._async import best_effort
-from dura_agent.core.pipeline import PipelineHandler
 from dura_agent.core.session.events import CallRequestedEvent
-from dura_agent.core.storage import EventEnvelope
 from dura_agent.extensions.builtin.opentelemetry.genai import GenAITelemetry, OpenTelemetryConfig
 from dura_agent.extensions.contracts import CallContributions, Extension
+from dura_agent.runtime._async import best_effort
+from dura_agent.runtime.pipeline import PipelineHandler
+from dura_agent.runtime.storage import EventEnvelope
 
 if TYPE_CHECKING:
     from dura_agent.extensions.registry import ExtensionRegistry

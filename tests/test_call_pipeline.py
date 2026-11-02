@@ -5,21 +5,22 @@ import pytest
 from execution_helpers import execute_call, invocation, model_call_request, tool_call_request
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
-from dura_agent.core._async import best_effort
-from dura_agent.core.execution import CallContext, ModelProvider
-from dura_agent.core.pipeline import PipelineHandler
 from dura_agent.core.session import AgentSessionConfig
 from dura_agent.core.session.agent_session import AgentSession
+from dura_agent.core.session.call import Call
 from dura_agent.core.session.events import (
     CallRequestedEvent,
     ModelCallFinishedEvent,
     SessionStartedEvent,
     ToolCallFinishedEvent,
 )
-from dura_agent.core.storage import ToolExecutionClaim
-from dura_agent.core.tools import ToolRegistry
 from dura_agent.extensions.builtin.tools import built_in_tools
+from dura_agent.runtime._async import best_effort
+from dura_agent.runtime.contracts import CallContext, ModelProvider
 from dura_agent.runtime.execution.handler import build_operation_handler
+from dura_agent.runtime.pipeline import PipelineHandler
+from dura_agent.runtime.storage import ToolExecutionClaim
+from dura_agent.runtime.tools import ToolRegistry
 
 
 class StubProvider(ModelProvider):
@@ -196,7 +197,7 @@ async def test_wrapper_can_isolate_its_own_instrumentation_failure(
         model_call_wrappers=(instrument,),
     )
 
-    with caplog.at_level("ERROR", logger="dura_agent.core._async"):
+    with caplog.at_level("ERROR", logger="dura_agent.runtime._async"):
         event = await execute_call(handler, invocation(model_call_request(), _session()))
 
     assert isinstance(event, ModelCallFinishedEvent)
@@ -369,8 +370,80 @@ async def test_call_context_preserves_operation_identity_and_runtime_metadata(
     assert contexts[1].operation is not tool_operation
 
 
+async def test_unified_context_preserves_metadata_without_exposing_continuation_history(tmp_path):
+    observed = []
+    session = _session()
+    model = model_call_request(session_id=session.session_id)
+    parent = tool_call_request(
+        session_id=session.session_id, name="parent", arguments={"secret": "private"}
+    )
+    child_request = model_call_request(session_id=session.session_id, prompt="Private child task")
+    child = Call(
+        child_request,
+        (
+            parent,
+            child_request,
+            ModelCallFinishedEvent(
+                session_id=child_request.session_id,
+                operation_id=child_request.operation_id,
+                content="Private child output",
+            ),
+        ),
+    )
+
+    class InspectProvider:
+        async def complete(self, context):
+            observed.append(context)
+            assert context.parent is None and context.children == ()
+            return ModelCallFinishedEvent(
+                session_id=context.session_id,
+                operation_id=context.operation.operation_id,
+                content="Done",
+            )
+
+    async def inspect(context, call_next):
+        observed.append(context)
+        assert context.parent is None and context.children == ()
+        return await call_next(context)
+
+    handler = build_operation_handler(
+        provider=InspectProvider(),
+        tools=ToolRegistry(),
+        tool_executions=SqliteRuntimeStore(tmp_path / "runtime.db"),
+        model_call_wrappers=(inspect,),
+    )
+    context = replace(
+        invocation(model, session),
+        parent=parent,
+        children=(child,),
+        run_id="run",
+        event_id="request",
+        attempt_id="attempt",
+        agent_name="profile",
+    )
+    await handler(context)
+    assert len(observed) == 2
+    for downstream in observed:
+        assert downstream.operation == model
+        assert downstream.model_request == context.model_request
+        assert (
+            downstream.run_id,
+            downstream.event_id,
+            downstream.attempt_id,
+            downstream.agent_name,
+        ) == (
+            "run",
+            "request",
+            "attempt",
+            "profile",
+        )
+    assert context.parent == parent and context.children == (child,)
+
+
 @pytest.mark.parametrize("kind", ["model", "tool"])
-@pytest.mark.parametrize("change", ["operation", "session"])
+@pytest.mark.parametrize(
+    "change", ["operation", "session", "run_id", "event_id", "attempt_id", "agent_name"]
+)
 async def test_call_wrappers_cannot_replace_operation_or_session(
     tmp_path: Path, kind: str, change: str
 ) -> None:
@@ -382,8 +455,10 @@ async def test_call_wrappers_cannot_replace_operation_or_session(
                 context,
                 operation=context.operation.model_copy(update={"operation_id": "substituted"}),
             )
-        else:
+        elif change == "session":
             context = replace(context, session_id="different-session")
+        else:
+            context = replace(context, **{change: "substituted"})
         return await call_next(context)
 
     handler = build_operation_handler(

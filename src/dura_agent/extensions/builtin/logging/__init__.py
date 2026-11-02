@@ -5,10 +5,10 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from dura_agent.core._async import best_effort
-from dura_agent.core.pipeline import PipelineHandler
-from dura_agent.core.storage import EventEnvelope
 from dura_agent.extensions.contracts import Extension
+from dura_agent.runtime._async import best_effort
+from dura_agent.runtime.pipeline import PipelineHandler
+from dura_agent.runtime.storage import EventEnvelope
 
 
 class LoggingConfig(BaseModel):

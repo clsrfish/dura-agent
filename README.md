@@ -8,12 +8,13 @@ recovers the workflow.
 
 ## Core data model
 
-Start with three data definitions, not with adapters or extension machinery:
+The domain definitions are independent of adapters and extension assembly:
 
 | Model | Canonical definition | Responsibility |
 | --- | --- | --- |
 | Event | `core/session/events.py` | Durable facts with Session identity, causal IDs and extension-owned payloads |
-| Session | `core/session/models.py`, `agent_session.py`, `scheduler.py` | Configuration, checked event transitions and event-derived scheduling |
+| Session | `core/session/models.py`, `agent_session.py` | Configuration, checked event transitions and on-demand call/dependency queries |
+| Call | `core/session/call.py` | Event-backed call identity, lifecycle rules, prerequisites and results |
 | AgentProfile | `core/profile.py` | Reusable prompt, model defaults, tools, resolved resources and extension declarations |
 
 ```text
@@ -50,7 +51,7 @@ Editing a Profile does not rewrite an existing Session.
 
 Business identity belongs to the event: every `Event` requires `session_id`
 when it is constructed, before storage. Serializing the event
-alone preserves its ownership. `EventEnvelope` in `core/storage.py` is a log
+alone preserves its ownership. `EventEnvelope` in `runtime/storage.py` is a log
 record containing only `event`, `event_index` and `recorded_at`; it does not
 duplicate identity or expose forwarding identity properties.
 Runtime checks log positions and unwraps these records before passing ordered
@@ -140,14 +141,22 @@ or the tool's failure payload contains the reason, without a separate rejection 
 
 - **Event** records a fact, with an event ID, causation ID, correlation ID and,
   where applicable, an operation ID.
-- **Session execution state** is a disposable projection of the complete event history. It
-  tracks pending calls, waits, final outcomes, suspended parents and the active
-  leaf's tool dispatch.
+- **Session** retains only its ordered event history. Configuration, event lookups,
+  extension events, calls, waits, outcomes and scheduling decisions are computed
+  on demand. Queries may build temporary projections, but Session keeps no indexes
+  or derived-state caches between calls. This favors a simple source of truth over
+  avoiding repeated history scans.
 - **Call request** is a `ModelCallRequestedEvent` or `ToolCallRequestedEvent`
   with its own stable `operation_id` and input. Model requests carry an optional
   child `prompt`; tool requests carry `name` and JSON `arguments`. There is no
   nested operation object, duplicate kind field or placeholder model name.
   Interceptors and execution steps can also propose these events as child calls.
+- **Call** identifies a committed request and answers lifecycle questions from
+  event facts. It validates dispatches, waits and results without storing separate
+  status, result or child-state fields. Session owns call identities and cross-call
+  dependency rules; Call owns the invariants of one call.
+  `dependency_wait` identifies the fact whose prerequisites prevent progress;
+  `pending_dispatch` identifies a dispatched tool still awaiting a result.
 - **Interceptor** reads event-derived state and returns `Continue`, `Reject` or
   `Wait`. Any decision can include extension events; `Continue` and `Wait` can also
   request children. Runtime commits proposed facts with any dependency wait or failed result.
@@ -157,11 +166,15 @@ Requests, waits, tool dispatches and final outcomes appear in the event history.
 Accepted execution replies remain in the durable inbox until the chain succeeds.
 Interceptors have no separate lifecycle events.
 Replaying history never invokes an interceptor, model, tool or telemetry adapter.
-Execution resumes from the reconstructed state, not from a serialized call stack.
+Execution resumes by locating an unfinished root call and following its unresolved
+call dependencies. A completed prerequisite is skipped; an unanswered extension
+request or final-confirmation wait keeps the corresponding call waiting.
+There is no Session-side scheduler, reconstructed suspended stack or retained
+projection. Temporary call views are discarded after each query.
 
-`Session.next_operation()` proposes one concrete call request event, or returns the
+`Session.next_call()` proposes one concrete call request event, or returns the
 already-active request during recovery. Runtime persists the proposal before
-interception and passes an `OperationContext` to `OperationHandler`. This invocation
+interception and passes a `CallContext` to `OperationHandler`. This invocation
 contains that request as `operation`, prepared model input when applicable, and run identity;
 it never exposes the mutable Session projection.
 The handler returns a model response event or a tool dispatch event, never an
@@ -170,14 +183,15 @@ through the inbox. There is no intermediate action/batch-dispatch layer.
 Tool-call batches remain in `ModelCallFinishedEvent` and are advanced one operation at a time.
 
 The default planner follows a ReAct flow. Model adapters implement `ModelProvider`;
-Python tool handlers implement `Tool[ArgumentsT]`. These interfaces do not depend on SQLite or the runtime.
+Python tool handlers implement `Tool[ArgumentsT]`. Their interfaces live in
+application contract modules and do not import SQLite or the execution engine.
 
 ## Extension contributions and core contracts
 
 `Extension` packages implementations of core behavior contracts, grouped by
 execution stage. The contribution groups are defined in `extensions/contracts.py`;
 there is no separate Hooks API or core extension-point container.
-`core/pipeline.py` defines `PipelineHandler`, `PipelineWrapper` and
+`runtime/pipeline.py` defines `PipelineHandler`, `PipelineWrapper` and
 `compose_pipeline()` without importing agent domain models. Every wrapper uses
 `async wrapper(context, call_next)`. Composition collects extensions; Runtime
 uses this same pipeline primitive for calls, runs, committed events and the
@@ -201,9 +215,14 @@ do not enter execution. Wrappers retain extension declaration order, with the
 first wrapper outermost. Instrumentation and execution controls use that same list;
 place telemetry outside a retry wrapper to measure the whole logical call.
 
-Call wrappers receive `CallContext` from `core.execution`: detached `operation`,
+Call wrappers receive `CallContext` from `runtime.contracts`: detached `operation`,
 `session_id`, `model_request`, and runtime metadata (`run_id`, `event_id`,
 `attempt_id`, `agent_name`). They never receive a mutable Session or lease capability.
+Execution handlers, Providers and wrappers use this same context type. Execution
+IDs are stored once; there is no outer context overriding a nested copy.
+Only execution handlers receive the detached `parent` and `children` views;
+Provider/wrapper contexts omit these continuation views so their bounded model
+input cannot be expanded through a child's history.
 Each invocation concerns one operation; tool contexts have no batch index or size.
 Wrappers cannot change invocation inputs passed to the terminal executor.
 They can call the next handler, short-circuit, retry, or transform its result.
@@ -251,10 +270,10 @@ Before/after instrumentation uses normal Python control flow inside a wrapper:
 import logging
 from time import perf_counter
 
-from dura_agent.core._async import best_effort
-from dura_agent.core.execution import CallContext
+from dura_agent.runtime._async import best_effort
+from dura_agent.runtime.contracts import CallContext
 from dura_agent.core.session.events import ModelCallFinishedEvent
-from dura_agent.core.pipeline import PipelineHandler
+from dura_agent.runtime.pipeline import PipelineHandler
 
 logger = logging.getLogger("agent.timing")
 
@@ -412,7 +431,7 @@ durable execution. A tool-only `Extension` is valid.
 
 ## Durability boundaries
 
-`RuntimeStore` in `core/storage.py` is one atomic persistence boundary for
+`RuntimeStore` in `runtime/storage.py` is one atomic persistence boundary for
 Session creation, event history, inbox transitions and run leases. It is not
 a repository per entity, and it does not choose when work runs. Runtime
 acquires, renews and releases leases; the store validates ownership and expiry
@@ -420,6 +439,12 @@ in the same transaction as protected writes, preventing stale workers from
 committing. Splitting lease checks from writes would lose that guarantee.
 `ToolExecutionStore` is the separate contract for durable tool claims/results;
 the SQLite adapter implements both contracts against the same database.
+
+Message IDs are checked inside the inbox transaction. An ID already used by a
+committed event or another inbox event type is rejected before enqueueing, so it
+cannot block later messages during promotion. Retrying an accepted message ID,
+including after promotion, returns the original message with `created=False`;
+the first payload remains authoritative.
 
 Session creation atomically commits `SessionStartedEvent(config, binding, metadata)`
 as event zero and initializes query projections. Runtime supplies that business fact;
@@ -433,11 +458,17 @@ events alone. Both `Runtime.create_session()` and `Runtime.restore()` return an
 Recording times remain on the envelopes returned by `Runtime.history()`; Session has
 no storage-derived `created_at` or `updated_at`. Even direct construction requires
 history beginning with `SessionStartedEvent`.
+Session query results are detached snapshots, including history, configuration,
+bindings, metadata and pending tool inputs. Mutating a nested JSON value in a query
+result cannot modify committed facts or a separately prepared Session.
+Root tool requests must preserve the identity, name and JSON input in the model's
+recorded tool call; reserving the same ID cannot authorize different input.
 
 `updated = session.apply(*events)` checks and applies an entire batch to a new Session,
 leaving the original unchanged. Replay uses the same transition rules. Runtime
-computes this next state before append, then adopts it after a successful commit
-without projecting the events again. Failed transitions and failed writes do not
+computes this next state before append, then adopts it after a successful commit.
+The store checks writes against the same domain rules inside its transaction.
+Failed transitions and failed writes do not
 partially advance the current Session. Each interceptor reads the latest committed
 state, including facts and children from preceding interceptors.
 
@@ -451,24 +482,21 @@ event index and current run lease. No broker is required.
 This unpublished project defines one current schema, using `session_id` as the
 sole Session key. There is no database version history or migration machinery.
 Initialization creates an empty database and reopens a current database
-idempotently; it checks required tables, the non-null execution owner and projection
-completeness. Development databases from a different code layout should be recreated
+idempotently; it checks required tables and the non-null execution owner.
+Development databases from a different code layout should be recreated
 explicitly by the application, not adapted or deleted by the library.
 
-SQLite maintains a disposable `scheduling_projection` alongside events and inbox
-entries in the same transaction. It indexes ready times and retains only the
-state needed to schedule work or validate the current waiting request. The
-`SessionScheduler` in `core/session/scheduler.py` owns these scheduling transitions and is
-also used by full Session replay; it performs no I/O. The adapter persists and indexes its output. Ready
-polling filters bindings/leases before the SQL limit and does not restore completed
-histories. Reply submission validates and deduplicates against this projection
-inside the store transaction, without a runtime history replay.
-
-`await store.rebuild_scheduling_projection()` explicitly rebuilds the projection
-from events and pending inbox entries, without touching the tool ledger. Initialization
-rejects missing or incomplete projections instead of silently rebuilding them.
-Rebuild is a maintenance operation that blocks writers; full Session restoration
-remains event-based.
+SQLite reads event history to construct a Session for readiness and reply checks.
+It uses the same domain rules as Runtime instead of maintaining another scheduling
+state machine or serialized status snapshot.
+It exposes `calls`, `active_call`, `pending_requests`, `pending_event_requests` and
+`waiting_calls` as domain queries, without a scheduler object.
+Ready polling reads a consistent transaction snapshot, excludes leased or
+incompatible Sessions, checks pending inbox entries and tool expiry, then orders
+ready Sessions and applies the limit. Reply checks and event writes run inside
+the store's write transaction. Deduplication and lease fencing remain atomic.
+There is no scheduling table, readiness cache or projection rebuild API.
+Repeated history reads are intentional; simplicity takes priority over throughput.
 
 Every tool call is committed before any consumer handles it. Results from all
 consumers enter the same inbox and are promoted into the same event history.
@@ -486,6 +514,8 @@ and both fields are required.
 - `resolve_operation()` commits an application-authorized final `Finished` result.
   It does not execute the tool again or write an intermediate resolution marker.
   Authorization and operator audit information belong to the application.
+  It renews the lease while reading and confirming results, rejects commits after
+  lease loss, and joins heartbeat/release cleanup on cancellation or failure.
 - Lease loss stops dispatch and cancels cooperative asynchronous execution.
   Tool claims verify the owner in the database transaction. Cancellation cannot
   undo an external side effect or stop an already-running synchronous thread.
@@ -835,7 +865,7 @@ active. Partial progress is durable and survives a restart. The interceptor
 reads its request and reply from `context.events` and decides whether
 to continue, reject, or wait for another explicitly named dependency. Repeating a
 run without a reply does not recreate the request or poll the interceptor.
-Ready-session lookup and projection rebuild include these event waits; unrelated
+Ready-session lookup includes these event waits; unrelated
 messages do not release them. Event waits have no implicit timeout; timed human
 questions use the normal tool-dispatch deadline.
 
@@ -857,8 +887,11 @@ nor partial extension facts commit. The call waits for application confirmation.
 A crash with a staged result and no
 committed result wait resumes the remaining interceptors without repeating the
 Provider or tool. Explicit reconciliation
-preserves a received tool outcome and payload. A model response can be accepted
-unchanged or explicitly rejected; truncated output requires a replacement.
+preserves definitive received tool and model outcomes and payloads, including model
+usage, response identity and tool calls. Whether a result is definitive depends
+on the stored result, never on the outcome requested by the caller.
+Only unknown tool outcomes, truncated model output or calls without a received
+result allow an explicitly supplied final outcome and payload.
 Pending calls and rejected operations do not invoke after-call interceptors.
 Completed operations do not repeat either phase on replay.
 
@@ -898,7 +931,7 @@ contract supports future reservation and settlement without changing Event Sourc
 ## Durable child operations
 
 An interceptor requests children with
-`children=(OperationRequest(key=..., operation=...), ...)`. Creation and waiting
+`children=(ChildCallRequest(key=..., request=...), ...)`. Creation and waiting
 are separate: `Continue(children=...)` lets later interceptors run, while
 `Wait(dependencies=(child.event_id, ...), children=...)` stops the chain immediately.
 Each `ModelCallRequestedEvent` or `ToolCallRequestedEvent` pins child inputs,
@@ -912,19 +945,24 @@ input and dependencies. Publication metadata and the parent assignment do not
 change it; Session ownership is checked separately. Parent relationships and the
 shared dependency field are defined with the event protocol in
 `core/session/events.py`; child proposals belong to `core/execution.py`.
+`Call.request_child()` assigns parent and creator ownership while preserving the
+proposed input. Its rules reject duplicate call sites and recursive interceptor
+requests; Session applies the same checks to directly submitted or replayed facts.
+Runtime supplies execution causality and commits the events, rather than owning
+these domain constraints.
 
 The execution handler is the chain's terminal interceptor. It checks all children,
 including those requested by earlier interceptors, and records all unfinished
 request event IDs in one wait. It waits for every child before dispatching or
 consuming the parent. The Session schedules one leaf
-at a time under its existing lease. Waiting parents remain in the event-derived
-execution stack. A tool child uses the same
+at a time under its existing lease. Parent waits are read from their events;
+no suspended execution stack is retained. A tool child uses the same
 before checks, dispatch, durable inbox and final-result pipeline as a root tool call;
 a model child uses normal model execution.
 Each child's `Finished` fact satisfies that dependency. The parent becomes runnable
 only after all its dependencies finish, without rerunning policy checks between
 partial completions.
-Ready-session discovery and projection rebuilding derive this directly, including
+Ready-session discovery derives this directly from events, including
 after a crash immediately following the child's final commit.
 
 Child request events can themselves depend on earlier siblings or their creator's
@@ -932,11 +970,11 @@ extension requests. The Session follows those dependencies before executing the
 child. Replies for a queued child's dependencies can arrive while another child
 is active. Unknown, foreign, forward, duplicate and cyclic references are rejected.
 Other facts may record already-completed dependencies but cannot bypass unfinished
-requests. The scheduling projection retains only unresolved requests and waiting
-continuations, not a second copy of the full history.
+requests. Pending requests are computed from final results and replies in history.
 
-`context.children` contains detached child state: pending, blocked or completed,
-with the outcome and result when available. `context.child(key)` selects
+`context.children` contains detached `Call` instances. Their `requested`, `status`,
+`outcome` and `result` properties are derived from events, using the same model as
+Session's call queries. `context.child(key)` selects
 the current creator's child. Keys are unique per parent and creator, so different
 interceptors may use the same key. `context.parent` is the actual parent request
 event, or `None` for a root call. `context.source_id` and `context.source_version`
@@ -950,7 +988,7 @@ For example, an interceptor can queue a prerequisite and let the rest of the
 chain run. The terminal interceptor handles the dependency check:
 
 ```python
-from dura_agent.core.execution import Continue, OperationRequest
+from dura_agent.core.execution import ChildCallRequest, Continue
 from dura_agent.core.session.events import ToolCallRequestedEvent
 
 async def intercept(context):
@@ -960,9 +998,9 @@ async def intercept(context):
     if request.name != "publish_report" or context.child("prepare") is not None:
         return Continue()
     return Continue(children=(
-        OperationRequest(
+        ChildCallRequest(
             key="prepare",
-            operation=ToolCallRequestedEvent(
+            request=ToolCallRequestedEvent(
                 session_id=context.session_id, name="prepare_data",
             ),
         ),
@@ -1009,7 +1047,7 @@ the next interceptor. A refusal skips the parent dispatch and directly produces
 `tool_call_finished(danger_tool, outcome="failed")`.
 
 `OperationHandler.execute` and its committed-call consumer can also return
-`Wait` with child requests; their input includes `OperationContext.children`.
+`Wait` with child requests; their input includes `CallContext.children`.
 They use the same event transition, not a saved Python coroutine. Execution
 steps cannot impersonate extension event sources. Step code must be safe to
 re-enter: waiting is durable only after its events commit, and side
@@ -1276,7 +1314,7 @@ adapts a synchronous or asynchronous typed function:
 
 ```python
 from pydantic import BaseModel, ConfigDict
-from dura_agent.core.tools import BoundTool, FunctionTool
+from dura_agent.runtime.tools import BoundTool, FunctionTool
 from dura_agent.extensions import Extension
 
 class AddArguments(BaseModel):
@@ -1530,23 +1568,23 @@ authoritative.
 
 ```text
 dura_agent/
-├── core/                    # Facts, state, contracts and generic mechanisms
+├── core/                    # Domain model and domain rules; no application or storage dependencies
 │   ├── profile.py           # AgentProfile, resources and extension configuration
 │   ├── _validation.py       # Shared schema, actor and receipt validation
-│   ├── execution.py         # Provider input, call contexts, child proposals and interceptors
-│   ├── pipeline.py          # Generic handlers, wrappers and composition
-│   ├── storage.py           # EventEnvelope log record, RuntimeStore and tool ledger contracts
-│   ├── _async.py            # Task cleanup, execution deadlines and best-effort scopes
-│   ├── tools/               # Core tool mechanism, not concrete tool features
-│   │   ├── contracts.py     # Tool/catalog protocols, dispatch, definitions and errors
-│   │   ├── function.py      # Generic FunctionTool adapter
-│   │   └── registry.py      # ToolRegistry and frozen catalog snapshots
+│   ├── execution.py         # Model input, child-call proposals and interception policies
+│   ├── tools/
+│   │   └── contracts.py     # Tool definitions, requested actions and answer constraints
 │   └── session/
 │       ├── events.py        # Concrete requests, event facts, parent/wait contracts and codec
 │       ├── models.py        # Session/model configuration and execution bindings
-│       ├── agent_session.py # Event-only Session state and checked transitions
-│       └── scheduler.py     # Event-derived call scheduling and dependency readiness
+│       ├── call.py          # Event-backed call lifecycle, dependencies and result invariants
+│       └── agent_session.py # Event history, call/dependency queries and checked transitions
 ├── runtime/
+│   ├── contracts.py         # Provider port, invocation/attempt contexts and execution handlers
+│   ├── storage.py           # EventEnvelope, persistence ports, inbox/lease and ledger contracts
+│   ├── pipeline.py          # Async wrappers and composition
+│   ├── _async.py            # Deadlines, cancellation cleanup and best-effort observation
+│   ├── tools/               # Executable tool bindings, FunctionTool and ToolRegistry
 │   ├── engine.py            # Lease, inbox and run orchestration
 │   ├── loop.py              # Durable operation progression
 │   ├── model_context.py     # Select bounded facts and build Provider input
@@ -1571,17 +1609,31 @@ dura_agent/
 │   ├── documents.py         # File-backed AgentDocument and AgentCatalog
 │   ├── frontmatter.py       # Markdown/YAML parsing
 │   └── loader.py            # Resolve files into core.profile.AgentProfile
-├── adapters/sqlite/         # Transactional storage adapter
+├── adapters/sqlite/         # Storage transactions and event codecs
 └── composition.py           # Assemble a Runtime from dependencies and configuration
 ```
 
+`core/` is the domain layer. Session is the event-backed aggregate: its identity,
+configuration and execution bindings come from its creation event. Requests pin
+call identity and input; parent references express ownership and dependencies
+express prerequisites. `Call` owns per-call lifecycle validation. Session owns
+event ordering, cross-call identities and dependency ownership, and locates the
+current call by following pending prerequisites instead of folding a scheduler.
+Interceptor decisions express policy, while Profile and
+resource declarations describe reusable configuration. Session retains only
+events and computes its domain views when queried.
+
 Dependencies point toward `core/`: it imports no Runtime, Host, extension
-implementation or adapter. Extensions implement core contracts without importing
-execution code. `core/profile.py` describes configuration, while extension factory
-registration lives in `extensions/`. Model-message types and tool definitions
-are also in core, so a model provider never imports session projection or a
-concrete tool implementation. Tool contracts, `FunctionTool` and `ToolRegistry`
-share the `core/tools/` package and are exported from `dura_agent.core.tools`.
+implementation or adapter. Runtime owns application ports and live invocation
+contexts; database schemas, codecs, transactions and query indexes belong to
+adapters. Extensions and adapters may import `runtime.contracts` and
+`runtime.storage`, and use tool/pipeline authoring helpers without importing the
+execution engine. Importing these ports does not
+initialize orchestration. Import `AgentRuntime` from `dura_agent.runtime.engine`.
+`core/profile.py` describes configuration, while extension factory registration
+lives in `extensions/`. Tool definitions and answer constraints belong to
+`core/tools/`; executable `BoundTool`, `FunctionTool`, `ToolCatalog` and
+`ToolRegistry` belong to `runtime/tools/`.
 `composition.py` is the wiring boundary.
 Skills live in `extensions/builtin/tools/skills/` as a normal Tool capability, injected by the
 built-in tool extension through `Extension.tools`. All bundled extension modules
@@ -1594,7 +1646,7 @@ None is a core/runtime dependency. Profile resource parsing stays in `profiles/`
 skill interpretation and loading stay in `extensions/builtin/tools/skills/`.
 
 The shared call contribution type exposes durable before/after `interceptors`
-and per-invocation `wrappers`. Both use `core.pipeline` for composition;
+and per-invocation `wrappers`. Both use `runtime.pipeline` for composition;
 Runtime's interceptor adapters add event persistence and replay checks.
 `build_operation_handler()` accepts `model_call_wrappers` and `tool_call_wrappers`
 alongside its execution dependencies, not interceptor collections.

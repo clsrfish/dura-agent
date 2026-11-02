@@ -13,7 +13,7 @@ from execution_helpers import (
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
-from dura_agent.core.execution import CallContext, ModelProvider, ModelRequest
+from dura_agent.core.execution import ModelRequest
 from dura_agent.core.session.events import (
     CallAwaitingEvent,
     CallRequestedEvent,
@@ -28,11 +28,12 @@ from dura_agent.core.session.events import (
     UserMessageEvent,
 )
 from dura_agent.core.session.models import AgentSessionConfig
-from dura_agent.core.storage import EventEnvelope
 from dura_agent.core.tools.contracts import ToolCall, ToolDispatch
 from dura_agent.extensions.builtin.hitl import ApprovalConfig, ApprovalInterceptor
 from dura_agent.extensions.builtin.tools import built_in_tools
 from dura_agent.extensions.contracts import CallContributions, Extension
+from dura_agent.runtime.contracts import CallContext, ModelProvider
+from dura_agent.runtime.storage import EventEnvelope
 
 try:
     from opentelemetry import metrics, trace

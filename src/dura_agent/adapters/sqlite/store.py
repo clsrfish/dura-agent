@@ -10,13 +10,9 @@ from pydantic import JsonValue
 
 from dura_agent.adapters.sqlite import codec
 from dura_agent.adapters.sqlite.errors import ConcurrencyError
-from dura_agent.adapters.sqlite.schema import (
-    SCHEDULING_DDL,
-    SCHEMA_SQL,
-)
+from dura_agent.adapters.sqlite.schema import SCHEMA_SQL
+from dura_agent.core.session.agent_session import AgentSession
 from dura_agent.core.session.events import (
-    CallAwaitingEvent,
-    CallRequestedEvent,
     CallResultEvent,
     Event,
     ExtensionEvent,
@@ -27,8 +23,8 @@ from dura_agent.core.session.events import (
     UserMessageEvent,
 )
 from dura_agent.core.session.models import SessionBinding, SessionId
-from dura_agent.core.session.scheduler import SessionScheduler
-from dura_agent.core.storage import (
+from dura_agent.core.tools.contracts import ToolOutcome
+from dura_agent.runtime.storage import (
     EnqueueResult,
     EventEnvelope,
     RunLeaseLostError,
@@ -37,7 +33,6 @@ from dura_agent.core.storage import (
     ToolCallUncertain,
     ToolExecutionClaim,
 )
-from dura_agent.core.tools.contracts import ToolOutcome
 
 
 class SqliteRuntimeStore:
@@ -55,10 +50,6 @@ class SqliteRuntimeStore:
                 return
             if not {"agent_sessions", "events", "inbox_events", "tool_executions"} <= tables:
                 raise ValueError("incomplete database schema")
-            if "scheduling_projection" not in tables:
-                raise ValueError(
-                    "missing scheduling projection; run rebuild_scheduling_projection()"
-                )
             cursor = await connection.execute("PRAGMA table_info(tool_executions)")
             if not any(
                 codec.text_column(row, "name") == "execution_owner"
@@ -66,17 +57,6 @@ class SqliteRuntimeStore:
                 for row in await cursor.fetchall()
             ):
                 raise ValueError("invalid database schema: execution_owner must be non-null")
-            row = await codec.fetch_one(
-                connection,
-                """SELECT
-                    (SELECT COUNT(*) FROM agent_sessions) =
-                    (SELECT COUNT(*) FROM scheduling_projection) AS complete""",
-                (),
-            )
-            if not codec.int_column(row, "complete"):
-                raise ValueError(
-                    "incomplete scheduling projection; run rebuild_scheduling_projection()"
-                )
 
     async def acquire_run(
         self,
@@ -185,16 +165,6 @@ class SqliteRuntimeStore:
                 ),
             )
             if cursor.rowcount == 1:
-                await connection.execute(
-                    """INSERT INTO scheduling_projection
-                       (session_id, state_json, ready_at, updated_at)
-                       VALUES (?, ?, NULL, ?)""",
-                    (
-                        session_id,
-                        SessionScheduler().model_dump_json(),
-                        now,
-                    ),
-                )
                 await self._insert_event(
                     connection,
                     session_id=session_id,
@@ -267,7 +237,7 @@ class SqliteRuntimeStore:
         async with self._connect() as connection:
             await connection.execute("BEGIN IMMEDIATE")
             now = _utc_now_text()
-            session = await codec.fetch_optional(
+            session_row = await codec.fetch_optional(
                 connection,
                 """
                 SELECT 1
@@ -276,8 +246,33 @@ class SqliteRuntimeStore:
                 """,
                 (session_id,),
             )
-            if session is None:
+            if session_row is None:
                 raise LookupError(f"agent session does not exist: {session_id}")
+            if isinstance(event, UserMessageEvent):
+                existing = await codec.fetch_optional(
+                    connection,
+                    "SELECT session_id, event_json FROM inbox_events WHERE event_id = ?",
+                    (event.event_id,),
+                )
+                if existing is not None:
+                    if codec.text_column(existing, "session_id") != session_id:
+                        raise ValueError(
+                            f"event_id reused in a different agent session: {event.event_id}"
+                        )
+                    prior = codec.stored_event(existing, session_id)
+                    if not isinstance(prior, UserMessageEvent):
+                        raise ValueError(
+                            "message event_id is already used by a different event type"
+                        )
+                    await connection.commit()
+                    return EnqueueResult(event=prior, created=False)
+                if (
+                    await codec.fetch_optional(
+                        connection, "SELECT 1 FROM events WHERE event_id = ?", (event.event_id,)
+                    )
+                    is not None
+                ):
+                    raise ValueError("message event_id is already committed")
             if isinstance(event, ToolCallFinishedEvent):
                 if not event.request_id:
                     raise ValueError("client tool result requires a pending request_id")
@@ -302,8 +297,9 @@ class SqliteRuntimeStore:
                     assert isinstance(prior, ToolCallFinishedEvent)
                     await connection.commit()
                     return EnqueueResult(event=prior, created=False)
-                projection = await self._read_scheduling(connection, session_id)
-                waiting = projection.waiting if not projection.blocked else None
+                session = await self._read_session(connection, session_id)
+                active = session.active_call
+                waiting = active.pending_dispatch if active is not None else None
                 if waiting is None or waiting.request.request_id != event.request_id:
                     known = await codec.fetch_optional(
                         connection,
@@ -336,7 +332,7 @@ class SqliteRuntimeStore:
                         "correlation_id": waiting.correlation_id,
                     }
                 )
-                projection.validate_reply(event)
+                session.validate_reply(event)
             elif isinstance(event, ExtensionEvent):
                 if event.phase != "input" or event.in_reply_to is None:
                     raise ValueError("only extension replies may enter the inbox")
@@ -374,8 +370,8 @@ class SqliteRuntimeStore:
                     is not None
                 ):
                     raise ValueError("extension response event_id is already committed")
-                projection = await self._read_scheduling(connection, session_id)
-                projection.validate_reply(event)
+                session = await self._read_session(connection, session_id)
+                session.validate_reply(event)
             cursor = await connection.execute(
                 """
                 INSERT OR IGNORE INTO inbox_events (
@@ -390,8 +386,6 @@ class SqliteRuntimeStore:
                 ),
             )
             created = cursor.rowcount == 1
-            if created:
-                await self._refresh_scheduling(connection, session_id)
             await connection.commit()
             row = await codec.fetch_one(
                 connection,
@@ -428,7 +422,6 @@ class SqliteRuntimeStore:
                     owner=owner,
                     lease_seconds=lease_seconds,
                 )
-                projection = await self._read_scheduling(connection, session_id)
                 row = await codec.fetch_optional(
                     connection,
                     """
@@ -458,10 +451,10 @@ class SqliteRuntimeStore:
                 next_index = await self._next_index(connection, session_id)
                 event = codec.stored_event(row, session_id)
                 if request_id is not None:
-                    projection = await self._read_scheduling(connection, session_id)
+                    session = await self._read_session(connection, session_id)
                     if not isinstance(event, ExtensionEvent):
                         raise TypeError("response inbox entry has an invalid event type")
-                    projection.validate_reply(event)
+                    session.validate_reply(event)
                 stored = await self._insert_event(
                     connection,
                     session_id=session_id,
@@ -511,7 +504,6 @@ class SqliteRuntimeStore:
                VALUES (?, ?, ?, ?)""",
             (event.event_id, session_id, event.model_dump_json(), _utc_now_text()),
         )
-        await self._refresh_scheduling(connection, session_id)
 
     async def pending_result(
         self,
@@ -529,8 +521,9 @@ class SqliteRuntimeStore:
                 )
                 result = await self._pending_result(connection, session_id, operation_id)
                 if result is None:
-                    projection = await self._read_scheduling(connection, session_id)
-                    waiting = projection.waiting if not projection.blocked else None
+                    session = await self._read_session(connection, session_id)
+                    active = session.active_call
+                    waiting = active.pending_dispatch if active is not None else None
                     if (
                         waiting is not None
                         and waiting.operation_id == operation_id
@@ -569,8 +562,13 @@ class SqliteRuntimeStore:
                 await self._fence_run(
                     connection, session_id=session_id, owner=owner, lease_seconds=lease_seconds
                 )
-                projection = await self._read_scheduling(connection, session_id)
-                if projection.active_operation_id != event.operation_id or projection.blocked:
+                session = await self._read_session(connection, session_id)
+                active = session.active_call
+                if (
+                    active is None
+                    or active.requested.operation_id != event.operation_id
+                    or active.blocked
+                ):
                     raise ValueError("result does not belong to a runnable operation")
                 previous = await self._pending_result(connection, session_id, event.operation_id)
                 if previous is not None:
@@ -611,7 +609,7 @@ class SqliteRuntimeStore:
                         f"expected next index {expected_next_index}, got {actual_next_index}"
                     )
                 previous = (
-                    await self._read_scheduling(connection, session_id)
+                    (await self._read_session(connection, session_id)).active_call
                     if consume_result is not None
                     else None
                 )
@@ -656,7 +654,7 @@ class SqliteRuntimeStore:
                     if final.event != result and not (
                         previous is not None
                         and previous.blocked
-                        and previous.active_operation_id == result.operation_id
+                        and previous.requested.operation_id == result.operation_id
                     ):
                         raise ValueError("final result differs from the staged result")
                     await connection.execute(
@@ -873,52 +871,55 @@ class SqliteRuntimeStore:
     ) -> list[SessionId]:
         if limit < 1:
             raise ValueError("limit must be positive")
-        binding_filter = "AND s.binding_json = ?" if binding is not None else ""
-        candidates = """
-            SELECT session_id, ready_at AS due_at, updated_at
-            FROM scheduling_projection WHERE ready_at <= ?
-        """
-        parameters: tuple[object, ...] = (_utc_now_text(),)
-        if unhandled_tools is not None:
-            # Consumer availability is process wiring, not persisted tool semantics.
-            candidates += """
-                UNION ALL
-                SELECT session_id, updated_at AS due_at, updated_at
-                FROM scheduling_projection
-                WHERE json_extract(state_json, '$.waiting.event_type') = 'tool_call_dispatched'
-                  AND json_extract(state_json, '$.event_wait') IS NULL
-                  AND json_extract(state_json, '$.blocked') = 0
-            """
-            if unhandled_tools:
-                placeholders = ", ".join("?" for _ in unhandled_tools)
-                candidates += (
-                    f" AND json_extract(state_json, '$.waiting.tool_name') NOT IN ({placeholders})"
-                )
-                parameters += unhandled_tools
-        parameters += (_utc_now_text(),)
-        if binding is not None:
-            parameters += (binding.canonical_json(),)
-        parameters += (limit,)
-        grouping = "GROUP BY p.session_id" if unhandled_tools is not None else ""
-        ordering = "MIN(p.due_at)" if unhandled_tools is not None else "p.due_at"
+        now = datetime.now(UTC)
+        ready: list[tuple[datetime, str, SessionId]] = []
         async with self._connect() as connection:
+            await connection.execute("BEGIN")
             cursor = await connection.execute(
-                f"""
-                WITH candidates AS ({candidates})
-                SELECT p.session_id
-                FROM candidates AS p
-                JOIN agent_sessions AS s
-                  ON s.session_id = p.session_id
-                WHERE (s.run_owner IS NULL OR s.run_lease_until <= ?)
-                  {binding_filter}
-                {grouping}
-                ORDER BY {ordering}, p.updated_at, p.session_id
-                LIMIT ?
-                """,
-                parameters,
+                """SELECT session_id, updated_at FROM agent_sessions
+                   WHERE run_owner IS NULL OR run_lease_until <= ?""",
+                (now.isoformat(),),
             )
-            rows = await cursor.fetchall()
-        return [codec.text_column(row, "session_id") for row in rows]
+            for row in await cursor.fetchall():
+                session_id = codec.text_column(row, "session_id")
+                session = await self._read_session(connection, session_id)
+                if binding is not None and not session.binding.matches(binding):
+                    continue
+                active = session.active_call
+                if active is not None and active.blocked:
+                    continue
+                cursor = await connection.execute(
+                    """SELECT event_json FROM inbox_events
+                       WHERE session_id = ? AND consumed_event_index IS NULL""",
+                    (session_id,),
+                )
+                inbox = [codec.stored_event(entry, session_id) for entry in await cursor.fetchall()]
+                pending = {event.event_id for event in session.pending_event_requests}
+                updated = codec.text_column(row, "updated_at")
+                due: datetime | None = None
+                if any(
+                    isinstance(event, ExtensionEvent) and event.in_reply_to in pending
+                    for event in inbox
+                ):
+                    due = datetime.fromisoformat(updated)
+                elif active is not None and active.dependency_wait is not None:
+                    continue
+                elif active is not None and (waiting := active.pending_dispatch) is not None:
+                    if any(
+                        isinstance(event, ToolCallFinishedEvent)
+                        and event.request_id == waiting.request.request_id
+                        for event in inbox
+                    ) or (unhandled_tools is not None and waiting.tool_name not in unhandled_tools):
+                        due = datetime.fromisoformat(updated)
+                    else:
+                        due = waiting.request.expires_at
+                elif session.next_call() is not None or any(
+                    isinstance(event, UserMessageEvent) for event in inbox
+                ):
+                    due = datetime.fromisoformat(updated)
+                if due is not None and due <= now:
+                    ready.append((due, updated, session_id))
+        return [session_id for _, _, session_id in sorted(ready)[:limit]]
 
     @asynccontextmanager
     async def _connect(self) -> AsyncIterator[aiosqlite.Connection]:
@@ -946,120 +947,21 @@ class SqliteRuntimeStore:
         )
         return codec.int_column(row, "next_index")
 
-    async def _read_scheduling(
+    async def _read_session(
         self,
         connection: aiosqlite.Connection,
         session_id: SessionId,
-    ) -> SessionScheduler:
-        row = await codec.fetch_optional(
-            connection,
-            """SELECT state_json FROM scheduling_projection
-               WHERE session_id = ?""",
+    ) -> AgentSession:
+        cursor = await connection.execute(
+            "SELECT event_index, event_json FROM events WHERE session_id = ? ORDER BY event_index",
             (session_id,),
         )
-        if row is None:
-            raise ValueError("missing scheduling projection; run rebuild_scheduling_projection()")
-        return SessionScheduler.model_validate_json(codec.text_column(row, "state_json"))
-
-    async def _refresh_scheduling(
-        self,
-        connection: aiosqlite.Connection,
-        session_id: SessionId,
-        state: SessionScheduler | None = None,
-    ) -> None:
-        if state is None:
-            state = await self._read_scheduling(connection, session_id)
-        request_id = state.waiting.request.request_id if state.waiting is not None else None
-        row = await codec.fetch_one(
-            connection,
-            """SELECT updated_at,
-                EXISTS(SELECT 1 FROM inbox_events
-                    WHERE session_id = ? AND consumed_event_index IS NULL
-                      AND json_extract(event_json, '$.event_type') = 'user_message')
-                    AS pending_message,
-                EXISTS(SELECT 1 FROM inbox_events
-                    WHERE session_id = ? AND consumed_event_index IS NULL
-                      AND json_extract(event_json, '$.event_type')
-                          = 'tool_call_finished'
-                      AND json_extract(event_json, '$.request_id') = ?)
-                    AS pending_response,
-                EXISTS(SELECT 1 FROM inbox_events
-                    WHERE session_id = ? AND consumed_event_index IS NULL
-                      AND json_extract(event_json, '$.event_type') = 'extension_event'
-                      AND json_extract(event_json, '$.in_reply_to')
-                          IN (SELECT value FROM json_each(?)))
-                    AS pending_event
-                FROM agent_sessions WHERE session_id = ?""",
-            (
-                session_id,
-                session_id,
-                request_id,
-                session_id,
-                codec.canonical_json(list(state.reply_dependencies)),
-                session_id,
-            ),
-        )
-        updated_at = codec.text_column(row, "updated_at")
-        await connection.execute(
-            """UPDATE scheduling_projection SET state_json = ?, ready_at = ?, updated_at = ?
-               WHERE session_id = ?""",
-            (
-                state.model_dump_json(),
-                state.ready_at(
-                    updated_at=updated_at,
-                    pending_message=bool(codec.int_column(row, "pending_message")),
-                    pending_response=bool(codec.int_column(row, "pending_response")),
-                    pending_event=bool(codec.int_column(row, "pending_event")),
-                ),
-                updated_at,
-                session_id,
-            ),
-        )
-
-    async def rebuild_scheduling_projection(self) -> None:
-        """Rebuild disposable scheduling data from events and pending inbox entries.
-
-        This explicit maintenance transaction blocks writers. It does not
-        read/write the authoritative tool execution ledger.
-        """
-        async with self._connect() as connection:
-            await connection.execute("BEGIN IMMEDIATE")
-            try:
-                await connection.execute("DROP TABLE IF EXISTS scheduling_projection")
-                for statement in SCHEDULING_DDL:
-                    await connection.execute(statement)
-                cursor = await connection.execute(
-                    "SELECT session_id, updated_at FROM agent_sessions"
-                )
-                async for row in cursor:
-                    session_id = codec.text_column(row, "session_id")
-                    state = SessionScheduler()
-                    events = await connection.execute(
-                        """SELECT event_index, event_json FROM events
-                           WHERE session_id = ? ORDER BY event_index""",
-                        (session_id,),
-                    )
-                    async for entry in events:
-                        if codec.int_column(entry, "event_index") != state.next_event_index:
-                            raise ValueError(
-                                "non-contiguous event stream during scheduling rebuild"
-                            )
-                        state.apply(codec.stored_event(entry, session_id))
-                    await connection.execute(
-                        """INSERT INTO scheduling_projection
-                           (session_id, state_json, updated_at)
-                           VALUES (?, ?, ?)""",
-                        (
-                            session_id,
-                            state.model_dump_json(),
-                            codec.text_column(row, "updated_at"),
-                        ),
-                    )
-                    await self._refresh_scheduling(connection, session_id, state)
-                await connection.commit()
-            except BaseException:
-                await connection.rollback()
-                raise
+        events: list[Event] = []
+        for row in await cursor.fetchall():
+            if codec.int_column(row, "event_index") != len(events):
+                raise ValueError("non-contiguous event stream")
+            events.append(codec.stored_event(row, session_id))
+        return AgentSession.from_history(events)
 
     async def _fence_run(
         self,
@@ -1100,22 +1002,13 @@ class SqliteRuntimeStore:
     ) -> EventEnvelope:
         codec.validate_event_owner(event, session_id)
         recorded_at = recorded_at or datetime.now(UTC)
-        state = await self._read_scheduling(connection, session_id)
-        if state.next_event_index != event_index:
-            raise ValueError("stale scheduling projection; run rebuild_scheduling_projection()")
-        if event.dependencies:
-            row = await codec.fetch_one(
-                connection,
-                """SELECT COUNT(*) AS found FROM events
-                   WHERE session_id = ? AND event_id IN (SELECT value FROM json_each(?))""",
-                (session_id, codec.canonical_json(list(event.dependencies))),
-            )
-            if codec.int_column(row, "found") != len(event.dependencies):
-                raise ValueError("event dependency references an unknown or future event")
-            if not isinstance(event, CallRequestedEvent | CallAwaitingEvent) and (
-                state.pending_dependencies(event)
-            ):
-                raise ValueError("event dependencies must finish before committing this fact")
+        if event_index == 0:
+            AgentSession.from_history((event,))
+        else:
+            session = await self._read_session(connection, session_id)
+            if session.next_event_index != event_index:
+                raise ConcurrencyError("event index does not match Session history")
+            session.apply(event)
         await connection.execute(
             """
             INSERT INTO events (
@@ -1130,8 +1023,6 @@ class SqliteRuntimeStore:
                 recorded_at.isoformat(),
             ),
         )
-        state.apply(event)
-        await self._refresh_scheduling(connection, session_id, state)
         return EventEnvelope(
             event_index=event_index,
             recorded_at=recorded_at,
@@ -1156,7 +1047,6 @@ class SqliteRuntimeStore:
         )
         if cursor.rowcount != 1:
             raise LookupError(f"agent session does not exist: {session_id}")
-        await self._refresh_scheduling(connection, session_id)
 
 
 def _utc_now_text() -> str:

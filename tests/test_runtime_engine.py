@@ -15,14 +15,7 @@ from pydantic import JsonValue
 from tool_arguments import AddArguments, EmptyArguments
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
-from dura_agent.core.execution import (
-    CallContext,
-    Interceptor,
-    ModelProvider,
-    ModelRequest,
-    OperationHandler,
-    RunContext,
-)
+from dura_agent.core.execution import Interceptor, ModelRequest
 from dura_agent.core.session.agent_session import AgentSession
 from dura_agent.core.session.events import (
     ModelCallFinishedEvent,
@@ -36,18 +29,20 @@ from dura_agent.core.session.models import (
     ExtensionBinding,
     SessionBinding,
 )
-from dura_agent.core.storage import RunLeaseLostError
-from dura_agent.core.tools import BoundTool, ToolDispatch, ToolExecutionError, ToolRegistry
+from dura_agent.core.tools import ToolDispatch
 from dura_agent.core.tools.contracts import ToolCall
-from dura_agent.core.tools.function import FunctionTool
 from dura_agent.extensions.builtin.hitl import ApprovalConfig, ApprovalInterceptor
 from dura_agent.extensions.builtin.tool_budget import (
     ToolCallBudgetConfig,
     ToolCallBudgetInterceptor,
 )
 from dura_agent.extensions.builtin.tools import built_in_tools
-from dura_agent.runtime import AgentRuntime
+from dura_agent.runtime.contracts import CallContext, ModelProvider, OperationHandler, RunContext
+from dura_agent.runtime.engine import AgentRuntime
 from dura_agent.runtime.execution.handler import build_operation_handler
+from dura_agent.runtime.storage import RunLeaseLostError
+from dura_agent.runtime.tools import BoundTool, ToolExecutionError, ToolRegistry
+from dura_agent.runtime.tools.function import FunctionTool
 
 
 class StubProvider(ModelProvider):
@@ -140,10 +135,10 @@ def test_session_decides_next_operation_from_history() -> None:
     with_tool = AgentSession.from_history(with_message.history)
     with_tool = with_tool.apply(*completed_model_events("session-1", tool_calls=(call,)))
 
-    assert empty.next_operation() is None
-    model = with_message.next_operation()
+    assert empty.next_call() is None
+    model = with_message.next_call()
     assert model is not None and model.kind == "model"
-    requested = with_tool.next_operation()
+    requested = with_tool.next_call()
     assert requested.kind == "tool"
     assert requested.session_id == with_tool.session_id
     assert requested.operation_id == call.tool_call_id
@@ -157,19 +152,19 @@ def test_next_operation_reuses_active_identity_and_detaches_input() -> None:
         UserMessageEvent(session_id="session-1", content="Run"),
         *completed_model_events("session-1", tool_calls=(call,)),
     )
-    proposed = session.next_operation()
+    proposed = session.next_call()
     assert proposed is not None
     nested = proposed.arguments["nested"]
     assert isinstance(nested, dict)
     nested["text"] = "changed"
-    operation = session.next_operation()
+    operation = session.next_call()
     assert operation is not None and operation.arguments == {"nested": {"text": "original"}}
     session = session.apply(operation)
     restored = AgentSession.from_history(session.history)
-    active = restored.next_operation()
+    active = restored.next_call()
     assert active == operation
     active.arguments.clear()
-    assert restored.next_operation() == operation
+    assert restored.next_call() == operation
 
 
 async def test_single_operation_handler_resumes_remaining_batch_after_restart(
@@ -182,7 +177,7 @@ async def test_single_operation_handler_resumes_remaining_batch_after_restart(
     )
 
     async def execute(context):
-        operation = context.call.operation
+        operation = context.operation
         assert context.event_id and context.attempt_id and context.run_id
         assert not hasattr(context, "session")
         dispatched.append((operation.kind, operation.operation_id))
@@ -194,7 +189,7 @@ async def test_single_operation_handler_resumes_remaining_batch_after_restart(
                 tool_calls=()
                 if any(
                     isinstance(event, ModelCallFinishedEvent)
-                    for event in context.call.model_request.events
+                    for event in context.model_request.events
                 )
                 else calls,
             )
@@ -233,10 +228,10 @@ async def test_single_operation_handler_resumes_remaining_batch_after_restart(
     assert [kind for kind, _ in dispatched] == ["model", "tool"]
     runtime = assemble()
     session = await runtime.restore(**key)
-    next_operation = session.next_operation()
+    next_operation = session.next_call()
     assert next_operation is not None and next_operation.operation_id == "second"
     await runtime.run(**key)
-    assert (await runtime.restore(**key)).next_operation() is None
+    assert (await runtime.restore(**key)).next_call() is None
     assert [kind for kind, _ in dispatched] == ["model", "tool", "tool", "model"]
     assert [identifier for kind, identifier in dispatched if kind == "tool"] == ["first", "second"]
     results = [
@@ -273,7 +268,7 @@ async def test_runtime_orchestrates_direct_answer(tmp_path: Path) -> None:
 
     assert await runtime.run(session_id="session-1") is None
     session = await runtime.restore(session_id="session-1")
-    assert session.next_operation() is None
+    assert session.next_call() is None
     assert isinstance(session.last_event, ModelCallFinishedEvent)
     assert session.last_event.content == "Hello."
     assert await runtime.run(session_id="session-1") is None
@@ -581,7 +576,7 @@ async def test_run_stops_only_at_action_boundary(tmp_path: Path) -> None:
 
     assert len(provider.requests) == 1
     assert isinstance(session.last_event, ModelCallFinishedEvent)
-    operation = session.next_operation()
+    operation = session.next_call()
     assert operation is not None and operation.kind == "tool"
 
 
@@ -607,7 +602,7 @@ async def test_session_max_operations_overrides_runtime_default(tmp_path: Path) 
     session = await runtime.restore(session_id="session-1")
     assert len(provider.requests) == 1
     assert isinstance(session.last_event, ModelCallFinishedEvent)
-    operation = session.next_operation()
+    operation = session.next_call()
     assert operation is not None and operation.operation_id == call.tool_call_id
 
 
@@ -805,7 +800,7 @@ async def test_tool_budget_counts_durable_results_and_resets_between_runs(tmp_pa
     for message in ("first run", "second run"):
         await runtime.submit_message(session_id="session-1", content=message)
         await runtime.run(session_id="session-1")
-        assert (await runtime.restore(session_id="session-1")).next_operation() is None
+        assert (await runtime.restore(session_id="session-1")).next_call() is None
     results = [
         envelope.event
         for envelope in await runtime.history(session_id="session-1")
@@ -838,7 +833,7 @@ async def test_permission_interceptor_preserves_other_tool_calls(tmp_path: Path)
     )
     await runtime.submit_message(session_id="session-1", content="run")
     await runtime.run(session_id="session-1")
-    assert (await runtime.restore(session_id="session-1")).next_operation() is None
+    assert (await runtime.restore(session_id="session-1")).next_call() is None
     results = [
         envelope.event
         for envelope in await runtime.history(session_id="session-1")
@@ -1002,7 +997,7 @@ async def test_concurrent_run_is_rejected_before_tool_recovery(
     allow_tool_to_finish.set()
     assert await first_run is None
     session = await runtime.restore(session_id="session-1")
-    assert session.next_operation() is None
+    assert session.next_call() is None
     assert len(provider.requests) == 2
     assert sum(isinstance(event, ToolCallFinishedEvent) for event in session.history) == 1
 

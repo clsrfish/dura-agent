@@ -6,11 +6,11 @@ from typing import ClassVar, Literal
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 from dura_agent.core.execution import (
+    ChildCallRequest,
     Continue,
     InterceptionPhase,
     InterceptorContext,
     InterceptorDecision,
-    OperationRequest,
     Reject,
     Wait,
 )
@@ -64,12 +64,12 @@ class ApprovalInterceptor(BaseModel):
         child = context.child("permission")
         if child is not None:
             if (
-                not isinstance(child.operation, ToolCallRequestedEvent)
-                or child.operation.name != "ask_user"
+                not isinstance(child.requested, ToolCallRequestedEvent)
+                or child.requested.name != "ask_user"
             ):
                 raise ValueError("permission requires an ask_user child tool")
             if not child.finished:
-                return Wait(dependencies=(child.operation.event_id,))
+                return Wait(dependencies=(child.requested.event_id,))
             if child.outcome != "succeeded":
                 return Reject(reason=f"permission confirmation failed for tool: {operation.name}")
             result = child.result
@@ -108,5 +108,5 @@ class ApprovalInterceptor(BaseModel):
         )
         return Wait(
             dependencies=(question.event_id,),
-            children=(OperationRequest(key="permission", operation=question),),
+            children=(ChildCallRequest(key="permission", request=question),),
         )

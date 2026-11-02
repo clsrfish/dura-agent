@@ -13,7 +13,7 @@ from pydantic import ValidationError
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime, create_runtime_for_profile
-from dura_agent.core.execution import CallContext, Continue, InterceptionPhase, ModelRequest
+from dura_agent.core.execution import Continue, InterceptionPhase, ModelRequest
 from dura_agent.core.profile import AgentProfile
 from dura_agent.core.session import AgentSessionConfig
 from dura_agent.core.session.events import (
@@ -25,6 +25,7 @@ from dura_agent.core.session.models import ModelSettings
 from dura_agent.extensions import Extension
 from dura_agent.extensions.contracts import CallContributions
 from dura_agent.profiles import load_agent_profile
+from dura_agent.runtime.contracts import CallContext
 
 
 class Provider:
@@ -94,7 +95,7 @@ async def test_sessions_store_independent_settings_and_metadata_and_restore_orig
         assert session.metadata["title"]
         await resumed.submit_message(**key, content="run")
         await resumed.run(**key)
-        assert (await resumed.restore(**key)).next_operation() is None
+        assert (await resumed.restore(**key)).next_call() is None
         assert provider.requests[-1].model == settings
     with sqlite3.connect(database) as connection:
         assert connection.execute(
@@ -173,7 +174,7 @@ async def test_model_settings_are_checked_before_approval_and_reused_after_resta
         resumed, **key, **dict(request_id=requested.request.request_id, approved=True)
     )
     await resumed.run(**key)
-    assert (await resumed.restore(**key)).next_operation() is None
+    assert (await resumed.restore(**key)).next_call() is None
     assert provider.requests == [observations[0]]
     assert observations[0] == observations[1]
     assert finalizations == provider.requests
@@ -267,7 +268,7 @@ async def test_profile_model_settings_are_shared_typed_config_and_bound(tmp_path
     await assemble(changed).run_ready()
     assert not provider.requests
     await runtime.run(**key)
-    assert (await runtime.restore(**key)).next_operation() is None
+    assert (await runtime.restore(**key)).next_call() is None
     assert provider.requests[0].model == profile.model
 
 

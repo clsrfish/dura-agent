@@ -1,8 +1,7 @@
-"""Core domain models and contracts, without resource assembly or scheduling.
+"""Domain facts, configuration, call inputs and policy rules.
 
-Profiles define reusable configuration; sessions retain effective configuration
-and rebuild execution state from events. Model and tool contracts define call
-boundaries; execution defines extension points; storage defines atomic persistence.
-Execution, file loading and database implementations stay outside Core so domain
-models do not depend on their implementations.
+Session retains only ordered events and computes calls and dependencies on demand.
+Profile and tool definitions describe capabilities without binding executable
+handlers. Application orchestration, invocation ports, async mechanisms, storage
+and resource loading live outside this package.
 """

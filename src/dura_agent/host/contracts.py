@@ -3,8 +3,8 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import Protocol
 
-from dura_agent.core.execution import ModelProvider
-from dura_agent.core.storage import RuntimeStore, ToolExecutionStore
+from dura_agent.runtime.contracts import ModelProvider
+from dura_agent.runtime.storage import RuntimeStore, ToolExecutionStore
 
 
 @dataclass(frozen=True, slots=True)

@@ -10,22 +10,18 @@ from pydantic import BaseModel, ConfigDict, JsonValue
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime, create_runtime_for_profile
-from dura_agent.core.execution import (
-    CallContext,
-    Continue,
-    InterceptionPhase,
-    InterceptorContext,
-)
-from dura_agent.core.pipeline import PipelineHandler
+from dura_agent.core.execution import Continue, InterceptionPhase, InterceptorContext
 from dura_agent.core.profile import AgentProfile, ExtensionSpec
 from dura_agent.core.session.events import ModelCallFinishedEvent, ToolCallFinishedEvent
-from dura_agent.core.storage import EventEnvelope
 from dura_agent.extensions.builtin import default_extension_registry
 from dura_agent.extensions.builtin.opentelemetry import register_opentelemetry
 from dura_agent.extensions.contracts import CallContributions, Extension
 from dura_agent.extensions.registry import ExtensionRegistry
 from dura_agent.profiles import load_agent_profile
-from dura_agent.runtime import AgentRuntime
+from dura_agent.runtime.contracts import CallContext
+from dura_agent.runtime.engine import AgentRuntime
+from dura_agent.runtime.pipeline import PipelineHandler
+from dura_agent.runtime.storage import EventEnvelope
 
 KEY = {"session_id": "session"}
 
@@ -95,7 +91,7 @@ async def test_logging_configuration_can_change_without_invalidating_session(
     )
     await resumed.run(**KEY)
     session = await resumed.restore(**KEY)
-    assert session.next_operation() is None
+    assert session.next_call() is None
     disabled = create_runtime_for_profile(
         store=store,
         tool_executions=store,
@@ -258,7 +254,7 @@ async def test_wrappers_can_explicitly_opt_out_of_execution_binding(tmp_path: Pa
         provider=Provider(),
     )
     await resumed.run(**KEY)
-    assert (await resumed.restore(**KEY)).next_operation() is None
+    assert (await resumed.restore(**KEY)).next_call() is None
 
 
 async def test_run_wrapper_version_is_bound_by_default(tmp_path: Path) -> None:
@@ -352,7 +348,7 @@ async def test_programmatic_extension_failure_is_isolated(
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Run")
     await runtime.run(**KEY)
-    assert (await runtime.restore(**KEY)).next_operation() is None
+    assert (await runtime.restore(**KEY)).next_call() is None
     assert "committed event pipeline failed" in caplog.text
 
 

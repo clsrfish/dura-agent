@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from dura_agent.core.tools.contracts import (
+from dura_agent.core.tools.contracts import ToolDefinition
+from dura_agent.runtime.tools.contracts import (
     BoundTool,
-    ToolDefinition,
     ToolNotFoundError,
 )
 

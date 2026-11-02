@@ -4,7 +4,7 @@ from pydantic import ValidationError
 from test_child_operations import Provider, assemble, call, pending
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
-from dura_agent.core.execution import Continue, OperationRequest, Reject, Wait
+from dura_agent.core.execution import ChildCallRequest, Continue, Reject, Wait
 from dura_agent.core.session.agent_session import AgentSession
 from dura_agent.core.session.events import (
     EVENT_ADAPTER,
@@ -93,14 +93,14 @@ def test_session_rejects_unvalidated_child_origins_atomically(kind, field, value
         **({"name": "prepare"} if kind == "tool" else {}),
     ).model_copy(update={field: value})
     history = session.history
-    scheduler = session.scheduler.model_dump()
+    pending = session.pending_requests
     with pytest.raises(ValueError, match=r"parent|origin"):
         session.apply(UserMessageEvent(session_id="session", content="valid"), child)
     with pytest.raises(ValueError, match=r"parent|origin"):
         AgentSession.from_history((*history, child))
     assert session.history == history
-    assert session.scheduler.model_dump() == scheduler
-    assert session.operations[root.operation_id].children == []
+    assert session.pending_requests == pending
+    assert session.calls[root.operation_id].children == ()
 
 
 def test_parent_lookup_rejects_a_foreign_child():
@@ -125,13 +125,10 @@ def test_child_call_sites_are_scoped_to_the_parent_and_creator():
         duplicate = child.model_copy(update={"event_id": "duplicate", "operation_id": "duplicate"})
         with pytest.raises(ValueError, match="child call site already exists"):
             session.apply(duplicate)
-    children = session.operations[root.operation_id].children
+    children = session.calls[root.operation_id].children
     assert [child.source_id for child in children] == [None, "first", "second"]
     assert all(session.parent_request(child) == root for child in children)
-    assert (
-        AgentSession.from_history(session.history).operations[root.operation_id].children
-        == children
-    )
+    assert AgentSession.from_history(session.history).calls[root.operation_id].children == children
 
 
 @pytest.mark.parametrize("target", ["child", "wait"])
@@ -169,7 +166,7 @@ def test_child_and_wait_sources_require_one_before_binding_in_the_parent_hook(ta
         )
     with pytest.raises(ValueError, match=r"one binding|support before"):
         session.apply(event)
-    assert session.active_operation.waiting_on is None
+    assert session.active_call.dependency_wait is None
 
 
 @pytest.mark.parametrize("field", ["id", "version"])
@@ -208,7 +205,7 @@ def test_generic_fact_dependencies_are_checked_without_mutating_history():
     session = session.apply(fact)
     assert EVENT_ADAPTER.validate_json(fact.model_dump_json()) == fact
     before = session.history
-    before_progress = session.scheduler.model_dump()
+    before_pending = session.pending_requests
     for dependencies in (("absent",), (root.event_id,)):
         invalid = UserMessageEvent(
             session_id="session", content="premature", dependencies=dependencies
@@ -216,7 +213,7 @@ def test_generic_fact_dependencies_are_checked_without_mutating_history():
         with pytest.raises(ValueError, match=r"dependency|dependencies"):
             session.apply(*(UserMessageEvent(session_id="session", content="valid"), invalid))
     assert session.history == before
-    assert session.scheduler.model_dump() == before_progress
+    assert session.pending_requests == before_pending
 
 
 @pytest.mark.parametrize("include_first", [False, True])
@@ -244,8 +241,11 @@ def test_child_request_dependencies_schedule_an_earlier_sibling_before_the_child
         dependencies=(first.event_id, second.event_id) if include_first else (second.event_id,),
     )
     session = session.apply(first, second, waiting)
-    assert session.next_operation() == first
-    assert len(session.scheduler.parents) == (1 if include_first else 2)
+    assert session.next_call() == first
+    assert {state.requested.operation_id for state in session.waiting_calls} == {
+        "root",
+        "second",
+    }
     session = session.apply(
         ModelCallFinishedEvent(
             session_id="session",
@@ -254,9 +254,9 @@ def test_child_request_dependencies_schedule_an_earlier_sibling_before_the_child
         ),
     )
     restored = AgentSession.from_history(session.history)
-    assert restored.next_operation() == second
-    assert restored.operations["root"].waiting_on == waiting
-    assert restored.operations["second"].waiting_on is None
+    assert restored.next_call() == second
+    assert restored.calls["root"].dependency_wait == waiting
+    assert restored.calls["second"].dependency_wait is None
     restored = restored.apply(
         ModelCallFinishedEvent(
             session_id="session",
@@ -264,9 +264,9 @@ def test_child_request_dependencies_schedule_an_earlier_sibling_before_the_child
             content="Two",
         ),
     )
-    assert restored.next_operation() == root
-    assert restored.operations["root"].waiting_on is None
-    assert not restored.scheduler.parents
+    assert restored.next_call() == root
+    assert restored.calls["root"].dependency_wait is None
+    assert not restored.waiting_calls
     restored = restored.apply(
         ModelCallFinishedEvent(
             session_id="session",
@@ -275,7 +275,7 @@ def test_child_request_dependencies_schedule_an_earlier_sibling_before_the_child
             dependencies=(first.event_id, second.event_id),
         ),
     )
-    assert restored.scheduler.requests == {}
+    assert restored.pending_requests == ()
 
 
 def test_child_cannot_depend_on_its_own_parent_or_a_future_request():
@@ -290,7 +290,7 @@ def test_child_cannot_depend_on_its_own_parent_or_a_future_request():
         )
         with pytest.raises(ValueError, match=r"siblings|unknown or future"):
             session.apply(*(child,))
-    assert session.next_operation() == root and len(session.operations) == 1
+    assert session.next_call() == root and len(session.calls) == 1
 
 
 @pytest.mark.parametrize("request_version,source_id", [("1", "another"), ("2", "original")])
@@ -328,8 +328,8 @@ def test_extension_dependencies_belong_to_the_bound_waiting_interceptor(request_
     )
     with pytest.raises(ValueError, match="creator"):
         session.apply(*(child,))
-    assert session.active_operation.waiting_on is None
-    assert not session.active_operation.children
+    assert session.active_call.dependency_wait is None
+    assert not session.active_call.children
 
 
 def test_interceptor_wait_requires_pending_dependencies_other_than_its_own_call():
@@ -344,7 +344,7 @@ def test_interceptor_wait_requires_pending_dependencies_other_than_its_own_call(
         )
         with pytest.raises(ValueError, match=r"unfinished dependency|unfinished direct child"):
             session.apply(*(wait,))
-    assert session.active_operation.waiting_on is None
+    assert session.active_call.dependency_wait is None
 
 
 def make_runtime(store, policy, effects, provider):
@@ -407,21 +407,19 @@ async def test_multiple_replies_resume_only_after_all_commit_across_restart(tmp_
     await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
     first, second = [event for event in session.extension_events if event.reply_name]
-    waiting = session.active_operation.waiting_on
+    waiting = session.active_call.dependency_wait
     assert waiting.dependencies == (first.event_id, second.event_id)
     assert not effects and policy.checks == 1
     await runtime.submit_event(second.reply("answered", allowed, data_version=2))
-    await store.rebuild_scheduling_projection()
     await runtime.run_ready()
     assert not effects and policy.checks == 1
     assert not await store.ready_sessions()
     session = await runtime.restore(session_id="session")
-    assert session.active_operation.waiting_on == waiting
-    assert session.scheduler.reply_dependencies == (first.event_id,)
+    assert session.active_call.dependency_wait == waiting
+    assert tuple(event.event_id for event in session.pending_event_requests) == (first.event_id,)
     store = SqliteRuntimeStore(database)
     runtime = make_runtime(store, policy, effects, provider)
     await store.initialize()
-    await store.rebuild_scheduling_projection()
     assert not (
         await runtime.submit_event(second.reply("answered", allowed, data_version=2))
     ).created
@@ -429,12 +427,12 @@ async def test_multiple_replies_resume_only_after_all_commit_across_restart(tmp_
     assert (await runtime.restore(session_id="session")).history == session.history
     await runtime.submit_event(first.reply("answered", True, data_version=2))
     await runtime.run_ready()
-    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert (await runtime.restore(session_id="session")).next_call() is None
     assert effects == (["effect"] if allowed else [])
     assert policy.checks == 2 and len(provider.requests) == 2
     session = await runtime.restore(session_id="session")
-    assert session.scheduler.requests == {}
-    assert session.operations["effect"].waits == [waiting]
+    assert session.pending_requests == ()
+    assert session.calls["effect"].waits == (waiting,)
 
 
 class MixedChecks:
@@ -456,7 +454,7 @@ class MixedChecks:
             return Wait(
                 dependencies=(question.event_id, request.event_id),
                 events=(request,),
-                children=(OperationRequest(key="question", operation=question),),
+                children=(ChildCallRequest(key="question", request=question),),
             )
         assert child.finished
         reply = next(
@@ -485,7 +483,7 @@ async def test_mixed_dependencies_keep_parent_suspended_until_both_finish(
     question = await pending(runtime)
     session = await runtime.restore(session_id="session")
     request = next(event for event in session.extension_events if event.reply_name)
-    waiting = session.operations["effect"].waiting_on
+    waiting = session.calls["effect"].dependency_wait
     assert len(waiting.dependencies) == 2
 
     async def submit_child():
@@ -500,21 +498,19 @@ async def test_mixed_dependencies_keep_parent_suspended_until_both_finish(
         await runtime.submit_event(request.reply("checked", True))
 
     await (submit_reply() if reply_first else submit_child())
-    await store.rebuild_scheduling_projection()
     await runtime.run_ready()
     assert policy.checks == 1 and not effects
     session = await runtime.restore(session_id="session")
-    assert session.operations["effect"].waiting_on == waiting
+    assert session.calls["effect"].dependency_wait == waiting
     store = SqliteRuntimeStore(database)
     runtime = make_runtime(store, policy, effects, provider)
     await store.initialize()
-    await store.rebuild_scheduling_projection()
     await (submit_child() if reply_first else submit_reply())
     await runtime.run_ready()
-    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert (await runtime.restore(session_id="session")).next_call() is None
     assert effects == (["effect"] if answer == "yes" else [])
     assert policy.checks == 2 and len(provider.requests) == 2
-    assert (await runtime.restore(session_id="session")).scheduler.requests == {}
+    assert (await runtime.restore(session_id="session")).pending_requests == ()
 
 
 @pytest.mark.parametrize("reply_first", [False, True])
@@ -540,13 +536,12 @@ async def test_mixed_dependencies_keep_unknown_child_blocked_until_confirmation(
         result="yes",
     )
     await runtime.run(session_id="session")
-    assert (await runtime.restore(session_id="session")).active_operation.blocked
+    assert (await runtime.restore(session_id="session")).active_call.blocked
     if reply_first:
         await runtime.submit_event(request.reply("checked", True))
     store = SqliteRuntimeStore(database)
     runtime = make_runtime(store, policy, effects, provider)
     await store.initialize()
-    await store.rebuild_scheduling_projection()
     history = await runtime.history(session_id="session")
     await runtime.run_ready()
     assert await runtime.history(session_id="session") == history
@@ -558,17 +553,17 @@ async def test_mixed_dependencies_keep_unknown_child_blocked_until_confirmation(
         result="yes",
     )
     session = await runtime.restore(session_id="session")
-    assert session.operations["effect"].waiting_on is not None
+    assert session.calls["effect"].dependency_wait is not None
     assert not effects and policy.checks == 1
     if not reply_first:
         await runtime.run_ready()
         assert (await runtime.restore(session_id="session")).history == session.history
         await runtime.submit_event(request.reply("checked", True))
     await runtime.run_ready()
-    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert (await runtime.restore(session_id="session")).next_call() is None
     assert effects == ["effect"] and policy.checks == 2
     assert len(provider.requests) == 2
-    assert (await runtime.restore(session_id="session")).scheduler.requests == {}
+    assert (await runtime.restore(session_id="session")).pending_requests == ()
 
 
 @pytest.mark.parametrize("queued", [False, True])
@@ -589,16 +584,16 @@ async def test_child_request_can_wait_for_its_creators_reply_before_running(tmp_
                 arguments={"prompt": "Proceed?"},
                 dependencies=(request.event_id,),
             )
-            children = (OperationRequest(key="question", operation=child),)
+            children = (ChildCallRequest(key="question", request=child),)
             if queued:
                 earlier = ToolCallRequestedEvent(
                     session_id=context.session_id,
                     name="ask_user",
                     arguments={"prompt": "Earlier?"},
                 )
-                children = (OperationRequest(key="earlier", operation=earlier), *children)
+                children = (ChildCallRequest(key="earlier", request=earlier), *children)
             return Wait(
-                dependencies=tuple(item.operation.event_id for item in children),
+                dependencies=tuple(item.request.event_id for item in children),
                 events=(request,),
                 children=children,
             )
@@ -612,12 +607,11 @@ async def test_child_request_can_wait_for_its_creators_reply_before_running(tmp_
     await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
     request = session.extension_events[0]
-    child = session.operations[session.operations["effect"].children[-1].operation_id]
-    assert child.waiting_on == child.requested and child.dispatch is None
+    child = session.calls[session.calls["effect"].children[-1].operation_id]
+    assert child.dependency_wait == child.requested and child.dispatch is None
     assert checks == (["effect", "ask_user"] if queued else ["effect"])
-    assert session.scheduler.reply_dependencies == (request.event_id,)
+    assert tuple(event.event_id for event in session.pending_event_requests) == (request.event_id,)
     await runtime.submit_event(request.reply("prepared", True))
-    await store.rebuild_scheduling_projection()
     await runtime.run_ready()
     assert checks == ["effect", "ask_user"] and not effects
     if queued:
@@ -629,7 +623,6 @@ async def test_child_request_can_wait_for_its_creators_reply_before_running(tmp_
             tool_call_id=earlier.tool_call_id,
             result="yes",
         )
-        await store.rebuild_scheduling_projection()
         await runtime.run_ready()
         assert checks == ["effect", "ask_user", "ask_user"] and not effects
     question = await pending(runtime)
@@ -642,10 +635,10 @@ async def test_child_request_can_wait_for_its_creators_reply_before_running(tmp_
         result="yes",
     )
     await runtime.run_ready()
-    assert (await runtime.restore(session_id="session")).next_operation() is None
+    assert (await runtime.restore(session_id="session")).next_call() is None
     assert checks == ["effect", *(["ask_user"] * (2 if queued else 1)), "effect"]
     assert effects == ["effect"]
-    assert (await runtime.restore(session_id="session")).scheduler.requests == {}
+    assert (await runtime.restore(session_id="session")).pending_requests == ()
 
 
 async def test_store_rejects_dependencies_from_another_session_atomically(tmp_path):
@@ -771,5 +764,4 @@ async def test_session_and_store_reject_invalid_parent_references_atomically(tmp
     await store.release_run(session_id="session", owner="owner")
     ready = await store.ready_sessions()
     assert ("session" in ready) == (reference not in ("finished", "blocked"))
-    await store.rebuild_scheduling_projection()
     assert await store.ready_sessions() == ready

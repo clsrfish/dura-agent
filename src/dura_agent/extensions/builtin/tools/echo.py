@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict
 
-from dura_agent.core.tools import BoundTool
-from dura_agent.core.tools.function import FunctionTool
+from dura_agent.runtime.tools import BoundTool
+from dura_agent.runtime.tools.function import FunctionTool
 
 
 class EchoArguments(BaseModel):

@@ -9,7 +9,6 @@ from tool_arguments import DeployArguments
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime, create_runtime_for_profile
-from dura_agent.core.execution import CallContext, RunContext
 from dura_agent.core.profile import AgentProfile
 from dura_agent.core.session import AgentSessionConfig
 from dura_agent.core.session.events import (
@@ -17,12 +16,14 @@ from dura_agent.core.session.events import (
     ToolCallDispatchedEvent,
     ToolCallFinishedEvent,
 )
-from dura_agent.core.tools import BoundTool, ToolDefinition, ToolRegistry
+from dura_agent.core.tools import ToolDefinition
 from dura_agent.core.tools.contracts import ToolCall
-from dura_agent.core.tools.function import FunctionTool, ToolFunction
 from dura_agent.extensions.builtin.hitl import ApprovalConfig, ApprovalInterceptor
 from dura_agent.extensions.contracts import CallContributions, Extension
+from dura_agent.runtime.contracts import CallContext, RunContext
 from dura_agent.runtime.engine import AgentRuntime
+from dura_agent.runtime.tools import BoundTool, ToolRegistry
+from dura_agent.runtime.tools.function import FunctionTool, ToolFunction
 
 
 class SessionKey(TypedDict):
@@ -178,7 +179,7 @@ async def test_same_tools_resume_despite_registration_and_schema_key_order(
 
     await restored.restore(**KEY)
     await restored.run(**KEY)
-    assert (await restored.restore(**KEY)).next_operation() is None
+    assert (await restored.restore(**KEY)).next_call() is None
 
 
 @pytest.mark.parametrize("profile", [False, True])
@@ -304,7 +305,7 @@ async def test_approval_for_v1_cannot_execute_v2(tmp_path: Path, profile: bool) 
     )
     await unchanged.restore(**KEY)
     await unchanged.run(**KEY)
-    assert (await unchanged.restore(**KEY)).next_operation() is None
+    assert (await unchanged.restore(**KEY)).next_call() is None
     assert calls == ["v1"]
     assert (
         sum(
@@ -365,7 +366,7 @@ async def test_observation_only_changes_preserve_tool_binding(
     await second.run_ready()
     assert len(observed) == 1 and observed[0]
     session = await second.restore(**KEY)
-    assert session.next_operation() is None
+    assert session.next_call() is None
     assert isinstance(session.last_event, ModelCallFinishedEvent)
     assert session.last_event.content == "Done"
 

@@ -8,18 +8,18 @@ from pydantic import TypeAdapter, ValidationError
 
 from dura_agent.core.execution import (
     BeforeInterception,
-    ChildOperationState,
     Continue,
     InterceptorDecision,
     Reject,
     Wait,
 )
+from dura_agent.core.session.call import Call
 from dura_agent.core.session.events import (
     EVENT_ADAPTER,
     ModelCallRequestedEvent,
     ToolCallFinishedEvent,
 )
-from dura_agent.core.tools import BoundTool, ToolDispatch
+from dura_agent.core.tools import ToolDispatch
 from dura_agent.extensions.builtin.hitl import (
     ApprovalConfig,
     ApprovalInterceptor,
@@ -31,6 +31,7 @@ from dura_agent.extensions.builtin.tool_budget import (
     ToolCallBudgetConfig,
     ToolCallBudgetInterceptor,
 )
+from dura_agent.runtime.tools import BoundTool
 
 
 def context(name="deploy"):
@@ -44,18 +45,32 @@ def context(name="deploy"):
 
 def completed_child(suspended, value, outcome="succeeded"):
     request = suspended.children[0]
-    return ChildOperationState(
-        key=request.key,
-        operation=request.operation,
-        status="completed",
-        source_id="hitl.approval",
-        outcome="failed" if outcome == "unknown" else outcome,
-        result=ToolCallFinishedEvent(
-            session_id="session",
-            tool_call_id=request.operation.operation_id,
-            outcome=outcome,
-            result=value,
+    parent = tool_call_request(event_id="parent", name="deploy")
+    requested = request.request.model_copy(
+        update={
+            "parent_event_id": parent.event_id,
+            "child_key": request.key,
+            "source_id": "hitl.approval",
+        }
+    )
+    return Call(
+        requested=requested,
+        history=(
+            parent,
+            requested,
+            ToolCallFinishedEvent(
+                session_id="session",
+                tool_call_id=request.request.operation_id,
+                outcome=outcome,
+                result=value,
+            ),
         ),
+    )
+
+
+def with_request(child, request):
+    return Call(
+        request, tuple(request if event == child.requested else event for event in child.history)
     )
 
 
@@ -97,7 +112,7 @@ async def test_permission_uses_a_serializable_child_and_boolean_tool_answer(appr
     suspended = await interceptor.intercept(original)
     assert isinstance(suspended, Wait)
     assert suspended.events == ()
-    question = suspended.children[0].operation
+    question = suspended.children[0].request
     assert question.name == "ask_user"
     assert EVENT_ADAPTER.validate_json(question.model_dump_json()) == question
     child = completed_child(suspended, {"approved": approved})
@@ -132,14 +147,18 @@ async def test_permission_requires_a_question_tool(kind, name):
     original = context()
     suspended = await interceptor.intercept(original)
     child = completed_child(suspended, {"approved": True})
-    invalid = replace(
+    invalid = with_request(
         child,
-        operation=(
+        (
             ModelCallRequestedEvent(
-                session_id=original.session_id, operation_id=child.operation.operation_id
+                session_id=original.session_id,
+                operation_id=child.requested.operation_id,
+                parent_event_id=child.requested.parent_event_id,
+                child_key="permission",
+                source_id="hitl.approval",
             )
             if kind == "model"
-            else child.operation.model_copy(update={"name": name})
+            else child.requested.model_copy(update={"name": name})
         ),
     )
     with pytest.raises(ValueError, match="ask_user child tool"):
@@ -152,20 +171,27 @@ async def test_permission_does_not_reuse_a_foreign_child(field):
     original = context()
     waiting = await policy.intercept(original)
     child = completed_child(waiting, {"approved": True})
-    foreign = replace(
+    foreign = with_request(
         child,
-        **{field: "another" if field == "source_id" else "unrelated"},
+        child.requested.model_copy(
+            update={
+                "source_id" if field == "source_id" else "child_key": "another"
+                if field == "source_id"
+                else "unrelated"
+            }
+        ),
     )
     decision = await policy.intercept(replace(original, children=(foreign,)))
     assert isinstance(decision, Wait)
-    assert decision.children[0].operation.operation_id != child.operation.operation_id
+    assert decision.children[0].request.operation_id != child.requested.operation_id
 
 
 async def test_existing_inquiry_is_checked_before_policy_without_creating_another():
     policy = ApprovalInterceptor(config=ApprovalConfig(approval_tools=("deploy",)))
     original = context()
     waiting = await policy.intercept(original)
-    pending = replace(completed_child(waiting, {"approved": True}), status="pending", result=None)
+    completed = completed_child(waiting, {"approved": True})
+    pending = Call(completed.requested, completed.history[:-1])
     still_waiting = await policy.intercept(replace(original, children=(pending,)))
     assert still_waiting == Wait(dependencies=waiting.dependencies)
     changed_policy = ApprovalInterceptor(config=ApprovalConfig(denied_tools=("deploy",)))

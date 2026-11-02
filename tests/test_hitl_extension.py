@@ -11,7 +11,6 @@ from tool_arguments import EmptyArguments
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime, create_runtime_for_profile
-from dura_agent.core.execution import CallContext
 from dura_agent.core.profile import AgentProfile, ExtensionSpec
 from dura_agent.core.session.events import (
     CallAwaitingEvent,
@@ -19,7 +18,7 @@ from dura_agent.core.session.events import (
     ToolCallDispatchedEvent,
     ToolCallFinishedEvent,
 )
-from dura_agent.core.tools import BoundTool, ToolDefinition, ToolExecutionError
+from dura_agent.core.tools import ToolDefinition
 from dura_agent.core.tools.contracts import ToolCall, ToolDispatch
 from dura_agent.extensions import Extension
 from dura_agent.extensions.builtin import default_extension_registry
@@ -32,6 +31,8 @@ from dura_agent.extensions.builtin.hitl import (
 )
 from dura_agent.extensions.builtin.hitl.tool import AskUserArguments
 from dura_agent.extensions.contracts import CallContributions
+from dura_agent.runtime.contracts import CallContext
+from dura_agent.runtime.tools import BoundTool, ToolExecutionError
 
 
 def question() -> ModelCallFinishedEvent:
@@ -80,9 +81,9 @@ def assemble(store, provider, config, *, declarative=False):
 
 async def pending(runtime):
     session = await runtime.restore(**KEY)
-    assert session.active_operation is not None
-    assert session.active_operation.waiting is not None
-    return session.active_operation.waiting
+    assert session.active_call is not None
+    assert session.active_call.pending_dispatch is not None
+    return session.active_call.pending_dispatch
 
 
 @pytest.mark.parametrize("declarative", [False, True])
@@ -113,7 +114,7 @@ async def test_input_tool_resumes_as_tool_result_after_restart(
         request = await pending(runtime)
         assert isinstance(request, ToolCallDispatchedEvent)
         session = await runtime.restore(**KEY)
-        assert session.operations[request.operation_id].requested.source_id == "hitl.approval"
+        assert session.calls[request.operation_id].requested.source_id == "hitl.approval"
         assert len(invocations) == 1
         runtime = assemble(
             SqliteRuntimeStore(database), Provider(), config, declarative=declarative
@@ -154,7 +155,7 @@ async def test_input_tool_resumes_as_tool_result_after_restart(
     assert (await runtime.submit_tool_result(**KEY, **response)).created
     assert not (await runtime.submit_tool_result(**KEY, **response)).created
     await runtime.run(**KEY)
-    assert (await runtime.restore(**KEY)).next_operation() is None
+    assert (await runtime.restore(**KEY)).next_call() is None
     assert len(invocations) == 1 + approval
     assert not (await runtime.submit_tool_result(**KEY, **response)).created
     request = provider.requests[0]
@@ -171,7 +172,7 @@ async def test_input_tool_resumes_as_tool_result_after_restart(
     results = [item.event for item in history if isinstance(item.event, ToolCallFinishedEvent)]
     assert len(results) == 1 + approval and results[-1].tool_call_id == "question"
     session = await runtime.restore(**KEY)
-    assert session.operations["question"].requested.arguments == question().tool_calls[0].arguments
+    assert session.calls["question"].requested.arguments == question().tool_calls[0].arguments
 
 
 @pytest.mark.parametrize("deny", [True, False])
@@ -196,7 +197,7 @@ async def test_rejected_approval_never_requests_user_input(tmp_path: Path, deny:
             runtime, **KEY, **dict(request_id=request.request.request_id, approved=False)
         )
         await runtime.run(**KEY)
-    assert (await runtime.restore(**KEY)).next_operation() is None
+    assert (await runtime.restore(**KEY)).next_call() is None
     history = await runtime.history(**KEY)
     assert not any(
         isinstance(item.event, ToolCallDispatchedEvent) and item.event.tool_call_id == "question"
@@ -235,7 +236,7 @@ async def test_input_tool_expiry_uses_atomic_reply_receipt(
     advance_store_clock(monkeypatch, request.request.expires_at + timedelta(seconds=1))
     runtime = assemble(SqliteRuntimeStore(database), Provider(model_result(content="Done")), config)
     await runtime.run_ready()
-    assert (await runtime.restore(**KEY)).next_operation() is None
+    assert (await runtime.restore(**KEY)).next_call() is None
     history = await runtime.history(**KEY)
     result = next(item.event for item in history if isinstance(item.event, ToolCallFinishedEvent))
     assert result.outcome == ("succeeded" if accepted else "failed")
@@ -297,7 +298,7 @@ async def test_input_tool_recovers_across_persistence_interruption(
             tool_call_id=request.tool_call_id,
         )
     await runtime.run(**KEY)
-    assert (await runtime.restore(**KEY)).next_operation() is None
+    assert (await runtime.restore(**KEY)).next_call() is None
     events = [item.event for item in await runtime.history(**KEY)]
     assert sum(isinstance(event, ToolCallDispatchedEvent) for event in events) == 1
     assert sum(isinstance(event, ToolCallFinishedEvent) for event in events) == 1
@@ -455,7 +456,7 @@ async def test_custom_input_tool_and_call_observers_share_the_generic_path(tmp_p
         **KEY, request_id=request.request.request_id, result=3, tool_call_id=request.tool_call_id
     )
     await runtime.run(**KEY)
-    assert (await runtime.restore(**KEY)).next_operation() is None
+    assert (await runtime.restore(**KEY)).next_call() is None
     assert invocations == [EmptyArguments()]
     assert observed == []
     history = await runtime.history(**KEY)
@@ -479,7 +480,7 @@ async def test_invalid_input_tool_arguments_are_failed_results_not_blocked_waits
     await runtime.initialize()
     await runtime.submit_message(**KEY, content="Help")
     await runtime.run(**KEY)
-    assert (await runtime.restore(**KEY)).next_operation() is None
+    assert (await runtime.restore(**KEY)).next_call() is None
     history = await runtime.history(**KEY)
     assert not any(isinstance(item.event, ToolCallDispatchedEvent) for item in history)
     result = next(item.event for item in history if isinstance(item.event, ToolCallFinishedEvent))
@@ -655,7 +656,7 @@ async def test_tool_expiration_wins_against_delayed_client_submission(
         await asyncio.wait_for(enqueuing.wait(), 2)
         advance_store_clock(monkeypatch, request.request.expires_at + timedelta(seconds=1))
         await runtime.run(**KEY)
-        assert (await runtime.restore(**KEY)).next_operation() is None
+        assert (await runtime.restore(**KEY)).next_call() is None
     finally:
         resume.set()
     with pytest.raises(ValueError, match="different response"):
@@ -722,11 +723,11 @@ async def test_input_interceptor_failure_preserves_received_result(
         await runtime.run(**KEY)
     runtime = assemble(Provider(model_result(content="Done")))
     session = await runtime.restore(**KEY)
-    assert session.active_operation.blocked
-    assert session.active_operation.tool_result is None
+    assert session.active_call.blocked
+    assert session.active_call.tool_result is None
     saved = await store.read_response(**KEY, request_id=request.request.request_id)
     assert saved.outcome == ("succeeded" if accepted else "failed")
-    assert session.active_operation.failure.details == {"pending_result_id": saved.event_id}
+    assert session.active_call.failure.details == {"pending_result_id": saved.event_id}
     with pytest.raises(ValueError, match="cannot replace"):
         await runtime.resolve_operation(
             **KEY,
@@ -741,7 +742,7 @@ async def test_input_interceptor_failure_preserves_received_result(
         result=saved.result,
     )
     await runtime.run(**KEY)
-    assert (await runtime.restore(**KEY)).next_operation() is None
+    assert (await runtime.restore(**KEY)).next_call() is None
     assert len(calls) == 1
     results = [
         e.event for e in await runtime.history(**KEY) if isinstance(e.event, ToolCallFinishedEvent)

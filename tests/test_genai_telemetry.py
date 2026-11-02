@@ -9,9 +9,7 @@ from tool_arguments import EmptyArguments
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
-from dura_agent.core._async import best_effort, business_deadline
-from dura_agent.core.execution import CallContext
-from dura_agent.core.pipeline import compose_pipeline
+from dura_agent.core.execution import ModelRequest
 from dura_agent.core.profile import ResourceDocument
 from dura_agent.core.session import AgentSessionConfig
 from dura_agent.core.session.events import (
@@ -20,9 +18,7 @@ from dura_agent.core.session.events import (
     ToolCallDispatchedEvent,
 )
 from dura_agent.core.session.models import ModelSettings
-from dura_agent.core.tools import BoundTool, ToolExecutionError
 from dura_agent.core.tools.contracts import ToolCall
-from dura_agent.core.tools.function import FunctionTool
 from dura_agent.extensions import Extension
 from dura_agent.extensions.builtin.hitl import (
     ApprovalConfig,
@@ -31,6 +27,11 @@ from dura_agent.extensions.builtin.hitl import (
     hitl_extension,
 )
 from dura_agent.extensions.builtin.tools import builtin_tools_extension
+from dura_agent.runtime._async import best_effort, business_deadline
+from dura_agent.runtime.contracts import CallContext
+from dura_agent.runtime.pipeline import compose_pipeline
+from dura_agent.runtime.tools import BoundTool, ToolExecutionError
+from dura_agent.runtime.tools.function import FunctionTool
 
 try:
     from opentelemetry import trace
@@ -301,6 +302,7 @@ async def test_genai_cleanup_after_pipeline_side_effect_deadline_preserves_ambie
     context = CallContext(
         operation=model_call_request(session_id="session"),
         session_id="session",
+        model_request=ModelRequest(),
     )
 
     async def delayed(context, call_next):
@@ -372,7 +374,7 @@ async def test_hitl_closes_spans_and_restart_does_not_replay(
     await first.initialize()
     await first.submit_message(**KEY, content="Run")
     await first.run(**KEY)
-    assert (await first.restore(**KEY)).active_operation.waiting is not None
+    assert (await first.restore(**KEY)).active_call.pending_dispatch is not None
     spans = genai_spans(exporter)
     assert all(span.end_time for span in spans)
     assert not any(span.attributes["gen_ai.operation.name"] == "execute_tool" for span in spans)
@@ -408,7 +410,7 @@ async def test_hitl_closes_spans_and_restart_does_not_replay(
             restarted, **KEY, **dict(request_id=request.request.request_id, approved=True)
         )
     await restarted.run(**KEY)
-    assert (await restarted.restore(**KEY)).next_operation() is None
+    assert (await restarted.restore(**KEY)).next_call() is None
     all_spans = genai_spans(exporter)
     agents = [s for s in all_spans if s.attributes["gen_ai.operation.name"] == "invoke_agent"]
     assert len(agents) == 2
@@ -430,10 +432,10 @@ async def test_blocked_call_is_observed_in_events_without_a_run_status(telemetry
     await runtime.submit_message(**KEY, content="Run")
     assert await runtime.run(**KEY) is None
     session = await runtime.restore(**KEY)
-    assert session.active_operation.blocked
+    assert session.active_call.blocked
     wait = session.last_event
     assert isinstance(wait, ModelCallAwaitingEvent)
-    assert wait.dependencies == (session.active_operation.requested.event_id,)
+    assert wait.dependencies == (session.active_call.requested.event_id,)
     audits = [
         span
         for span in exporter.get_finished_spans()

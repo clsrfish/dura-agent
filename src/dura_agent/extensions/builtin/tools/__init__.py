@@ -5,7 +5,6 @@ from collections.abc import Sequence
 from pydantic import BaseModel, ConfigDict, Field
 
 from dura_agent.core.profile import ResourceDocument
-from dura_agent.core.tools import BoundTool
 from dura_agent.extensions.builtin.tools.echo import echo_tool
 from dura_agent.extensions.builtin.tools.skills import (
     LoadSkillResourceTool,
@@ -13,6 +12,7 @@ from dura_agent.extensions.builtin.tools.skills import (
     SkillCatalog,
 )
 from dura_agent.extensions.contracts import Extension
+from dura_agent.runtime.tools import BoundTool
 
 
 class BuiltinToolsConfig(BaseModel):

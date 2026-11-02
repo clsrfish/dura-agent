@@ -12,16 +12,17 @@ from pydantic import JsonValue
 from tool_arguments import EmptyArguments
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
-from dura_agent.core._async import best_effort
-from dura_agent.core.execution import CallContext, OperationHandler, RunContext
 from dura_agent.core.session.events import ModelCallFinishedEvent
-from dura_agent.core.storage import RunLeaseLostError
-from dura_agent.core.tools import BoundTool, ToolDefinition, ToolRegistry
+from dura_agent.core.tools import ToolDefinition
 from dura_agent.core.tools.contracts import ToolCall
-from dura_agent.core.tools.function import FunctionTool
 from dura_agent.host import Environment, InProcessHost
-from dura_agent.runtime import AgentRuntime
+from dura_agent.runtime._async import best_effort
+from dura_agent.runtime.contracts import CallContext, OperationHandler, RunContext
+from dura_agent.runtime.engine import AgentRuntime
 from dura_agent.runtime.execution.handler import build_operation_handler
+from dura_agent.runtime.storage import RunLeaseLostError
+from dura_agent.runtime.tools import BoundTool, ToolRegistry
+from dura_agent.runtime.tools.function import FunctionTool
 
 KEY = {"session_id": "session"}
 DEFINITION = ToolDefinition(
@@ -252,7 +253,7 @@ async def test_run_wrapper_cleanup_finishes_before_run_continues(
         action_called.set()
         return ModelCallFinishedEvent(
             session_id="session",
-            operation_id=context.call.operation.operation_id,
+            operation_id=context.operation.operation_id,
             content="done",
         )
 

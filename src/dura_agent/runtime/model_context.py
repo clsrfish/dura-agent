@@ -17,7 +17,7 @@ def build_model_request(
     """Pin durable calls to their request event, excluding later replies and input."""
     if operation.session_id != session.session_id:
         raise ValueError("model call request belongs to a different Session")
-    state = session.operations.get(operation.operation_id)
+    state = session.calls.get(operation.operation_id)
     prompt = None
     if state is not None and state.requested.parent_event_id is not None:
         if operation.prompt is None:
@@ -56,7 +56,7 @@ def project_model_events(
             break
         if (
             isinstance(event, ModelCallFinishedEvent | ToolCallFinishedEvent)
-            and session.operations[event.operation_id].requested.parent_event_id is not None
+            and session.calls[event.operation_id].requested.parent_event_id is not None
         ):
             continue
         if isinstance(event, UserMessageEvent | ModelCallFinishedEvent | ToolCallFinishedEvent):

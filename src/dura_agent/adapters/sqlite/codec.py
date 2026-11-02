@@ -6,7 +6,11 @@ import aiosqlite
 from pydantic import JsonValue, TypeAdapter
 
 from dura_agent.core.session import AgentSessionConfig
-from dura_agent.core.session.events import EVENT_ADAPTER, Event, SessionStartedEvent
+from dura_agent.core.session.events import (
+    EVENT_ADAPTER,
+    Event,
+    SessionStartedEvent,
+)
 from dura_agent.core.session.models import SessionBinding, SessionId
 from dura_agent.core.tools.contracts import ToolOutcome
 
