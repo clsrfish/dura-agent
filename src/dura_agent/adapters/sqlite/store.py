@@ -273,6 +273,8 @@ class SqliteRuntimeStore:
                     is not None
                 ):
                     raise ValueError("message event_id is already committed")
+                session = await self._read_session(connection, session_id)
+                session.validate_input(event)
             if isinstance(event, ToolCallFinishedEvent):
                 if not event.request_id:
                     raise ValueError("client tool result requires a pending request_id")
@@ -332,7 +334,7 @@ class SqliteRuntimeStore:
                         "correlation_id": waiting.correlation_id,
                     }
                 )
-                session.validate_reply(event)
+                session.validate_input(event)
             elif isinstance(event, ExtensionEvent):
                 if event.phase != "input" or event.in_reply_to is None:
                     raise ValueError("only extension replies may enter the inbox")
@@ -371,7 +373,7 @@ class SqliteRuntimeStore:
                 ):
                     raise ValueError("extension response event_id is already committed")
                 session = await self._read_session(connection, session_id)
-                session.validate_reply(event)
+                session.validate_input(event)
             cursor = await connection.execute(
                 """
                 INSERT OR IGNORE INTO inbox_events (
@@ -454,7 +456,7 @@ class SqliteRuntimeStore:
                     session = await self._read_session(connection, session_id)
                     if not isinstance(event, ExtensionEvent):
                         raise TypeError("response inbox entry has an invalid event type")
-                    session.validate_reply(event)
+                    session.validate_input(event)
                 stored = await self._insert_event(
                     connection,
                     session_id=session_id,

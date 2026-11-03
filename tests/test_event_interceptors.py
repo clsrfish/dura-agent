@@ -8,6 +8,7 @@ from test_child_operations import Provider, assemble, call, pending
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.core.execution import ChildCallRequest, Continue, Reject, Wait
+from dura_agent.core.session.agent_session import AgentSession
 from dura_agent.core.session.events import (
     EVENT_ADAPTER,
     CallAwaitingEvent,
@@ -208,6 +209,88 @@ async def test_extension_reply_identity_and_subscription_are_checked_atomically(
     await runtime.run_ready()
     assert await runtime.history(session_id="session") == history
     assert (await runtime.submit_event(reply_to(request))).created
+
+
+@pytest.mark.parametrize(
+    "fault", ["unknown", "foreign", "self", "unfinished", "duplicate", "blank"]
+)
+async def test_reply_prerequisites_are_rejected_before_inbox_acceptance(tmp_path, fault):
+    database = tmp_path / "runtime.db"
+    store = SqliteRuntimeStore(database)
+    effects = []
+    runtime = runtime_for(store, effects, call())
+    await runtime.initialize()
+    await runtime.submit_message(session_id="session", content="Work")
+    await runtime.run(session_id="session")
+    foreign = await runtime.create_session(session_id="foreign")
+    request = await request_event(runtime)
+    session = await runtime.restore(session_id="session")
+    reply = reply_to(request)
+    dependencies = {
+        "unknown": ("missing",),
+        "foreign": (foreign.history[0].event_id,),
+        "self": (reply.event_id,),
+        "unfinished": (request.event_id,),
+        "duplicate": (session.history[0].event_id, session.history[0].event_id),
+        "blank": (" ",),
+    }[fault]
+    invalid = reply.model_copy(update={"dependencies": dependencies})
+    before = await runtime.history(session_id="session")
+    for action in (
+        lambda: session.validate_input(invalid),
+        lambda: session.apply(invalid),
+        lambda: AgentSession.from_history((*session.history, invalid)),
+    ):
+        with pytest.raises(ValueError):
+            action()
+    with pytest.raises(ValueError):
+        await runtime.submit_event(invalid)
+    async with store._connect() as connection:
+        rows = await connection.execute(
+            """SELECT COUNT(*) FROM inbox_events
+               WHERE json_extract(event_json, '$.in_reply_to') = ?""",
+            (request.event_id,),
+        )
+        assert (await rows.fetchone())[0] == 0
+    await runtime.run(session_id="session")
+    assert await runtime.history(session_id="session") == before
+    assert effects == []
+    runtime = runtime_for(SqliteRuntimeStore(database), effects, model_result(content="Done"))
+    assert (await runtime.submit_event(reply)).created
+    assert not (await runtime.submit_event(reply_to(request))).created
+    await runtime.run(session_id="session")
+    assert effects == ["effect"]
+    assert (await runtime.restore(session_id="session")).next_call() is None
+
+
+async def test_reply_prerequisites_can_reference_completed_calls_and_committed_facts(tmp_path):
+    store = SqliteRuntimeStore(tmp_path / "runtime.db")
+    effects = []
+    runtime = runtime_for(store, effects, call(), model_result(content="Done"))
+    await runtime.initialize()
+    await runtime.submit_message(session_id="session", content="Work")
+    await runtime.run(session_id="session")
+    session = await runtime.restore(session_id="session")
+    request = await request_event(runtime)
+    model = next(call for call in session.calls.values() if call.requested.kind == "model")
+    reply = reply_to(request).model_copy(
+        update={
+            "dependencies": (
+                session.history[0].event_id,
+                model.requested.event_id,
+                model.result.event_id,
+            )
+        }
+    )
+    session.validate_input(reply)
+    assert session.apply(reply).extension_events[-1] == reply
+    assert (await runtime.submit_event(reply)).created
+    await runtime.run(session_id="session")
+    assert effects == ["effect"]
+    restored = await runtime.restore(session_id="session")
+    assert restored.next_call() is None
+    assert reply in restored.extension_events
+    assert AgentSession.from_history(restored.history).history == restored.history
 
 
 async def test_extension_reply_goes_to_its_source_session_and_not_the_display_session(tmp_path):
@@ -717,23 +800,36 @@ async def test_invalid_extension_output_cannot_commit_partial_facts(tmp_path, fa
 
 
 @pytest.mark.parametrize("phase", ["before", "after"])
-async def test_live_interceptor_version_must_match_the_saved_binding(tmp_path, phase):
+@pytest.mark.parametrize("fault", ["id", "version", "phases", "binding"])
+async def test_live_interceptor_must_match_its_binding_when_earlier_steps_mutate_it(
+    tmp_path, phase, fault
+):
     invoked = []
 
     class Target:
-        id, version, binding, phases = "target", "1", {}, (phase,)
+        id, version, binding, phases = "target", "1", {"enabled": True}, (phase,)
 
         async def intercept(self, context):
             invoked.append(context)
             return Continue(events=(context.event("unexpected", None),))
 
     target = Target()
+    original = getattr(target, fault)
 
     class MutateVersion:
         id, version, binding, phases = "mutate-version", "1", {}, ("before",)
 
         async def intercept(self, context):
-            target.version = "2"
+            setattr(
+                target,
+                fault,
+                {
+                    "id": "substituted",
+                    "version": "2",
+                    "phases": ("after",) if phase == "before" else ("before",),
+                    "binding": {"enabled": 1},
+                }[fault],
+            )
             return Continue()
 
     effects = []
@@ -747,7 +843,7 @@ async def test_live_interceptor_version_must_match_the_saved_binding(tmp_path, p
     await runtime.submit_message(session_id="session", content="Work")
     with pytest.raises(ValueError, match="implementation does not match Session binding"):
         await runtime.run(session_id="session")
-    target.version = "1"
+    setattr(target, fault, original)
     session = await runtime.restore(session_id="session")
     operation = session.calls["effect"]
     assert not invoked and not session.extension_events
@@ -757,6 +853,81 @@ async def test_live_interceptor_version_must_match_the_saved_binding(tmp_path, p
     else:
         assert effects == ["effect"] and operation.dispatch is not None
         assert operation.blocked and not operation.finished
+
+
+@pytest.mark.parametrize("hook", ["model_call", "tool_call"])
+@pytest.mark.parametrize("phase", ["before", "after"])
+@pytest.mark.parametrize("change", ["remove", "switch"])
+async def test_saved_interceptor_phase_cannot_be_silently_removed(tmp_path, hook, phase, change):
+    invoked = []
+
+    class Policy:
+        id, version, binding, phases = "policy", "1", {}, (phase,)
+
+        async def intercept(self, context):
+            invoked.append(context.phase)
+            return Reject(reason="Denied") if phase == "before" else Continue()
+
+    policy = Policy()
+    store = SqliteRuntimeStore(tmp_path / "runtime.db")
+    effects = []
+    runtime = assemble(
+        store,
+        effects,
+        call(),
+        model_result(content="Done"),
+        config=HitlConfig(input=InputConfig()),
+        extra=(
+            Extension(
+                id="policy", version="1", **{hook: CallContributions(interceptors=(policy,))}
+            ),
+        ),
+    )
+    await runtime.initialize()
+    await runtime.submit_message(session_id="session", content="Work")
+    policy.phases = () if change == "remove" else ("after" if phase == "before" else "before",)
+    with pytest.raises(ValueError, match=r"binding|phases"):
+        await runtime.run(session_id="session")
+    assert not invoked and effects == []
+    policy.phases = (phase,)
+    session = await runtime.restore(session_id="session")
+    failed = next(
+        call
+        for call in session.calls.values()
+        if call.requested.kind == ("model" if hook == "model_call" else "tool")
+    )
+    assert failed.outcome == "failed" and failed.dispatch is None
+    assert session.binding.interceptor_version(hook=hook, source_id=policy.id, phase=phase) == "1"
+
+
+@pytest.mark.parametrize("phase", ["before", "after"])
+async def test_interceptor_cannot_change_its_own_bound_phase_and_commit_output(tmp_path, phase):
+    class SelfChanging:
+        id, version, binding, phases = "self-changing", "1", {}, (phase,)
+
+        async def intercept(self, context):
+            self.phases = ("after",) if phase == "before" else ("before",)
+            return Continue(events=(context.event("should-not-commit", None),))
+
+    policy = SelfChanging()
+    effects = []
+    runtime = runtime_for(
+        SqliteRuntimeStore(tmp_path / "runtime.db"), effects, call(), policies=(policy,)
+    )
+    await runtime.initialize()
+    await runtime.submit_message(session_id="session", content="Work")
+    with pytest.raises(ValueError, match="implementation does not match Session binding"):
+        await runtime.run(session_id="session")
+    policy.phases = (phase,)
+    restored = await runtime.restore(session_id="session")
+    assert restored.extension_events == []
+    operation = restored.calls["effect"]
+    if phase == "before":
+        assert effects == [] and operation.outcome == "failed"
+        assert operation.dispatch is None
+    else:
+        assert effects == ["effect"] and operation.blocked
+        assert operation.result is None
 
 
 async def test_nonfinite_extension_input_is_rejected_before_serialization(tmp_path):

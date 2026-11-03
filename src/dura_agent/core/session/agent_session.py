@@ -205,10 +205,15 @@ class AgentSession:
             raise ValueError("child references an unknown or non-request parent event")
         return parent.model_copy(deep=True)
 
-    def validate_reply(self, event: ToolCallFinishedEvent | ExtensionEvent) -> None:
-        """Check a submitted answer without committing it to history."""
+    def validate_input(
+        self, event: UserMessageEvent | ToolCallFinishedEvent | ExtensionEvent
+    ) -> None:
+        """Check a submitted message or answer without committing it to history."""
         if event.session_id != self.session_id:
-            raise ValueError("reply belongs to a different Session")
+            raise ValueError("input belongs to a different Session")
+        self._pending_dependencies(event)
+        if isinstance(event, UserMessageEvent):
+            return
         if isinstance(event, ExtensionEvent):
             request = next(
                 (
@@ -218,10 +223,7 @@ class AgentSession:
                 ),
                 None,
             )
-            if request is None or any(
-                dependency in {request.event_id for request in self.pending_requests}
-                for dependency in event.dependencies
-            ):
+            if request is None:
                 raise ValueError("extension event does not match a pending wait")
             request.validate_reply(event)
             return
@@ -234,24 +236,33 @@ class AgentSession:
         ):
             raise ValueError("request is no longer pending")
 
+    def _pending_dependencies(self, event: DurableEvent) -> tuple[str, ...]:
+        """Check prerequisite references and return the unfinished request IDs."""
+        validate_dependencies(event.dependencies)
+        if event.event_id in event.dependencies:
+            raise ValueError("an event cannot depend on itself")
+        event_ids = {fact.event_id for fact in self._history}
+        if any(dependency not in event_ids for dependency in event.dependencies):
+            raise ValueError("event dependency references an unknown or future event")
+        pending = {request.event_id for request in pending_requests(self._history)}
+        dependencies = tuple(key for key in event.dependencies if key in pending)
+        if dependencies and not isinstance(event, CallRequestedEvent | CallAwaitingEvent):
+            raise ValueError("event dependencies must finish before committing this fact")
+        return dependencies
+
     def _apply_event(self, event: Event) -> None:
         if not isinstance(event, DurableEvent):
             raise TypeError("Session transitions require domain events")
+        dependencies = self._pending_dependencies(event)
         if not self._history:
             if not isinstance(event, SessionStartedEvent):
                 raise ValueError("Session history must start with its creation fact")
-            validate_dependencies(event.dependencies)
-            if event.dependencies:
-                raise ValueError("event dependency references an unknown or future event")
             self._history.append(event)
             return
         calls = self.calls
         current = self._current_call(calls)
         active = current.requested.operation_id if current is not None else None
         requests = {request.event_id: request for request in pending_requests(self._history)}
-
-        def pending_dependencies(fact: DurableEvent) -> tuple[str, ...]:
-            return tuple(key for key in fact.dependencies if key in requests)
 
         def call_for(operation_id: str) -> Call:
             call = calls.get(operation_id)
@@ -264,13 +275,6 @@ class AgentSession:
         event_ids = {fact.event_id for fact in self._history}
         if event.event_id in event_ids:
             raise ValueError("duplicate event_id")
-        validate_dependencies(event.dependencies)
-        if any(dependency not in event_ids for dependency in event.dependencies):
-            raise ValueError("event dependency references an unknown or future event")
-        if not isinstance(event, CallRequestedEvent | CallAwaitingEvent) and pending_dependencies(
-            event
-        ):
-            raise ValueError("event dependencies must finish before committing this fact")
         if isinstance(event, SessionStartedEvent):
             raise ValueError("Session creation must be the first event")
         if isinstance(event, ExtensionEvent):
@@ -283,7 +287,7 @@ class AgentSession:
                 )
                 if not isinstance(request, ExtensionEvent):
                     raise ValueError("extension input references an unknown request")
-                self.validate_reply(event)
+                self.validate_input(event)
         child_output = (
             isinstance(event, CallResultEvent)
             and call_for(event.operation_id).requested.parent_event_id is not None
@@ -342,7 +346,7 @@ class AgentSession:
                     raise ValueError("child operation reuses a tool call identity")
             elif active is not None:
                 raise ValueError("cannot request an operation while another is active")
-            for dependency in pending_dependencies(event):
+            for dependency in dependencies:
                 prerequisite = requests[dependency]
                 if parent is None:
                     raise ValueError("a root call cannot depend on an unfinished call")
@@ -370,10 +374,9 @@ class AgentSession:
                     if event.source_id is not None
                     else None
                 )
-                pending = pending_dependencies(event)
-                if not pending:
+                if not dependencies:
                     raise ValueError("a wait requires at least one unfinished dependency")
-                for dependency in pending:
+                for dependency in dependencies:
                     prerequisite = requests[dependency]
                     if isinstance(prerequisite, CallRequestedEvent):
                         child = call_for(prerequisite.operation_id)

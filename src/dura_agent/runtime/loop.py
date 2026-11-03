@@ -14,6 +14,7 @@ from dura_agent.core.execution import (
     AfterInterception,
     BeforeInterception,
     Continue,
+    InterceptionPhase,
     Interceptor,
     InterceptorContext,
     ModelRequest,
@@ -36,6 +37,7 @@ from dura_agent.core.session.events import (
     ToolCallDispatchedEvent,
     ToolCallFinishedEvent,
 )
+from dura_agent.core.session.models import InterceptorBinding, SessionBinding
 from dura_agent.core.tools import ToolDefinition
 from dura_agent.runtime._async import business_deadline, cancel_and_join
 from dura_agent.runtime.contracts import (
@@ -43,6 +45,7 @@ from dura_agent.runtime.contracts import (
     OperationHandler,
     OperationResult,
     RunContext,
+    bind_interceptors,
 )
 from dura_agent.runtime.model_context import build_model_request
 from dura_agent.runtime.pipeline import PipelineHandler, PipelineWrapper, compose_pipeline
@@ -166,15 +169,14 @@ async def run_loop(
                 current_session,
                 active.requested.operation_id,
                 record_events,
-                ()
-                if saved_result is not None or active.dispatch is not None
-                else model_call_interceptors
+                model_call_interceptors
                 if active.requested.kind == "model"
                 else tool_call_interceptors,
                 lease_lost,
                 operation_timeout_seconds,
                 model_request,
                 run,
+                saved_result is not None or active.dispatch is not None,
                 execute_operation,
             )
         except (asyncio.CancelledError, RunLeaseLostError):
@@ -476,6 +478,37 @@ def _validate_result(operation: CallRequestedEvent, result: OperationResult) -> 
     return result
 
 
+def _validate_interceptors(
+    bindings: tuple[InterceptorBinding, ...],
+    interceptors: Sequence[Interceptor],
+    hook: Literal["model_call", "tool_call"],
+) -> None:
+    actual = bind_interceptors(
+        interceptors if hook == "model_call" else (),
+        interceptors if hook == "tool_call" else (),
+    )
+    if not SessionBinding(interceptors=bindings).matches(SessionBinding(interceptors=actual)):
+        raise ValueError("interceptor implementation does not match Session binding")
+
+
+def _bound_interceptors(
+    session: AgentSession,
+    operation: CallRequestedEvent,
+    interceptors: Sequence[Interceptor],
+    phase: InterceptionPhase,
+) -> tuple[tuple[Interceptor, InterceptorBinding], ...]:
+    hook: Literal["model_call", "tool_call"] = (
+        "model_call" if operation.kind == "model" else "tool_call"
+    )
+    bindings = tuple(item for item in session.binding.interceptors if item.hook == hook)
+    _validate_interceptors(bindings, interceptors, hook)
+    return tuple(
+        (interceptor, binding)
+        for interceptor, binding in zip(interceptors, bindings, strict=True)
+        if phase in binding.phases
+    )
+
+
 async def _intercept_before(
     current_session: Callable[[], AgentSession],
     operation_id: str,
@@ -485,10 +518,12 @@ async def _intercept_before(
     operation_timeout_seconds: float,
     model_request: ModelRequest | None,
     run: RunContext,
+    resume: bool,
     terminal: OperationHandler,
 ) -> Continue | Reject | Wait:
     def step(
         interceptor: Interceptor,
+        binding: InterceptorBinding,
     ) -> PipelineWrapper[str, Continue | Reject | Wait]:
         async def intercept(
             operation_id: str,
@@ -496,9 +531,8 @@ async def _intercept_before(
         ) -> Continue | Reject | Wait:
             session = current_session()
             current = session.calls[operation_id]
-            context = _before_context(session, current, interceptor.id, model_request, run)
-            if context.source_version != interceptor.version:
-                raise ValueError("interceptor implementation does not match Session binding")
+            _validate_interceptors((binding,), (interceptor,), binding.hook)
+            context = _before_context(session, current, binding.id, model_request, run)
             original = deepcopy(context)
             decision = await _await_with_lease(
                 partial(interceptor.intercept, context),
@@ -506,6 +540,7 @@ async def _intercept_before(
                 lease_lost,
                 operation_timeout_seconds,
             )
+            _validate_interceptors((binding,), (interceptor,), binding.hook)
             _validate_interceptor_context(context, current.requested, model_request)
             if context != original:
                 raise ValueError("interceptors cannot mutate their continuation context")
@@ -530,10 +565,15 @@ async def _intercept_before(
             )
         return decision
 
-    return await compose_pipeline(
-        execute,
-        tuple(step(item) for item in interceptors if "before" in item.phases),
-    )(operation_id)
+    session = current_session()
+    steps = (
+        ()
+        if resume
+        else _bound_interceptors(
+            session, session.calls[operation_id].requested, interceptors, "before"
+        )
+    )
+    return await compose_pipeline(execute, tuple(step(*item) for item in steps))(operation_id)
 
 
 def _before_context(
@@ -666,24 +706,21 @@ async def _intercept_after(
 ) -> tuple[ExtensionEvent, ...]:
     def step(
         interceptor: Interceptor,
+        binding: InterceptorBinding,
     ) -> PipelineWrapper[AfterInterception, tuple[ExtensionEvent, ...]]:
         async def intercept(
             original: AfterInterception,
             call_next: PipelineHandler[AfterInterception, tuple[ExtensionEvent, ...]],
         ) -> tuple[ExtensionEvent, ...]:
+            _validate_interceptors((binding,), (interceptor,), binding.hook)
             context = replace(
                 deepcopy(original),
-                source_id=interceptor.id,
-                source_version=session.binding.interceptor_version(
-                    hook="model_call" if operation.kind == "model" else "tool_call",
-                    source_id=interceptor.id,
-                    phase="after",
-                ),
+                source_id=binding.id,
+                source_version=binding.version,
             )
-            if context.source_version != interceptor.version:
-                raise ValueError("interceptor implementation does not match Session binding")
             expected = deepcopy(context)
             decision = await interceptor.intercept(context)
+            _validate_interceptors((binding,), (interceptor,), binding.hook)
             _validate_interceptor_context(context, operation, model_request)
             if context.result != result:
                 raise ValueError("interceptors cannot mutate a call result")
@@ -720,7 +757,10 @@ async def _intercept_after(
         correlation_id=cause.correlation_id,
     )
     return await compose_pipeline(
-        no_events, tuple(step(item) for item in interceptors if "after" in item.phases)
+        no_events,
+        tuple(
+            step(*item) for item in _bound_interceptors(session, operation, interceptors, "after")
+        ),
     )(context)
 
 

@@ -10,7 +10,11 @@ from test_event_runtime import KEY, Provider, effect_tool, requested_call
 
 from dura_agent.adapters.sqlite import SqliteRuntimeStore
 from dura_agent.composition import create_runtime
-from dura_agent.core.session.events import ToolCallDispatchedEvent, ToolCallFinishedEvent
+from dura_agent.core.session.events import (
+    ToolCallDispatchedEvent,
+    ToolCallFinishedEvent,
+    UserMessageEvent,
+)
 from dura_agent.extensions import Extension
 from dura_agent.extensions.builtin.hitl import ApprovalConfig, ApprovalInterceptor
 from dura_agent.extensions.contracts import CallContributions
@@ -58,6 +62,48 @@ async def waiting_runtime(store, expires_at):
         result={"approved": True},
     )
     return runtime, calls, request, response
+
+
+@pytest.mark.parametrize("kind", ["tool-result", "message"])
+@pytest.mark.parametrize("dependency", ["unknown", "unfinished", "completed"])
+async def test_all_inbox_inputs_share_domain_dependency_validation(tmp_path, kind, dependency):
+    store = SqliteRuntimeStore(tmp_path / "runtime.db")
+    runtime, effects, dispatch, response = await waiting_runtime(
+        store, datetime.now(UTC) + timedelta(minutes=1)
+    )
+    session = await runtime.restore(**KEY)
+    dependencies = {
+        "unknown": ("missing",),
+        "unfinished": (session.active_call.requested.event_id,),
+        "completed": (session.history[0].event_id,),
+    }[dependency]
+    event = (
+        ToolCallFinishedEvent(**KEY, **response, outcome="succeeded", dependencies=dependencies)
+        if kind == "tool-result"
+        else UserMessageEvent(**KEY, content="Queued message", dependencies=dependencies)
+    )
+    before = await runtime.history(**KEY)
+    if dependency == "completed":
+        session.validate_input(event)
+        assert (await store.enqueue(**KEY, event=event)).created
+    else:
+        with pytest.raises(ValueError):
+            session.validate_input(event)
+        with pytest.raises(ValueError):
+            await store.enqueue(**KEY, event=event)
+        assert await runtime.history(**KEY) == before
+        async with store._connect() as connection:
+            row = await connection.execute(
+                "SELECT COUNT(*) FROM inbox_events WHERE event_id = ?", (event.event_id,)
+            )
+            assert (await row.fetchone())[0] == 0
+    assert effects == []
+    if kind == "message" or dependency != "completed":
+        await runtime.submit_tool_result(**KEY, **response)
+    await runtime.run(**KEY)
+    assert effects
+    result = (await runtime.restore(**KEY)).calls[dispatch.operation_id].result
+    assert result.outcome == "succeeded"
 
 
 async def test_expiration_wins_against_reply_delayed_before_enqueue(tmp_path, monkeypatch):

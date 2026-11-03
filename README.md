@@ -388,7 +388,15 @@ Python implementations are trusted code, not immutable or sandboxed.
 Durable contributions remain bound by hook point, interceptor identity,
 version and configuration. Interceptor IDs must be unique within a point;
 the same ID can appear in both call points. Moving an interceptor between points
-invalidates the old Session binding. Call/run-wrapper extensions also bind their hook
+invalidates the old Session binding. Execution order and before/after selection
+come from the Session's fixed bindings, not the live implementation's `phases`.
+Runtime checks live identity, version, phases and JSON configuration against the
+binding before constructing a chain and around each interceptor invocation.
+Changing metadata, including a change made by an earlier interceptor, raises an
+explicit error instead of silently removing or relocating a policy check.
+Recovery with a dispatched call or staged result still skips the before chain;
+it never replays approval checks for execution already started.
+Call/run-wrapper extensions also bind their hook
 point, identity, version and
 Profile configuration; programmatic wrapper authors must bump the extension
 version when behavior or configuration changes. Minimal internal failure
@@ -472,6 +480,13 @@ recorded tool call; reserving the same ID cannot authorize different input.
 leaving the original unchanged. Replay uses the same transition rules. Runtime
 computes this next state before append, then adopts it after a successful commit.
 The store checks writes against the same domain rules inside its transaction.
+`Session.validate_input()` checks messages and replies without committing them.
+It shares prerequisite validation with `Session.apply()`: dependency IDs must be
+nonblank, unique, not self-referential, and already present in the same Session.
+An incoming message or reply cannot depend on an unfinished request; completed
+calls, answered extension requests and already committed ordinary facts are valid
+prerequisites. Invalid input is rejected before insertion into the inbox, leaving
+the request available for a corrected reply.
 Failed transitions and failed writes do not
 partially advance the current Session. Each interceptor reads the latest committed
 state, including facts and children from preceding interceptors.
@@ -863,7 +878,9 @@ await runtime.submit_event(
 
 The store checks the original Session/operation, source/version, reply name,
 data version and live wait atomically, and deduplicates replies. An accepted reply
-is promoted from the inbox; the waiting interceptor runs again only after every
+has its prerequisites validated by the same Session rule used for event
+application, so unknown or future dependencies cannot create an unpromotable inbox
+entry. It is promoted from the inbox; the waiting interceptor runs again only after every
 dependency finishes. Replies may arrive in any order, including while a child is
 active. Partial progress is durable and survives a restart. The interceptor
 reads its request and reply from `context.events` and decides whether
