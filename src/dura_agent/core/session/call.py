@@ -225,6 +225,19 @@ class Call:
             raise ValueError("queued child failure must be caused by its failed parent")
 
     def validate_fact(self, event: Event) -> None:
+        self._validate_transition(event)
+        if isinstance(event, ToolCallFinishedEvent) and event.outcome == "unknown":
+            raise ValueError("an uncertain receipt cannot finish a call")
+
+    def validate_result(self, event: CallResultEvent) -> CallResultEvent:
+        """Accept a provisional result without treating an unknown receipt as final."""
+        validated = EVENT_ADAPTER.validate_python(event.model_dump(mode="python"), strict=True)
+        if not isinstance(validated, CallResultEvent):
+            raise ValueError("execution output must be a call result")
+        self._validate_transition(validated)
+        return validated
+
+    def _validate_transition(self, event: Event) -> None:
         self._validate_ownership(event)
         if not isinstance(
             event, ExtensionEvent | CallAwaitingEvent | ToolCallDispatchedEvent | CallResultEvent
@@ -273,15 +286,12 @@ class Call:
             or (isinstance(event, CallResultEvent) and event.outcome != "failed")
         ) and any(not Call(child, self.history).finished for child in self.children):
             raise ValueError("execution must wait for pending child operations")
-        if isinstance(event, CallResultEvent):
-            if event.outcome == "unknown":
-                raise ValueError("an uncertain receipt cannot finish a call")
-            if (
-                isinstance(event, ToolCallFinishedEvent)
-                and self.dispatch is None
-                and event.outcome != "failed"
-            ):
-                raise ValueError("an undispatched tool call can only finish as failed")
+        if (
+            isinstance(event, ToolCallFinishedEvent)
+            and self.dispatch is None
+            and event.outcome != "failed"
+        ):
+            raise ValueError("an undispatched tool call can only finish as failed")
         if isinstance(event, ExtensionEvent):
             if event.hook != f"{self.requested.kind}_call":
                 raise ValueError("extension event hook does not match operation")

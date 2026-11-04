@@ -161,7 +161,11 @@ class RuntimeStore(Protocol):
         lease_seconds: int,
         event: CallResultEvent,
     ) -> CallResultEvent:
-        """Save execution output under the lease without publishing Finished to history."""
+        """Validate and save a call's candidate under its lease, without committing Finished.
+
+        Kind, identity, prerequisites and receipt constraints must match the active call.
+        Unknown tool receipts and truncated model output may be staged for confirmation.
+        """
         ...
 
     async def append(

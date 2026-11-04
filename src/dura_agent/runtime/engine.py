@@ -518,14 +518,39 @@ class AgentRuntime:
         if lease_lost.is_set():
             raise RunLeaseLostError(f"run lease lost for {session.session_id}")
         updated = session.apply(*events)
-        envelopes = await self._store.append(
-            session_id=session.session_id,
-            owner=owner,
-            lease_seconds=self._run_lease_seconds,
-            expected_next_index=session.next_event_index,
-            events=events,
-            consume_result=consume_result,
-        )
+        try:
+            envelopes = await self._store.append(
+                session_id=session.session_id,
+                owner=owner,
+                lease_seconds=self._run_lease_seconds,
+                expected_next_index=session.next_event_index,
+                events=events,
+                consume_result=consume_result,
+            )
+        except Exception:
+            try:
+                envelopes = await self._store.read_history(
+                    session_id=session.session_id,
+                    index=session.next_event_index,
+                )
+                committed = (
+                    _unwrap_events(
+                        envelopes,
+                        session_id=session.session_id,
+                        start_index=session.next_event_index,
+                    )
+                    == updated.history[session.next_event_index :]
+                )
+            except Exception:
+                logger.exception("cannot confirm failed append for %s", session.session_id)
+                committed = False
+            if not committed:
+                raise
+            logger.warning(
+                "append failed but its complete event batch is committed for %s",
+                session.session_id,
+                exc_info=True,
+            )
         if (
             _unwrap_events(
                 envelopes, session_id=session.session_id, start_index=session.next_event_index

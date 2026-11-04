@@ -480,6 +480,12 @@ recorded tool call; reserving the same ID cannot authorize different input.
 leaving the original unchanged. Replay uses the same transition rules. Runtime
 computes this next state before append, then adopts it after a successful commit.
 The store checks writes against the same domain rules inside its transaction.
+Result staging uses `Session.validate_result()` and Call's lifecycle rules:
+candidate data, call kind, identity, dependencies and tool receipt must match
+before the inbox changes. Unknown tool receipts and truncated model output can
+be staged for confirmation without becoming final facts. Runtime checks the same
+rule before calling the store; a custom storage implementation does not remove
+that execution-boundary check.
 `Session.validate_input()` checks messages and replies without committing them.
 It shares prerequisite validation with `Session.apply()`: dependency IDs must be
 nonblank, unique, not self-referential, and already present in the same Session.
@@ -490,6 +496,13 @@ the request available for a corrected reply.
 Failed transitions and failed writes do not
 partially advance the current Session. Each interceptor reads the latest committed
 state, including facts and children from preceding interceptors.
+If append raises, the commit boundary reads history from the expected next index.
+Only an exact match of the complete batch confirms a lost acknowledgement;
+Runtime logs the append failure and adopts and publishes the committed facts.
+An empty, different or unreadable suffix preserves the original append error.
+Final commit errors propagate outside the execution-failure handler, so they
+cannot manufacture a failed result or confirmation wait from a stale Session.
+A later run reuses any staged result without repeating the Provider or tool.
 
 `RuntimeStore.read_session_start()` returns the original `SessionStartedEvent` for
 existence and binding checks. The SQLite adapter validates its internal query

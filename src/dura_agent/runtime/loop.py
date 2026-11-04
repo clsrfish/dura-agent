@@ -290,7 +290,7 @@ async def run_loop(
                         "correlation_id": active.requested.correlation_id,
                     }
                 )
-                session.apply(result)
+                result = session.validate_result(result)
                 saved_result = await stage_result(result)
             if isinstance(result, ToolCallFinishedEvent) and result.outcome == "unknown":
                 await record_events(
@@ -342,7 +342,6 @@ async def run_loop(
                     lease_lost,
                     operation_timeout_seconds,
                 )
-            await finish_result(result, facts)
         except (asyncio.CancelledError, RunLeaseLostError):
             raise
         except Exception as error:
@@ -373,6 +372,7 @@ async def run_loop(
                 )
             raise
 
+        await finish_result(result, facts)
         operations_processed += 1
 
 

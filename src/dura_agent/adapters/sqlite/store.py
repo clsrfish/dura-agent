@@ -565,13 +565,7 @@ class SqliteRuntimeStore:
                     connection, session_id=session_id, owner=owner, lease_seconds=lease_seconds
                 )
                 session = await self._read_session(connection, session_id)
-                active = session.active_call
-                if (
-                    active is None
-                    or active.requested.operation_id != event.operation_id
-                    or active.blocked
-                ):
-                    raise ValueError("result does not belong to a runnable operation")
+                event = session.validate_result(event)
                 previous = await self._pending_result(connection, session_id, event.operation_id)
                 if previous is not None:
                     if previous != event:

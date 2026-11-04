@@ -250,6 +250,21 @@ class AgentSession:
             raise ValueError("event dependencies must finish before committing this fact")
         return dependencies
 
+    def validate_result(self, event: CallResultEvent) -> CallResultEvent:
+        """Validate execution output before staging, without adding a final fact."""
+        if event.session_id != self.session_id:
+            raise ValueError("event belongs to a different agent session")
+        call = self.active_call
+        if call is None or call.blocked or event.operation_id != call.requested.operation_id:
+            raise ValueError("result does not belong to a runnable operation")
+        result = call.validate_result(event)
+        self._pending_dependencies(result)
+        if any(fact.event_id == result.event_id for fact in self._history):
+            raise ValueError("result event_id is already committed")
+        if result.outcome != "unknown":
+            self.apply(result)
+        return result
+
     def _apply_event(self, event: Event) -> None:
         if not isinstance(event, DurableEvent):
             raise TypeError("Session transitions require domain events")

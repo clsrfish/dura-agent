@@ -505,7 +505,7 @@ async def test_runtime_checks_append_receipt_before_using_next_session(tmp_path,
 
 
 @pytest.mark.parametrize("after_commit", [False, True])
-async def test_failed_append_keeps_current_session_unadvanced(tmp_path, monkeypatch, after_commit):
+async def test_append_outcome_is_confirmed_from_history(tmp_path, monkeypatch, after_commit):
     snapshots = []
     apply_events = AgentSession.apply
 
@@ -535,13 +535,16 @@ async def test_failed_append_keeps_current_session_unadvanced(tmp_path, monkeypa
     runtime = runtime_for(store)
     await runtime.initialize()
     await runtime.submit_message(session_id="session", content="Run")
-    with pytest.raises(RuntimeError, match="append interrupted"):
+    if after_commit:
         await runtime.run(session_id="session")
+    else:
+        with pytest.raises(RuntimeError, match="append interrupted"):
+            await runtime.run(session_id="session")
     current, proposed = snapshots[0]
     assert current.active_call is None and len(current.history) == 2
     assert proposed.active_call is not None and len(proposed.history) == 3
     history = await runtime.history(session_id="session")
-    assert tuple(item.event for item in history) == (
+    assert tuple(item.event for item in history[: len(proposed.history)]) == (
         proposed.history if after_commit else current.history
     )
     await runtime.run_ready()
