@@ -32,6 +32,8 @@ def test_domain_has_no_outward_dependencies():
             "dura_agent.application",
             "dura_agent.extensions",
             "dura_agent.infrastructure",
+            "dura_agent.cli",
+            "dura_agent.__main__",
             "dura_agent.codec",
             "dura_agent.testing",
             "sqlite3",
@@ -47,6 +49,8 @@ def test_application_uses_ports_instead_of_concrete_infrastructure():
         "dura_agent.application",
         (
             "dura_agent.infrastructure",
+            "dura_agent.cli",
+            "dura_agent.__main__",
             "dura_agent.testing",
             "sqlite3",
         ),

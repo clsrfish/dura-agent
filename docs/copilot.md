@@ -5,6 +5,9 @@ Provider port using one non-streaming `litellm.acompletion` invocation. It does
 not execute tools, own a conversation, or replace Runtime's persistence and
 recovery. LiteLLM remains an optional infrastructure dependency, outside the domain.
 
+For the installed application commands, see the [CLI guide](cli.md).
+The standalone example below demonstrates one explicitly composed arithmetic tool.
+
 ## Installation and authentication
 
 From this checkout:

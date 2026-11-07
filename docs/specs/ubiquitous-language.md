@@ -610,6 +610,9 @@ attempts must never change accepted state.
 
 ## Implementation layering
 
+The [CLI](../cli.md) is a thin inbound adapter and composition root. It delegates
+execution and confirmation to Runtime and does not add domain concepts.
+
 The optional [Copilot adapter](../copilot.md) uses LiteLLM for a single model
 completion. Tool execution, outcome confirmation and durable continuation remain
 application responsibilities; the adapter introduces no domain concepts.
@@ -623,6 +626,7 @@ records, waiting states, or extension bundles:
 | `application/` | Execution, Policy sequencing, recovery and storage/effect ports |
 | `extensions/` | Application-level declaration validation and capability composition |
 | `infrastructure/` | Application port implementations: SQLite history, admission, leases and effect evidence; optional Copilot provider |
+| `cli.py` / `__main__.py` | Command parsing, local composition and presentation of existing Session state |
 | `codec.py` | Lossless record encoding without business transitions |
 | `testing.py` | Scripted provider and a factory for the real adapter |
 
