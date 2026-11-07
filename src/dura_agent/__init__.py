@@ -1,1 +1,1 @@
-"""Durable, event-driven runtime primitives for long-running AI agents."""
+"""Durable agent execution built around the Session aggregate."""

@@ -1,0 +1,174 @@
+@startuml domain
+!pragma layout smetana
+skinparam classAttributeIconSize 0
+title Core domain - classes, responsibilities and constraints
+top to bottom direction
+
+class Profile <<configuration>> {
+  instructions
+  model and tool choices
+}
+class Session <<entity>> {
+  initial choices
+  accepted record
+  accept Facts together or reject all
+  enforce ownership and ordering
+}
+class Fact <<record>> {
+  owning Session
+  statement and immediate cause
+  creation, input, contributions or progress record
+}
+abstract class Call <<entity>> {
+  fixed request
+  parent and prerequisites
+  progress derived from accepted Facts
+  at most one Final result
+}
+class "Model Call" as ModelCall {
+  selected conversation or explicit child task
+  response may suggest tools
+}
+class "Tool Call" as ToolCall {
+  requested tool and input
+  assignment before successful completion
+}
+class "Call request" as CallRequest <<record>> {
+  Session-unique Call identity
+  requested work
+  fixed input
+  originating Model Call and proposal for tool work
+}
+class "Tool proposal" as ToolProposal <<value>> {
+  identity within one Model Call response
+  suggested tool
+  suggested input
+}
+class "Tool assignment" as ToolAssignment <<record>> {
+  assigned work
+  executor input
+  expected response and deadline
+}
+class "Tool receipt" as ToolReceipt <<report>> {
+  reported outcome and response
+  may be uncertain or invalid
+}
+class "Final result" as FinalResult <<record>> {
+  success or failure
+  response or failure reason
+  cannot be replaced
+}
+class Dependency <<relationship>> {
+  one prerequisite
+  required completion
+}
+class Question <<record>> {
+  requested information or permission
+  expected kind of Answer
+  disposition derived from accepted Facts
+}
+class Answer <<record>> {
+  answered Question
+  supplied information or decision
+}
+class Policy <<rule>> {
+  permit, require prerequisites or reject
+  contribute Facts after execution
+}
+class "Outcome confirmation" as OutcomeConfirmation <<decision>> {
+  proposed final outcome and response
+  must respect definitive known evidence
+}
+
+' @contract profile PRO-001 PRO-002
+Profile .down.> Session : supplies initial choices
+' @endcontract
+' @contract facts EVT-001 SES-001 SES-002
+Session "1" *-- "1..*" Fact : accepted record
+CallRequest --|> Fact
+ToolAssignment --|> Fact
+FinalResult --|> Fact
+Question --|> Fact
+Answer --|> Fact
+' @endcontract
+' @contract calls CAL-001
+Session "1" o-- "0..*" Call : requested work
+ModelCall --|> Call
+ToolCall --|> Call
+' @endcontract
+' @contract request CAL-001 CAL-002
+Call "1" --> "1" CallRequest : fixed intent
+' @endcontract
+' @contract children DEP-002 DEP-003
+' @role Child Call
+Call "0..*" --> "0..1" Call : children / parent
+' @endcontract
+' @contract proposal CAL-002 CAL-004
+FinalResult "1" *-- "0..*" ToolProposal : successful Model Call only
+ToolProposal .down.> CallRequest : may be accepted as tool work
+' @endcontract
+' @contract assignment CAL-002 CAL-003
+ToolCall "1" --> "0..1" ToolAssignment : delivered work
+ToolReceipt "0..*" --> "1" ToolAssignment : reported candidates
+' @endcontract
+' @contract final CAL-001 CAL-004
+Call "1" --> "0..1" FinalResult : settled outcome
+' @endcontract
+' @contract prerequisites DEP-001 DEP-003 DEP-004
+Call "1" *-- "0..*" Dependency : prerequisites
+Dependency ..> Fact : ordinary Fact accepted
+Dependency ..> Call : Final result accepted
+Dependency ..> Question : matching Answer accepted
+' @endcontract
+' @contract questions DEP-005 POL-001
+Question "0..*" --> "1" Call : asks on behalf of
+Answer "0..1" --> "1" Question : answers exactly once
+Policy ..> Question : may ask
+' @endcontract
+' @contract policy POL-001 POL-002
+Policy ..> Call : governs progress
+Policy ..> Fact : may contribute
+' @endcontract
+' @contract confirmation RUN-004
+OutcomeConfirmation --> "1" Call : only with an Unresolved outcome
+OutcomeConfirmation ..> FinalResult : establishes without repeating work
+' @endcontract
+
+note left of Session
+  Initial choices belong to this Session.
+  Later Profile changes do not replace them.
+  Changed defaults alone do not prevent restoration.
+  All related Facts and Calls have the same owner.
+end note
+note bottom of Dependency
+  Exactly one prerequisite, not all three kinds.
+  It must already be known in the same Session.
+  Child and parent dependencies obey ownership
+  and ordering rules; they cannot form a cycle.
+  Completion need not mean success or permission.
+end note
+note right of Call
+  Exactly one work kind: Model Call or Tool Call.
+  Child Call is a parent/child role,
+  not a third subtype alongside Model Call and Tool Call.
+  Each child returns to its immediate parent.
+  Waiting for prerequisites and Unresolved outcome
+  are derived states, not additional objects.
+  An unresolved-outcome record is not a self-dependency.
+end note
+note bottom of ToolProposal
+  The origin is (Model Call, proposal identity).
+  Different responses may reuse a proposal identity.
+  Acceptance establishes at most one Call per origin.
+  Call identity is not the proposal's identity scope.
+end note
+note bottom of ToolReceipt
+  A report is not yet a Fact or Final result.
+  Rejected reports do not consume the assignment.
+end note
+note bottom of OutcomeConfirmation
+  Must be explicitly authorized.
+  Cannot replace a definitive received result
+  or an existing Final result.
+end note
+@enduml

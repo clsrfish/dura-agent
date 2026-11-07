@@ -1,0 +1,53 @@
+@startuml session_progress
+title Core process - continuing a Session across model, tool and child work
+
+' @contract session SES-001
+start
+:Use this Session's initial choices and accepted Facts;
+' @endcontract
+' @contract select CAL-001 DEP-003
+while (Current interaction still needs work?) is (yes)
+  if (Unfinished Calls exist?) then (yes)
+    :Select the owning continuation or its eligible Child Call;
+' @endcontract
+' @contract proposals CAL-002
+  elseif (Root Model Call has unrequested Tool proposals?) then (yes)
+    :Accept the next proposed Tool Call request with its original input;
+' @endcontract
+' @contract conversation MOD-001
+  else (conversation needs a response)
+    :Accept a Model Call request using the selected conversation;
+  endif
+' @endcontract
+' @contract progress CAL-001 DEP-003
+  :Advance the selected Call using the Call progress process;
+  if (Required child work became eligible?) then (yes)
+    :Continue with that child before executing its parent;
+  elseif (Call has a Final result?) then (yes)
+' @endcontract
+' @contract return DEP-003 MOD-001
+    if (Child Call?) then (yes)
+      :Return the result only to its immediate parent;
+    else (root work)
+      :Make the result available to the Session conversation;
+    endif
+' @endcontract
+' @contract suspend DEP-003 RUN-004
+  else (cannot proceed now)
+    :Retain unfinished work for Answers, Tool receipts or Outcome confirmation;
+    stop
+  endif
+endwhile (no)
+' @endcontract
+' @contract continuing SES-001
+:Await further input without closing the Session;
+stop
+' @endcontract
+
+note right
+  Root model results may suggest Tool proposals.
+  Complete that tool work before the root model continues.
+  A child result is not a root conversation response.
+  Completing one interaction does not finish the Session.
+end note
+@enduml

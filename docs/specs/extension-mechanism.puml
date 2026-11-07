@@ -1,0 +1,102 @@
+@startuml extension_mechanism
+!pragma layout smetana
+' @boundary extension
+skinparam classAttributeIconSize 0
+title Application extension contracts - separate from the domain model
+
+class ExtensionSpec <<declaration>> {
+  identity / version / configuration
+}
+class ExtensionRegistry {
+  register typed factory
+  resolve selected declaration
+}
+class ExtensionFactory <<callable>> {
+  build(validated configuration): Extension
+}
+class Extension <<bundle>> {
+  identity / version / effective configuration
+  binding declaration
+}
+class Composition {
+  validate contribution identities
+  preserve contribution order
+  construct execution contracts
+}
+class SessionBinding <<execution requirements>> {
+  tools / interceptors / bound extensions
+  identity / version / configuration / points
+}
+class BoundTool {
+  definition and typed input
+  prepare assignment
+  optional local handler
+}
+class CallContributions {
+  ordered interceptors
+  ordered invocation wrappers
+}
+class Interceptor <<protocol>> {
+  identity / version / binding / phases
+  before: permit / reject / wait
+  after: contribute Facts only
+}
+class PipelineWrapper <<callable>> {
+  invoke(detached context, continuation): result
+  first declared is outermost
+}
+class CallContext {
+  fixed request and prepared model input
+  existing assignment and completed children
+  no Session mutation or lease capability
+}
+class RunContext {
+  execution attempt identity
+  no durable continuation
+}
+class EventEnvelope {
+  committed Fact / position / time
+  detached observation
+}
+
+' @contract resolution EXT-001
+ExtensionRegistry --> ExtensionSpec : resolves
+ExtensionRegistry --> ExtensionFactory : registered identity and version
+ExtensionFactory --> Extension : constructs after validation
+' @endcontract
+' @contract contributions EXT-002
+Composition --> Extension : combines in declaration order
+Extension "1" o-- "0..*" BoundTool : tools
+Extension "1" *-- "2" CallContributions : model and tool points
+' @endcontract
+' @contract binding EXT-003
+Composition --> SessionBinding : fixes execution requirements
+' @endcontract
+' @contract interception EXT-004
+CallContributions "1" o-- "0..*" Interceptor : before / after
+' @endcontract
+' @contract wrapping EXT-005
+CallContributions "1" o-- "0..*" PipelineWrapper : invocation
+Extension --> PipelineWrapper : run wrapping
+PipelineWrapper ..> CallContext : model or local tool
+PipelineWrapper ..> RunContext : leased execution attempt
+' @endcontract
+' @contract observation EXT-006
+' @role EventObserver
+Extension --> PipelineWrapper : post-commit observation role
+PipelineWrapper ..> EventEnvelope : already committed Fact
+' @endcontract
+
+note bottom of Interceptor
+  Adapts a domain Policy; does not own Session state.
+  Runtime accepts or rejects proposed contributions.
+  Interceptor origin is not the bundle identity.
+end note
+note bottom of PipelineWrapper
+  A wrapper is not an interceptor, durable wait,
+  scheduler or exactly-once effect guarantee.
+  A consumer may propose a domain child wait;
+  Runtime records it and re-enters with its results.
+  Observers cannot undo committed Facts.
+end note
+@enduml

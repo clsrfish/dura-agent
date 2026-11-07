@@ -1,0 +1,700 @@
+# Core domain specification
+
+This is the normative vocabulary and behavioral baseline for dura-agent.
+**MUST** and **MUST NOT** express required behavior. Requirement IDs are stable;
+changing an implementation does not change a requirement.
+
+The scope is the agent execution domain and the minimum runtime guarantees needed
+to preserve it. Performance, concrete model services, user interfaces, distributed
+scheduling, compression algorithms and billing are outside this baseline.
+Absence of those features does not make the core domain incomplete.
+
+## Reading the specification
+
+The three complementary representations are:
+
+| Representation | Purpose |
+| --- | --- |
+| This document | Definitions, ownership, invariants and required behavior |
+| [Domain model](domain.puml) | Required classes, responsibilities, relationships and invariants |
+| [Call lifecycle](call-lifecycle.puml), [Question lifecycle](question-lifecycle.puml) | Derived states, legal transitions and rejected input |
+| [Session progress](session-progress.puml), [Call progress](call-progress.puml) | Conversation, tool and child work; policy, waiting, failure and confirmation |
+| [Execution and recovery](execution-recovery.puml) | Application-level execution and commitment mechanisms |
+| [Extension contracts](extension-mechanism.puml), [extension assembly](extension-composition.puml) | Application extension interfaces, permitted contributions and composition boundaries |
+| [`tests/specs/`](../../tests/specs/) | Independent executable examples of the requirements |
+
+Diagrams describe concepts, not a required Python class hierarchy. States in the
+lifecycle diagram are derived views, not additional persisted status fields.
+Tests assert observable behavior through the public contracts listed below,
+not private attributes, filenames, cache strategies or a particular database
+schema. A constructor proposes a record; only acceptance into Session history
+makes it a Fact. Reports and definitive result records have different contracts.
+
+## Ubiquitous language
+
+These terms describe the problem, not the software that implements it. Each term
+exists to express a required distinction; the last column identifies the rules
+that need it. Class names, fields, storage mechanisms and execution infrastructure
+do not belong in this vocabulary.
+
+| Term | Definition and boundary | Required by |
+| --- | --- | --- |
+| Profile | Reusable instructions and choices of model and available tools. It describes how a Session should work; it is not an ongoing interaction. | PRO-001, PRO-002 |
+| Session | One continuing interaction, with its own agreed instructions, Facts and Calls. Later input or changes to a Profile do not replace its initial choices. | SES-001, PRO-002 |
+| Fact | A statement accepted into a Session's record. A proposal or reported result is not yet an accepted Fact. | EVT-001, SES-002 |
+| Call | One requested unit of work, belonging to a Session, with fixed intent and at most one Final result. | CAL-001, CAL-002 |
+| Call request | A Fact establishing a Call and fixing what it must do. It does not establish that the work has been performed. | CAL-001, CAL-002 |
+| Model Call | A Call asking a model to respond. Its response may include Tool proposals. | CAL-004, MOD-001 |
+| Tool proposal | A model's suggestion to use a tool with particular input, identified within that Model Call's response. Accepting it establishes a distinct Tool Call and preserves its origin. | CAL-002 |
+| Tool Call | A Call asking a tool to perform an action. A Tool proposal alone does not authorize or deliver that action. | CAL-002, CAL-003 |
+| Tool assignment | A Fact assigning an established Tool Call to its executor, with the expected response. It preserves the requested work; it does not prove that the action completed. | CAL-002, CAL-003 |
+| Tool receipt | An executor's reported outcome for a Tool assignment. It may be uncertain or invalid and therefore need not establish a Final result. | CAL-003, CAL-004 |
+| Child Call | A Call owned by another Call in the same Session. Its result returns to that parent, rather than becoming an independent conversation response. | DEP-002, DEP-003 |
+| Dependency | A prerequisite for further work. An ordinary Fact is satisfied by acceptance, a Call by its Final result, and a Question by a matching Answer. Completion is distinct from success or permission. | DEP-001, DEP-003 |
+| Question | A request for information or permission associated with a Call, with a specified kind of expected Answer. It becomes answerable and blocks progress when required as a Dependency; it does not request execution of a new Call. | DEP-005, POL-001 |
+| Answer | A response to one Question. A matching Answer completes that prerequisite, even when it denies permission. It is not the execution outcome reported by a Tool receipt. | DEP-005, POL-001 |
+| Policy | A rule deciding whether a Call may proceed, must wait or must fail. After execution it may contribute Facts, but cannot change the result or request more work. | POL-001, POL-002 |
+| Waiting for prerequisites | A Call cannot proceed because one or more Dependencies remain incomplete. Completing all of them permits reconsidering the next step, not bypassing Policy or establishing success. | DEP-003 |
+| Unresolved outcome | A Call may already have produced an effect or output, but its Final result cannot safely be accepted. It requires Outcome confirmation, not another execution attempt. | RUN-004 |
+| Final result | The accepted outcome of a Call, including its response or failure reason. It is either success or failure and cannot be replaced. Uncertainty is not a final outcome; failure still completes a Dependency. | CAL-001, CAL-004, DEP-003 |
+| Outcome confirmation | An explicit, authorized decision establishing the Final result of a Call with an Unresolved outcome. It must respect known evidence; it does not repeat work or replace a Final result. | RUN-004 |
+
+Use these terms in the domain diagram and behavior scenarios. Do not introduce a
+second concept merely because an implementation uses a different name. The
+execution/recovery diagram describes application mechanisms; its participants
+are not additions to the domain vocabulary.
+
+The distinctions are intentional: a Tool proposal suggests work, a Call request
+establishes it, a Tool assignment delivers it, a Tool receipt reports it, and a
+Final result settles it. A Question asks for information; an Answer supplies it;
+Policy decides what that information permits. Waiting for prerequisites concerns
+missing prerequisites; an Unresolved outcome concerns work that must not simply
+be attempted again. None of these pairs are interchangeable synonyms.
+
+## Ownership and model boundaries
+
+- Session owns event ordering, Call identities and cross-Call dependency validity.
+- Call owns its request, lifecycle and the validity of facts describing that Call.
+- Profile declares defaults; creation commits effective configuration. Restoring a
+  Session does not consult a changed Profile to rewrite those choices.
+- Runtime owns execution, invokes domain transitions and commits accepted Facts. Storage implements atomic
+  persistence and fencing; it does not invent business identity or choose policy.
+- Providers and consumers return candidates. Only commitment establishes a fact.
+- Extensions own their payload semantics. Core owns shared identity, dependencies
+  and lifecycle rules even when an extension proposes the events.
+
+The class diagram defines the required conceptual structure, not merely names:
+Session owns accepted Facts and Calls; Call fixes its request and finality;
+Model Call and Tool Call specialize the kinds of work. Call request, Tool
+assignment, Final result, Question and Answer are kinds of Fact. Tool proposal is
+a suggested value and Tool receipt is an unaccepted report, not another accepted
+Fact. Dependency is a relationship, Policy a rule, and Outcome confirmation an
+authorized decision.
+
+Child Call is an ownership role applicable to either kind of Call, not a third
+kind of work. Waiting for prerequisites and Unresolved outcome are states, not
+classes with independent lives. A Session has no separate completion lifecycle
+in this baseline: completing its current Calls does not close the continuing
+interaction. A Question is answered once or closes with its owning Call.
+Its presence alone does not impose a Dependency.
+Recording a wait and recording an Unresolved outcome are different Facts.
+An unresolved Call has no artificial Dependency on its own request.
+Profile, rules, values, reports and confirmation decisions do not acquire a
+separate work lifecycle. Accepted Facts are immutable. The two state machines
+therefore describe Call progress and Question disposition, rather than inventing
+states for every class.
+
+## Event and Session requirements
+
+### EVT-001 — Ownership and identity
+
+Every event MUST identify its Session before storage. Serialization MUST preserve
+business identity and causal references without a storage envelope. A Session MUST
+reject foreign facts and duplicate event identities; Call facts MUST identify
+their operation. Causation, correlation and dependencies MUST remain distinct.
+
+### EVT-002 — Persistable values
+
+Durable event payloads and tool arguments MUST be finite JSON values. Invalid
+numbers MUST be rejected, not silently converted to null. A model-proposed tool
+call MUST have a nonempty identity before its output can be committed.
+
+### SES-001 — Creation and fixed configuration
+
+A Session MUST begin with exactly one creation fact. Its identity, configuration,
+binding and metadata MUST be recoverable from that fact. Later input MUST NOT
+replace its creation configuration.
+
+### SES-002 — Atomic transitions
+
+Applying a batch MUST either produce a fully valid next Session or reject the
+batch. The original Session MUST remain unchanged in both cases. Replay MUST
+reject the same invalid event sequence as incremental application.
+
+### SES-003 — Isolated observations
+
+Mutating an input object or a returned history, configuration, metadata, Call or
+tool-input view MUST NOT change committed facts or another prepared Session.
+
+### SES-004 — Replay equivalence
+
+For every valid history prefix, replay and incremental application MUST yield
+equivalent configuration, Calls, pending work, dependencies and outcomes.
+Replay MUST NOT invoke Providers, tools, interceptors or event observers.
+
+## Profile and binding requirements
+
+### PRO-001 — Configuration, not execution
+
+Profiles MUST be usable as instructions, model choices and named tool choices
+without files, resource loaders or a Runtime. Repeated tool choices MUST be
+rejected. File provenance, skill/command documents and extension assembly are
+not Profile domain responsibilities. Extension selections obey EXT-001.
+
+### PRO-002 — Bound execution
+
+Session restoration MUST preserve effective configuration and reject incompatible
+execution bindings. Binding comparison MUST preserve JSON type distinctions.
+Application metadata MUST NOT act as execution binding. Creating another Session
+from changed defaults MUST NOT change an existing Session.
+Changing Profile defaults, including instructions and model choices, MUST NOT
+by itself prevent restoration: the stored Session choices remain authoritative.
+Compatibility concerns the tools, Policies and execution extensions required
+by that Session, not equality with today's template. Binding MUST NOT duplicate
+the template as a second authority over those choices.
+
+## Call requirements
+
+### CAL-001 — Identity, family and finality
+
+A Call MUST refer to a committed request. Its lifecycle facts MUST match its
+Session, operation and model/tool family. A Session MUST NOT start another root
+while one is unfinished. A Call with a Final result MUST NOT accept another
+lifecycle transition or be reopened.
+
+### CAL-002 — Stable requested input
+
+A root tool request MUST preserve the originating Model Call, proposal identity,
+tool name and arguments. Proposal identity is unique within one Model Call
+response, not across the Session. Distinct responses MAY reuse a proposal
+identity. Each accepted proposal MUST establish its own Session-unique Call
+identity and MUST NOT establish a second Call when accepted again. Call identity
+does not have to equal or differ from the proposal's text; their scopes differ.
+A Tool assignment or wait MUST refer to that same Call input.
+Assigning a child owner MUST NOT rewrite the child's proposed input.
+
+### CAL-003 — Tool assignment and receipts
+
+A Tool Call MUST NOT finish successfully before Tool assignment. Failure before
+assignment is valid. An ordinary Tool receipt MUST match the assignment, expected
+response and receipt-time constraints. Duplicate assignment MUST be rejected.
+Outcome confirmation is a separate path for a Call with an Unresolved outcome.
+
+### CAL-004 — Outcome meaning
+
+A successful model result MUST contain content, which may be empty when proposing
+tools; a failed model result MUST contain an error and no model output.
+Unknown tool outcomes MUST NOT enter history as Final results. Success and failure
+are final outcomes; unknown is uncertainty, not a third terminal state.
+Tool receipts and model responses are reports, not Final results. Validating or
+staging a report MUST NOT itself finish the Call. Usage/telemetry fields are not
+part of this outcome invariant.
+
+## Child and dependency requirements
+
+### DEP-001 — Valid prerequisites
+
+Dependencies MUST be nonblank, unique, previously known event identities in the
+same Session. A fact MUST NOT depend on itself. Ordinary facts MUST NOT commit
+with unfinished prerequisites. Call requests and waits may express unfinished
+dependencies subject to ownership rules.
+
+### DEP-002 — Child ownership
+
+A child MUST name its parent request and child key together. The call site is
+unique within the parent and creator, including after the child finishes.
+Children MUST belong to the same Session and a runnable parent. An interceptor
+creator MUST be bound to the parent's hook and before phase.
+
+### DEP-003 — Dependency completion and continuation
+
+A dependent Call MUST wait for all required completions, regardless of reply
+arrival order. A child's committed success or failure completes that dependency,
+but MUST NOT automatically determine the parent's outcome. Child results MUST
+return to their owning continuation, not become root conversation output.
+Queued child work becomes eligible when required by its owning continuation,
+including through an earlier-sibling prerequisite. Assignment or ordinary
+completion cannot bypass that selection; abandonment follows DEP-006.
+After assignment, a tool consumer MAY propose child work and its associated wait.
+The proposals MUST be accepted together. Resumption retains the assignment and
+provides completed children to that consumer; it MUST NOT repeat before Policy.
+Re-entering the consumer is permitted only after an explicit durable child wait,
+not after an unexplained interrupted effect.
+
+### DEP-004 — Acyclic, owned waits
+
+Unfinished child prerequisites MUST be earlier siblings or the creator's own
+extension requests. A parent wait MUST refer to its direct children or its
+bound interceptor's requests. Parent/future dependencies and recursive use of
+the same interceptor call site at the same hook MUST be rejected.
+
+### DEP-005 — Exact Answers
+
+An Answer MUST match the pending Question's Session, Call, origin, expected
+answer kind and causal context. The Question MUST be required by an unfinished
+Call's Dependency before an Answer can be accepted. A wrong or duplicate Answer
+MUST NOT complete the Dependency. Accepting a matching Answer completes that Dependency; Policy still
+decides whether its content permits work. A Question not required as a Dependency
+MUST NOT prevent its Call from finishing. Once the Call has a Final result,
+outstanding Questions MUST close and late Answers MUST be rejected.
+
+### DEP-006 — Parent failure
+
+A failed parent may close its queued, undispatched children as failed. Each
+such result MUST be caused by that parent's failed result. Parent failure MUST
+NOT manufacture successful child results or execute abandoned children.
+
+## Model input and policy requirements
+
+### MOD-001 — Bounded conversation input
+
+Root model input MUST contain only the selected root conversation facts through
+the model request's committed boundary. Child model input MUST use an explicit
+prompt rather than inheriting the root conversation implicitly. Both MUST carry
+Session settings and the effective tool catalog. Extension facts, waits and
+child output MUST NOT leak into root conversation input.
+Tool-result pairing uses the originating Model Call and proposal identity,
+not an assumption that a model-generated identifier is a Session-wide Call ID.
+
+### MOD-002 — Complete, stable input
+
+Model input MUST reject mixed Sessions, duplicate identities, unmatched or missing
+tool results and uncertain results. A suspended model Call's input MUST remain
+stable across replies and later input. Policy checks MUST NOT silently alter the
+prepared input sent to execution.
+
+### POL-001 — Policy decisions
+
+Before execution, Policy may permit progress, require prerequisites or reject
+work. Rejection MUST establish failure without executing the Call. Permission
+alone is not a Fact. Proposed Facts and the associated wait or rejection MUST be
+accepted together. Policy may be reconsidered after a wait.
+Before Policy governs work not yet executed or assigned. An existing Tool
+assignment or a staged response MUST NOT re-enter before Policy. An assigned
+tool's child wait resumes its consumer, not a new authorization or assignment.
+
+### POL-002 — Post-execution facts
+
+After execution, Policy may only contribute Facts. It MUST NOT reject, wait,
+alter the result or request Child Calls retroactively. Its Facts MUST be accepted
+together with the Final result and acknowledgement of the received output.
+Only definitive reports enter after Policy. Unknown or truncated reports require
+confirmation first. After Policy may contribute descriptive Facts, not Questions,
+Answers or lifecycle Facts that change another Call. Failure of after Policy
+preserves the report and requires explicit confirmation; persistence failure
+instead leaves finalization retryable under RUN-002.
+
+## Durable execution requirements
+
+These are application contracts preserving the domain, not responsibilities of
+the Session aggregate or additional domain states.
+
+### RUN-001 — Durable input admission
+
+Accepted user input MUST survive a new Runtime instance. Retrying the same input
+identity MUST be idempotent and preserve the first accepted payload. Accepted
+input and replies MUST NOT be confused with committed Call completion.
+
+### RUN-002 — Atomic final commitment
+
+Execution output MUST be staged before post-execution interception. Final
+commitment MUST atomically include contributed Facts, the Final result and inbox
+acknowledgement. Failed commitment MUST NOT leave partial final facts or convert
+a persistence failure into an execution failure.
+
+### RUN-003 — Recovery without known-effect repetition
+
+A staged model result or completed tool ledger result MUST be reused rather than
+re-executed. Tool delivery MUST be committed before a consumer runs. Repeated
+resume of a completed interaction MUST NOT create more work.
+Recovery MUST first inspect accepted history and durable execution evidence.
+An unassigned request resumes ordinary pre-execution progress; an assigned local
+tool with no claim may be claimed and executed for the first time. An assigned
+external tool without a receipt remains pending. Incomplete prerequisites remain
+waiting; completed prerequisites resume their owning continuation. A model
+request without a staged response may execute again using the same fixed input.
+
+### RUN-004 — Uncertainty and final confirmation
+
+An interrupted tool claim without a durable result, an uncertain Tool receipt or
+truncated model output MUST suspend for Outcome confirmation. Resume MUST NOT
+blindly re-execute that work. Confirmation MUST NOT replace a definitive received
+result with a different value or outcome, or rewrite an existing Final result.
+Unresolved outcome MUST be recorded explicitly, independently of Dependencies.
+Ordinary results or unrelated prerequisite completion MUST NOT bypass confirmation.
+A confirmed Final result retains its confirmation basis so replay preserves
+that distinction. Confirmation MUST NOT create success for an unassigned tool.
+
+### RUN-005 — Exclusive execution authority
+
+Only a current lease owner may commit protected transitions or claim tool
+execution. Another owner MUST NOT advance the same Session concurrently. Loss of
+authority MUST prevent further commits. Lease release MUST allow subsequent work.
+This does not promise exactly-once effects in an external system.
+
+### RUN-006 — Bounded, resumable progress
+
+A run MUST respect the Session's operation bound and stop on unresolved waits.
+The bound counts Call-advancement attempts, not only Final results. Eligible
+child work may continue within that bound; external prerequisites and unresolved
+outcomes suspend the run when no owned work can advance.
+Reaching the bound MUST leave unfinished work resumable, not mark it failed.
+A normal run return MUST NOT be interpreted as proof that every Call succeeded.
+Definitive execution errors MUST propagate and remain visible as failed outcomes.
+
+### RUN-007 — Atomic Tool receipt acceptance
+
+A Tool receipt MUST be validated against the pending Tool assignment before acceptance.
+The store MUST stamp receipt time; a supplied timestamp is not authority.
+Identical retries MUST remain idempotent and conflicting replies MUST be rejected.
+An accepted timely reply MUST remain valid if processing happens after expiry;
+a late success MUST NOT defeat expiry.
+
+## Extension mechanism
+
+This is an application composition mechanism, not another domain aggregate or a
+new kind of Agent. A domain Policy expresses a rule; an Interceptor adapts that
+rule to an execution point. A Wrapper surrounds an invocation, not the lifetime
+of a Call. Neither is a synonym for Extension.
+
+The following interface vocabulary is deliberately separate from ubiquitous
+language. The classes in the extension diagram describe application contracts,
+not extra domain entities.
+
+| Term | Definition and boundary | Required by |
+| --- | --- | --- |
+| ExtensionSpec | Declarative selection of an extension identity, version and configuration; never an import path. | EXT-001 |
+| ExtensionRegistry | Allowlisted resolution of declarations through typed factories. | EXT-001 |
+| ExtensionFactory | Constructs a contribution bundle from validated configuration; must return the selected identity and version. | EXT-001 |
+| Extension | An assembly-time bundle of tools, interception and invocation contributions; has no Session state or execution lifecycle of its own. | EXT-002, EXT-003 |
+| CallContributions | Ordered interceptors and wrappers for one model or tool execution point. | EXT-002, EXT-004, EXT-005 |
+| BoundTool | Tool definition paired with validated input and an optional local handler; absence of a local handler means external result delivery, not success. | EXT-002 |
+| Interceptor | Before/after adapter for Policy. Returns decisions or proposed Facts; cannot commit them itself. | EXT-004 |
+| PipelineWrapper | Invocation adapter receiving a detached context and continuation; it is not a durable wait or a recovery mechanism. | EXT-005 |
+| CallContext | Detached execution input for the selected Call; does not expose Session mutation or execution authority. | EXT-005 |
+| RunContext | Identity of one execution attempt, not a Session or a lease capability. | EXT-005 |
+| EventEnvelope | Detached observation of an already committed Fact, with recording position and time. | EXT-006 |
+| EventObserver | A post-commit role of PipelineWrapper, not an interceptor that can reject a Fact. | EXT-006 |
+| Composition | Validates and combines contributions, preserving order and producing executable contracts and Session binding. | EXT-002, EXT-003 |
+| SessionBinding | Fixed execution requirements used to reject incompatible restoration, separate from optional observation. | EXT-003 |
+
+### EXT-001 — Explicit, validated resolution
+
+Declarations MUST resolve only registered identity/version pairs. Duplicate
+registrations and duplicate declarations MUST be rejected. Unknown selections,
+unknown configuration fields and invalid configuration types MUST fail before
+execution. Factories MUST return the selected identity/version and an Extension;
+validated defaults MUST be captured in the effective configuration.
+
+### EXT-002 — Unambiguous contributions
+
+An Extension MUST contribute at least one supported capability. Supported points
+are tools, model before/after interception, tool before/after interception,
+model invocation wrapping, local tool consumption wrapping, run wrapping and
+post-commit observation. Composition MUST reject duplicate extension identities,
+tool names and interceptor identities within a hook. The same interceptor identity
+may serve different hooks. Phases MUST be nonempty, unique before/after values.
+Call, run and event wrappers MUST be callable. External tools MAY omit a local
+handler; they still require an assignment and a valid receipt.
+
+### EXT-003 — Stable execution requirements
+
+Tools and durable interceptors MUST bind to the Session. Execution-affecting
+wrappers MUST be bound unless explicitly declared nonbinding by the application.
+Binding MUST retain identity, version, effective configuration, contribution
+points and execution-significant order. Incompatible restoration MUST fail
+before execution. Observation-only changes MUST NOT rewrite or prevent restoring
+the Session. Nonbinding is a trusted application declaration, not a permission to
+change durable behavior or bypass domain validation.
+
+### EXT-004 — Interception authority and order
+
+Before and after interceptors MUST run in declared order within their hook and
+only in their declared phases. Before execution they obey POL-001; afterward
+they obey POL-002. Contributions retain their interceptor origin, distinct from
+the containing bundle identity. Proposed Facts, children and Questions MUST still
+pass Session ownership, dependency and commitment rules. Interceptors MUST NOT
+commit results, silently rewrite fixed input or turn a received result into a
+new request for work.
+
+### EXT-005 — Invocation wrapping, not continuation storage
+
+The first declared wrapper MUST be outermost: entry follows declaration order
+and return unwinds it. Run, model and local tool wrappers surround their own
+invocation boundaries. Tool consumption MUST follow committed assignment.
+Wrappers MAY invoke their continuation or supply a result candidate; they MUST
+NOT change fixed invocation input or return a candidate owned by another Call
+or Session. Runtime validates results and owns commitment. A wrapper is not
+replayed durable state and MUST NOT be relied on for exactly-once execution.
+Local tool wrappers may return a child-work wait as specified by DEP-003. Runtime
+records it before suspension and supplies the same assignment and child results
+on re-entry. This is explicit domain continuation, not a suspended wrapper stack.
+
+### EXT-006 — Post-commit observation
+
+Observers MUST receive detached, already committed Facts. Observer failure MUST
+be reported without rolling back or replacing those Facts. Observation is
+best-effort, not a delivery guarantee. Restoring/replaying a Session MUST NOT
+republish historical observations. Observation cannot authorize, reject or
+finalize work retroactively.
+
+## Public behavior contracts
+
+The following is the public acceptance API, derived from the model. Domain records are immutable
+values; only Session and its owned Calls are entities. Record variants do not
+add domain concepts or independent lifecycles. Supporting values describe
+parts of a modeled object. Application contracts and test drivers are not
+domain entities. Internal modules, inheritance and validation libraries remain
+implementation choices.
+
+Each public name below has a semantic role and a model anchor. Behavior tests
+may import only these names from the implementation. Test-local data,
+interceptor/provider doubles and forwarding fault injectors are not
+production classes. These declarations do not generate the diagrams or tests.
+
+| Public contract | Responsibility | Model anchor |
+| --- | --- | --- |
+| dura_agent.domain.Profile | Instructions, model and unique named tool choices | domain:profile |
+| dura_agent.domain.SessionChoices | Effective choices recorded at Session creation | domain:profile |
+| dura_agent.domain.ModelSettings | The model-choice value within Profile and Session choices | domain:profile |
+| dura_agent.domain.Session | Own accepted Facts, Calls and atomic transitions | domain:facts |
+| dura_agent.domain.Call | Read the lifecycle and owned work of an accepted request | domain:calls |
+| dura_agent.domain.SessionCreated | Creation Fact with choices, binding and metadata | domain:facts |
+| dura_agent.domain.UserInput | User-provided conversation Fact | domain:facts |
+| dura_agent.domain.ModelCallRequest | Model variant of Call request | domain:request |
+| dura_agent.domain.ToolCallRequest | Tool variant of Call request, preserving proposal origin | domain:request |
+| dura_agent.domain.ToolProposal | Suggested input and response-scoped proposal identity | domain:proposal |
+| dura_agent.domain.ToolAssignment | Accepted delivery and response terms for an established Call | domain:assignment |
+| dura_agent.domain.ToolReceipt | Unaccepted tool report, possibly uncertain or invalid | domain:assignment |
+| dura_agent.domain.ModelResult | Definitive model variant of Final result | domain:final |
+| dura_agent.domain.ToolResult | Definitive tool variant of Final result, preserving proposal origin | domain:final |
+| dura_agent.domain.Question | Expected information or permission, not execution | domain:questions |
+| dura_agent.domain.Answer | Response to exactly one Question | domain:questions |
+| dura_agent.domain.ContributedFact | Descriptive extension-owned Fact, not a lifecycle command | domain:policy |
+| dura_agent.domain.PrerequisitesRequired | Fact recording incomplete prerequisites, not uncertainty | call-lifecycle:wait |
+| dura_agent.domain.OutcomeUnresolved | Fact recording unsafe finalization, not a self-dependency | call-lifecycle:uncertain |
+| dura_agent.domain.OutcomeConfirmation | Explicit decision used by the confirmation path | domain:confirmation |
+| dura_agent.application.ModelInput | Fixed prepared input of a Model Call | call-progress:model |
+| dura_agent.application.ModelResponse | Unaccepted model report, including truncated output | execution-recovery:model |
+| dura_agent.application.AssignmentTerms | Arguments, expected result and deadline within an assignment | call-progress:assignment |
+| dura_agent.application.Continue | Policy permission and proposed contributions | call-progress:policy |
+| dura_agent.application.Reject | Policy rejection and proposed descriptive Facts | call-progress:reject |
+| dura_agent.application.Wait | Proposed prerequisites, Facts and child work | call-progress:wait |
+| dura_agent.application.ChildCallRequest | Child proposal plus parent-scoped call-site key | domain:children |
+| dura_agent.application.RunLeaseLostError | Report lost execution authority | execution-recovery:lease |
+| dura_agent.application.prepare_model_input | Select and validate fixed conversation or child input | call-progress:model |
+| dura_agent.application.create_runtime | Assemble execution around the public storage port | execution-recovery:admission |
+| dura_agent.application.create_runtime_for_profile | Apply Profile defaults only to new Sessions | domain:profile |
+| dura_agent.extensions.ExtensionSpec | Selected extension identity, version and configuration | extension-mechanism:resolution |
+| dura_agent.extensions.ExtensionRegistry | Validate and resolve explicitly registered factories | extension-mechanism:resolution |
+| dura_agent.extensions.Extension | Bundle supported contributions | extension-mechanism:contributions |
+| dura_agent.extensions.CallContributions | Ordered interception and wrapping contributions | extension-mechanism:interception |
+| dura_agent.extensions.BoundTool | Tool declaration with optional local execution | extension-mechanism:contributions |
+| dura_agent.extensions.ToolDefinition | Name, description and input contract within BoundTool | extension-mechanism:contributions |
+| dura_agent.extensions.InterceptorBinding | Hook, identity, version, phases and configuration within binding | extension-mechanism:binding |
+| dura_agent.extensions.SessionBinding | Required execution capabilities, not current Profile defaults | extension-mechanism:binding |
+| dura_agent.codec.encode_fact | Serialize a proposed or accepted record without a storage envelope | domain:facts |
+| dura_agent.codec.decode_fact | Validate and reconstruct the serialized record | domain:facts |
+| dura_agent.testing.MockModelProvider | Scripted provider exercising the real execution path | execution-recovery:model |
+| dura_agent.testing.create_store | Select the real persistence adapter for its contract suite | execution-recovery:finalize |
+
+### Record and transition surface
+
+Records use `session_id` and `fact_id`; Call records additionally use `call_id`.
+ToolReceipt's `assignment_id` references the ToolAssignment's `fact_id`;
+response terms do not introduce another assignment identity.
+Call request identities remain fixed after acceptance. A root `ToolCallRequest`
+and its `ToolResult` preserve `model_call_id` and `proposal_id`; the pair identifies
+the originating suggestion. Records may allocate omitted fresh identities;
+tests do not prescribe UUIDs, hashing or an ID storage format.
+
+`Session.replay(history)` and `Session.accept(*facts)` validate complete atomic
+transitions. `next_request()` proposes work without accepting it. `Call.request`,
+`result`, `children`, `dependencies`, `dependency_wait`, `blocked` and
+`assignment`, `pending_assignment` are derived observations, not writable state. `tool_proposals()`
+returns suggestions; `open_questions` and `required_questions` distinguish
+recorded questions from active prerequisites. A `Question.answer(kind, value)`
+constructs an Answer preserving its reference and expected origin/context.
+Origin identifies the Policy's answer contract, not the person answering;
+matching identity is not itself an authorization decision.
+
+`SessionChoices.tools` records an ordered selection of tool names. `None` uses
+the bound catalog; an empty tuple selects no tools. Profile tool choices become
+these initial Session choices, so changing a Profile cannot change an existing
+Session's prepared tool catalog.
+
+`Session.accept_receipt(receipt)` validates a definitive Tool receipt and creates
+the corresponding ToolResult; a receipt cannot be passed as a Fact to `accept`.
+The application stages receipts first, applies after Policy, and atomically
+accepts all resulting Facts. `Session.confirm(OutcomeConfirmation(...))` is the
+separate domain transition; `Runtime.confirm_outcome(...)` additionally validates
+durable evidence and application authority. Ordinary final-result acceptance
+cannot bypass a blocked Call. Replaying a recorded confirmation does not ask
+for authorization or execute work again.
+
+`OutcomeUnresolved` records a reason and, when available, definitive evidence.
+It has no prerequisite list. `PrerequisitesRequired` names genuine incomplete
+prerequisites. Neither type is a new entity or independent state machine.
+ModelResponse and ToolReceipt have no authority to become Final results merely
+by being constructed. After interception receives the staged report, not a
+committed result record.
+
+Before interceptors and tool consumers may return `Wait` with proposed
+`ChildCallRequest` values. Consumers receive `context.request`, `assignment`,
+`parent` and completed `children`; model invocation/interception also receives
+`model_input`. `context.fact(...)` proposes a ContributedFact;
+`context.question(...)` proposes a Question. Results of those factories carry
+the current origin, not permission to commit. After interception accepts only
+descriptive ContributedFacts. Declared configurations and tool arguments may be
+plain typed dataclasses; no validation framework is prescribed.
+
+### Storage and test-driver surface
+
+The storage port is an application boundary supporting execution/recovery, not
+part of the Session model. `create_store(location=..., now=...)` selects the real
+adapter and injects its authoritative clock. Reopening the same location must
+recover the same records. The test driver MUST NOT substitute a second domain
+implementation or a fake persistence implementation to make acceptance pass.
+The scripted provider records prepared inputs, binds output templates to the
+current Call and Session, and raises scripted exceptions. It does not implement
+Session transitions, Policy, recovery or tool execution.
+
+The port provides creation/history access (`initialize`, `create_session`,
+`read_history`), admission (`enqueue`, `pending_inputs`, `read_response`), protected result staging
+(`stage_result`, `pending_result`, `staged_result`), atomic commitment (`append`), execution
+authority (`acquire_run`, `release_run`) and the effect ledger
+(`read_tool_call`, `claim_tool_call`, `complete_tool_call`). `staged_result`
+returns both the report and its acknowledgement handle; `pending_result` reads
+only the report. These operations correspond to the
+execution/recovery diagram; they do not prescribe tables or backend classes.
+`append` accepts an expected history position, proposed Facts and an optional
+`consume_result` handle in one atomic operation. `stage_result(response=...)`
+returns that opaque `result_id`; it is not the final Fact's identity.
+History entries expose `fact`. Admission returns `created` and `item`, which
+may still be an uncommitted report. Receipt time comes from the injected clock.
+For local effects, the ledger records that clock's durable report time; recovering
+the report later does not change it. External consumer timestamps have no authority.
+History and effect ports share execution authority and the authoritative clock.
+An explicit consumer wait permits one subsequent claim; an interruption after
+that resumed claim requires confirmation, not reuse of the earlier wait.
+
+Tests may forward this port and interrupt an operation before delegation or
+after a successful delegated write. They must not subclass a concrete database
+adapter, replace its module globals or simulate the business transition itself.
+Codec contracts require lossless finite-JSON round trips, not library methods.
+Adversarial tests may copy and alter public fields to check boundary validation;
+they do not require a production copy API or a particular dataclass hierarchy.
+Public views may expose immutable containers or detached copies; mutation
+attempts must never change accepted state.
+
+## Implementation layering
+
+The implementation follows inward dependencies, without separate aggregates for
+records, waiting states, or extension bundles:
+
+| Surface | Responsibility |
+| --- | --- |
+| `domain/` | Session aggregate, owned Calls, records, value validation and pure model-input selection |
+| `application/` | Execution, Policy sequencing, recovery and storage/effect ports |
+| `extensions/` | Application-level declaration validation and capability composition |
+| `adapters/` | SQLite implementation of history, admission, leases and effect evidence |
+| `codec.py` | Lossless record encoding without business transitions |
+| `testing.py` | Scripted provider and a factory for the real adapter |
+
+Domain-owned binding values and assignment terms contain no executable callbacks.
+Their public exports through the application/extension namespaces do not introduce
+outward domain imports. Application orchestration depends on ports, not SQLite.
+`create_runtime` composes those ports explicitly; merely importing a package
+creates no database, starts no work and performs no network access.
+Response-schema references resolve locally; domain validation never retrieves
+remote schema resources.
+
+## Executable acceptance and change discipline
+
+### GOV-001 — Traceable, independent contracts
+
+Behavior scenarios MUST be derived from this vocabulary, the model's ownership
+and transition rules, and the numbered requirements, not from an existing API.
+Every production import MUST have a declared public-contract role and model
+anchor. A test MUST NOT add a stronger business constraint solely because an
+implementation happened to enforce it.
+
+Every requirement in this document MUST have an independently authored pytest
+scenario under `tests/specs/`, tagged `@pytest.mark.spec("ID")`. Every referenced
+ID MUST be defined here. Contract scenarios MUST be independently authored and
+exercise public behavior. Skipped or expected-failing scenarios do not establish
+acceptance. Scenario adapters may evolve with a new implementation; existing
+Python import paths and constructors do not prescribe its architecture.
+
+Each vocabulary term MUST be necessary to at least one numbered rule and have a
+behavior scenario tagged `@pytest.mark.terms("Term")`. Together, its scenarios'
+requirement tags MUST cover the rules explaining that term. Domain diagram
+concepts MUST use the exact vocabulary, not implementation names or undeclared synonyms.
+Every term MUST be represented as a class, state or explicit relationship role;
+role annotations use `' @role Term`. Do not invent a class for a state or role.
+
+Each diagram relationship, lifecycle transition and execution/recovery branch
+MUST belong to a named contract region. PlantUML comments delimit a region with
+`' @contract name REQUIREMENT-ID ...` and `' @endcontract`. Scenarios link to it
+with `@pytest.mark.diagram("filename:name")`, without the `.puml` suffix.
+References MUST resolve in both directions and cover the region's requirements.
+These annotations do not generate diagrams, prose or behavioral assertions.
+Extension diagrams declare `' @boundary extension` and use the separate
+application interface vocabulary. Their interfaces use `mechanism` scenario
+markers; they MUST NOT be added to the domain `terms` vocabulary merely to pass
+cross-checking.
+
+Vocabulary and diagram cross-checks run independently of implementation:
+
+```bash
+uv run pytest tests/specs/test_specification.py
+```
+
+The domain gate precedes changes to orchestration or adapters:
+
+```bash
+uv run pytest tests/test_domain_architecture.py tests/specs/test_events.py \
+  tests/specs/test_call.py tests/specs/test_dependencies.py tests/specs/test_session.py \
+  tests/specs/test_profile.py tests/specs/test_model_input.py
+```
+
+Missing implementation imports are unmet contracts, not reasons to skip scenarios
+or add fake passing implementations. Run the complete acceptance suite, including
+real-adapter recovery cases, with:
+
+```bash
+uv run pytest
+uv run pyright
+uv run ruff check src tests
+```
+
+The normal `uv run pytest` invocation includes it. `uv run pytest -m spec` selects
+the same contract category across the repository. The traceability checks verify
+vocabulary, references and scenario coverage, not the meaning of arbitrary prose.
+Review MUST also compare each definition, guard and recovery branch with the
+linked assertions, including rejection cases. Passing link checks alone is not
+proof of semantic agreement.
+
+A domain behavior change requires an explicit specification decision and aligned
+document, diagram and scenario changes. Do not weaken assertions to accommodate an
+implementation regression. Implementation refactoring alone does not justify
+changing a requirement. New concepts require a definition, ownership, lifecycle
+and acceptance scenarios before they become part of this baseline.
+
+PlantUML sources are self-contained and render locally; no server or remote
+includes are required:
+
+```bash
+plantuml -checkonly docs/specs/*.puml
+plantuml -tsvg docs/specs/*.puml
+```

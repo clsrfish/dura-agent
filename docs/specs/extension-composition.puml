@@ -1,0 +1,70 @@
+@startuml extension_composition
+' @boundary extension
+title Extension assembly - validate, compose and bind before execution
+
+' @contract resolve EXT-001
+start
+:Read selected identities, versions and configuration;
+if (Selections and typed configuration valid?) then (no)
+  :Reject assembly before any execution;
+  stop
+endif
+:Resolve registered factories and validate returned bundles;
+' @endcontract
+' @contract validate EXT-002
+if (Contributions supported and identities unambiguous?) then (no)
+  :Reject assembly before any execution;
+  stop
+endif
+:Collect tools and ordered model, tool, run and event contributions;
+' @endcontract
+' @contract bind EXT-003
+:Record execution-affecting requirements;
+if (Restoring an existing Session?) then (yes)
+  if (Requirements match its binding?) then (no)
+    :Reject incompatible restoration;
+    stop
+  endif
+endif
+' @endcontract
+' @contract execute EXT-004 EXT-005
+:Enter run wrappers in order;
+if (Fresh execution or pre-assignment prerequisite continuation?) then (yes)
+:Run before interceptors in order;
+if (Policy permits execution?) then (yes)
+  :Enter model or local tool wrappers in order;
+  :Obtain an execution result candidate;
+  :Unwind invocation wrappers in reverse order;
+else (wait or reject)
+  :Accept the Policy decision under domain rules without executing the Call;
+endif
+else (assigned or report received)
+  :Resume guarded consumer continuation or reuse the received report;
+endif
+' @endcontract
+' @contract result RUN-002 RUN-004 EXT-004
+if (Definitive report available?) then (yes)
+  :Stage the report before after interception;
+  :Run after interceptors in order;
+elseif (Uncertain or truncated report?) then (yes)
+  :Record Unresolved outcome without after interception;
+else (waiting or rejected)
+  :Retain the accepted wait or rejection without after interception;
+endif
+' @endcontract
+' @contract commit EXT-004 EXT-006
+:Runtime validates and commits eligible Facts;
+:Publish detached observations after commitment;
+' @endcontract
+' @contract return EXT-005
+:Unwind run wrappers in reverse order;
+stop
+' @endcontract
+
+note right
+  Observation is best-effort and is not replayed.
+  Local tool wrappers surround consumption after assignment.
+  Waiting and recovery belong to the domain and Runtime,
+  not to a stored wrapper continuation.
+end note
+@enduml

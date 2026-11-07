@@ -1,10 +1,15 @@
-"""Assembly-time contributions and registration; optional integrations are imported explicitly."""
+from dura_agent.domain._values import InterceptorBinding, SessionBinding, ToolDefinition
 
-from dura_agent.extensions.contracts import CallContributions, Extension
-from dura_agent.extensions.registry import ExtensionRegistry
+from ._contracts import BoundTool, CallContributions, Extension, ExtensionSpec
+from ._registry import ExtensionRegistry
 
 __all__ = [
+    "BoundTool",
     "CallContributions",
     "Extension",
     "ExtensionRegistry",
+    "ExtensionSpec",
+    "InterceptorBinding",
+    "SessionBinding",
+    "ToolDefinition",
 ]

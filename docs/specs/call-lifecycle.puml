@@ -1,0 +1,86 @@
+@startuml call_lifecycle
+!pragma layout smetana
+title Call lifecycle - meaning derived from accepted Facts
+hide empty description
+
+state "Call\nready to progress" as Ready
+state "Waiting for prerequisites" as Waiting
+state "Tool assignment\nreceipt pending" as Dispatched
+state "Unresolved outcome" as Unresolved
+state "Final result\nsucceeded" as Succeeded
+state "Final result\nfailed" as Failed
+state Resume <<choice>>
+
+' @contract request CAL-001
+[*] --> Ready : Call request accepted\nno incomplete prerequisites
+' @endcontract
+' @contract dependent-request DEP-004
+[*] --> Waiting : Child Call requested\nwith incomplete prerequisites
+' @endcontract
+' @contract wait DEP-003
+Ready --> Waiting : required work or Question remains unanswered
+Waiting --> Waiting : only some prerequisites complete
+Waiting --> Resume : all required results and Answers accepted
+Resume --> Ready : no Tool assignment
+' @endcontract
+' @contract consumer-wait DEP-003 CAL-003
+Dispatched --> Waiting : accept consumer's Child Calls and wait together
+Resume --> Dispatched : resume consumer with same assignment and child results\nno repeated before Policy
+' @endcontract
+' @contract assign CAL-002 CAL-003
+Ready --> Dispatched : Tool assignment accepted\nsame input, no unfinished children
+' @endcontract
+' @contract model-success CAL-001 DEP-003
+Ready --> Succeeded : Model Call Final result accepted\nno unfinished children
+' @endcontract
+' @contract rejection POL-001 DEP-006
+Ready --> Failed : Policy rejection\nor queued child abandoned by failed parent
+' @endcontract
+' @contract execution-failure CAL-003 RUN-006
+Ready --> Failed : definitive execution failure
+' @endcontract
+' @contract tool-success CAL-003 CAL-004
+Dispatched --> Succeeded : valid successful Tool receipt accepted as Final result
+' @endcontract
+' @contract tool-failure CAL-004 RUN-007
+Dispatched --> Failed : definitive failure or response deadline exceeded
+' @endcontract
+' @contract uncertain RUN-004
+Ready --> Unresolved : output cannot be safely finalized
+Dispatched --> Unresolved : uncertain effect or finalization failure
+' @endcontract
+' @contract confirmation RUN-004
+Unresolved --> Succeeded : successful Outcome confirmation\nconsistent with known evidence
+Unresolved --> Failed : failed Outcome confirmation\nconsistent with known evidence
+' @endcontract
+' @contract abandonment DEP-006
+Waiting --> Failed : queued child abandoned by failed parent
+' @endcontract
+' @contract final CAL-001 CAL-004
+Succeeded --> [*]
+Failed --> [*]
+' @endcontract
+
+note right of Waiting
+  Failure also completes a Dependency.
+  An Answer need not grant permission.
+  Continuing still respects Policy.
+end note
+note left of Ready
+  A ready child is selected only when required
+  by its owning continuation, including an
+  earlier-sibling prerequisite.
+  Queued abandonment follows parent failure.
+end note
+note right of Unresolved
+  No automatic re-execution.
+  Explicitly recorded, not a self-dependency.
+  An unassigned Tool Call cannot be
+  confirmed successful.
+  Uncertainty is not a Final result.
+end note
+note bottom of Dispatched
+  Assignment is not proof of an effect.
+  A Tool receipt is not yet a Final result.
+end note
+@enduml

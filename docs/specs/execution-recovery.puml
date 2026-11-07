@@ -1,0 +1,192 @@
+@startuml execution_recovery
+title Durable execution, commitment and recovery
+autonumber
+actor Application
+participant Runtime
+database "RuntimeStore\nhistory / inbox / lease" as Store
+participant "Before policy" as Before
+participant "Provider / tool consumer" as Executor
+database "Tool execution ledger" as Ledger
+participant "After policy" as After
+participant "Post-commit observer" as Observer
+
+' @contract admission RUN-001
+Application -> Runtime : submit input
+Runtime -> Store : accept and deduplicate input
+' @endcontract
+' @contract lease RUN-005
+Application -> Runtime : run Session
+Runtime -> Store : acquire lease; restore facts; promote input
+' @endcontract
+' @contract prepare MOD-002
+Runtime -> Store : commit Call request
+Runtime -> Runtime : prepare pinned input for a model Call
+Runtime -> Before : inspect bound input and committed facts
+' @endcontract
+' @contract wait POL-001
+alt Wait
+  Before --> Runtime : proposed facts / children / prerequisites
+  Runtime -> Store : atomically commit proposals + prerequisite wait
+  Runtime --> Application : suspended; resume after prerequisites complete
+' @endcontract
+' @contract reject POL-001 DEP-006
+else Reject
+  Before --> Runtime : reason + proposed facts
+  Runtime -> Store : atomically commit facts + failed results\nincluding abandoned queued children
+' @endcontract
+' @contract continue POL-001
+else Continue
+  Before --> Runtime : continue
+' @endcontract
+' @contract model RUN-002
+  alt Model Call
+    Runtime -> Executor : complete prepared model input
+    Executor --> Runtime : result candidate
+    Runtime -> Store : stage result in durable inbox
+' @endcontract
+' @contract delivery RUN-003
+  else Tool Call
+    Runtime -> Store : commit Tool assignment
+    Runtime -> Executor : consume committed assignment
+' @endcontract
+' @contract consumer-wait CAL-003 DEP-003
+    alt Consumer requests child work
+      Executor --> Runtime : child requests and prerequisites
+      Runtime -> Store : atomically commit child requests and wait\nretain the existing assignment
+      Runtime --> Application : suspend parent; eligible children may advance
+    else Consumer proceeds
+' @endcontract
+' @contract claim RUN-005
+    opt Registered local handler
+      Executor -> Ledger : claim under lease
+' @endcontract
+' @contract known-effect RUN-003
+      alt Already completed
+        Ledger --> Executor : recover recorded result; do not invoke tool
+' @endcontract
+' @contract uncertain-effect RUN-004
+      else Uncertain claim
+        Ledger --> Executor : unknown; do not invoke tool
+' @endcontract
+' @contract effect RUN-003
+      else Newly claimed
+        Executor -> Executor : perform external effect
+        Executor -> Ledger : persist result under lease
+' @endcontract
+        end
+      end
+    end
+' @contract receipt RUN-007
+    opt Receipt available
+    Executor --> Runtime : receipt (external consumers may reply later)
+    Runtime -> Store : validate and durably accept receipt
+    end
+' @endcontract
+  end
+' @contract uncertain-result RUN-004
+  opt Execution report available
+  alt Unknown / truncated result
+    Runtime -> Store : record Unresolved outcome (not a Dependency)
+    Runtime --> Application : blocked; explicit final confirmation required
+' @endcontract
+' @contract finalize RUN-002 POL-002
+  else Definitive result
+    Runtime -> After : inspect staged result
+' @endcontract
+' @contract after-failure POL-002 RUN-004
+    alt Invalid decision or after-interceptor failure
+      After --> Runtime : failure (report remains unchanged)
+      Runtime -> Store : record Unresolved outcome with known evidence
+      Runtime --> Application : expose failure; require confirmation
+' @endcontract
+' @contract after-success POL-002 RUN-002
+    else Valid descriptive contributions
+    After --> Runtime : Continue(descriptive facts only)
+    Runtime -> Store : atomic: contributed Facts + Final result + inbox acknowledgement
+' @endcontract
+' @contract observe SES-004
+    Runtime -> Observer : publish committed facts (best effort)
+' @endcontract
+    end
+  end
+  end
+end
+' @contract release RUN-005
+Runtime -> Store : release lease
+' @endcontract
+
+== Resume after interruption ==
+' @contract replay SES-004
+Application -> Runtime : new Runtime instance; run same Session
+Runtime -> Store : acquire lease; replay committed history
+' @endcontract
+note over Runtime, Executor
+  SES-004 / RUN-003: Replay performs no execution or publication.
+end note
+' @contract completed RUN-003
+alt Final result already committed
+  Runtime --> Application : no repeated work for that Call
+' @endcontract
+' @contract confirmed-wait RUN-004
+else Explicit confirmation wait already committed
+  Runtime --> Application : remains blocked; application must confirm final outcome
+' @endcontract
+' @contract staged-uncertainty RUN-004
+else Unknown / truncated result staged before interruption
+  Runtime -> Store : read uncertain report; record Unresolved outcome
+  Runtime --> Application : explicit final confirmation required
+' @endcontract
+' @contract staged-result RUN-002 RUN-003
+else Definitive result staged, without a confirmation wait
+  Runtime -> Store : read staged result
+  ref over Runtime, After : Apply definitive-report finalization above:\nvalid contributions commit atomically;\nafter failure records Unresolved outcome.
+' @endcontract
+' @contract ledger-result RUN-003
+else Definitive tool ledger result, without an inbox receipt
+  Runtime -> Ledger : recover recorded result
+  Runtime -> Store : validate and durably accept receipt
+  ref over Runtime, After : Apply definitive-report finalization above:\nvalid contributions commit atomically;\nafter failure records Unresolved outcome.
+' @endcontract
+' @contract consumer-continuation DEP-003 RUN-003
+else Explicit consumer child wait recorded
+  Runtime -> Store : inspect child results and retained assignment
+  Runtime -> Executor : resume only after prerequisites complete\nsame assignment; no before Policy
+' @endcontract
+' @contract lost-result RUN-004
+else Tool claim exists without a definitive result
+  Runtime -> Ledger : inspect claim
+  Runtime -> Store : record Unresolved outcome
+  Runtime --> Application : reconcile outcome; do not retry external effect
+' @endcontract
+' @contract prerequisite-wait DEP-003 POL-001
+else Ordinary prerequisite wait
+  Runtime -> Store : inspect completed prerequisites
+  Runtime -> Runtime : retain incomplete wait; otherwise resume guarded progress
+' @endcontract
+' @contract unassigned RUN-003 POL-001
+else Tool request without assignment
+  Runtime -> Runtime : resume guarded pre-execution progress
+' @endcontract
+' @contract unclaimed RUN-003 RUN-005
+else Local Tool assignment without a claim or receipt
+  Runtime -> Ledger : acquire first claim under current lease
+  Runtime -> Executor : consume existing assignment without repeating before Policy
+' @endcontract
+' @contract external-pending RUN-003 RUN-007
+else External Tool assignment without a receipt
+  Runtime -> Runtime : remain pending or expire under receipt-time rules
+' @endcontract
+' @contract interrupted-model RUN-003
+else Model request without staged result
+  Runtime -> Runtime : resume guarded pre-execution progress
+  Runtime -> Executor : model may be invoked again with the same fixed input
+' @endcontract
+end
+note over Runtime, Store
+  RUN-002 / RUN-005: protected writes are fenced and atomic.
+  Final confirmation cannot replace a definitive received result.
+  Observers are not durable delivery or workflow recovery.
+  Finalization runs only when a report is available.
+  A consumer child wait has no report to finalize.
+end note
+@enduml

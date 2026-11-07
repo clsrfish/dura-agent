@@ -1,0 +1,167 @@
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import dataclass, field
+from datetime import datetime
+
+from ._validation import Json, aware_time, finite_json, json_equal, nonblank, valid_schema
+
+
+@dataclass(frozen=True, kw_only=True)
+class ModelSettings:
+    name: str = "default"
+    reasoning_effort: str | None = None
+    context_window_tokens: int | None = None
+
+    def __post_init__(self):
+        nonblank(self.name, "model name")
+        if self.reasoning_effort is not None:
+            nonblank(self.reasoning_effort, "reasoning effort")
+        if self.context_window_tokens is not None and (
+            type(self.context_window_tokens) is not int or self.context_window_tokens <= 0
+        ):
+            raise ValueError("context_window_tokens must be positive")
+
+
+@dataclass(frozen=True, kw_only=True)
+class Profile:
+    name: str
+    system_prompt: str = ""
+    model: ModelSettings = field(default_factory=ModelSettings)
+    tools: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        nonblank(self.name, "profile name")
+        if not isinstance(self.system_prompt, str):
+            raise ValueError("system_prompt must be text")
+        if not isinstance(self.model, ModelSettings):
+            raise ValueError("model must be ModelSettings")
+        if not isinstance(self.tools, tuple | list):
+            raise ValueError("Tool choices must be a sequence of names")
+        for name in self.tools:
+            nonblank(name, "tool choice")
+        if len(set(self.tools)) != len(self.tools):
+            raise ValueError("Duplicate tool choices")
+        object.__setattr__(self, "tools", tuple(self.tools))
+
+
+@dataclass(frozen=True, kw_only=True)
+class SessionChoices:
+    system_prompt: str = ""
+    model: ModelSettings = field(default_factory=ModelSettings)
+    max_operations_per_run: int = 16
+    tools: tuple[str, ...] | None = None
+
+    def __post_init__(self):
+        if not isinstance(self.system_prompt, str) or not isinstance(self.model, ModelSettings):
+            raise ValueError("Invalid Session instructions or model choices")
+        if type(self.max_operations_per_run) is not int or self.max_operations_per_run <= 0:
+            raise ValueError("max_operations_per_run must be a positive integer")
+        if self.tools is not None:
+            if not isinstance(self.tools, tuple | list):
+                raise ValueError("Tool choices must be a sequence of names")
+            for name in self.tools:
+                nonblank(name, "tool choice")
+            if len(set(self.tools)) != len(self.tools):
+                raise ValueError("Duplicate tool choices")
+            object.__setattr__(self, "tools", tuple(self.tools))
+
+
+@dataclass(frozen=True, kw_only=True)
+class ToolDefinition:
+    name: str
+    description: str = ""
+    input_schema: dict[str, Json] = field(default_factory=dict)
+    version: str = "1"
+    binding: dict[str, Json] = field(default_factory=dict)
+
+    def __post_init__(self):
+        nonblank(self.name, "tool name")
+        nonblank(self.version, "tool version")
+        valid_schema(self.input_schema)
+        finite_json(self.binding)
+        object.__setattr__(self, "input_schema", deepcopy(self.input_schema))
+        object.__setattr__(self, "binding", deepcopy(self.binding))
+
+
+@dataclass(frozen=True, kw_only=True)
+class InterceptorBinding:
+    hook: str
+    id: str
+    version: str
+    phases: tuple[str, ...] = ("before", "after")
+    config: dict[str, Json] = field(default_factory=dict)
+
+    def __post_init__(self):
+        nonblank(self.id, "interceptor identity")
+        nonblank(self.version, "interceptor version")
+        if self.hook not in {"model_call", "tool_call"}:
+            raise ValueError("Unknown interception hook")
+        if not self.phases or len(set(self.phases)) != len(self.phases):
+            raise ValueError("Interceptor phases must be nonempty and unique")
+        if not set(self.phases) <= {"before", "after"}:
+            raise ValueError("Unknown interceptor phase")
+        finite_json(self.config)
+        object.__setattr__(self, "phases", tuple(self.phases))
+        object.__setattr__(self, "config", deepcopy(self.config))
+
+
+@dataclass(frozen=True, kw_only=True)
+class ExtensionRequirement:
+    id: str
+    version: str
+    config: dict[str, Json] = field(default_factory=dict)
+    points: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        nonblank(self.id, "extension identity")
+        nonblank(self.version, "extension version")
+        finite_json(self.config)
+        object.__setattr__(self, "config", deepcopy(self.config))
+        object.__setattr__(self, "points", tuple(self.points))
+
+
+@dataclass(frozen=True, kw_only=True)
+class SessionBinding:
+    tools: tuple[ToolDefinition, ...] = ()
+    interceptors: tuple[InterceptorBinding, ...] = ()
+    extensions: tuple[ExtensionRequirement, ...] = ()
+
+    def __post_init__(self):
+        if any(not isinstance(tool, ToolDefinition) for tool in self.tools):
+            raise ValueError("Invalid bound tool")
+        if any(not isinstance(rule, InterceptorBinding) for rule in self.interceptors):
+            raise ValueError("Invalid bound interceptor")
+        if len({tool.name for tool in self.tools}) != len(self.tools):
+            raise ValueError("Duplicate bound tools")
+        if len({(rule.hook, rule.id) for rule in self.interceptors}) != len(self.interceptors):
+            raise ValueError("Duplicate bound interceptors")
+        if any(not isinstance(value, ExtensionRequirement) for value in self.extensions):
+            raise ValueError("Invalid execution requirement")
+        for name in ("tools", "interceptors", "extensions"):
+            object.__setattr__(self, name, deepcopy(tuple(getattr(self, name))))
+
+    def matches(self, other: SessionBinding) -> bool:
+        return json_equal(self, other)
+
+    def interceptor(self, hook: str, identity: str) -> InterceptorBinding:
+        for rule in self.interceptors:
+            if rule.hook == hook and rule.id == identity:
+                return rule
+        raise ValueError(f"Interceptor {identity!r} is not bound to {hook}")
+
+
+@dataclass(frozen=True, kw_only=True)
+class AssignmentTerms:
+    arguments: dict[str, Json]
+    result_schema: dict[str, Json] = field(default_factory=dict)
+    expires_at: datetime | None = None
+
+    def __post_init__(self):
+        if not isinstance(self.arguments, dict):
+            raise ValueError("Tool arguments must be a JSON object")
+        finite_json(self.arguments)
+        valid_schema(self.result_schema)
+        aware_time(self.expires_at)
+        object.__setattr__(self, "arguments", deepcopy(self.arguments))
+        object.__setattr__(self, "result_schema", deepcopy(self.result_schema))

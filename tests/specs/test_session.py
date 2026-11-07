@@ -1,0 +1,344 @@
+from contextlib import suppress
+
+import pytest
+
+from dura_agent.application import prepare_model_input
+from dura_agent.codec import decode_fact, encode_fact
+from dura_agent.domain import (
+    ContributedFact,
+    ModelCallRequest,
+    ModelResult,
+    Session,
+    SessionChoices,
+    SessionCreated,
+    ToolCallRequest,
+    ToolProposal,
+    ToolResult,
+    UserInput,
+)
+from dura_agent.extensions import SessionBinding, ToolDefinition
+
+
+@pytest.mark.spec("SES-001")
+@pytest.mark.parametrize("history", [(), (UserInput(session_id="s", content="hello"),)])
+def test_session_cannot_exist_without_its_creation_fact(history):
+    """Given no creation fact, when a Session is constructed, then construction fails."""
+    with pytest.raises(ValueError):
+        Session.replay(history)
+
+
+@pytest.mark.spec("SES-001")
+@pytest.mark.terms("Session")
+@pytest.mark.diagram("domain:facts")
+def test_creation_owns_configuration_and_cannot_be_replaced(make_session):
+    """Given a Session, when more input arrives, then its creation choices stay fixed."""
+    config = SessionChoices(max_operations_per_run=7, system_prompt="Original")
+    binding = SessionBinding()
+    session = make_session(config=config, binding=binding, metadata={"title": "Original"})
+    updated = session.accept(UserInput(session_id="session", content="New input"))
+    assert updated.session_id == session.session_id
+    assert updated.config == config and updated.binding == binding
+    assert updated.metadata == {"title": "Original"}
+    with pytest.raises(ValueError):
+        updated.accept(
+            SessionCreated(
+                session_id="session",
+                config=SessionChoices(max_operations_per_run=2, system_prompt="Replacement"),
+            )
+        )
+
+
+@pytest.mark.spec("EVT-001", "SES-002")
+@pytest.mark.terms("Fact")
+@pytest.mark.diagram("domain:facts")
+@pytest.mark.parametrize("fault", ["foreign-owner", "duplicate-identity", "future-dependency"])
+def test_invalid_batch_cannot_partially_advance_a_session(make_session, fault):
+    """Given a valid prefix, when a later batch member is invalid, then all is rejected."""
+    session = make_session()
+    message = UserInput(session_id="session", fact_id="input", content="Valid first")
+    bad = {
+        "foreign-owner": UserInput(session_id="foreign", content="foreign"),
+        "duplicate-identity": UserInput(session_id="session", fact_id="input", content="different"),
+        "future-dependency": UserInput(
+            session_id="session", content="premature", dependencies=("future",)
+        ),
+    }[fault]
+    original = session.history
+    with pytest.raises(ValueError):
+        session.accept(message, bad)
+    with pytest.raises(ValueError):
+        Session.replay((*original, message, bad))
+    assert session.history == original
+    assert session.calls == {} and session.next_request() is None
+
+
+@pytest.mark.spec("EVT-002", "SES-001")
+@pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
+def test_creation_revalidates_copied_metadata_before_accepting_history(number, altered):
+    """Given mutated creation metadata, when replay begins, then nonfinite data is rejected."""
+    creation = SessionCreated(
+        session_id="session",
+        config=SessionChoices(max_operations_per_run=4),
+        metadata={"nested": [0]},
+    )
+    creation = altered(creation, {"metadata": {"nested": [0, number]}})
+    with pytest.raises(ValueError):
+        Session.replay((creation,))
+
+
+@pytest.mark.spec("EVT-002", "SES-002", "SES-004")
+@pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("kind", ["extension", "model-output"])
+def test_transitions_revalidate_copied_payloads_before_accepting_facts(
+    policy_session, number, kind, altered
+):
+    """Given mutated candidate data, when applied or replayed, then no invalid fact is accepted."""
+    session, request = policy_session
+    if kind == "extension":
+        event = ContributedFact(
+            session_id="session",
+            call_id=request.call_id,
+            origin_id="policy",
+            origin_version="1",
+            hook="model_call",
+            phase="before",
+            name="observation",
+            value={"nested": [0]},
+        )
+        event = altered(event, {"value": {"nested": [0, number]}})
+    else:
+        event = ModelResult(
+            session_id="session",
+            call_id=request.call_id,
+            content="",
+            tool_calls=(ToolProposal(proposal_id="read", name="read", arguments={"nested": [0]}),),
+        )
+        proposal = altered(event.tool_calls[0], {"arguments": {"nested": [0, number]}})
+        event = altered(event, {"tool_calls": (proposal,)})
+    before = session.history
+    with pytest.raises(ValueError):
+        session.accept(event)
+    with pytest.raises(ValueError):
+        Session.replay((*before, event))
+    assert session.history == before
+    assert session.calls[request.call_id].result is None
+
+
+@pytest.mark.spec("CAL-004", "SES-002", "SES-004")
+def test_transitions_revalidate_copied_model_outcomes(make_session, finish_model, altered):
+    """Given an inconsistent copied result, when applied or replayed, then it cannot finish."""
+    request = ModelCallRequest(session_id="session")
+    session = make_session(request)
+    invalid = altered(finish_model(request), {"content": None})
+    before = session.history
+    with pytest.raises(ValueError):
+        session.accept(invalid)
+    with pytest.raises(ValueError):
+        Session.replay((*before, invalid))
+    assert session.history == before
+    assert session.calls[request.call_id].result is None
+
+
+@pytest.mark.spec("SES-003")
+def test_input_and_query_mutation_cannot_change_existing_or_prepared_sessions(make_session):
+    """Given nested values, when callers mutate them, then both Session versions stay intact."""
+    metadata = {"labels": ["original"]}
+    binding = SessionBinding(
+        tools=(ToolDefinition(name="read", description="Read", input_schema={"enum": ["a"]}),)
+    )
+    session = make_session(binding=binding, metadata=metadata)
+    prepared = session.accept(UserInput(session_id="session", content="next"))
+    before, after = (session.history, prepared.history)
+    metadata["labels"].append("outside")
+    for values in (
+        binding.tools[0].input_schema["enum"],
+        session.metadata["labels"],
+        session.binding.tools[0].input_schema["enum"],
+        session.history[0].metadata["labels"],
+    ):
+        with suppress(AttributeError, TypeError):
+            values.append("changed")
+    assert session.history == before and prepared.history == after
+    assert session.metadata == prepared.metadata == {"labels": ["original"]}
+    assert session.binding.tools[0].input_schema == {"enum": ["a"]}
+
+
+@pytest.mark.spec("SES-003")
+@pytest.mark.parametrize("view", ["history", "call", "pending-tools"])
+def test_tool_input_views_cannot_rewrite_committed_work(tool_session, view):
+    """Given recorded tool input, when a public view is edited, then the original work is intact."""
+    session, request, _ = tool_session
+    before = session.history
+    if view == "history":
+        arguments = session.history[-1].arguments
+    elif view == "call":
+        arguments = session.calls[request.call_id].request.arguments
+    else:
+        arguments = session.tool_proposals()[0].arguments
+    with suppress(TypeError):
+        arguments["key"] = "changed"
+    assert session.history == before
+    assert session.calls[request.call_id].request.arguments == {"key": "a"}
+
+
+@pytest.mark.spec("SES-004")
+def test_every_serialized_conversation_prefix_replays_to_the_same_domain_state(
+    make_session, finish_model
+):
+    """Given a complete interaction, when each prefix is replayed, then all public views agree."""
+    session = make_session()
+    initial = session.history[0]
+    first = ModelCallRequest(session_id="session")
+    session = session.accept(
+        UserInput(session_id="session", content="Read"),
+        first,
+        finish_model(
+            first,
+            content="",
+            tool_calls=(ToolProposal(proposal_id="read", name="read", arguments={"key": "a"}),),
+        ),
+    )
+    tool = session.next_request()
+    assert isinstance(tool, ToolCallRequest)
+    session = session.accept(
+        tool,
+        ToolResult(
+            session_id="session",
+            call_id=tool.call_id,
+            model_call_id=tool.model_call_id,
+            proposal_id=tool.proposal_id,
+            outcome="failed",
+            result="Unavailable",
+        ),
+    )
+    second = session.next_request()
+    session = session.accept(second, finish_model(second, content="Could not read"))
+    incremental = Session.replay((initial,))
+    for event in session.history[1:]:
+        incremental = incremental.accept(event)
+        serialized = [decode_fact(encode_fact(fact)) for fact in incremental.history]
+        restored = Session.replay(serialized)
+        assert restored.history == incremental.history
+        assert restored.config == incremental.config
+        assert restored.binding == incremental.binding
+        assert restored.calls == incremental.calls
+        assert restored.open_questions == incremental.open_questions
+        assert restored.tool_proposals() == incremental.tool_proposals()
+        assert restored.waiting_calls == incremental.waiting_calls
+        assert restored.active_call == incremental.active_call
+        assert restored.model_pending == incremental.model_pending
+        left, right = (restored.next_request(), incremental.next_request())
+        if left is None or right is None:
+            assert left is right
+        else:
+            assert left.kind == right.kind
+            if restored.active_call is not None:
+                assert left == right
+            else:
+                if left.kind == "tool":
+                    assert (left.model_call_id, left.proposal_id, left.name, left.arguments) == (
+                        right.model_call_id,
+                        right.proposal_id,
+                        right.name,
+                        right.arguments,
+                    )
+                else:
+                    assert left.prompt == right.prompt
+    assert incremental.active_call is None and incremental.next_request() is None
+
+
+@pytest.mark.spec("SES-001", "CAL-001", "CAL-002", "MOD-001")
+@pytest.mark.terms("Session", "Tool proposal", "Call request", "Model Call")
+@pytest.mark.diagram(
+    "session-progress:session",
+    "session-progress:proposals",
+    "session-progress:conversation",
+    "session-progress:return",
+    "session-progress:continuing",
+)
+def test_session_completes_proposed_tools_before_model_continuation_and_accepts_further_input(
+    make_session, finish_model
+):
+    """Given proposed tools, when they finish, then the model continues in the same Session."""
+    message = UserInput(session_id="session", content="Inspect both values")
+    request = ModelCallRequest(session_id="session")
+    response = finish_model(
+        request,
+        content="",
+        tool_calls=(
+            ToolProposal(proposal_id="first", name="read", arguments={"key": "a"}),
+            ToolProposal(proposal_id="second", name="read", arguments={"key": "b"}),
+        ),
+    )
+    session = make_session(message, request, response)
+    results = []
+    for proposal in response.tool_calls:
+        tool = session.next_request()
+        assert tool.kind == "tool"
+        assert tool.proposal_id == proposal.proposal_id
+        assert tool.model_call_id == request.call_id
+        assert tool.arguments == proposal.arguments
+        assert tool.call_id not in session.calls
+        session = session.accept(tool)
+        assert session.next_request() == tool
+        result = ToolResult(
+            session_id="session",
+            call_id=tool.call_id,
+            model_call_id=tool.model_call_id,
+            proposal_id=tool.proposal_id,
+            outcome="failed",
+            result="Unavailable",
+        )
+        results.append(result)
+        session = session.accept(result)
+    continuation = session.next_request()
+    assert continuation.kind == "model" and continuation.parent_request_id is None
+    session = session.accept(continuation)
+    prepared = prepare_model_input(continuation, session, ())
+    assert prepared.facts == (message, response, *results)
+    session = session.accept(finish_model(continuation, content="Both values were unavailable"))
+    assert session.next_request() is None
+    continued = session.accept(UserInput(session_id="session", content="Try another task"))
+    assert continued.session_id == session.session_id and continued.config == session.config
+    assert continued.next_request().kind == "model"
+
+
+@pytest.mark.spec("CAL-001", "CAL-002", "MOD-002")
+@pytest.mark.terms("Tool proposal", "Call request")
+@pytest.mark.diagram("domain:proposal", "domain:request", "session-progress:proposals")
+def test_proposal_identity_is_scoped_to_its_model_response(make_session, finish_model, altered):
+    """Given reused proposal IDs, when responses differ, then their Calls stay distinct."""
+    session = make_session(UserInput(session_id="session", content="Read twice"))
+    calls = []
+    for index in range(2):
+        model = ModelCallRequest(session_id="session")
+        proposal = ToolProposal(proposal_id="read", name="read", arguments={"key": str(index)})
+        response = finish_model(model, content="", tool_calls=(proposal,))
+        session = session.accept(model, response)
+        requested = session.next_request()
+        assert requested.model_call_id == model.call_id and requested.proposal_id == "read"
+        assert requested.arguments == {"key": str(index)}
+        if calls:
+            with pytest.raises(ValueError):
+                session.accept(altered(requested, {"call_id": calls[0].call_id}))
+        session = session.accept(requested)
+        session = session.accept(
+            ToolResult(
+                session_id="session",
+                call_id=requested.call_id,
+                model_call_id=model.call_id,
+                proposal_id=proposal.proposal_id,
+                outcome="failed",
+                result="Unavailable",
+            )
+        )
+        with pytest.raises(ValueError):
+            session.accept(
+                altered(requested, {"fact_id": f"duplicate-{index}", "call_id": f"extra-{index}"})
+            )
+        calls.append(requested)
+    assert calls[0].call_id != calls[1].call_id
+    continuation = session.next_request()
+    session = session.accept(continuation)
+    prepared = prepare_model_input(continuation, session, ())
+    assert len([fact for fact in prepared.facts if isinstance(fact, ToolResult)]) == 2

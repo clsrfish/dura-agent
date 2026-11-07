@@ -1,1 +1,1 @@
-"""Infrastructure adapters implementing application ports and domain capabilities."""
+"""Adapters implementing application ports."""
