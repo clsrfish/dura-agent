@@ -610,6 +610,10 @@ attempts must never change accepted state.
 
 ## Implementation layering
 
+The optional [Copilot adapter](../copilot.md) uses LiteLLM for a single model
+completion. Tool execution, outcome confirmation and durable continuation remain
+application responsibilities; the adapter introduces no domain concepts.
+
 The implementation follows inward dependencies, without separate aggregates for
 records, waiting states, or extension bundles:
 
@@ -618,7 +622,7 @@ records, waiting states, or extension bundles:
 | `domain/` | Session aggregate, owned Calls, records, value validation and pure model-input selection |
 | `application/` | Execution, Policy sequencing, recovery and storage/effect ports |
 | `extensions/` | Application-level declaration validation and capability composition |
-| `adapters/` | SQLite implementation of history, admission, leases and effect evidence |
+| `infrastructure/` | Application port implementations: SQLite history, admission, leases and effect evidence; optional Copilot provider |
 | `codec.py` | Lossless record encoding without business transitions |
 | `testing.py` | Scripted provider and a factory for the real adapter |
 
@@ -671,7 +675,7 @@ Vocabulary and diagram cross-checks run independently of implementation:
 uv run pytest tests/specs/test_specification.py
 ```
 
-The domain gate precedes changes to orchestration or adapters:
+The domain gate precedes changes to orchestration or infrastructure:
 
 ```bash
 uv run pytest tests/test_domain_architecture.py tests/specs/test_events.py \
@@ -686,8 +690,8 @@ real-adapter recovery cases, with:
 ```bash
 uv run pytest
 uv run pyright
-uv run ruff format --check src tests
-uv run ruff check src tests
+uv run ruff format --check src tests examples
+uv run ruff check src tests examples
 uv build
 ```
 

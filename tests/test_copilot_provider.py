@@ -1,0 +1,606 @@
+import asyncio
+import json
+import runpy
+from argparse import Namespace
+from copy import deepcopy
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from itertools import pairwise
+from pathlib import Path
+
+import httpx
+import pytest
+
+from dura_agent.application import ModelInput, create_runtime
+from dura_agent.application._contracts import CallContext
+from dura_agent.domain import (
+    ModelCallRequest,
+    ModelResult,
+    ModelSettings,
+    SessionChoices,
+    ToolAssignment,
+    ToolProposal,
+    ToolResult,
+    UserInput,
+)
+from dura_agent.extensions import BoundTool, Extension, ToolDefinition
+from dura_agent.infrastructure.copilot import CopilotProvider
+from dura_agent.infrastructure.sqlite import SqliteStore
+
+MODEL = "github_copilot/gpt-4.1"
+TOOL = ToolDefinition(
+    name="add",
+    description="Add one to an integer.",
+    input_schema={
+        "type": "object",
+        "properties": {"value": {"type": "integer"}},
+        "required": ["value"],
+        "additionalProperties": False,
+    },
+)
+
+
+@pytest.fixture
+def sdk(monkeypatch, tmp_path):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path / "credentials"))
+
+    def no_network(*args, **kwargs):
+        raise AssertionError("Offline provider acceptance must not access the network")
+
+    monkeypatch.setattr(httpx.Client, "send", no_network)
+    monkeypatch.setattr(httpx.AsyncClient, "send", no_network)
+    import litellm
+
+    return litellm
+
+
+def wire_calls(*, arguments='{"value":2}', name="add", identity="proposal"):
+    return [
+        {
+            "id": identity,
+            "type": "function",
+            "function": {"name": name, "arguments": arguments},
+        }
+    ]
+
+
+def output(sdk, *, content="done", reason="stop", calls=None, refusal=None):
+    response = sdk.ModelResponse(
+        model="gpt-4.1",
+        choices=[
+            {
+                "index": 0,
+                "finish_reason": reason,
+                "message": {
+                    "role": "assistant",
+                    "content": content,
+                    "tool_calls": calls,
+                    "refusal": refusal,
+                },
+            }
+        ],
+    )
+    response.choices[0].finish_reason = reason
+    return response
+
+
+def observed(kwargs, response):
+    kwargs["logger_fn"](
+        {
+            "log_event_type": "post_api_call",
+            "original_response": response.model_dump(),
+        }
+    )
+    return response
+
+
+@pytest.fixture
+def completion(sdk, monkeypatch):
+    calls = []
+    responses = []
+
+    async def complete(**kwargs):
+        calls.append(deepcopy(kwargs))
+        assert responses, "Unexpected model invocation"
+        result = responses.pop(0)
+        if isinstance(result, BaseException):
+            raise result
+        return observed(kwargs, result)
+
+    monkeypatch.setattr(sdk, "acompletion", complete)
+    return calls, responses
+
+
+def context(*, facts=None, tools=(), settings=None, prompt=None, system="System instructions"):
+    return CallContext(
+        session_id="session",
+        request=ModelCallRequest(session_id="session", call_id="current"),
+        model_input=ModelInput(
+            facts=(UserInput(session_id="session", content="Hello"),) if facts is None else facts,
+            model=settings or ModelSettings(name=MODEL),
+            tools=tools,
+            prompt=prompt,
+            system_prompt=system,
+        ),
+    )
+
+
+async def test_plain_completion_preserves_input_and_has_no_hidden_execution(sdk, completion):
+    calls, responses = completion
+    responses.append(output(sdk))
+    request = context(settings=ModelSettings(name=MODEL, reasoning_effort="high"), tools=(TOOL,))
+    result = await CopilotProvider().complete(request)
+    assert result.content == "done" and result.definitive
+    assert (result.session_id, result.call_id) == ("session", "current")
+    sent = calls[0]
+    assert sent["messages"] == [
+        {"role": "system", "content": "System instructions"},
+        {"role": "user", "content": "Hello"},
+    ]
+    assert sent["model"] == MODEL and sent["reasoning_effort"] == "high"
+    assert sent["n"] == 1 and sent["stream"] is False
+    assert sent["num_retries"] == 0 and sent["fallbacks"] == []
+    assert sent["drop_params"] is False and sent["caching"] is False
+    assert sent["tools"][0]["function"]["parameters"] == TOOL.input_schema
+    sent["tools"][0]["function"]["parameters"]["required"].clear()
+    assert request.model_input.tools[0].input_schema["required"] == ["value"]
+    assert sdk.disable_copilot_system_to_assistant is True
+
+
+async def test_child_prompt_is_sent_without_root_conversation(sdk, completion):
+    calls, responses = completion
+    responses.append(output(sdk))
+    await CopilotProvider().complete(context(facts=(), prompt="Only this task", system=""))
+    assert calls[0]["messages"] == [{"role": "user", "content": "Only this task"}]
+    assert calls[0]["tools"] is None
+
+
+async def test_history_pairs_response_scoped_ids_and_preserves_failures(sdk, completion):
+    calls, responses = completion
+    responses.append(output(sdk))
+    facts = [UserInput(session_id="session", content="Calculate")]
+    for model_call in ("first", "second"):
+        facts.extend(
+            (
+                ModelResult(
+                    session_id="session",
+                    call_id=model_call,
+                    content="",
+                    tool_calls=(
+                        ToolProposal(proposal_id="same", name="add", arguments={"value": 2}),
+                    ),
+                ),
+                ToolResult(
+                    session_id="session",
+                    call_id=f"tool-{model_call}",
+                    model_call_id=model_call,
+                    proposal_id="same",
+                    outcome="failed",
+                    result="Rejected",
+                ),
+            )
+        )
+    facts.append(
+        ModelResult(
+            session_id="session", call_id="failed", outcome="failed", error="Previous failure"
+        )
+    )
+    await CopilotProvider().complete(context(facts=tuple(facts)))
+    messages = calls[0]["messages"]
+    first, second = messages[2]["tool_calls"][0]["id"], messages[4]["tool_calls"][0]["id"]
+    assert first != second and len(first) <= 64
+    assert messages[3]["tool_call_id"] == first and messages[5]["tool_call_id"] == second
+    assert json.loads(messages[3]["content"]) == {"outcome": "failed", "result": "Rejected"}
+    assert json.loads(messages[6]["content"]) == {"outcome": "failed", "error": "Previous failure"}
+
+
+async def test_tool_calls_are_proposals_not_effects(sdk, completion):
+    _, responses = completion
+    responses.append(output(sdk, content=None, reason="tool_calls", calls=wire_calls()))
+    result = await CopilotProvider().complete(context(tools=(TOOL,)))
+    assert result.definitive and result.content == ""
+    assert result.tool_calls == (
+        ToolProposal(proposal_id="proposal", name="add", arguments={"value": 2}),
+    )
+
+
+@pytest.mark.parametrize("reason", ["length", "content_filter", "unknown"])
+async def test_incomplete_response_never_becomes_a_definitive_result(sdk, completion, reason):
+    _, responses = completion
+    responses.append(output(sdk, content="Partial", reason=reason))
+    result = await CopilotProvider().complete(context())
+    assert result.content == "Partial" and result.stop_reason == reason
+    assert not result.definitive
+    with pytest.raises(ValueError):
+        result.final_result()
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        "{",
+        "[]",
+        '{"value":NaN}',
+        '{"value":2,"value":3}',
+        '{"value":"2"}',
+        '{"other":2}',
+    ],
+)
+async def test_invalid_tool_arguments_are_rejected(sdk, completion, arguments):
+    _, responses = completion
+    responses.append(output(sdk, reason="tool_calls", calls=wire_calls(arguments=arguments)))
+    with pytest.raises(ValueError):
+        await CopilotProvider().complete(context(tools=(TOOL,)))
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "no-choice",
+        "multiple-choices",
+        "missing-reason",
+        "missing-content",
+        "no-tool",
+        "unexpected-tool",
+        "duplicate-id",
+        "wrong-finish",
+    ],
+)
+async def test_malformed_responses_are_not_success_shaped(sdk, completion, fault):
+    _, responses = completion
+    result = output(sdk)
+    if fault == "no-choice":
+        result.choices.clear()
+    elif fault == "multiple-choices":
+        result.choices *= 2
+    elif fault == "missing-reason":
+        result.choices[0].finish_reason = None
+    elif fault == "missing-content":
+        result.choices[0].message.content = None
+    elif fault == "no-tool":
+        result.choices[0].finish_reason = "tool_calls"
+    elif fault == "unexpected-tool":
+        result = output(sdk, reason="tool_calls", calls=wire_calls(name="shell"))
+    elif fault == "duplicate-id":
+        result = output(sdk, reason="tool_calls", calls=wire_calls() * 2)
+    elif fault == "wrong-finish":
+        result = output(sdk, reason="stop", calls=wire_calls())
+    responses.append(result)
+    with pytest.raises(ValueError):
+        await CopilotProvider().complete(context(tools=(TOOL,)))
+
+
+async def test_refusal_is_an_explicit_failure(sdk, completion):
+    _, responses = completion
+    responses.append(output(sdk, content=None, refusal="Cannot comply"))
+    result = await CopilotProvider().complete(context())
+    assert result.outcome == "failed" and result.error == "Cannot comply"
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        ModelSettings(),
+        ModelSettings(name="openai/gpt-4.1"),
+        ModelSettings(name="github_copilot/"),
+        ModelSettings(name=MODEL, context_window_tokens=4096),
+    ],
+)
+async def test_unsupported_configuration_fails_before_network(completion, settings):
+    calls, _ = completion
+    with pytest.raises(ValueError):
+        await CopilotProvider().complete(context(settings=settings))
+    assert calls == []
+
+
+@pytest.mark.parametrize("timeout", [0, -1, True, float("inf"), float("nan")])
+def test_invalid_timeout_is_rejected(timeout):
+    with pytest.raises(ValueError):
+        CopilotProvider(timeout=timeout)
+
+
+@pytest.mark.parametrize("error_type", ["AuthenticationError", "RateLimitError", "Timeout"])
+async def test_sdk_errors_propagate_without_retry(sdk, completion, error_type):
+    calls, responses = completion
+    error = getattr(sdk, error_type)(message="failure", model=MODEL, llm_provider="github_copilot")
+    responses.append(error)
+    with pytest.raises(type(error)) as raised:
+        await CopilotProvider().complete(context())
+    assert raised.value is error and len(calls) == 1
+
+
+async def test_rate_limit_cooldown_is_shared_without_automatic_retry(sdk, completion):
+    calls, responses = completion
+    responses.extend(
+        (
+            sdk.RateLimitError(
+                message="Rate limited",
+                model=MODEL,
+                llm_provider="github_copilot",
+                response=httpx.Response(429, headers={"Retry-After": "2"}),
+            ),
+            output(sdk),
+        )
+    )
+    start = asyncio.get_running_loop().time()
+    with pytest.raises(sdk.RateLimitError):
+        await CopilotProvider().complete(context())
+    assert len(calls) == 1
+    await CopilotProvider().complete(context())
+    assert asyncio.get_running_loop().time() - start >= 2.0
+    assert len(calls) == 2
+
+
+async def test_instances_share_copilot_rate_limit_and_serial_execution(sdk, monkeypatch):
+    running = 0
+    maximum = 0
+    periods = []
+    loop = asyncio.get_running_loop()
+
+    async def complete(**kwargs):
+        nonlocal running, maximum
+        start = loop.time()
+        running += 1
+        maximum = max(maximum, running)
+        await asyncio.sleep(0.01)
+        running -= 1
+        periods.append((start, loop.time()))
+        return observed(kwargs, output(sdk))
+
+    monkeypatch.setattr(sdk, "acompletion", complete)
+    await asyncio.gather(*(CopilotProvider().complete(context()) for _ in range(3)))
+    assert maximum == 1
+    assert all(later[0] - earlier[1] >= 1.0 for earlier, later in pairwise(periods))
+
+
+async def test_waiting_timeout_does_not_cancel_the_active_request(sdk, monkeypatch):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def complete(**kwargs):
+        entered.set()
+        await release.wait()
+        return observed(kwargs, output(sdk))
+
+    monkeypatch.setattr(sdk, "acompletion", complete)
+    active = asyncio.create_task(CopilotProvider().complete(context()))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        with pytest.raises(TimeoutError):
+            await CopilotProvider(timeout=0.01).complete(context())
+        assert not active.done()
+    finally:
+        release.set()
+        await active
+
+
+async def test_timeout_cancels_transport_and_releases_gate(sdk, monkeypatch):
+    cancelled = asyncio.Event()
+
+    async def complete(**kwargs):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(sdk, "acompletion", complete)
+    with pytest.raises(TimeoutError):
+        await CopilotProvider(timeout=0.01).complete(context())
+    assert cancelled.is_set()
+
+    async def recovered(**kwargs):
+        return observed(kwargs, output(sdk))
+
+    monkeypatch.setattr(sdk, "acompletion", recovered)
+    assert (await CopilotProvider(timeout=2).complete(context())).definitive
+
+
+@pytest.mark.parametrize("reason", ["tool_calls", "length", "unknown", "error", None])
+async def test_real_sdk_serialization_over_mock_http(sdk, monkeypatch, reason):
+    from litellm.llms.github_copilot.authenticator import Authenticator
+
+    monkeypatch.setattr(Authenticator, "get_api_key", lambda self: "offline-test-token")
+    monkeypatch.setattr(Authenticator, "get_api_base", lambda self: "https://api.githubcopilot.com")
+    requests = []
+
+    async def send(client, request, **kwargs):
+        assert request.url.host == "api.githubcopilot.com"
+        requests.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "id": "offline-response",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-4.1",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": reason,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": wire_calls(),
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    if reason is None:
+        with pytest.raises(ValueError, match="finish reason"):
+            await CopilotProvider().complete(context(tools=(TOOL,)))
+    else:
+        result = await CopilotProvider().complete(context(tools=(TOOL,)))
+        assert result.tool_calls[0].arguments == {"value": 2}
+        assert result.stop_reason == reason
+        assert result.definitive == (reason == "tool_calls")
+    assert len(requests) == 1
+    assert requests[0]["messages"][0]["role"] == "system"
+    assert requests[0]["tools"][0]["function"]["name"] == "add"
+
+
+@dataclass(frozen=True)
+class Arguments:
+    value: int
+
+
+@pytest.mark.parametrize("incomplete", [False, True])
+async def test_runtime_keeps_tool_execution_and_recovery_ownership(
+    sdk, completion, tmp_path, incomplete
+):
+    calls, responses = completion
+    effects = []
+
+    async def add(arguments):
+        effects.append(arguments.value)
+        return arguments.value + 1
+
+    extension = Extension(
+        id="arithmetic",
+        version="1",
+        tools=(BoundTool(definition=TOOL, arguments_type=Arguments, handler=add),),
+    )
+    store = SqliteStore(location=tmp_path / "store", now=lambda: datetime.now(UTC))
+    choices = SessionChoices(model=ModelSettings(name=MODEL), tools=("add",))
+
+    def runtime():
+        return create_runtime(
+            default_session_config=choices,
+            store=store,
+            tool_executions=store,
+            provider=CopilotProvider(),
+            extensions=(extension,),
+        )
+
+    responses.append(
+        output(sdk, content="", reason="length" if incomplete else "tool_calls", calls=wire_calls())
+    )
+    if not incomplete:
+        responses.append(output(sdk, content="3"))
+    first = runtime()
+    await first.initialize()
+    await first.submit_message(session_id="session", content="Add one to two")
+    await first.run(session_id="session")
+    restored = await runtime().restore(session_id="session")
+    before = len(calls)
+    await runtime().run(session_id="session")
+    assert len(calls) == before
+    if incomplete:
+        assert restored.active_call.blocked and effects == []
+        assert not any(isinstance(fact, ToolAssignment) for fact in restored.history)
+    else:
+        assert restored.active_call is None and effects == [2]
+        assert len(calls) == 2 and restored.history[-1].content == "3"
+        assert json.loads(calls[1]["messages"][-1]["content"]) == {
+            "outcome": "succeeded",
+            "result": 3,
+        }
+
+
+async def test_context_cannot_mix_session_owners(completion):
+    calls, _ = completion
+    with pytest.raises(ValueError):
+        await CopilotProvider().complete(replace(context(), session_id="another"))
+    assert calls == []
+
+
+async def test_sdk_missing_original_response_is_rejected(sdk, monkeypatch):
+    async def complete(**kwargs):
+        return output(sdk)
+
+    monkeypatch.setattr(sdk, "acompletion", complete)
+    with pytest.raises(ValueError, match="original execution response"):
+        await CopilotProvider().complete(context())
+
+
+async def test_real_sdk_preserves_truncated_anthropic_tool_output(sdk, monkeypatch):
+    from litellm.llms.github_copilot.authenticator import Authenticator
+
+    monkeypatch.setattr(Authenticator, "get_api_key", lambda self: "offline-test-token")
+    monkeypatch.setattr(Authenticator, "get_api_base", lambda self: "https://api.githubcopilot.com")
+
+    async def send(client, request, **kwargs):
+        assert request.url.host == "api.githubcopilot.com"
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "id": "native",
+                "model": "claude-sonnet-4",
+                "type": "message",
+                "role": "assistant",
+                "stop_reason": "max_tokens",
+                "content": [
+                    {"type": "tool_use", "id": "proposal", "name": "add", "input": {"value": 2}}
+                ],
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    result = await CopilotProvider().complete(
+        context(settings=ModelSettings(name="github_copilot/claude-sonnet-4"), tools=(TOOL,))
+    )
+    assert result.stop_reason == "length" and not result.definitive
+    assert result.tool_calls[0].arguments == {"value": 2}
+
+
+async def test_real_sdk_does_not_retry_rate_limited_completions(sdk, monkeypatch):
+    from litellm.llms.github_copilot.authenticator import Authenticator
+
+    monkeypatch.setattr(Authenticator, "get_api_key", lambda self: "offline-test-token")
+    monkeypatch.setattr(Authenticator, "get_api_base", lambda self: "https://api.githubcopilot.com")
+    requests = []
+
+    async def send(client, request, **kwargs):
+        assert request.url.host == "api.githubcopilot.com"
+        requests.append(request)
+        return httpx.Response(
+            429, request=request, json={"error": {"message": "Rate limited", "type": "rate_limit"}}
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    with pytest.raises(sdk.RateLimitError):
+        await CopilotProvider().complete(context())
+    assert len(requests) == 1
+
+
+async def test_example_uses_real_runtime_and_resumes_without_new_model_work(
+    sdk, completion, tmp_path, capsys
+):
+    calls, responses = completion
+    responses.extend(
+        (
+            output(sdk, reason="tool_calls", calls=wire_calls(arguments='{"left":2,"right":3}')),
+            output(sdk, content="5"),
+        )
+    )
+    example = runpy.run_path(str(Path(__file__).parents[1] / "examples" / "copilot.py"))
+    args = Namespace(
+        model=MODEL,
+        store=tmp_path / "example",
+        session="example",
+        message="Add 2 and 3",
+        input_id="input",
+    )
+    await example["run"](args)
+    assert capsys.readouterr().out.strip() == "5"
+    args.message = None
+    await example["run"](args)
+    assert capsys.readouterr().out.strip() == "5"
+    assert len(calls) == 2
+    assert json.loads(calls[1]["messages"][-1]["content"])["result"] == 5
+
+
+def test_login_is_separate_and_does_not_print_the_credential(sdk, monkeypatch, capsys):
+    from litellm.llms.github_copilot.authenticator import Authenticator
+
+    monkeypatch.setattr(Authenticator, "get_access_token", lambda self: "offline-login-token")
+    monkeypatch.setattr("sys.argv", ["copilot.py", "--login"])
+    runpy.run_path(str(Path(__file__).parents[1] / "examples" / "copilot.py"), run_name="__main__")
+    output = capsys.readouterr().out
+    assert "sign-in completed" in output and "offline-login-token" not in output

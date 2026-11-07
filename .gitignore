@@ -16,3 +16,4 @@ dist/
 *.db
 *.db-shm
 *.db-wal
+.local/copilot-example/

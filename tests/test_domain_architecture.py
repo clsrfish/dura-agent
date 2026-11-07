@@ -20,7 +20,7 @@ def check_layer(root, package, forbidden):
                 name == boundary or name.startswith(f"{boundary}.")
                 for name in names
                 for boundary in forbidden
-            ), f"{path} depends on an outer layer or concrete adapter"
+            ), f"{path} depends on an outer layer or concrete infrastructure"
 
 
 def test_domain_has_no_outward_dependencies():
@@ -31,7 +31,7 @@ def test_domain_has_no_outward_dependencies():
         (
             "dura_agent.application",
             "dura_agent.extensions",
-            "dura_agent.adapters",
+            "dura_agent.infrastructure",
             "dura_agent.codec",
             "dura_agent.testing",
             "sqlite3",
@@ -40,13 +40,13 @@ def test_domain_has_no_outward_dependencies():
     )
 
 
-def test_application_uses_ports_instead_of_concrete_adapters():
+def test_application_uses_ports_instead_of_concrete_infrastructure():
     root = Path(__file__).parents[1] / "src" / "dura_agent" / "application"
     check_layer(
         root,
         "dura_agent.application",
         (
-            "dura_agent.adapters",
+            "dura_agent.infrastructure",
             "dura_agent.testing",
             "sqlite3",
         ),

@@ -27,6 +27,6 @@ class MockModelProvider:
 
 
 def create_store(*, location: Path, now: Callable[[], datetime]):
-    from dura_agent.adapters.sqlite import SqliteStore
+    from dura_agent.infrastructure.sqlite import SqliteStore
 
     return SqliteStore(location=location, now=now)

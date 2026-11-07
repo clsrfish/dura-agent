@@ -1,1 +1,0 @@
-"""Adapters implementing application ports."""

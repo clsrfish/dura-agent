@@ -34,8 +34,8 @@ jobs:
         run: uv sync --locked --python "${{ matrix.python-version }}"
       - name: Check formatting and lint
         run: |
-          uv run --no-sync ruff format --check src tests
-          uv run --no-sync ruff check src tests
+          uv run --no-sync ruff format --check src tests examples
+          uv run --no-sync ruff check src tests examples
       - name: Check types
         run: uv run --no-sync pyright
       - name: Run domain and recovery acceptance
