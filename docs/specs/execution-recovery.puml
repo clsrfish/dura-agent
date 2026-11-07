@@ -47,31 +47,33 @@ else Continue
 ' @contract delivery RUN-003
   else Tool Call
     Runtime -> Store : commit Tool assignment
-    Runtime -> Executor : consume committed assignment
 ' @endcontract
-' @contract consumer-wait CAL-003 DEP-003
-    alt Consumer requests child work
-      Executor --> Runtime : child requests and prerequisites
-      Runtime -> Store : atomically commit child requests and wait\nretain the existing assignment
-      Runtime --> Application : suspend parent; eligible children may advance
-    else Consumer proceeds
-' @endcontract
-' @contract claim RUN-005
+' @contract claim RUN-005 RUN-007
     opt Registered local handler
-      Executor -> Ledger : claim under lease
+      Runtime -> Ledger : claim under lease; check for accepted receipt atomically
 ' @endcontract
 ' @contract known-effect RUN-003
       alt Already completed
-        Ledger --> Executor : recover recorded result; do not invoke tool
+        Ledger --> Runtime : recover recorded result; do not invoke tool
 ' @endcontract
 ' @contract uncertain-effect RUN-004
       else Uncertain claim
-        Ledger --> Executor : unknown; do not invoke tool
+        Ledger --> Runtime : unknown; do not invoke tool
+        Runtime -> Store : record Unresolved outcome
+' @endcontract
+' @contract consumer-wait CAL-003 DEP-003
+      else Newly claimed
+        Runtime -> Executor : consume committed assignment
+        alt Consumer requests child work
+          Executor --> Runtime : child requests and prerequisites
+          Runtime -> Store : atomically commit child requests and wait\nretain the existing assignment
+          Runtime --> Application : suspend parent; eligible children may advance
 ' @endcontract
 ' @contract effect RUN-003
-      else Newly claimed
-        Executor -> Executor : perform external effect
-        Executor -> Ledger : persist result under lease
+        else Consumer proceeds
+          Executor -> Executor : perform external effect
+          Executor --> Runtime : result candidate
+          Runtime -> Ledger : persist result under lease
 ' @endcontract
         end
       end
@@ -188,5 +190,9 @@ note over Runtime, Store
   Observers are not durable delivery or workflow recovery.
   Finalization runs only when a report is available.
   A consumer child wait has no report to finalize.
+  RUN-007: claim and expiry/uncertainty commitment check for accepted receipts.
+  If a receipt won the race, reselect evidence instead of advancing.
+  Final acknowledgement preserves the store-stamped receipt time.
+  Evidence reselection never suppresses a consumer exception.
 end note
 @enduml

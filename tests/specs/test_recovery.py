@@ -19,6 +19,7 @@ from dura_agent.domain import (
     ModelResult,
     SessionChoices,
     ToolAssignment,
+    ToolCallRequest,
     ToolProposal,
     ToolReceipt,
     ToolResult,
@@ -1005,3 +1006,150 @@ async def test_old_consumer_wait_cannot_authorize_reexecution_after_a_new_interr
     await recovered.run(session_id="session")
     assert (await recovered.restore(session_id="session")).active_call.blocked
     assert effects == ["a"] and len(visits) == 2 and final_provider.requests == []
+
+
+@pytest.mark.spec("RUN-003", "RUN-007")
+@pytest.mark.diagram("execution-recovery:receipt", "execution-recovery:claim")
+@pytest.mark.parametrize("race", ["expiry", "claim", "uncertain"])
+async def test_receipt_arriving_after_a_read_miss_prevents_expiry_or_execution(
+    make_runtime, make_store, store_proxy, storage_clock, race
+):
+    """Given a concurrent receipt, when expiring or claiming, then accepted evidence wins."""
+    expires = storage_clock.current + timedelta(seconds=10)
+    effects = []
+
+    async def write(arguments):
+        effects.append(arguments.value)
+        return 7
+
+    class ConcurrentReceiptStore(store_proxy):
+        injected = False
+
+        async def acquire_run(self, **kwargs):
+            self.owner = kwargs["owner"]
+            return await self.store.acquire_run(**kwargs)
+
+        async def read_response(self, **kwargs):
+            report = await self.store.read_response(**kwargs)
+            if report is None and not self.injected:
+                self.injected = True
+                history = await self.store.read_history(session_id=kwargs["session_id"])
+                assignment = next(
+                    entry.fact
+                    for entry in history
+                    if isinstance(entry.fact, ToolAssignment)
+                    and entry.fact.fact_id == kwargs["assignment_id"]
+                )
+                if race == "uncertain":
+                    request = next(
+                        entry.fact
+                        for entry in history
+                        if isinstance(entry.fact, ToolCallRequest)
+                        and entry.fact.call_id == assignment.call_id
+                    )
+                    await self.store.claim_tool_call(
+                        session_id=kwargs["session_id"], request=request, owner=self.owner
+                    )
+                await self.store.enqueue(
+                    session_id=kwargs["session_id"],
+                    item=ToolReceipt(
+                        session_id=kwargs["session_id"],
+                        call_id=assignment.call_id,
+                        assignment_id=assignment.fact_id,
+                        result=7,
+                    ),
+                )
+                if race in {"expiry", "uncertain"}:
+                    storage_clock.current = expires
+            return report
+
+    runtime, _ = await make_runtime(
+        MockModelProvider([model_result(tool=True), model_result()]),
+        extensions=(
+            tool_extension(handler=write if race == "claim" else None, expires_at=expires),
+        ),
+        store=ConcurrentReceiptStore(make_store()),
+    )
+    await runtime.submit_message(session_id="session", content="Write")
+    await runtime.run(session_id="session")
+    session = await runtime.restore(session_id="session")
+    tool = next(call for call in session.calls.values() if call.request.kind == "tool")
+    assert tool.outcome == "succeeded" and tool.tool_result.result == 7
+    assert effects == [] and session.active_call is None
+
+
+@pytest.mark.spec("RUN-002", "RUN-007")
+@pytest.mark.diagram("execution-recovery:receipt", "execution-recovery:finalize")
+async def test_final_acknowledgement_cannot_rewrite_the_authoritative_receipt_time(
+    make_store, tool_session, storage_clock, altered
+):
+    """Given a receipt, when acknowledging a changed timestamp, then reject all writes."""
+    session, request, assignment = tool_session
+    store = make_store()
+    await store.initialize()
+    await store.create_session(fact=session.history[0])
+    assert await store.acquire_run(session_id="session", owner="worker", lease_seconds=60)
+    facts = (*session.history[1:], assignment)
+    await store.append(
+        session_id="session",
+        owner="worker",
+        lease_seconds=60,
+        expected_next_index=1,
+        facts=facts,
+    )
+    session = session.accept(assignment)
+    staged = await store.stage_result(
+        session_id="session",
+        owner="worker",
+        lease_seconds=60,
+        response=ToolReceipt(
+            session_id="session",
+            call_id=request.call_id,
+            assignment_id=assignment.fact_id,
+            result=7,
+        ),
+    )
+    final = session.accept_receipt(staged.response).calls[request.call_id].tool_result
+    changed = altered(final, {"received_at": storage_clock.current - timedelta(seconds=1)})
+    before = await store.read_history(session_id="session")
+    with pytest.raises(ValueError):
+        await store.append(
+            session_id="session",
+            owner="worker",
+            lease_seconds=60,
+            expected_next_index=len(before),
+            facts=(changed,),
+            consume_result=staged.result_id,
+        )
+    assert await store.read_history(session_id="session") == before
+
+
+@pytest.mark.spec("RUN-004", "RUN-006", "RUN-007")
+async def test_concurrent_receipt_does_not_hide_a_consumer_exception(make_runtime):
+    """Given a report, when consumption raises, then expose the error and retain evidence."""
+    visits = []
+
+    async def broken(arguments):
+        visits.append(arguments.value)
+        session = await runtime.restore(session_id="session")
+        call = session.active_call
+        await runtime.submit_tool_result(
+            session_id="session",
+            call_id=call.request.call_id,
+            assignment_id=call.assignment.fact_id,
+            result=7,
+        )
+        raise RuntimeError("consumer failed after a concurrent receipt")
+
+    runtime, _ = await make_runtime(
+        MockModelProvider([model_result(tool=True), model_result()]),
+        extensions=(tool_extension(handler=broken),),
+    )
+    await runtime.submit_message(session_id="session", content="Write")
+    with pytest.raises(RuntimeError, match="consumer failed"):
+        await runtime.run(session_id="session")
+    await runtime.run(session_id="session")
+    session = await runtime.restore(session_id="session")
+    tool = next(call for call in session.calls.values() if call.request.kind == "tool")
+    assert tool.outcome == "succeeded" and tool.tool_result.result == 7
+    assert visits == ["a"] and session.active_call is None

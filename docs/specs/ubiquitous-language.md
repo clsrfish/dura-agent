@@ -272,6 +272,8 @@ Model input MUST reject mixed Sessions, duplicate identities, unmatched or missi
 tool results and uncertain results. A suspended model Call's input MUST remain
 stable across replies and later input. Policy checks MUST NOT silently alter the
 prepared input sent to execution.
+A new root Model Call MUST NOT be accepted while the preceding root model's
+Tool proposals remain unrequested or unfinished.
 
 ### POL-001 — Policy decisions
 
@@ -359,6 +361,11 @@ The store MUST stamp receipt time; a supplied timestamp is not authority.
 Identical retries MUST remain idempotent and conflicting replies MUST be rejected.
 An accepted timely reply MUST remain valid if processing happens after expiry;
 a late success MUST NOT defeat expiry.
+Claiming a local effect and committing expiry or uncertainty MUST atomically
+check for an already accepted receipt. A receipt arriving after a read miss
+requires evidence selection again, not a new effect or a competing conclusion.
+Final acknowledgement MUST preserve the authoritative receipt time.
+Reselecting concurrent evidence MUST NOT suppress an execution exception.
 
 ## Extension mechanism
 
@@ -585,6 +592,10 @@ may still be an uncommitted report. Receipt time comes from the injected clock.
 For local effects, the ledger records that clock's durable report time; recovering
 the report later does not change it. External consumer timestamps have no authority.
 History and effect ports share execution authority and the authoritative clock.
+They also share the atomic receipt-consistency boundary: commitment and claims
+must reject a stale read miss when a receipt has already been accepted. The
+adapter signals this retryable condition with `ReceiptPendingError`; Runtime
+reselects evidence without treating the condition as a definitive result.
 An explicit consumer wait permits one subsequent claim; an interruption after
 that resumed claim requires confirmation, not reuse of the earlier wait.
 
@@ -675,8 +686,22 @@ real-adapter recovery cases, with:
 ```bash
 uv run pytest
 uv run pyright
+uv run ruff format --check src tests
 uv run ruff check src tests
+uv build
 ```
+
+`tests/test_process_recovery.py` kills real subprocesses at input admission,
+model staging, effect execution, ledger completion and final-commit boundaries,
+then restores through a new process and the actual SQLite adapter. It also checks
+competing live owners and explicit confirmation of an unrecorded effect.
+These cases use a shared deterministic clock to expire dead owners' leases
+without wall-clock sleeps; they verify process interruption, not power-loss
+durability or exactly-once effects in an external service.
+
+The `Core acceptance` GitHub Actions workflow runs locked dependency installation,
+formatting, lint, types, the complete suite and distribution builds on Python
+3.12 and 3.13 for pushes and pull requests.
 
 The normal `uv run pytest` invocation includes it. `uv run pytest -m spec` selects
 the same contract category across the repository. The traceability checks verify

@@ -342,3 +342,14 @@ def test_proposal_identity_is_scoped_to_its_model_response(make_session, finish_
     session = session.accept(continuation)
     prepared = prepare_model_input(continuation, session, ())
     assert len([fact for fact in prepared.facts if isinstance(fact, ToolResult)]) == 2
+
+
+@pytest.mark.spec("CAL-002", "MOD-002")
+@pytest.mark.diagram("session-progress:proposals")
+def test_root_model_request_cannot_skip_unaccepted_tool_proposals(tool_session):
+    """Given outstanding proposals, when starting another model Call, then reject lost tool work."""
+    requested, _, _ = tool_session
+    proposed = Session.replay(requested.history[:-1])
+    with pytest.raises(ValueError):
+        proposed.accept(ModelCallRequest(session_id="session"))
+    assert isinstance(proposed.next_request(), ToolCallRequest)

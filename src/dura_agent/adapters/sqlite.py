@@ -12,6 +12,7 @@ from dura_agent.application._contracts import (
     Admission,
     HistoryEntry,
     ModelResponse,
+    ReceiptPendingError,
     Report,
     RunLeaseLostError,
     StagedResult,
@@ -21,6 +22,7 @@ from dura_agent.codec import _decode, _encode, decode_fact, encode_fact
 from dura_agent.domain import (
     Answer,
     ModelResult,
+    OutcomeUnresolved,
     PrerequisitesRequired,
     Session,
     SessionCreated,
@@ -316,6 +318,19 @@ class SqliteStore:
                 raise ValueError("Stored response is not a Tool receipt")
             return report
 
+    @staticmethod
+    def _has_pending_receipt(
+        connection: sqlite3.Connection, session_id: str, assignment_id: str
+    ) -> bool:
+        return (
+            connection.execute(
+                "SELECT 1 FROM inbox WHERE session_id=? AND kind='receipt' "
+                "AND identity=? AND consumed=0",
+                (session_id, assignment_id),
+            ).fetchone()
+            is not None
+        )
+
     async def stage_result(
         self, *, session_id: str, owner: str, lease_seconds: float, response: Report
     ) -> StagedResult:
@@ -409,7 +424,14 @@ class SqliteStore:
             return result.confirmation is not None
         return all(
             json_equal(getattr(result, name), getattr(report, name))
-            for name in ("session_id", "call_id", "outcome", "result", "assignment_id")
+            for name in (
+                "session_id",
+                "call_id",
+                "outcome",
+                "result",
+                "assignment_id",
+                "received_at",
+            )
         )
 
     async def append(
@@ -428,7 +450,7 @@ class SqliteStore:
             session = self._session(connection, session_id)
             if len(session.history) != expected_next_index:
                 raise ValueError("Session history changed before commitment")
-            session.accept(*facts)
+            accepted = session.accept(*facts)
             consumed = None
             if consume_result is not None:
                 row = connection.execute(
@@ -450,6 +472,14 @@ class SqliteStore:
                 ):
                     raise ValueError("Final commitment disagrees with the staged report")
             for offset, fact in enumerate(facts):
+                if isinstance(fact, ToolResult | OutcomeUnresolved):
+                    assignment = accepted.calls[fact.call_id].assignment
+                    if (
+                        assignment is not None
+                        and self._has_pending_receipt(connection, session_id, assignment.fact_id)
+                        and self._staged(connection, session_id, fact.call_id) is None
+                    ):
+                        raise ReceiptPendingError("An admitted receipt must be staged first")
                 if isinstance(fact, FinalResult):
                     staged = self._staged(connection, session_id, fact.call_id)
                     if staged is not None and staged.result_id != consume_result:
@@ -521,6 +551,11 @@ class SqliteStore:
                 or call.pending_assignment is None
             ):
                 raise ValueError("Claim requires the exact runnable, assigned Tool Call")
+            assignment = call.pending_assignment
+            if assignment is not None and self._has_pending_receipt(
+                connection, session_id, assignment.fact_id
+            ):
+                raise ReceiptPendingError("An admitted receipt supersedes tool execution")
             row = connection.execute(
                 "SELECT state, start_index FROM executions WHERE session_id=? AND call_id=?",
                 (session_id, request.call_id),

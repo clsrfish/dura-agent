@@ -350,6 +350,10 @@ class Session:
                 raise ValueError("Only one root Call may be unfinished")
             if any(not self._complete(identity) for identity in request.dependencies):
                 raise ValueError("Only child requests may introduce unfinished prerequisites")
+            if isinstance(request, ModelCallRequest) and isinstance(
+                self.next_request(), ToolCallRequest
+            ):
+                raise ValueError("Tool proposals must finish before the next root model Call")
             if isinstance(request, ToolCallRequest):
                 self._check_proposal(request)
             return

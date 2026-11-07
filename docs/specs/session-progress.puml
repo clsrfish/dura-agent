@@ -46,7 +46,7 @@ stop
 
 note right
   Root model results may suggest Tool proposals.
-  Complete that tool work before the root model continues.
+  Reject a new root Model Call until all proposed tools finish.
   A child result is not a root conversation response.
   Completing one interaction does not finish the Session.
 end note

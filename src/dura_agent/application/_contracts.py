@@ -188,5 +188,9 @@ class RunLeaseLostError(RuntimeError):
     """Protected work no longer belongs to this execution attempt."""
 
 
+class ReceiptPendingError(ValueError):
+    """A concurrently admitted receipt must be processed before advancing this Call."""
+
+
 class Provider(Protocol):
     async def complete(self, context: CallContext) -> ModelResponse: ...

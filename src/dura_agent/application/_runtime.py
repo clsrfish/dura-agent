@@ -39,6 +39,7 @@ from ._contracts import (
     HistoryEntry,
     ModelResponse,
     Provider,
+    ReceiptPendingError,
     Reject,
     Report,
     RunContext,
@@ -273,7 +274,11 @@ class Runtime:
             )
             await self._finalize(session, call, staged, owner)
             return True
-        return await self._tool(session, call, owner)
+        try:
+            return await self._tool(session, call, owner)
+        except ReceiptPendingError:
+            logger.debug("Concurrent receipt superseded the tool progression snapshot")
+            return True
 
     def _context(
         self,
@@ -575,7 +580,12 @@ class Runtime:
                     outcome=produced.outcome,
                     result=produced.result,
                 )
-            await self._unresolved(session, call, owner, str(error) or type(error).__name__)
+            try:
+                await self._unresolved(session, call, owner, str(error) or type(error).__name__)
+            except ReceiptPendingError:
+                logger.warning(
+                    "Consumer failure retained alongside a pending receipt", exc_info=True
+                )
             raise
         if isinstance(outcome, Wait):
             await self._commit(session, proposed, owner)
@@ -751,7 +761,7 @@ class Runtime:
                 facts=facts,
                 consume_result=consume_result,
             )
-        except RunLeaseLostError:
+        except (RunLeaseLostError, ReceiptPendingError):
             raise
         except Exception:
             history = await self.store.read_history(session_id=session.session_id)
