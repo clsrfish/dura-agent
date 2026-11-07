@@ -6,9 +6,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from dura_agent.application import create_runtime
-from dura_agent.domain import ModelResult, ModelSettings, SessionChoices
-from dura_agent.extensions import BoundTool, Extension, ToolDefinition
+from dura_agent.application import Continue, Reject, Wait, create_runtime
+from dura_agent.application._contracts import CallContext
+from dura_agent.domain import Answer, ModelResult, ModelSettings, SessionChoices, ToolCallRequest
+from dura_agent.domain._validation import Json
+from dura_agent.extensions import BoundTool, CallContributions, Extension, ToolDefinition
 from dura_agent.infrastructure.copilot import CopilotProvider
 from dura_agent.infrastructure.sqlite import SqliteStore
 
@@ -23,13 +25,8 @@ async def add(arguments: AddArguments) -> int:
     return arguments.left + arguments.right
 
 
-async def run(args):
-    choices = SessionChoices(
-        model=ModelSettings(name=args.model),
-        system_prompt="Use the add tool for addition, then explain the result briefly.",
-        tools=("add",),
-    )
-    extension = Extension(
+def arithmetic() -> Extension:
+    return Extension(
         id="arithmetic",
         version="1",
         tools=(
@@ -49,13 +46,71 @@ async def run(args):
             ),
         ),
     )
+
+
+class ToolApproval:
+    id = "tool-approval"
+    version = "1"
+    phases: tuple[str, ...] = ("before",)
+
+    def __init__(self) -> None:
+        self.binding: dict[str, Json] = {}
+
+    async def intercept(self, context: CallContext) -> Continue | Reject | Wait:
+        request = context.request
+        if not isinstance(request, ToolCallRequest):
+            raise ValueError("Tool approval requires a Tool Call")
+        answer = next(
+            (
+                fact
+                for fact in context.facts
+                if isinstance(fact, Answer) and fact.name == "approved"
+            ),
+            None,
+        )
+        if answer is not None:
+            if answer.value is True:
+                return Continue()
+            return Reject(
+                reason="Tool execution was not approved"
+                if answer.value is False
+                else "Approval requires a JSON boolean: true or false"
+            )
+        question = context.question(
+            "tool-approval",
+            {
+                "prompt": "Allow this tool call?",
+                "tool": request.name,
+                "arguments": request.arguments,
+            },
+            answer_kind="approved",
+            answer_version=1,
+        )
+        return Wait(facts=(question,), dependencies=(question.fact_id,))
+
+
+def approved_arithmetic() -> Extension:
+    return Extension(
+        id="approved-arithmetic",
+        version="1",
+        tools=arithmetic().tools,
+        tool_call=CallContributions(interceptors=(ToolApproval(),)),
+    )
+
+
+async def run(args):
+    choices = SessionChoices(
+        model=ModelSettings(name=args.model),
+        system_prompt="Use the add tool for addition, then explain the result briefly.",
+        tools=("add",),
+    )
     store = SqliteStore(location=args.store, now=lambda: datetime.now(UTC))
     runtime = create_runtime(
         default_session_config=choices,
         provider=CopilotProvider(),
         store=store,
         tool_executions=store,
-        extensions=(extension,),
+        extensions=(arithmetic(),),
     )
     await runtime.initialize()
     if args.message is not None:

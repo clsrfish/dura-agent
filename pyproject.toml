@@ -6,7 +6,7 @@ requires-python = ">=3.12"
 dependencies = ["jsonschema>=4.23", "referencing>=0.35"]
 
 [project.scripts]
-dura-agent = "dura_agent.cli:main"
+dura-agent = "dura_agent.bootstrap:main"
 
 [project.optional-dependencies]
 copilot = [

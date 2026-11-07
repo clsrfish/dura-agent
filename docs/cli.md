@@ -1,9 +1,34 @@
 # Command-line interface
 
-The CLI is an inbound adapter and composition root. It uses the existing Runtime,
-SQLite store and optional Copilot provider; it does not implement business
-transitions or execute tools itself. Commands print JSON to standard output;
+The CLI is one client of the shared application core, not the composition root.
+The host owns one Runtime and its lifecycle; CLI and other in-process clients use
+that same instance. Clients do not construct providers or stores, initialize the
+core, implement business transitions, or execute tools themselves.
+Commands print JSON to standard output;
 interactive device-login instructions go to standard error.
+
+## Shared-process hosting
+
+`dura_agent.clients.cli.execute(arguments, runtime)` is asynchronous and accepts
+the host's existing Runtime. It does not create an event loop or core instance.
+Other Python clients use that same Runtime's `create_session`, `submit_message`,
+`inspect`, `answer_question`, `confirm_outcome` and `run` operations.
+The host initializes Runtime once, then can mount multiple client adapters in
+one process/event loop. Session leases still protect concurrent execution.
+
+Creation can supply explicit `SessionChoices` through `config=` without mutating
+shared defaults or another Session's choices. Answer construction belongs to
+Runtime, preserving the Question's protocol and origin for every client.
+`inspect` reconstructs accepted state without requiring the execution binding;
+`restore` and execution operations still require matching capabilities.
+
+The `dura-agent` command below uses `bootstrap.py` as a small standalone console
+host. `--store`, `--extension` and login are host setup, not client-owned core
+configuration. Each standalone invocation starts its own process and exits:
+it is useful for direct operation and restart/recovery examples, **not** a
+resident multi-client server. Sharing a SQLite file is not sharing a live core.
+This version supplies the in-process client boundary, not an HTTP/IPC transport
+or daemon; a multi-client host injects its one Runtime into all clients.
 
 ## Installation and first conversation
 
@@ -84,6 +109,67 @@ and known durable evidence cannot be contradicted. Both `answer` and `confirm`
 continue execution after accepting the explicit input.
 
 ## Application capabilities
+
+### Runnable approval example
+
+From the repository root, the existing arithmetic example also exposes
+`examples.copilot:approved_arithmetic`. Use `python -m dura_agent` so the checkout's
+`examples` namespace is importable; example files are not included in the wheel.
+This composition adds a tool-approval Policy without changing the domain or CLI.
+
+```bash
+MODEL='github_copilot/<your-chat-model>'
+uv run python -m dura_agent --store .local/copilot-example \
+  --extension examples.copilot:approved_arithmetic create approval-demo \
+  --model "$MODEL" \
+  --system-prompt 'Use add for addition. Report its result or denial; do not retry denied work.'
+uv run python -m dura_agent --store .local/copilot-example \
+  --extension examples.copilot:approved_arithmetic send approval-demo \
+  'Use add once to calculate 2 + 3.' --input-id addition-1
+```
+
+Once the model proposes `add`, `send` exits with code `3` and reports a required
+Question containing the exact tool name and arguments. No tool is assigned or
+executed before approval. An idle response without a Question means the model
+did not propose a tool; inspect the response rather than assuming approval ran.
+
+In standalone mode, each command is a separate process. You can close the
+terminal and later inspect or resume the same Session; `resume` before answering remains waiting and keeps
+the same Question, without repeating the model request.
+
+```bash
+uv run python -m dura_agent --store .local/copilot-example status approval-demo
+uv run python -m dura_agent --store .local/copilot-example \
+  --extension examples.copilot:approved_arithmetic resume approval-demo
+```
+
+Copy the `question_id` from `status`, replacing `QUESTION_ID` below. Supply the
+JSON boolean `true` to approve or `false` to reject, not a quoted JSON string
+such as `'"false"'` or an object such as `'{"approved":true}'`. Invalid answer
+types explicitly reject the Tool Call and never grant permission.
+
+```bash
+uv run python -m dura_agent --store .local/copilot-example \
+  --extension examples.copilot:approved_arithmetic answer approval-demo QUESTION_ID true
+uv run python -m dura_agent --store .local/copilot-example \
+  --extension examples.copilot:approved_arithmetic resume approval-demo
+uv run python -m dura_agent --store .local/copilot-example history approval-demo
+```
+
+Approval permits that one Call's execution, after which Runtime returns the
+result to the model. Rejection produces a failed Tool result without invoking
+the handler; the model can describe the denial. A successful final Model reply
+about a denied tool can therefore leave the Session idle with exit code `0`;
+inspect history for the Tool outcome. Any new tool proposal requires its own
+approval, including one that reuses a previous proposal ID.
+
+After completion, `resume` reuses accepted results and does not repeat the model
+or tool. Keep using the same store and factory for execution. The plain
+`examples.copilot:arithmetic` factory has no approval Policy and cannot replace
+the approved factory in an existing Session; use a new Session for that binding.
+The standalone `examples/copilot.py` command remains the non-approval example.
+
+### Custom compositions
 
 By default the CLI has no tools or policies. To use application-defined
 capabilities, pass one or more trusted zero-argument Python factories:

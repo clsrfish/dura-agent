@@ -7,6 +7,9 @@ recovery. LiteLLM remains an optional infrastructure dependency, outside the dom
 
 For the installed application commands, see the [CLI guide](cli.md).
 The standalone example below demonstrates one explicitly composed arithmetic tool.
+For tool approval across separate CLI processes, use the
+[runnable approval composition](cli.md#runnable-approval-example), which reuses
+the same arithmetic tool and adds an application-level Policy.
 
 ## Installation and authentication
 

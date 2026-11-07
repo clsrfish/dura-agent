@@ -1,4 +1,4 @@
-from dura_agent.cli import main
+from dura_agent.bootstrap import main
 
 if __name__ == "__main__":
     raise SystemExit(main())

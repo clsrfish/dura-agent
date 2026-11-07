@@ -114,15 +114,16 @@ class Runtime:
         self.tool_executions = tool_executions
         self.provider = provider
         self.composition = Composition(extensions)
-        self.defaults = revalidated(
+        self.defaults = self._validated_config(
             SessionChoices() if default_session_config is None else default_session_config
         )
-        if (
-            self.defaults.tools is not None
-            and not set(self.defaults.tools) <= self.composition.tools.keys()
-        ):
-            raise ValueError("Selected tools are not available in the execution capabilities")
         self.lease_seconds = 60.0
+
+    def _validated_config(self, config: SessionChoices) -> SessionChoices:
+        config = revalidated(config)
+        if config.tools is not None and not set(config.tools) <= self.composition.tools.keys():
+            raise ValueError("Selected tools are not available in the execution capabilities")
+        return config
 
     async def initialize(self) -> None:
         await self.store.initialize()
@@ -132,22 +133,26 @@ class Runtime:
         *,
         session_id: str,
         metadata: dict[str, Json] | None = None,
+        config: SessionChoices | None = None,
     ) -> Session:
         await self.store.create_session(
             fact=SessionCreated(
                 session_id=session_id,
-                config=self.defaults,
+                config=self.defaults if config is None else self._validated_config(config),
                 binding=self.composition.binding,
                 metadata={} if metadata is None else metadata,
             )
         )
         return await self.restore(session_id=session_id)
 
-    async def restore(self, *, session_id: str) -> Session:
+    async def inspect(self, *, session_id: str) -> Session:
         history = await self.store.read_history(session_id=session_id)
         if not history:
             raise LookupError(f"Unknown Session: {session_id}")
-        session = Session.replay(entry.fact for entry in history)
+        return Session.replay(entry.fact for entry in history)
+
+    async def restore(self, *, session_id: str) -> Session:
+        session = await self.inspect(session_id=session_id)
         if not session.binding.matches(self.composition.binding):
             raise ValueError("Current execution capabilities do not match the Session binding")
         return session
@@ -172,6 +177,15 @@ class Runtime:
     async def submit_event(self, fact: Fact) -> Admission:
         await self.restore(session_id=fact.session_id)
         return await self.store.enqueue(session_id=fact.session_id, item=fact)
+
+    async def answer_question(self, *, session_id: str, question_id: str, value: Json) -> Admission:
+        session = await self.restore(session_id=session_id)
+        question = next(
+            (item for item in session.open_questions if item.fact_id == question_id), None
+        )
+        if question is None:
+            raise ValueError(f"Question is not open: {question_id}")
+        return await self.submit_event(question.answer(question.answer_kind, value))
 
     async def submit_tool_result(
         self,

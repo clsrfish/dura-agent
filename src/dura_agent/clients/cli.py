@@ -1,26 +1,17 @@
-"""Command-line input/output and composition; execution belongs to Runtime."""
+"""Command-line input/output over an injected, host-owned Runtime."""
 
 from __future__ import annotations
 
 import argparse
-import asyncio
-import importlib
 import json
-import sqlite3
-import sys
-from contextlib import redirect_stdout
 from dataclasses import asdict
-from datetime import UTC, datetime
-from pathlib import Path
 
-from dura_agent.application import RunLeaseLostError, create_runtime
+from dura_agent.application._ports import RuntimeStore
+from dura_agent.application._runtime import Runtime
 from dura_agent.codec import encode_fact
 from dura_agent.domain import ModelResult, ModelSettings, Session, SessionChoices
 from dura_agent.domain._records import Fact
 from dura_agent.domain._validation import Json, finite_json
-from dura_agent.extensions import Extension
-from dura_agent.infrastructure.copilot import CopilotProvider
-from dura_agent.infrastructure.sqlite import SqliteStore
 
 
 def _json_value(text: str) -> Json:
@@ -46,21 +37,8 @@ def _model_name(value: str) -> str:
     return value
 
 
-def _parser() -> argparse.ArgumentParser:
+def parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="dura-agent", description=__doc__)
-    parser.add_argument(
-        "--store",
-        type=Path,
-        default=Path.home() / ".local" / "share" / "dura-agent",
-        help="SQLite store directory (default: ~/.local/share/dura-agent)",
-    )
-    parser.add_argument(
-        "--extension",
-        action="append",
-        default=[],
-        metavar="MODULE:FACTORY",
-        help="Trusted zero-argument Python factory returning an Extension; repeatable",
-    )
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("login", help="Authenticate Copilot synchronously; no model request")
     create = commands.add_parser("create", help="Create a Session with fixed model choices")
@@ -93,22 +71,6 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _extensions(specifications: list[str]) -> tuple[Extension, ...]:
-    extensions = []
-    for specification in specifications:
-        module, separator, name = specification.partition(":")
-        if not separator or not module or not name:
-            raise ValueError("An extension must identify MODULE:FACTORY")
-        factory = getattr(importlib.import_module(module), name, None)
-        if not callable(factory):
-            raise ValueError(f"Extension factory is not callable: {specification}")
-        extension = factory()
-        if not isinstance(extension, Extension):
-            raise ValueError(f"Factory must return an Extension: {specification}")
-        extensions.append(extension)
-    return tuple(extensions)
-
-
 def _fact(fact: Fact) -> object:
     return json.loads(encode_fact(fact))
 
@@ -117,7 +79,7 @@ def _print(value: object) -> None:
     print(json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2))
 
 
-async def _status(store: SqliteStore, session: Session) -> dict[str, object]:
+async def _status(store: RuntimeStore, session: Session) -> dict[str, object]:
     pending = await store.pending_inputs(session_id=session.session_id)
     calls = session.calls
     request = session.next_request()
@@ -183,10 +145,10 @@ async def _status(store: SqliteStore, session: Session) -> dict[str, object]:
     }
 
 
-async def _run(args: argparse.Namespace) -> int:
-    store = SqliteStore(location=args.store, now=lambda: datetime.now(UTC))
-    if args.command != "create" and not store.path.is_file():
-        raise LookupError(f"Store does not exist: {args.store}")
+async def execute(args: argparse.Namespace, runtime: Runtime) -> int:
+    if args.command == "login":
+        raise ValueError("Login belongs to host setup, before starting the shared Runtime")
+    store = runtime.store
     if args.command in {"status", "history"}:
         history = await store.read_history(session_id=args.session)
         if not history:
@@ -203,7 +165,7 @@ async def _run(args: argparse.Namespace) -> int:
                 ]
             )
         else:
-            _print(await _status(store, Session.replay(entry.fact for entry in history)))
+            _print(await _status(store, await runtime.inspect(session_id=args.session)))
         return 0
     choices = (
         SessionChoices(
@@ -213,33 +175,22 @@ async def _run(args: argparse.Namespace) -> int:
         if args.command == "create"
         else None
     )
-    runtime = create_runtime(
-        store=store,
-        tool_executions=store,
-        provider=CopilotProvider(),
-        extensions=_extensions(args.extension),
-        default_session_config=choices,
-    )
-    await runtime.initialize()
     if args.command == "create":
         if await store.read_history(session_id=args.session):
             raise ValueError(f"Session already exists: {args.session}; use send or resume")
-        session = await runtime.create_session(session_id=args.session)
+        session = await runtime.create_session(session_id=args.session, config=choices)
         _print(await _status(store, session))
         return 0
-    session = await runtime.restore(session_id=args.session)
+    await runtime.restore(session_id=args.session)
     admission = None
     if args.command == "send":
         admission = await runtime.submit_message(
             session_id=args.session, content=args.message, fact_id=args.input_id
         )
     elif args.command == "answer":
-        question = next(
-            (item for item in session.open_questions if item.fact_id == args.question_id), None
+        admission = await runtime.answer_question(
+            session_id=args.session, question_id=args.question_id, value=args.value
         )
-        if question is None:
-            raise ValueError(f"Question is not open: {args.question_id}")
-        admission = await runtime.submit_event(question.answer(question.answer_kind, args.value))
     elif args.command == "confirm":
         await runtime.confirm_outcome(
             session_id=args.session, call_id=args.call_id, outcome=args.outcome, result=args.result
@@ -254,35 +205,3 @@ async def _run(args: argparse.Namespace) -> int:
     if report["state"] == "failed":
         return 1
     return 0 if report["state"] == "idle" else 3
-
-
-def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
-    try:
-        if args.command == "login":
-            from litellm.llms.github_copilot.authenticator import Authenticator
-
-            authenticator = Authenticator()
-            with redirect_stdout(sys.stderr):
-                authenticator.get_access_token()
-            token_file = Path(authenticator.access_token_file)
-            if not token_file.is_file() or token_file.stat().st_size == 0:
-                raise OSError("Copilot credentials were not saved; check the SDK token directory")
-            _print({"authentication": "cached", "model_access_verified": False})
-            return 0
-        return asyncio.run(_run(args))
-    except ModuleNotFoundError as error:
-        message = (
-            "Copilot dependencies are missing or incomplete; install dura-agent[copilot]"
-            if error.name is not None and error.name.partition(".")[0] == "litellm"
-            else str(error)
-        )
-        print(f"error: {message}", file=sys.stderr)
-        return 1
-    except (ValueError, LookupError, OSError, sqlite3.Error, RunLeaseLostError) as error:
-        print(f"error: {str(error) or type(error).__name__}", file=sys.stderr)
-        return 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

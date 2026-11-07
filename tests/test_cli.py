@@ -12,7 +12,7 @@ from typing import ClassVar
 import httpx
 import pytest
 
-from dura_agent import cli
+from dura_agent import bootstrap
 from dura_agent.application import (
     AssignmentTerms,
     Continue,
@@ -67,7 +67,7 @@ def store(tmp_path):
 @pytest.fixture
 def invoke(store, capsys):
     def call(*arguments):
-        code = cli.main(["--store", str(store.path.parent), *arguments])
+        code = bootstrap.main(["--store", str(store.path.parent), *arguments])
         output = capsys.readouterr()
         return code, json.loads(output.out) if output.out else None, output.err
 
