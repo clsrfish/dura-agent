@@ -33,7 +33,7 @@ def storage_clock():
 
 @pytest.fixture
 def make_store(tmp_path, storage_clock):
-    from duraagent.service.testing import create_store
+    from duraagent.services.testing import create_store
 
     def create(name="contracts"):
         return create_store(location=tmp_path / name, now=storage_clock.now)
@@ -68,7 +68,7 @@ def store_proxy():
 @pytest.fixture
 def make_session():
     from duraagent.harness.domain import Session, SessionChoices, SessionCreated
-    from duraagent.harness.extensions import SessionBinding
+    from duraagent.harness.extensions.api import SessionBinding
 
     def create(*events, session_id="session", config=None, binding=None, metadata=None):
         return Session.replay(
@@ -104,8 +104,8 @@ def finish_model():
 
 @pytest.fixture
 def tool_session(make_session, finish_model):
-    from duraagent.harness.application import AssignmentTerms
     from duraagent.harness.domain import ModelCallRequest, ToolAssignment, ToolProposal, UserInput
+    from duraagent.harness.runtime import AssignmentTerms
 
     model = ModelCallRequest(session_id="session")
     session = make_session(
@@ -132,7 +132,7 @@ def tool_session(make_session, finish_model):
 @pytest.fixture
 def policy_session(make_session):
     from duraagent.harness.domain import ModelCallRequest
-    from duraagent.harness.extensions import InterceptorBinding, SessionBinding
+    from duraagent.harness.extensions.api import InterceptorBinding, SessionBinding
 
     request = ModelCallRequest(session_id="session", call_id="parent", correlation_id="interaction")
     binding = SessionBinding(
@@ -152,7 +152,7 @@ def receipt_time():
 
 @pytest.fixture
 def make_runtime(make_store):
-    from duraagent.harness.application import create_runtime
+    from duraagent.harness.runtime import create_runtime
 
     async def create(provider, *, extensions=(), config=None, store=None):
         storage = store if store is not None else make_store()
@@ -173,7 +173,7 @@ def make_runtime(make_store):
 async def serve():
     from aiohttp.test_utils import TestServer
 
-    from duraagent.service.server import create_app
+    from duraagent.services.interfaces.server import create_app
 
     async with AsyncExitStack() as stack:
 

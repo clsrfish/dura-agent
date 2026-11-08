@@ -375,8 +375,8 @@ def test_module_parameter_and_aliased_bypasses_are_rejected(source):
     "source",
     [
         "from duraagent.harness.domain import InventedEntity",
-        "from duraagent.service.infrastructure.storage.sqlite import SqliteRuntimeStore",
-        "from duraagent.clients.transport import UndeclaredClient",
+        "from duraagent.services.infrastructure.storage.sqlite import SqliteRuntimeStore",
+        "from duraagent.clients.cli.transport import UndeclaredClient",
         "from duraagent.harness.domain import Session as AgentSession",
         "import duraagent.harness.domain as domain",
         "value.model_copy(update={})",

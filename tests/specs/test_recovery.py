@@ -5,14 +5,6 @@ from typing import ClassVar
 
 import pytest
 
-from duraagent.harness.application import (
-    AssignmentTerms,
-    ChildCallRequest,
-    Continue,
-    ModelResponse,
-    RunLeaseLostError,
-    Wait,
-)
 from duraagent.harness.domain import (
     ContributedFact,
     ModelCallRequest,
@@ -24,7 +16,15 @@ from duraagent.harness.domain import (
     ToolReceipt,
     ToolResult,
 )
-from duraagent.harness.extensions import BoundTool, CallContributions, Extension, ToolDefinition
+from duraagent.harness.extensions.api import BoundTool, CallContributions, Extension, ToolDefinition
+from duraagent.harness.runtime import (
+    AssignmentTerms,
+    ChildCallRequest,
+    Continue,
+    ModelResponse,
+    RunLeaseLostError,
+    Wait,
+)
 from duraagent.harness.testing import MockModelProvider
 
 

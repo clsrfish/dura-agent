@@ -6,8 +6,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from duraagent.clients import console
-from duraagent.harness.application import (
+import duraagent.harness.extensions.arithmetic as arithmetic_extension
+from duraagent.clients.cli import console
+from duraagent.harness.runtime import (
     ConfirmationRejectedError,
     ModelResponse,
     RunLeaseLostError,
@@ -15,10 +16,9 @@ from duraagent.harness.application import (
     create_runtime,
 )
 from duraagent.harness.testing import MockModelProvider
-from duraagent.service.infrastructure.storage.sqlite import SqliteStore
-from duraagent.service.protocol import RequestError, RuntimeProtocol
-from duraagent.service.runtime import RuntimeEndpoint
-from examples import copilot
+from duraagent.services.application.runtime import RuntimeEndpoint
+from duraagent.services.infrastructure.storage.sqlite import SqliteStore
+from duraagent.services.protocol import RequestError, RuntimeProtocol
 
 
 @pytest.fixture
@@ -112,7 +112,7 @@ async def test_binding_mismatch_does_not_prevent_inspection_or_admit_input(core)
             store=store,
             tool_executions=store,
             provider=MockModelProvider([]),
-            extensions=(copilot.arithmetic(),),
+            extensions=(arithmetic_extension.arithmetic(),),
         )
     )
     assert (await differently_bound.status(session_id="session"))["state"] == "idle"

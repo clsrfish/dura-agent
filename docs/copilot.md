@@ -1,12 +1,13 @@
 # GitHub Copilot through LiteLLM
 
-`duraagent.service.infrastructure.llm.providers.copilot.CopilotProvider` implements the SDK application
+`duraagent.services.infrastructure.llm.providers.copilot.CopilotProvider` implements the SDK runtime
 Provider port using one non-streaming `litellm.acompletion` invocation. It does
 not execute tools, own a conversation, or replace Runtime's persistence and
 recovery. LiteLLM remains an optional infrastructure dependency, outside the domain.
 
 For the installed application commands, see the [CLI guide](cli.md).
-The standalone example below demonstrates one explicitly composed arithmetic tool.
+The standalone example below uses the independently packaged arithmetic extension,
+`duraagent-harness-extensions-arithmetic`, through its SDK-only public API.
 For tool approval across separate CLI processes, use the
 [Service approval composition](cli.md#start-the-service), which reuses
 the same arithmetic tool and adds an application-level Policy.
@@ -16,8 +17,8 @@ the same arithmetic tool and adds an application-level Policy.
 From this checkout:
 
 ```bash
-uv sync --locked --extra copilot
-uv run --extra copilot python examples/copilot.py --login
+uv sync --locked
+uv run python examples/copilot.py --login
 ```
 
 Follow the GitHub device authorization instructions using the account with your
@@ -31,7 +32,8 @@ the repository. Never put tokens in a Profile, Session metadata, or committed
 configuration. Login in the Copilot desktop app or CLI is not assumed to be a
 LiteLLM login.
 
-Without uv, install this checkout with `pip install '.[copilot]'`.
+Without uv, install the local packages with
+`pip install ./packages/duraagent-harness ./packages/duraagent-services-protocol './packages/duraagent-services[copilot]' ./packages/duraagent-harness-extensions-arithmetic`.
 The development dependency group also includes LiteLLM so normal offline
 acceptance covers the optional adapter. LiteLLM's `mcp` extra is required by its
 tool-definition handling imports; no MCP server, proxy, or agent loop is started.
@@ -45,7 +47,7 @@ no implicit default model or automatic provider fallback.
 
 ```bash
 MODEL='github_copilot/<your-chat-model>'
-uv run --extra copilot python examples/copilot.py \
+uv run python examples/copilot.py \
   --model "$MODEL" --session demo \
   --input-id addition-1 --message 'Use the add tool to calculate 2 + 3.'
 ```
@@ -58,7 +60,7 @@ policy and supported models remain GitHub's decision.
 Resume the same Session without submitting the input again:
 
 ```bash
-uv run --extra copilot python examples/copilot.py --model "$MODEL" --session demo
+uv run python examples/copilot.py --model "$MODEL" --session demo
 ```
 
 Use `--store PATH` to select another store. Retrying input submission with the

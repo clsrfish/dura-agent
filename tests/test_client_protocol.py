@@ -5,19 +5,18 @@ import subprocess
 import sys
 from copy import deepcopy
 from datetime import UTC, datetime
-from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
+import duraagent.harness.extensions.arithmetic as arithmetic_extension
 from duraagent.clients import cli
-from duraagent.harness.application import ModelResponse, create_runtime
 from duraagent.harness.domain import ToolProposal
+from duraagent.harness.runtime import ModelResponse, create_runtime
 from duraagent.harness.testing import MockModelProvider
-from duraagent.service.infrastructure.storage.sqlite import SqliteStore
-from duraagent.service.protocol import RequestError, RuntimeProtocol
-from duraagent.service.runtime import RuntimeEndpoint
-from examples import copilot
+from duraagent.services.application.runtime import RuntimeEndpoint
+from duraagent.services.infrastructure.storage.sqlite import SqliteStore
+from duraagent.services.protocol import RequestError, RuntimeProtocol
 
 
 @pytest.fixture
@@ -138,18 +137,20 @@ def test_client_imports_without_core_implementations():
 import sys
 for module in (
     'duraagent.harness',
-    'duraagent.harness.application', 'duraagent.harness.domain', 'duraagent.service.infrastructure',
+    'duraagent.harness.runtime', 'duraagent.harness.domain', 'duraagent.services.infrastructure',
     'duraagent.harness.extensions', 'duraagent.harness.codec', 'duraagent.harness.testing',
-    'duraagent.service.runtime', 'duraagent.harness.bootstrap', 'litellm',
+    'duraagent.services.application.runtime', 'duraagent.harness.bootstrap', 'litellm',
+    'duraagent.services.interfaces.server',
 ):
     sys.modules[module] = None
-from duraagent.clients import cli, console
+from duraagent.clients import cli
+from duraagent.clients.cli import console
 assert cli.parser().parse_args(['status', 'session']).command == 'status'
 assert callable(console.run)
 """
     result = subprocess.run(
         [sys.executable, "-c", script],
-        env={**os.environ, "PYTHONPATH": str(Path(__file__).parents[1] / "src")},
+        env={**os.environ, "PYTHONPATH": ""},
         capture_output=True,
         text=True,
         timeout=30,
@@ -175,7 +176,7 @@ async def test_runtime_endpoint_returns_detached_json_data(tmp_path):
         store=store,
         tool_executions=store,
         provider=provider,
-        extensions=(copilot.approved_arithmetic(),),
+        extensions=(arithmetic_extension.approved_arithmetic(),),
     )
     await runtime.initialize()
     connection: RuntimeProtocol = RuntimeEndpoint(runtime)

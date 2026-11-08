@@ -11,13 +11,14 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from duraagent.clients import console
-from duraagent.harness.application import ModelResponse
+import duraagent.harness.extensions.arithmetic as arithmetic_extension
+from duraagent.clients.cli import console
 from duraagent.harness.domain import ToolProposal
+from duraagent.harness.runtime import ModelResponse
 from duraagent.harness.testing import MockModelProvider
-from duraagent.service.infrastructure.storage.sqlite import SqliteStore
-from duraagent.service.protocol import RequestError, RuntimeProtocol
-from examples import copilot, shared_runtime
+from duraagent.services.infrastructure.storage.sqlite import SqliteStore
+from duraagent.services.protocol import RequestError, RuntimeProtocol
+from examples import shared_runtime
 
 
 async def commands(*lines):
@@ -219,7 +220,7 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
 ):
     entered, release = asyncio.Event(), asyncio.Event()
     effects, initialized = [], []
-    initialize, add = SqliteStore.initialize, copilot.add
+    initialize, add = SqliteStore.initialize, arithmetic_extension.add
 
     async def initialize_store(store):
         initialized.append(store.path)
@@ -232,7 +233,7 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
         return await add(arguments)
 
     monkeypatch.setattr(SqliteStore, "initialize", initialize_store)
-    monkeypatch.setattr(copilot, "add", controlled_add)
+    monkeypatch.setattr(arithmetic_extension, "add", controlled_add)
     providers = [
         MockModelProvider(
             [

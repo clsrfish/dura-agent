@@ -12,13 +12,13 @@ from pathlib import Path
 
 from aiohttp import web
 
-from duraagent.clients import console
-from duraagent.clients.transport import HttpConnection
-from duraagent.harness.application import RunLeaseLostError, Runtime, create_runtime
-from duraagent.service.infrastructure.llm.providers.copilot import CopilotProvider
-from duraagent.service.infrastructure.storage.sqlite import SqliteStore
-from duraagent.service.server import create_app
-from examples.copilot import approved_arithmetic
+from duraagent.clients.cli import console
+from duraagent.clients.cli.transport import HttpConnection
+from duraagent.harness.extensions.arithmetic import approved_arithmetic
+from duraagent.harness.runtime import RunLeaseLostError, Runtime, create_runtime
+from duraagent.services.infrastructure.llm.providers.copilot import CopilotProvider
+from duraagent.services.infrastructure.storage.sqlite import SqliteStore
+from duraagent.services.interfaces.server import create_app
 
 
 async def create_runtimes(locations: Mapping[str, Path]) -> dict[str, Runtime]:

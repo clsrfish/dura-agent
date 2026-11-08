@@ -26,12 +26,12 @@ def check_layer(root, package, forbidden):
 
 
 def test_domain_has_no_outward_dependencies():
-    root = Path(__file__).parents[1] / "src" / "duraagent" / "harness" / "domain"
+    root = Path(__file__).parents[1] / "packages/duraagent-harness/src/duraagent/harness/domain"
     check_layer(
         root,
         "duraagent.harness.domain",
         (
-            "duraagent.harness.application",
+            "duraagent.harness.runtime",
             "duraagent.harness.extensions",
             "duraagent.harness.infrastructure",
             "duraagent.harness.interfaces",
@@ -40,18 +40,18 @@ def test_domain_has_no_outward_dependencies():
             "duraagent.harness.codec",
             "duraagent.harness.testing",
             "duraagent.clients",
-            "duraagent.service",
+            "duraagent.services",
             "sqlite3",
             "asyncio",
         ),
     )
 
 
-def test_application_uses_ports_instead_of_concrete_infrastructure():
-    root = Path(__file__).parents[1] / "src" / "duraagent" / "harness" / "application"
+def test_runtime_uses_ports_instead_of_concrete_infrastructure():
+    root = Path(__file__).parents[1] / "packages/duraagent-harness/src/duraagent/harness/runtime"
     check_layer(
         root,
-        "duraagent.harness.application",
+        "duraagent.harness.runtime",
         (
             "duraagent.harness.infrastructure",
             "duraagent.harness.interfaces",
@@ -59,7 +59,7 @@ def test_application_uses_ports_instead_of_concrete_infrastructure():
             "duraagent.harness.__main__",
             "duraagent.harness.testing",
             "duraagent.clients",
-            "duraagent.service",
+            "duraagent.services",
             "sqlite3",
         ),
     )
@@ -69,17 +69,17 @@ def test_application_uses_ports_instead_of_concrete_infrastructure():
 def test_architecture_check_rejects_missing_layer_source(tmp_path, name):
     (tmp_path / "empty").mkdir()
     with pytest.raises(AssertionError, match="Missing layer source"):
-        check_layer(tmp_path / name, "duraagent.harness.domain", ("duraagent.service",))
+        check_layer(tmp_path / name, "duraagent.harness.domain", ("duraagent.services",))
 
 
 @pytest.mark.parametrize(
     "source",
     [
-        "import duraagent.harness.application",
-        "from duraagent.harness import application",
-        "from duraagent.harness.application import create_runtime",
-        "from ...application import create_runtime",
-        "from ... import application as outer",
+        "import duraagent.harness.runtime",
+        "from duraagent.harness import runtime",
+        "from duraagent.harness.runtime import create_runtime",
+        "from ...runtime import create_runtime",
+        "from ... import runtime as outer",
     ],
 )
 def test_architecture_check_rejects_nested_and_relative_outward_imports(tmp_path, source):
@@ -87,7 +87,7 @@ def test_architecture_check_rejects_nested_and_relative_outward_imports(tmp_path
     nested.mkdir()
     (nested / "module.py").write_text(source)
     with pytest.raises(AssertionError, match="outer layer"):
-        check_layer(tmp_path, "duraagent.harness.domain", ("duraagent.harness.application",))
+        check_layer(tmp_path, "duraagent.harness.domain", ("duraagent.harness.runtime",))
 
 
 @pytest.mark.parametrize(
@@ -95,11 +95,11 @@ def test_architecture_check_rejects_nested_and_relative_outward_imports(tmp_path
     [
         "from .. import _values",
         "from .._values import ModelSettings",
-        "import duraagent.harness.application_helpers",
+        "import duraagent.harness.runtime_helpers",
     ],
 )
 def test_architecture_check_allows_inward_and_distinct_module_imports(tmp_path, source):
     nested = tmp_path / "nested"
     nested.mkdir()
     (nested / "__init__.py").write_text(source)
-    check_layer(tmp_path, "duraagent.harness.domain", ("duraagent.harness.application",))
+    check_layer(tmp_path, "duraagent.harness.domain", ("duraagent.harness.runtime",))

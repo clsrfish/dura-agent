@@ -6,8 +6,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+import duraagent.harness.extensions.arithmetic as arithmetic_extension
 from duraagent.clients import cli
-from duraagent.harness.application import ModelResponse, create_runtime
 from duraagent.harness.domain import (
     ModelSettings,
     SessionChoices,
@@ -15,17 +15,17 @@ from duraagent.harness.domain import (
     ToolResult,
     UserInput,
 )
+from duraagent.harness.runtime import ModelResponse, create_runtime
 from duraagent.harness.testing import MockModelProvider
-from duraagent.service.infrastructure.storage.sqlite import SqliteStore
-from duraagent.service.protocol import RequestError
-from duraagent.service.runtime import RuntimeEndpoint
-from examples import copilot
+from duraagent.services.application.runtime import RuntimeEndpoint
+from duraagent.services.infrastructure.storage.sqlite import SqliteStore
+from duraagent.services.protocol import RequestError
 
 
 async def test_cli_and_python_api_share_one_core_and_one_execution(tmp_path, monkeypatch, capsys):
     entered, release = asyncio.Event(), asyncio.Event()
     effects = []
-    add = copilot.add
+    add = arithmetic_extension.add
 
     async def controlled_add(arguments):
         effects.append((os.getpid(), asyncio.get_running_loop()))
@@ -33,7 +33,7 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(tmp_path, mon
         await release.wait()
         return await add(arguments)
 
-    monkeypatch.setattr(copilot, "add", controlled_add)
+    monkeypatch.setattr(arithmetic_extension, "add", controlled_add)
     store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
     initialize = AsyncMock(wraps=store.initialize)
     monkeypatch.setattr(store, "initialize", initialize)
@@ -54,7 +54,7 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(tmp_path, mon
         store=store,
         tool_executions=store,
         provider=provider,
-        extensions=(copilot.approved_arithmetic(),),
+        extensions=(arithmetic_extension.approved_arithmetic(),),
     )
     await runtime.initialize()
     connection = RuntimeEndpoint(runtime)
@@ -155,7 +155,7 @@ async def test_shared_runtime_inspection_does_not_require_execution_binding(tmp_
         store=store,
         tool_executions=store,
         provider=MockModelProvider([]),
-        extensions=(copilot.approved_arithmetic(),),
+        extensions=(arithmetic_extension.approved_arithmetic(),),
     )
     await writer.initialize()
     await writer.create_session(session_id="bound")
@@ -276,7 +276,7 @@ async def test_question_routing_uses_target_runtime_not_session_id_alone(tmp_pat
             store=store,
             tool_executions=store,
             provider=provider,
-            extensions=(copilot.approved_arithmetic(),),
+            extensions=(arithmetic_extension.approved_arithmetic(),),
             default_session_config=SessionChoices(
                 model=ModelSettings(name=f"github_copilot/{name}")
             ),

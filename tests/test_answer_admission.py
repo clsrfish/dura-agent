@@ -5,33 +5,33 @@ from threading import Barrier
 
 import pytest
 
-from duraagent.clients import console
-from duraagent.harness.application import (
+import duraagent.harness.extensions.arithmetic as arithmetic_extension
+from duraagent.clients.cli import console
+from duraagent.harness.domain import Answer, ToolProposal, ToolResult
+from duraagent.harness.extensions.api import CallContributions, Extension
+from duraagent.harness.runtime import (
     AnswerRejectedError,
     Continue,
     ModelResponse,
     create_runtime,
 )
-from duraagent.harness.application._contracts import Admission
-from duraagent.harness.domain import Answer, ToolProposal, ToolResult
-from duraagent.harness.extensions import CallContributions, Extension
+from duraagent.harness.runtime._contracts import Admission
 from duraagent.harness.testing import MockModelProvider
-from duraagent.service.infrastructure.storage.sqlite import SqliteStore
-from duraagent.service.protocol import RequestError
-from duraagent.service.runtime import RuntimeEndpoint
-from examples import copilot
+from duraagent.services.application.runtime import RuntimeEndpoint
+from duraagent.services.infrastructure.storage.sqlite import SqliteStore
+from duraagent.services.protocol import RequestError
 
 
 @pytest.fixture
 async def waiting(tmp_path, monkeypatch):
     effects = []
-    add = copilot.add
+    add = arithmetic_extension.add
 
     async def counted_add(arguments):
         effects.append((arguments.left, arguments.right))
         return await add(arguments)
 
-    monkeypatch.setattr(copilot, "add", counted_add)
+    monkeypatch.setattr(arithmetic_extension, "add", counted_add)
     store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
     provider = MockModelProvider(
         [
@@ -50,7 +50,7 @@ async def waiting(tmp_path, monkeypatch):
         store=store,
         tool_executions=store,
         provider=provider,
-        extensions=(copilot.approved_arithmetic(),),
+        extensions=(arithmetic_extension.approved_arithmetic(),),
     )
     await runtime.initialize()
     endpoint = RuntimeEndpoint(runtime)
@@ -70,7 +70,7 @@ async def test_concurrent_clients_get_one_admission_and_one_protocol_rejection(
         store=peer_store,
         tool_executions=peer_store,
         provider=provider,
-        extensions=(copilot.approved_arithmetic(),),
+        extensions=(arithmetic_extension.approved_arithmetic(),),
     )
     endpoints = [RuntimeEndpoint(runtime), RuntimeEndpoint(peer)]
     barrier = asyncio.Barrier(2)
@@ -109,7 +109,7 @@ async def test_concurrent_clients_get_one_admission_and_one_protocol_rejection(
         store=resumed_store,
         tool_executions=resumed_store,
         provider=provider,
-        extensions=(copilot.approved_arithmetic(),),
+        extensions=(arithmetic_extension.approved_arithmetic(),),
     )
     final = await RuntimeEndpoint(resumed).resume(session_id="session")
     assert final["state"] == "idle"

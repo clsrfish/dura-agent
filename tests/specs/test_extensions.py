@@ -2,9 +2,8 @@ from dataclasses import dataclass
 
 import pytest
 
-from duraagent.harness.application import Continue, ModelResponse, create_runtime_for_profile
 from duraagent.harness.domain import ModelResult, Profile, ToolAssignment, ToolProposal
-from duraagent.harness.extensions import (
+from duraagent.harness.extensions.api import (
     BoundTool,
     CallContributions,
     Extension,
@@ -12,6 +11,7 @@ from duraagent.harness.extensions import (
     ExtensionSpec,
     ToolDefinition,
 )
+from duraagent.harness.runtime import Continue, ModelResponse, create_runtime_for_profile
 from duraagent.harness.testing import MockModelProvider
 
 

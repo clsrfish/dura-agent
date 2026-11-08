@@ -1,7 +1,7 @@
 import pytest
 
 from duraagent.harness.domain import ModelSettings, Profile, SessionChoices
-from duraagent.harness.extensions import SessionBinding, ToolDefinition
+from duraagent.harness.extensions.api import SessionBinding, ToolDefinition
 
 
 @pytest.mark.spec("PRO-001")

@@ -8,7 +8,11 @@ from pathlib import Path
 
 import pytest
 
-SOURCE = Path(__file__).resolve().parents[2] / "src" / "duraagent"
+PACKAGES = Path(__file__).resolve().parents[2] / "packages"
+HARNESS = PACKAGES / "duraagent-harness" / "src" / "duraagent" / "harness"
+SERVICE = PACKAGES / "duraagent-services" / "src" / "duraagent" / "services"
+PROTOCOL = PACKAGES / "duraagent-services-protocol" / "src" / "duraagent" / "services" / "protocol"
+CLIENT = PACKAGES / "duraagent-clients-cli" / "src" / "duraagent" / "clients" / "cli"
 
 
 def dependencies(root, package, files=None):
@@ -37,12 +41,18 @@ def within(name, package):
 @pytest.mark.diagram("architecture:sdk")
 def test_sdk_owns_agent_semantics_without_concrete_infrastructure_or_service_code():
     """Given the SDK artifact, when inspecting its ownership, then outer adapters are absent."""
-    root = SOURCE / "harness"
+    root = HARNESS
     imports = dependencies(root, "duraagent.harness")
-    forbidden_surfaces = {"infrastructure", "interfaces", "bootstrap.py", "__main__.py"}
+    forbidden_surfaces = {
+        "application",
+        "infrastructure",
+        "interfaces",
+        "bootstrap.py",
+        "__main__.py",
+    }
     misplaced = sorted(name for name in imports if name.split("/")[0] in forbidden_surfaces)
     external = (
-        "duraagent.service",
+        "duraagent.services",
         "duraagent.clients",
         "duraagent.harness.infrastructure",
         "duraagent.harness.interfaces",
@@ -57,7 +67,15 @@ def test_sdk_owns_agent_semantics_without_concrete_infrastructure_or_service_cod
         "uvicorn",
     )
     coupled = {
-        path: sorted(name for name in names if any(within(name, item) for item in external))
+        path: sorted(
+            name
+            for name in names
+            if any(within(name, item) for item in external)
+            or (
+                within(name, "duraagent.harness.extensions")
+                and not within(name, "duraagent.harness.extensions.api")
+            )
+        )
         for path, names in imports.items()
     }
     coupled = {path: names for path, names in coupled.items() if names}
@@ -71,31 +89,60 @@ def test_sdk_owns_agent_semantics_without_concrete_infrastructure_or_service_cod
 @pytest.mark.diagram("architecture:service")
 def test_service_hosts_sdk_and_owns_an_independently_usable_client_contract():
     """Given a Service, when inspecting dependencies, then it uses SDK and owns a pure contract."""
-    root = SOURCE / "service"
-    imports = dependencies(root, "duraagent.service")
+    root = SERVICE
+    imports = dependencies(root, "duraagent.services")
     assert any(within(name, "duraagent.harness") for names in imports.values() for name in names), (
         "Service must depend on the SDK rather than implement a separate agent engine"
     )
     assert not any(
         within(name, "duraagent.clients") for names in imports.values() for name in names
     ), "Service must not depend on a concrete Client"
-    protocol = [
-        root / path for path in imports if path == "protocol.py" or path.startswith("protocol/")
-    ]
-    assert protocol, "Missing Service-owned client protocol"
-    if (root / "__init__.py").exists():
-        protocol.append(root / "__init__.py")
-    for path, names in dependencies(root, "duraagent.service", protocol).items():
+    for path, names in dependencies(PROTOCOL, "duraagent.services.protocol").items():
         forbidden = {
             name
             for name in names
             if within(name, "duraagent.harness")
             or within(name, "duraagent.clients")
             or (
-                within(name, "duraagent.service") and not within(name, "duraagent.service.protocol")
+                within(name, "duraagent.services")
+                and not within(name, "duraagent.services.protocol")
             )
+            or within(name, "aiohttp")
+            or within(name, "litellm")
         }
         assert not forbidden, f"Client protocol loads implementation objects: {path}: {forbidden}"
+
+
+@pytest.mark.spec("ARC-002")
+@pytest.mark.architecture("Service", "Client protocol", "Infrastructure adapter")
+@pytest.mark.diagram("architecture:service")
+def test_service_application_is_independent_of_interfaces_and_concrete_adapters():
+    """Given service use cases, when checking dependencies, then only inward contracts are used."""
+    imports = dependencies(SERVICE / "application", "duraagent.services.application")
+    outer = (
+        "duraagent.services.interfaces",
+        "duraagent.services.infrastructure",
+        "duraagent.services.bootstrap",
+        "duraagent.clients",
+        "aiohttp",
+        "httpx",
+        "sqlite3",
+        "litellm",
+    )
+    forbidden = {
+        path: sorted(name for name in names if any(within(name, boundary) for boundary in outer))
+        for path, names in imports.items()
+    }
+    assert not any(forbidden.values()), f"Service application depends outward: {forbidden}"
+    assert any(
+        within(name, "duraagent.harness.runtime") for names in imports.values() for name in names
+    )
+    interface_imports = dependencies(SERVICE / "interfaces", "duraagent.services.interfaces")
+    assert any(
+        within(name, "duraagent.services.application.runtime")
+        for names in interface_imports.values()
+        for name in names
+    ), "Transport must delegate to service use cases"
 
 
 @pytest.mark.spec("ARC-003")
@@ -103,14 +150,15 @@ def test_service_hosts_sdk_and_owns_an_independently_usable_client_contract():
 @pytest.mark.diagram("architecture:clients")
 def test_clients_do_not_depend_on_sdk_or_service_implementation_objects():
     """Given a Client implementation, when inspecting imports, then only Service contracts cross."""
-    imports = dependencies(SOURCE / "clients", "duraagent.clients")
+    imports = dependencies(CLIENT, "duraagent.clients.cli")
     forbidden = {
         path: sorted(
             name
             for name in names
             if within(name, "duraagent.harness")
             or (
-                within(name, "duraagent.service") and not within(name, "duraagent.service.protocol")
+                within(name, "duraagent.services")
+                and not within(name, "duraagent.services.protocol")
             )
             or within(name, "sqlite3")
             or within(name, "litellm")
@@ -125,34 +173,41 @@ def test_clients_do_not_depend_on_sdk_or_service_implementation_objects():
 @pytest.mark.architecture("SDK", "Service", "Client")
 def test_common_namespace_does_not_eagerly_load_product_boundaries():
     """Given the namespace root, when imported alone, then product boundaries remain unloaded."""
-    imports = dependencies(SOURCE, "duraagent", [SOURCE / "__init__.py"])
-    assert not any(within(name, "duraagent") for name in imports["__init__.py"])
+    for source in PACKAGES.glob("*/src"):
+        for namespace in (
+            "duraagent",
+            "duraagent/harness",
+            "duraagent/harness/extensions",
+            "duraagent/services",
+            "duraagent/clients",
+        ):
+            assert not (source / namespace / "__init__.py").exists()
     result = subprocess.run(
         [
             sys.executable,
             "-c",
             "import sys; "
             "sys.modules['duraagent.harness'] = None; "
-            "sys.modules['duraagent.service'] = None; "
+            "sys.modules['duraagent.services'] = None; "
             "sys.modules['duraagent.clients'] = None; "
-            "import duraagent",
+            "import duraagent; assert duraagent.__file__ is None",
         ],
         capture_output=True,
         text=True,
         timeout=15,
     )
     assert result.returncode == 0, result.stderr
-    assert (SOURCE / "py.typed").is_file()
+    assert (HARNESS / "py.typed").is_file()
 
 
 @pytest.mark.spec("GOV-001")
 @pytest.mark.parametrize(
     "source",
     [
-        "import duraagent.harness.application",
-        "from duraagent.harness import application",
-        "from ...application import create_runtime",
-        "from ... import application as renamed",
+        "import duraagent.harness.runtime",
+        "from duraagent.harness import runtime",
+        "from ...runtime import create_runtime",
+        "from ... import runtime as renamed",
     ],
 )
 def test_dependency_evidence_includes_relative_and_aliased_imports(tmp_path, source):
@@ -161,9 +216,7 @@ def test_dependency_evidence_includes_relative_and_aliased_imports(tmp_path, sou
     root.mkdir()
     (root / "module.py").write_text(source)
     imports = dependencies(tmp_path, "duraagent.harness.domain")
-    assert any(
-        within(name, "duraagent.harness.application") for name in imports["nested/module.py"]
-    )
+    assert any(within(name, "duraagent.harness.runtime") for name in imports["nested/module.py"])
 
 
 @pytest.mark.spec("GOV-001")

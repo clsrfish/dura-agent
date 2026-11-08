@@ -7,10 +7,10 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from duraagent.harness.application import ModelResponse, create_runtime
+from duraagent.harness.runtime import ModelResponse, create_runtime
 from duraagent.harness.testing import MockModelProvider
-from duraagent.service.infrastructure.storage.sqlite import SqliteStore
-from duraagent.service.runtime import RuntimeEndpoint
+from duraagent.services.application.runtime import RuntimeEndpoint
+from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 
 
 async def test_status_does_not_mix_old_history_with_a_newly_consumed_inbox(tmp_path, monkeypatch):

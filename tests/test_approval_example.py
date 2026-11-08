@@ -16,10 +16,10 @@ from duraagent.harness.domain import (
     ToolCallRequest,
     ToolResult,
 )
-from duraagent.service.infrastructure.storage.sqlite import SqliteStore
+from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 
 ROOT = Path(__file__).parents[1]
-FACTORY = "examples.copilot:approved_arithmetic"
+FACTORY = "duraagent.harness.extensions.arithmetic:approved_arithmetic"
 
 
 @pytest.fixture
@@ -42,7 +42,7 @@ def application(tmp_path):
             cwd=ROOT,
             env={
                 **os.environ,
-                "PYTHONPATH": os.pathsep.join((str(ROOT / "src"), str(ROOT))),
+                "PYTHONPATH": str(ROOT),
                 "LITELLM_LOCAL_MODEL_COST_MAP": "True",
                 "GITHUB_COPILOT_TOKEN_DIR": str(tmp_path / "credentials"),
             },
@@ -104,7 +104,7 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
         "approval",
         question["question_id"],
         answer,
-        factory="examples.copilot:arithmetic",
+        factory="duraagent.harness.extensions.arithmetic:arithmetic",
         expected=1,
     )
     assert session().history == before and len(effects()) == 1

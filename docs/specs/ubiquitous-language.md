@@ -44,14 +44,14 @@ makes it a Fact. Reports and definitive result records have different contracts.
 ## Architecture vocabulary
 
 These are software-boundary terms, not new domain entities. The package names
-`duraagent.harness`, `duraagent.service` and `duraagent.clients` identify target ownership;
-separate distribution/versioning decisions are not prescribed here.
+`duraagent.harness`, `duraagent.services` and `duraagent.clients` identify target ownership;
+workspace members have independent distribution metadata and version constraints.
 
-Concrete adapters are grouped by capability under `duraagent.service.infrastructure`:
+Concrete adapters are grouped by capability under `duraagent.services.infrastructure`:
 `storage.sqlite` implements SDK storage ports, and `llm.providers.copilot` implements the
 SDK model provider port. Port contracts remain in the SDK, not in concrete
-adapter packages. The distribution name and common Python namespace are both
-`duraagent`.
+adapter packages. The common Python namespace is `duraagent`; distribution and
+workspace directory names use hyphens, such as `duraagent-harness`.
 
 | Term | Definition and boundary | Required by |
 | --- | --- | --- |
@@ -59,7 +59,7 @@ adapter packages. The distribution name and common Python namespace are both
 | Runtime | An SDK execution instance that invokes domain transitions and coordinates ports; not a network server or a client connection. | ARC-001 |
 | Infrastructure port | An SDK-owned abstract contract for model invocation, storage, execution evidence or another external capability. | ARC-001 |
 | Infrastructure adapter | An implementation of an SDK port, composed outside the SDK by the Service or another embedding application. | ARC-001, ARC-002 |
-| Service | `duraagent.service`: hosts SDK instances, composes adapters, and owns the client-facing RESTful and WebSocket boundary. It delegates agent semantics to the SDK. | ARC-002 |
+| Service | `duraagent.services`: hosts SDK instances, composes adapters, and owns the client-facing RESTful and WebSocket boundary. It delegates agent semantics to the SDK. | ARC-002 |
 | Client protocol | Service-owned resource operations, wire data and errors, and WebSocket interaction rules. It is not the SDK's Python API or an in-process Runtime Protocol. | ARC-002, ARC-003 |
 | Client | CLI, web, desktop or another presentation/integration implementation using the Service's client protocol, not SDK objects or infrastructure ports. | ARC-003 |
 | Client connection | A Client's transport relationship with a Service; it is not a domain Session, Call or execution lease. | ARC-003 |
@@ -72,7 +72,7 @@ and recovery remain SDK responsibilities. An embedding application MUST be able
 to use these capabilities without starting a Service or importing a Client.
 The SDK MUST define infrastructure ports, not contain concrete database/provider
 adapters, service transport schemas, server bootstrapping or client implementations.
-Domain, application and extension mechanisms remain internal SDK layers.
+Domain, runtime and extension mechanisms remain internal SDK layers.
 
 ### ARC-002 — Service ownership and delegation
 
@@ -82,6 +82,16 @@ of SDK results belong here; domain transitions, execution authority and recovery
 MUST NOT be reimplemented in transport handlers. The Service MUST NOT import a
 concrete Client. Shared protocol data MUST be usable without importing the
 Service's runtime, SDK objects or concrete infrastructure.
+
+Service use cases belong to `duraagent.services.application`; transport-independent
+result and error contracts live in `duraagent.services.protocol.contracts`.
+REST/WebSocket adapters belong to `duraagent.services.interfaces`. The Service-owned
+public protocol is independently distributed as `duraagent-services-protocol`,
+without SDK, server or concrete-adapter dependencies.
+Interfaces MUST delegate to application use cases. Application use cases MUST
+depend inward on the SDK, not on interfaces, concrete adapters or clients.
+The public protocol may expose application contract types, but importing it MUST
+NOT load application execution, the SDK or server implementation.
 
 The architecture checks establish package ownership and dependency direction,
 not REST or WebSocket behavior. Transport acceptance is separately tracked below.
@@ -132,7 +142,7 @@ do not belong in this vocabulary.
 
 Use these terms in the domain diagram and behavior scenarios. Do not introduce a
 second concept merely because an implementation uses a different name. The
-execution/recovery diagram describes application mechanisms; its participants
+execution/recovery diagram describes SDK runtime mechanisms; its participants
 are not additions to the domain vocabulary.
 
 The distinctions are intentional: a Tool proposal suggests work, a Call request
@@ -376,7 +386,7 @@ instead leaves finalization retryable under RUN-002.
 
 ## Durable execution requirements
 
-These are application contracts preserving the domain, not responsibilities of
+These are SDK runtime contracts preserving the domain, not responsibilities of
 the Session aggregate or additional domain states.
 
 ### RUN-001 — Durable input admission
@@ -455,7 +465,7 @@ Reselecting concurrent evidence MUST NOT suppress an execution exception.
 
 Creation MUST atomically decide whether a Session is new. Strict creation MUST
 reject an existing identity without replacing its initial choices, metadata,
-binding or execution ownership. Idempotent application creation MUST preserve
+binding or execution ownership. Idempotent SDK creation MUST preserve
 the original Session. A competing strict creator MUST NOT claim success with
 another creator's configuration or mistake existence for a binding mismatch.
 
@@ -465,18 +475,25 @@ An observation combining accepted history and pending inputs MUST use one
 consistent storage snapshot. Inspection MUST NOT acquire execution ownership,
 advance work, or require compatible execution capabilities. A snapshot may be
 older than the state at delivery, but MUST NOT combine states from different
-commit points. This is an application read result, not a new domain Fact.
+commit points. This is an SDK runtime read result, not a new domain Fact.
 
 ## Extension mechanism
 
-This is an application composition mechanism, not another domain aggregate or a
+This is an SDK composition mechanism, not another domain aggregate or a
 new kind of Agent. A domain Policy expresses a rule; an Interceptor adapts that
 rule to an execution point. A Wrapper surrounds an invocation, not the lifetime
 of a Call. Neither is a synonym for Extension.
 
 The following interface vocabulary is deliberately separate from ubiquitous
-language. The classes in the extension diagram describe application contracts,
+language. The classes in the extension diagram describe SDK extension contracts,
 not extra domain entities.
+
+The SDK retains the extension contracts, registry and composition mechanism.
+Concrete extensions can ship as independently versioned Python distributions
+depending on `duraagent-harness`; the SDK does not depend on these concrete distributions.
+An embedding host or Service selects installed extensions through explicit
+factories. A distribution's name and version are separate from its Python import
+path and the extension identity/version recorded in Session bindings.
 
 | Term | Definition and boundary | Required by |
 | --- | --- | --- |
@@ -570,7 +587,7 @@ interceptor/provider doubles and forwarding fault injectors are not
 production classes. These declarations do not generate the diagrams or tests.
 The table binds behavior scenarios to public SDK and Service APIs; it is not the
 Service wire schema. The real-store test factory is outside the SDK, under
-`duraagent.service.testing`. SDK tests retain real persistence/recovery assertions
+`duraagent.services.testing`. SDK tests retain real persistence/recovery assertions
 without making the SDK depend on that adapter or the network server.
 
 | Public contract | Responsibility | Model anchor |
@@ -595,36 +612,36 @@ without making the SDK depend on that adapter or the network server.
 | duraagent.harness.domain.PrerequisitesRequired | Fact recording incomplete prerequisites, not uncertainty | call-lifecycle:wait |
 | duraagent.harness.domain.OutcomeUnresolved | Fact recording unsafe finalization, not a self-dependency | call-lifecycle:uncertain |
 | duraagent.harness.domain.OutcomeConfirmation | Explicit decision used by the confirmation path | domain:confirmation |
-| duraagent.harness.application.ModelInput | Fixed prepared input of a Model Call | call-progress:model |
-| duraagent.harness.application.ModelResponse | Unaccepted model report, including truncated output | execution-recovery:model |
-| duraagent.harness.application.AssignmentTerms | Arguments, expected result and deadline within an assignment | call-progress:assignment |
-| duraagent.harness.application.Continue | Policy permission and proposed contributions | call-progress:policy |
-| duraagent.harness.application.Reject | Policy rejection and proposed descriptive Facts | call-progress:reject |
-| duraagent.harness.application.Wait | Proposed prerequisites, Facts and child work | call-progress:wait |
-| duraagent.harness.application.ChildCallRequest | Child proposal plus parent-scoped call-site key | domain:children |
-| duraagent.harness.application.RunLeaseLostError | Report lost execution authority | execution-recovery:lease |
-| duraagent.harness.application.prepare_model_input | Select and validate fixed conversation or child input | call-progress:model |
-| duraagent.harness.application.create_runtime | Assemble SDK execution around injected infrastructure ports | execution-recovery:admission |
-| duraagent.harness.application.Runtime | SDK execution instance with host-supplied infrastructure ports | execution-recovery:admission |
-| duraagent.harness.application.SessionAlreadyExistsError | Strict creation did not create the requested Session | execution-recovery:creation |
-| duraagent.harness.application.AnswerRejectedError | Atomic admission rejected a proposed Answer | execution-recovery:admission |
-| duraagent.harness.application.create_runtime_for_profile | Apply Profile defaults only to new Sessions | domain:profile |
-| duraagent.harness.extensions.ExtensionSpec | Selected extension identity, version and configuration | extension-mechanism:resolution |
-| duraagent.harness.extensions.ExtensionRegistry | Validate and resolve explicitly registered factories | extension-mechanism:resolution |
-| duraagent.harness.extensions.Extension | Bundle supported contributions | extension-mechanism:contributions |
-| duraagent.harness.extensions.CallContributions | Ordered interception and wrapping contributions | extension-mechanism:interception |
-| duraagent.harness.extensions.BoundTool | Tool declaration with optional local execution | extension-mechanism:contributions |
-| duraagent.harness.extensions.ToolDefinition | Name, description and input contract within BoundTool | extension-mechanism:contributions |
-| duraagent.harness.extensions.InterceptorBinding | Hook, identity, version, phases and configuration within binding | extension-mechanism:binding |
-| duraagent.harness.extensions.SessionBinding | Required execution capabilities, not current Profile defaults | extension-mechanism:binding |
+| duraagent.harness.runtime.ModelInput | Fixed prepared input of a Model Call | call-progress:model |
+| duraagent.harness.runtime.ModelResponse | Unaccepted model report, including truncated output | execution-recovery:model |
+| duraagent.harness.runtime.AssignmentTerms | Arguments, expected result and deadline within an assignment | call-progress:assignment |
+| duraagent.harness.runtime.Continue | Policy permission and proposed contributions | call-progress:policy |
+| duraagent.harness.runtime.Reject | Policy rejection and proposed descriptive Facts | call-progress:reject |
+| duraagent.harness.runtime.Wait | Proposed prerequisites, Facts and child work | call-progress:wait |
+| duraagent.harness.runtime.ChildCallRequest | Child proposal plus parent-scoped call-site key | domain:children |
+| duraagent.harness.runtime.RunLeaseLostError | Report lost execution authority | execution-recovery:lease |
+| duraagent.harness.runtime.prepare_model_input | Select and validate fixed conversation or child input | call-progress:model |
+| duraagent.harness.runtime.create_runtime | Assemble SDK execution around injected infrastructure ports | execution-recovery:admission |
+| duraagent.harness.runtime.Runtime | SDK execution instance with host-supplied infrastructure ports | execution-recovery:admission |
+| duraagent.harness.runtime.SessionAlreadyExistsError | Strict creation did not create the requested Session | execution-recovery:creation |
+| duraagent.harness.runtime.AnswerRejectedError | Atomic admission rejected a proposed Answer | execution-recovery:admission |
+| duraagent.harness.runtime.create_runtime_for_profile | Apply Profile defaults only to new Sessions | domain:profile |
+| duraagent.harness.extensions.api.ExtensionSpec | Selected extension identity, version and configuration | extension-mechanism:resolution |
+| duraagent.harness.extensions.api.ExtensionRegistry | Validate and resolve explicitly registered factories | extension-mechanism:resolution |
+| duraagent.harness.extensions.api.Extension | Bundle supported contributions | extension-mechanism:contributions |
+| duraagent.harness.extensions.api.CallContributions | Ordered interception and wrapping contributions | extension-mechanism:interception |
+| duraagent.harness.extensions.api.BoundTool | Tool declaration with optional local execution | extension-mechanism:contributions |
+| duraagent.harness.extensions.api.ToolDefinition | Name, description and input contract within BoundTool | extension-mechanism:contributions |
+| duraagent.harness.extensions.api.InterceptorBinding | Hook, identity, version, phases and configuration within binding | extension-mechanism:binding |
+| duraagent.harness.extensions.api.SessionBinding | Required execution capabilities, not current Profile defaults | extension-mechanism:binding |
 | duraagent.harness.codec.encode_fact | Serialize a proposed or accepted record without a storage envelope | domain:facts |
 | duraagent.harness.codec.decode_fact | Validate and reconstruct the serialized record | domain:facts |
 | duraagent.harness.testing.MockModelProvider | Scripted provider exercising the real execution path | execution-recovery:model |
-| duraagent.service.testing.create_store | Select the real persistence adapter outside the SDK for its contract suite | execution-recovery:finalize |
-| duraagent.service.server.create_app | Mount initialized SDK instances behind authenticated transports | service-protocol:routing |
-| duraagent.service.protocol.RequestError | Expected Service request rejection, distinct from an execution outcome or internal fault | service-protocol:rest |
-| duraagent.clients.transport.HttpConnection | Client implementation of REST operations and WebSocket history subscriptions | service-protocol:rest |
-| duraagent.clients.transport.ServiceError | Explicit transport failure, never a successful agent result | service-protocol:failure |
+| duraagent.services.testing.create_store | Select the real persistence adapter outside the SDK for its contract suite | execution-recovery:finalize |
+| duraagent.services.interfaces.server.create_app | Mount initialized SDK instances behind authenticated transports | service-protocol:routing |
+| duraagent.services.protocol.RequestError | Expected Service request rejection, distinct from an execution outcome or internal fault | service-protocol:rest |
+| duraagent.clients.cli.transport.HttpConnection | Client implementation of REST operations and WebSocket history subscriptions | service-protocol:rest |
+| duraagent.clients.cli.transport.ServiceError | Explicit transport failure, never a successful agent result | service-protocol:failure |
 
 ### Record and transition surface
 
@@ -653,10 +670,10 @@ Session's prepared tool catalog.
 
 `Session.accept_receipt(receipt)` validates a definitive Tool receipt and creates
 the corresponding ToolResult; a receipt cannot be passed as a Fact to `accept`.
-The application stages receipts first, applies after Policy, and atomically
+The SDK runtime stages receipts first, applies after Policy, and atomically
 accepts all resulting Facts. `Session.confirm(OutcomeConfirmation(...))` is the
 separate domain transition; `Runtime.confirm_outcome(...)` additionally validates
-durable evidence and application authority. Ordinary final-result acceptance
+durable evidence and execution authority. Ordinary final-result acceptance
 cannot bypass a blocked Call. Replaying a recorded confirmation does not ask
 for authorization or execute work again.
 
@@ -678,7 +695,7 @@ plain typed dataclasses; no validation framework is prescribed.
 
 ### Storage and test-driver surface
 
-The storage port is an application boundary supporting execution/recovery, not
+The storage port is an SDK runtime boundary supporting execution/recovery, not
 part of the Session model. `create_store(location=..., now=...)` selects the real
 adapter and injects its authoritative clock. Reopening the same location must
 recover the same records. The test driver MUST NOT substitute a second domain
@@ -697,13 +714,13 @@ returns both the report and its acknowledgement handle; `pending_result` reads
 only the report. These operations correspond to the
 execution/recovery diagram; they do not prescribe tables or backend classes.
 Storage `create_session` atomically persists the creation Fact and returns `True`,
-or returns `False` without changing an existing Session. Application
+or returns `False` without changing an existing Session. SDK
 `Runtime.create_session` remains idempotent by default; `exist_ok=False` requests
 strict creation and raises `SessionAlreadyExistsError` when the transaction did
 not create the Session. Client protocol creation uses this strict mode so a
 concurrent loser cannot report success with another request's choices or binding.
 `read_snapshot` returns a `SessionSnapshot` containing history entries and pending
-inputs from one consistent, read-only view. This is an application read result,
+inputs from one consistent, read-only view. This is an SDK runtime read result,
 not a domain Fact or another aggregate. `Runtime.inspect_state` reconstructs
 the Session and returns it together with those pending inputs without requiring
 execution ownership or matching capabilities. Client state projections use this
@@ -740,17 +757,19 @@ records, waiting states, transport connections or extension bundles.
 | Owner | Responsibility |
 | --- | --- |
 | SDK domain | Session aggregate, owned Calls, Facts, values and pure model-input selection |
-| SDK application | Complete agent execution, Policy sequencing, recovery, storage/effect/model ports and coherent inspection |
+| SDK runtime | Complete agent execution, Policy sequencing, recovery, storage/effect/model ports and coherent inspection |
 | SDK extensions | Capability declaration, validation and composition, not a transport plugin mechanism |
 | SDK record codec | Lossless durable record encoding; not a Service wire envelope or an execution engine |
-| Service | SDK hosting, composition and lifecycle; RESTful + WebSocket adapters, routing, request errors and read projections |
-| Service public protocol | Transport contracts usable independently of SDK and Service implementation objects |
+| Service application | Use cases delegating to SDK execution, request rejections and detached read projections |
+| Service interfaces | RESTful + WebSocket adapters and routing |
+| Service protocol | Independently installable transport contracts, schemas and detached result types |
+| Service composition | SDK hosting, adapter selection and process lifecycle |
 | External infrastructure adapters | SQLite and Copilot/LiteLLM or other implementations of SDK ports; their distribution is not prescribed |
 | Clients | CLI, web, desktop and other protocol consumers, with presentation and connection management |
 | Test composition | Real infrastructure selection plus deterministic providers/clocks, outside the SDK's production dependency boundary |
 
 Domain-owned binding values and assignment terms contain no executable callbacks.
-Their public exports through the application/extension namespaces do not introduce
+Their public exports through the runtime/extension namespaces do not introduce
 outward domain imports. SDK orchestration depends on ports, not SQLite or LiteLLM.
 `create_runtime` composes those ports explicitly; merely importing a package
 creates no database, starts no work and performs no network access.
@@ -759,10 +778,13 @@ remote schema resources.
 
 | Implementation | Ownership | Acceptance evidence |
 | --- | --- | --- |
-| `duraagent.harness.domain`, `.application`, `.extensions` | Complete SDK execution through injected ports | Independent behavior scenarios and real-adapter recovery |
-| `duraagent.service.infrastructure`, `.bootstrap`, `.testing` | Concrete integration, process composition and real test-store selection outside SDK | ARC-001/ARC-002 structural checks and existing adapter/process regressions |
-| `duraagent.service.protocol`, `.runtime`, `.server` | Pure client contracts, SDK delegation and REST/WebSocket transport | ARC-002 plus SVC-001 through SVC-005 over real loopback sockets |
-| `duraagent.clients` | Network CLI, console and Python connection implementation | ARC-003, real CLI subprocess and shared-instance network scenarios |
+| `duraagent.harness.domain`, `.runtime`, `.extensions.api` | Complete SDK execution through injected ports | Independent behavior scenarios and real-adapter recovery |
+| `duraagent.services.infrastructure`, `.bootstrap`, `.testing` | Concrete integration, process composition and real test-store selection outside SDK | ARC-001/ARC-002 structural checks and existing adapter/process regressions |
+| `duraagent.services.application` | SDK-delegating use cases | ARC-002 inward-dependency checks and request/snapshot scenarios |
+| `duraagent.services.interfaces` | REST/WebSocket transport | ARC-002 plus SVC-001 through SVC-005 over real loopback sockets |
+| `duraagent.services.protocol` | Independently installed public protocol and result contracts | ARC-002/ARC-003 checks and isolated wheel installation |
+| `duraagent.clients.cli` | Network CLI, console and Python connection implementation | ARC-003, real CLI subprocess and shared-instance network scenarios |
+| `duraagent.harness.extensions.arithmetic` | Independently packaged concrete tools and approval policy | Approval scenarios and isolated plugin installation |
 | Creation, Answer admission and coherent inspection | SDK guarantees, not transport-specific business rules | RUN-008, RUN-001 and RUN-009 plus real SQLite race tests |
 
 `tests/test_domain_architecture.py` guards the SDK's inner layers.
@@ -786,7 +808,7 @@ All paths below start with `/v1/runtimes/{runtime}/sessions`. Path identifiers a
 URL-encoded strings. POST bodies MUST be finite JSON objects with the declared
 fields; unknown fields, duplicate keys and wrong types are rejected before SDK
 admission. Session responses use `SessionView`; history returns `HistoryItem[]`.
-The machine-readable request/response shapes are in `duraagent.service.protocol`.
+The machine-readable request/response shapes are in `duraagent.services.protocol`.
 
 | Method and suffix | Body | Result |
 | --- | --- | --- |
@@ -901,7 +923,7 @@ with `@pytest.mark.diagram("filename:name")`, without the `.puml` suffix.
 References MUST resolve in both directions and cover the region's requirements.
 These annotations do not generate diagrams, prose or behavioral assertions.
 Extension diagrams declare `' @boundary extension` and use the separate
-application interface vocabulary. Their interfaces use `mechanism` scenario
+SDK extension interface vocabulary. Their interfaces use `mechanism` scenario
 markers; they MUST NOT be added to the domain `terms` vocabulary merely to pass
 cross-checking. Architecture diagrams declare `' @boundary architecture`, use
 the architecture vocabulary and `architecture` scenario markers, and may model
@@ -936,9 +958,9 @@ real-adapter recovery cases, with:
 ```bash
 uv run pytest
 uv run pyright
-uv run ruff format --check src tests examples
-uv run ruff check src tests examples
-uv build
+uv run ruff format --check packages tests examples
+uv run ruff check packages tests examples
+uv build --all-packages
 ```
 
 `tests/test_process_recovery.py` kills real subprocesses at input admission,

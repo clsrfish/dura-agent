@@ -13,13 +13,13 @@ from aiohttp import ClientError
 from aiohttp.test_utils import TestServer
 
 from duraagent.clients import cli
-from duraagent.clients.transport import HttpConnection, ServiceError
-from duraagent.harness.application import create_runtime
-from duraagent.service import bootstrap
-from duraagent.service.infrastructure.llm.providers.copilot import CopilotProvider
-from duraagent.service.infrastructure.storage.sqlite import SqliteStore
-from duraagent.service.protocol import RequestError
-from duraagent.service.server import create_app
+from duraagent.clients.cli.transport import HttpConnection, ServiceError
+from duraagent.harness.runtime import create_runtime
+from duraagent.services import bootstrap
+from duraagent.services.infrastructure.llm.providers.copilot import CopilotProvider
+from duraagent.services.infrastructure.storage.sqlite import SqliteStore
+from duraagent.services.interfaces.server import create_app
+from duraagent.services.protocol import RequestError
 
 TOKEN = "test-only-service-token-not-a-credential"
 

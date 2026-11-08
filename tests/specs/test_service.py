@@ -10,11 +10,11 @@ import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
 
-from duraagent.clients.transport import HttpConnection, ServiceError
-from duraagent.harness.application import Continue, ModelResponse, Reject, Wait
-from duraagent.harness.extensions import CallContributions, Extension
+from duraagent.clients.cli.transport import HttpConnection, ServiceError
+from duraagent.harness.extensions.api import CallContributions, Extension
+from duraagent.harness.runtime import Continue, ModelResponse, Reject, Wait
 from duraagent.harness.testing import MockModelProvider
-from duraagent.service.protocol import RequestError
+from duraagent.services.protocol import RequestError
 
 TOKEN = "test-only-service-token-not-a-credential"
 
@@ -397,7 +397,7 @@ async def test_real_cli_process_uses_service_without_loading_sdk(make_runtime, s
         sys.executable,
         "-c",
         "import runpy, sys; sys.modules['duraagent.harness'] = None; "
-        "runpy.run_module('duraagent.clients', run_name='__main__')",
+        "runpy.run_module('duraagent.clients.cli', run_name='__main__')",
         "--url",
         url,
         "status",

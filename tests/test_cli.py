@@ -13,7 +13,9 @@ import _service_harness as bootstrap
 import httpx
 import pytest
 
-from duraagent.harness.application import (
+from duraagent.harness.domain import Answer, ModelSettings, Session, SessionChoices, ToolProposal
+from duraagent.harness.extensions.api import BoundTool, CallContributions, Extension, ToolDefinition
+from duraagent.harness.runtime import (
     AssignmentTerms,
     Continue,
     ModelResponse,
@@ -21,10 +23,8 @@ from duraagent.harness.application import (
     Wait,
     create_runtime,
 )
-from duraagent.harness.domain import Answer, ModelSettings, Session, SessionChoices, ToolProposal
-from duraagent.harness.extensions import BoundTool, CallContributions, Extension, ToolDefinition
-from duraagent.service.infrastructure.llm.providers.copilot import CopilotProvider
-from duraagent.service.infrastructure.storage.sqlite import SqliteStore
+from duraagent.services.infrastructure.llm.providers.copilot import CopilotProvider
+from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 
 MODEL = "github_copilot/gpt-4.1"
 
@@ -436,7 +436,7 @@ def test_optional_sdk_is_not_needed_for_create_inspect_or_idle_resume(invoke, mo
     assert invoke("history", "demo")[0] == 0
     assert invoke("resume", "demo")[0] == 0
     code, _, error = invoke("login")
-    assert code == 1 and "duraagent[copilot]" in error
+    assert code == 1 and "duraagent-services[copilot]" in error
 
 
 @pytest.mark.parametrize("saved", [True, False])
@@ -470,9 +470,7 @@ def test_module_entrypoint_restores_completed_history_in_a_new_process(invoke, s
     before = restored(store).history
     environment = {
         **os.environ,
-        "PYTHONPATH": os.pathsep.join(
-            (str(Path(__file__).parents[1] / "src"), str(Path(__file__).parent))
-        ),
+        "PYTHONPATH": str(Path(__file__).parent),
     }
     command = [
         sys.executable,

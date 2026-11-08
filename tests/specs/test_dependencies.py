@@ -1,6 +1,5 @@
 import pytest
 
-from duraagent.harness.application import AssignmentTerms
 from duraagent.harness.domain import (
     Answer,
     ModelCallRequest,
@@ -13,7 +12,8 @@ from duraagent.harness.domain import (
     ToolReceipt,
     UserInput,
 )
-from duraagent.harness.extensions import InterceptorBinding, SessionBinding
+from duraagent.harness.extensions.api import InterceptorBinding, SessionBinding
+from duraagent.harness.runtime import AssignmentTerms
 
 
 def question(parent, *, name="permission"):

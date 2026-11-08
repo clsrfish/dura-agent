@@ -9,10 +9,10 @@ from unittest.mock import patch
 import httpx
 from _service_harness import main
 
-from duraagent.harness.application import ModelResponse
+import duraagent.harness.extensions.arithmetic as arithmetic_extension
 from duraagent.harness.domain import ToolProposal, ToolResult
-from duraagent.service.infrastructure.llm.providers.copilot import CopilotProvider
-from examples import copilot
+from duraagent.harness.runtime import ModelResponse
+from duraagent.services.infrastructure.llm.providers.copilot import CopilotProvider
 
 
 def run() -> int:
@@ -42,7 +42,7 @@ def run() -> int:
             ),
         )
 
-    original_add = copilot.add
+    original_add = arithmetic_extension.add
 
     async def add(arguments):
         record("tool", left=arguments.left, right=arguments.right)
@@ -53,7 +53,7 @@ def run() -> int:
 
     with (
         patch.object(CopilotProvider, "complete", complete),
-        patch.object(copilot, "add", add),
+        patch.object(arithmetic_extension, "add", add),
         patch.object(httpx.Client, "send", no_network),
         patch.object(httpx.AsyncClient, "send", no_network),
     ):

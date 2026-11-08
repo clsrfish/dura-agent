@@ -1,0 +1,204 @@
+"""Network client; no SDK objects or server implementation imports."""
+
+from collections.abc import AsyncIterator
+from typing import NoReturn, cast
+from urllib.parse import quote
+
+from aiohttp import ClientSession, ClientTimeout, TraceConfig, WSMsgType
+from jsonschema import Draft202012Validator
+from yarl import URL
+
+from duraagent.services.protocol import (
+    ERROR_STATUS,
+    HISTORY_ITEM_SCHEMA,
+    HISTORY_SCHEMA,
+    SESSION_SCHEMA,
+    HistoryItem,
+    Json,
+    Outcome,
+    RequestError,
+    RequestErrorCode,
+    SessionView,
+    load_json,
+)
+
+
+class ServiceError(RuntimeError):
+    """A failed or malformed transport response, not a domain outcome."""
+
+
+def _reject(error: object, transport: str) -> NoReturn:
+    if not isinstance(error, dict) or not isinstance(error.get("message"), str):
+        raise ServiceError(f"Malformed error response ({transport})")
+    code = error.get("code")
+    if isinstance(code, str) and code in ERROR_STATUS:
+        raise RequestError(code=cast(RequestErrorCode, code), message=error["message"])
+    raise ServiceError(f"{transport}: {error['message']}")
+
+
+def _segment(value: str) -> str:
+    # Dot-only identities are data, not relative URL navigation.
+    return "%2E" * len(value) if value in {".", ".."} else quote(value, safe="")
+
+
+async def _deny_redirect(session, context, parameters) -> None:
+    raise ServiceError("WebSocket redirects are not allowed")
+
+
+class HttpConnection:
+    def __init__(self, base_url: str, *, runtime: str, token: str):
+        if not base_url.startswith(("http://", "https://")) or not runtime.strip() or not token:
+            raise ValueError("Connection requires an HTTP(S) URL, Runtime name and token")
+        self._root = f"{base_url.rstrip('/')}/v1/runtimes/{_segment(runtime)}/sessions"
+        self._token = token
+
+    def session_url(self, session_id: str) -> str:
+        return f"{self._root}/{_segment(session_id)}"
+
+    async def _request(self, method: str, url: str, *, body=None, history=False):
+        async with (
+            ClientSession(timeout=ClientTimeout(total=None, sock_connect=30)) as client,
+            client.request(
+                method,
+                URL(url, encoded=True),
+                json=body,
+                headers={"Authorization": f"Bearer {self._token}"},
+                allow_redirects=False,
+            ) as response,
+        ):
+            payload = load_json(await response.text())
+            if response.status >= 400:
+                error = payload.get("error") if isinstance(payload, dict) else None
+                _reject(error, f"HTTP {response.status}")
+            if response.status not in {200, 201}:
+                raise ServiceError(f"Unexpected HTTP status: {response.status}")
+            Draft202012Validator(HISTORY_SCHEMA if history else SESSION_SCHEMA).validate(payload)
+            return payload
+
+    async def events(self, *, session_id: str, after: int = -1) -> AsyncIterator[HistoryItem]:
+        """Yield committed Facts after a processed cursor; reconnection is caller-controlled."""
+        if type(after) is not int or after < -1:
+            raise ValueError("History cursor must be an integer >= -1")
+        trace = TraceConfig()
+        trace.on_request_redirect.append(_deny_redirect)
+        async with (
+            ClientSession(
+                timeout=ClientTimeout(total=None, sock_connect=30), trace_configs=[trace]
+            ) as client,
+            client.ws_connect(
+                URL(self.session_url(session_id) + f"/events?after={after}", encoded=True)
+            ) as ws,
+        ):
+            await ws.send_json({"type": "authenticate", "token": self._token})
+            cursor = after
+            async for message in ws:
+                if message.type != WSMsgType.TEXT:
+                    raise ServiceError("WebSocket did not deliver a JSON text frame")
+                frame = load_json(message.data)
+                if not isinstance(frame, dict):
+                    raise ServiceError("Invalid WebSocket envelope")
+                if frame.get("type") == "error":
+                    _reject(frame.get("error"), "WebSocket")
+                if frame.get("type") == "fact":
+                    item = frame.get("item")
+                    Draft202012Validator(HISTORY_ITEM_SCHEMA).validate(item)
+                    event = cast(HistoryItem, item)
+                    if event["index"] != cursor + 1:
+                        raise ServiceError("WebSocket history is not contiguous")
+                    cursor = event["index"]
+                    yield event
+                elif frame.get("type") == "checkpoint":
+                    if type(frame.get("cursor")) is not int or frame["cursor"] != cursor:
+                        raise ServiceError("WebSocket checkpoint skips history")
+                else:
+                    raise ServiceError("Unknown WebSocket envelope")
+            if ws.close_code not in {1000, 1001}:
+                raise ServiceError(f"WebSocket closed unexpectedly: {ws.close_code}")
+
+    async def create(
+        self,
+        *,
+        session_id: str,
+        model: str,
+        system_prompt: str = "",
+        reasoning_effort: str | None = None,
+    ) -> SessionView:
+        return cast(
+            SessionView,
+            await self._request(
+                "POST",
+                self._root,
+                body={
+                    "session_id": session_id,
+                    "model": model,
+                    "system_prompt": system_prompt,
+                    "reasoning_effort": reasoning_effort,
+                },
+            ),
+        )
+
+    async def send(
+        self,
+        *,
+        session_id: str,
+        content: str,
+        input_id: str | None = None,
+    ) -> SessionView:
+        return cast(
+            SessionView,
+            await self._request(
+                "POST",
+                self.session_url(session_id) + "/messages",
+                body={"content": content, "input_id": input_id},
+            ),
+        )
+
+    async def resume(self, *, session_id: str) -> SessionView:
+        return cast(
+            SessionView,
+            await self._request(
+                "POST",
+                self.session_url(session_id) + "/continuations",
+                body={},
+            ),
+        )
+
+    async def status(self, *, session_id: str) -> SessionView:
+        return cast(SessionView, await self._request("GET", self.session_url(session_id)))
+
+    async def history(self, *, session_id: str) -> list[HistoryItem]:
+        return cast(
+            list[HistoryItem],
+            await self._request(
+                "GET",
+                self.session_url(session_id) + "/history",
+                history=True,
+            ),
+        )
+
+    async def answer(self, *, session_id: str, question_id: str, value: Json) -> SessionView:
+        return cast(
+            SessionView,
+            await self._request(
+                "POST",
+                self.session_url(session_id) + f"/questions/{_segment(question_id)}/answers",
+                body={"value": value},
+            ),
+        )
+
+    async def confirm(
+        self,
+        *,
+        session_id: str,
+        call_id: str,
+        outcome: Outcome,
+        result: Json,
+    ) -> SessionView:
+        return cast(
+            SessionView,
+            await self._request(
+                "POST",
+                self.session_url(session_id) + f"/calls/{_segment(call_id)}/confirmations",
+                body={"outcome": outcome, "result": result},
+            ),
+        )

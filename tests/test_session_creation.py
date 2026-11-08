@@ -5,13 +5,13 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from duraagent.harness.application import SessionAlreadyExistsError, create_runtime
+import duraagent.harness.extensions.arithmetic as arithmetic_extension
 from duraagent.harness.domain import ModelSettings, SessionChoices, SessionCreated
+from duraagent.harness.runtime import SessionAlreadyExistsError, create_runtime
 from duraagent.harness.testing import MockModelProvider
-from duraagent.service.infrastructure.storage.sqlite import SqliteStore
-from duraagent.service.protocol import RequestError
-from duraagent.service.runtime import RuntimeEndpoint
-from examples import copilot
+from duraagent.services.application.runtime import RuntimeEndpoint
+from duraagent.services.infrastructure.storage.sqlite import SqliteStore
+from duraagent.services.protocol import RequestError
 
 
 @pytest.mark.parametrize("shared_runtime", [True, False])
@@ -34,7 +34,7 @@ async def test_concurrent_client_creation_has_one_winner(
             store=peer_store,
             tool_executions=peer_store,
             provider=MockModelProvider([]),
-            extensions=(copilot.arithmetic(),),
+            extensions=(arithmetic_extension.arithmetic(),),
         )
         await peer.initialize()
     runtimes = [runtime, peer]

@@ -1,22 +1,74 @@
 # Service and command-line client
 
 `duraagent.harness` is the infrastructure-independent agent SDK.
-`duraagent.service` composes the SDK with concrete infrastructure and exposes
+`duraagent.services` composes the SDK with concrete infrastructure and exposes
 RESTful commands/queries plus WebSocket progress.
-`duraagent.clients` contains the network CLI, console and Python connection.
-They currently ship in one distribution; importing or embedding the SDK does not
-require the Service, aiohttp, LiteLLM or a concrete store.
-The distribution is named `duraagent`, matching the common Python namespace.
+Within the Service, `application` owns SDK-delegating use cases, `interfaces`
+owns REST/WebSocket transport, and `infrastructure` contains concrete adapters.
+The shared client contract lives in `duraagent.services.protocol`.
+The standalone SDK engine is `duraagent.harness.runtime`.
+`duraagent.clients.cli` contains the network CLI, console and Python connection.
+They ship as independent distributions in a uv workspace. The SDK is
+`duraagent-harness`, the host is `duraagent-services`, the client is
+`duraagent-clients-cli`, and both host and client depend on the lightweight
+`duraagent-services-protocol`. Installing the CLI does not install the SDK or host.
+The arithmetic extension ships separately as `duraagent-harness-extensions-arithmetic`.
 The shell commands are `dura-agent` and `dura-agent-service`.
 
 The [normative specification](specs/ubiquitous-language.md#service-protocol) defines
 the wire contract. The [architecture diagram](specs/architecture.puml) shows
 ownership, and [the protocol diagram](specs/service-protocol.puml) shows interaction.
 
+## Workspace and independent packages
+
+The root project is development-only and is not published. Each directory under
+`packages/` has a hyphenated project/distribution name, its own `pyproject.toml`
+and version, and a `src/duraagent/...` import tree:
+
+| Workspace member | Python package |
+| --- | --- |
+| `duraagent-harness` | `duraagent.harness` |
+| `duraagent-services-protocol` | `duraagent.services.protocol` |
+| `duraagent-services` | `duraagent.services` application, interfaces and infrastructure |
+| `duraagent-clients-cli` | `duraagent.clients.cli` |
+| `duraagent-harness-extensions-arithmetic` | `duraagent.harness.extensions.arithmetic` |
+
+`uv sync --locked` installs the development group and all five members as editable
+packages. Workspace source mappings resolve local development dependencies; the
+published wheels declare ordinary version constraints, not local paths.
+
+```bash
+uv build --all-packages
+uv build --package duraagent-harness
+uv build --package duraagent-harness-extensions-arithmetic
+```
+
+Wheels and source distributions are written to `dist/`; building does not publish.
+Install selected wheels into a separate environment using `pip install --find-links
+dist PACKAGE_NAME`, or the equivalent `uv pip install` command. The CLI needs only
+the protocol distribution and its transport dependencies. Service Copilot support
+is the optional `duraagent-services[copilot]` extra.
+
+The shared `duraagent`, `harness`, `extensions`, `services` and `clients` parent
+paths are native PEP 420 namespaces. Do not add `__init__.py` or duplicate files
+at shared namespace roots. Each distribution owns a distinct type marker; extension
+and protocol distributions keep theirs inside their leaf packages.
+The SDK's extension API is `duraagent.harness.extensions.api`; execution callback
+types such as `CallContext` and `Decision` are exported by `duraagent.harness.runtime`.
+Concrete extensions import these public APIs, depend on the Harness distribution,
+and expose factories selected by the host. The arithmetic package provides
+`arithmetic` and `approved_arithmetic`; its recorded extension versions remain
+separate from its distribution version.
+
+Package acceptance builds the wheels and installs them into isolated environments,
+including removal of an extension without damaging the SDK. Registry dependencies
+are constrained by `uv.lock`; these installs may populate uv's dependency cache.
+They do not access a model provider or publish any package.
+
 ## Start the Service
 
 ```bash
-uv sync --locked --extra service --extra copilot
+uv sync --locked
 uv run dura-agent-service login
 ```
 
@@ -34,7 +86,7 @@ export DURA_AGENT_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsaf
 uv run dura-agent-service \
   --runtime main=.local/main \
   --runtime research=.local/research \
-  --extension examples.copilot:approved_arithmetic \
+  --extension duraagent.harness.extensions.arithmetic:approved_arithmetic \
   serve
 ```
 
@@ -45,7 +97,7 @@ using the same path also shares that store's Sessions and execution authority.
 Host extensions are trusted `MODULE:FACTORY` functions returning SDK Extensions.
 The host initializes Runtime instances once, before accepting requests.
 
-`python -m duraagent.service` provides the same host commands.
+`python -m duraagent.services` provides the same host commands.
 The Service is a local, single-authority baseline. The token grants access to all
 mounted Runtimes. Multi-user authorization, remote TLS deployment and cross-origin
 UI hosting are not provided. Browser requests must be same-origin; native clients
@@ -64,7 +116,7 @@ uv run dura-agent history demo
 uv run dura-agent resume demo
 ```
 
-`python -m duraagent.clients` provides the same client commands.
+`python -m duraagent.clients.cli` provides the same client commands.
 The CLI has no store, provider, extension-loading or login responsibilities.
 It accepts provider-independent model names; the host's provider determines
 which names it supports. Global routing options precede the command:
@@ -123,7 +175,7 @@ argument errors return `2`, and Ctrl-C returns `130`.
 import os
 from contextlib import aclosing
 
-from duraagent.clients.transport import HttpConnection
+from duraagent.clients.cli.transport import HttpConnection
 
 connection = HttpConnection(
     "http://127.0.0.1:8765", runtime="main", token=os.environ["DURA_AGENT_TOKEN"]

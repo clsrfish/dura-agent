@@ -2,16 +2,6 @@ from dataclasses import dataclass
 
 import pytest
 
-from duraagent.harness.application import (
-    AnswerRejectedError,
-    ChildCallRequest,
-    Continue,
-    ModelResponse,
-    Reject,
-    SessionAlreadyExistsError,
-    Wait,
-    create_runtime_for_profile,
-)
 from duraagent.harness.domain import (
     ContributedFact,
     ModelCallRequest,
@@ -23,13 +13,23 @@ from duraagent.harness.domain import (
     SessionChoices,
     UserInput,
 )
-from duraagent.harness.extensions import (
+from duraagent.harness.extensions.api import (
     BoundTool,
     CallContributions,
     Extension,
     ExtensionRegistry,
     ExtensionSpec,
     ToolDefinition,
+)
+from duraagent.harness.runtime import (
+    AnswerRejectedError,
+    ChildCallRequest,
+    Continue,
+    ModelResponse,
+    Reject,
+    SessionAlreadyExistsError,
+    Wait,
+    create_runtime_for_profile,
 )
 from duraagent.harness.testing import MockModelProvider
 

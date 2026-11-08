@@ -5,12 +5,12 @@ skinparam componentStyle rectangle
 ' @boundary architecture
 
 component "Client\nduraagent.clients.*" as Client
-package "Service\nduraagent.service" as Service {
-  interface "Client protocol" as Protocol
-  component "Infrastructure adapter" as Adapter
+package "Service\nduraagent.services" as Service {
+  interface "Client protocol\nduraagent.services.protocol" as Protocol
+  component "Infrastructure adapter\nduraagent.services.infrastructure" as Adapter
 }
 package "SDK\nduraagent.harness" as SDK {
-  component Runtime
+  component "Runtime\nduraagent.harness.runtime" as Runtime
   interface "Infrastructure port" as Port
 }
 
@@ -19,7 +19,8 @@ Runtime --> Port : invokes abstract contracts
 note bottom of SDK
   Complete agent engine: domain, execution,
   Policy, extensions, persistence and recovery semantics.
-  Extension mechanism: duraagent.harness.extensions.*
+  Extension mechanism: duraagent.harness.extensions.api
+  Concrete extensions are separate distributions.
   No concrete database/provider, transport or client.
 end note
 ' @endcontract
@@ -29,6 +30,11 @@ Service ..> SDK : hosts / invokes SDK instances
 Adapter ..> Port : implements SDK contracts
 note top of Service
   Owns RESTful + WebSocket contracts and host lifecycle.
+  Public protocol is a separate lightweight distribution.
+  interfaces: transport; protocol: shared wire contracts.
+  application: use cases delegating to SDK runtime.
+  interfaces -> application -> SDK.
+  Application has no transport or concrete-adapter dependency.
   Composes concrete adapters outside SDK.
   Does not reimplement the agent engine.
 end note
