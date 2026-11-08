@@ -1,4 +1,4 @@
-"""REST operations and live committed-Event subscriptions over SDK instances."""
+"""REST operations and live committed-Event subscriptions over Harness instances."""
 
 import asyncio
 import hmac
@@ -19,7 +19,7 @@ PREFIX = "/v1/runtimes/{runtime}/sessions"
 
 
 def create_app(runtimes: Mapping[str, Runtime], *, token: str) -> web.Application:
-    """Mount initialized, host-owned SDK instances. Shutdown does not delete their Sessions."""
+    """Mount initialized, host-owned Harness instances. Shutdown does not delete their Sessions."""
     if not runtimes or any(not name.strip() for name in runtimes):
         raise ValueError("Service requires nonblank, explicitly named Runtime instances")
     if not isinstance(token, str) or len(token) < 32:

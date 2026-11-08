@@ -8,6 +8,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = ROOT / "docs" / "specs" / "ubiquitous-language.md"
+SCENARIOS = Path(__file__).parent
 
 
 def vocabulary(text, requirements, *, heading="Ubiquitous language"):
@@ -98,14 +99,14 @@ def markers(node, name):
     return values
 
 
-def scenarios():
+def scenarios(root=SCENARIOS):
     cases = {}
-    for path in sorted(Path(__file__).parent.glob("test_*.py")):
+    for path in sorted(root.rglob("test_*.py")):
         for node in ast.parse(path.read_text()).body:
             if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name.startswith(
                 "test_"
             ):
-                cases[f"{path.name}::{node.name}"] = {
+                cases[f"{path.relative_to(root).as_posix()}::{node.name}"] = {
                     name: markers(node, name)
                     for name in ("spec", "terms", "mechanism", "architecture", "diagram")
                 }
@@ -198,7 +199,7 @@ def test_every_requirement_has_independent_executable_acceptance():
     declared = re.findall(r"^### ([A-Z]+-\d{3})\b", SPEC.read_text(), re.MULTILINE)
     assert declared and len(declared) == len(set(declared)), "Requirement IDs must be unique"
     references = set()
-    for path in sorted(Path(__file__).parent.glob("test_*.py")):
+    for path in sorted(SCENARIOS.rglob("test_*.py")):
         tree = ast.parse(path.read_text())
         assert_no_bypass(tree)
         for node in ast.walk(tree):
@@ -263,7 +264,7 @@ def test_vocabulary_and_diagrams_have_requirement_aligned_behavioral_evidence():
         regions.update(diagram_regions(path.stem, source, requirements, vocabularies[boundary]))
         modeled[boundary].update(diagram_concepts(source))
     declarations = public_contracts(text, regions)
-    for path in sorted(Path(__file__).parent.glob("*.py")):
+    for path in sorted(SCENARIOS.rglob("*.py")):
         tree = ast.parse(path.read_text())
         assert_public_imports(tree, declarations)
         assert_no_bypass(tree)
@@ -275,6 +276,28 @@ def test_vocabulary_and_diagrams_have_requirement_aligned_behavioral_evidence():
     assert_evidence(mechanisms, cases, "mechanism")
     assert_evidence(architecture, cases, "architecture")
     assert_evidence(regions, cases, "diagram")
+
+
+@pytest.mark.spec("GOV-001")
+def test_nested_scenarios_with_matching_filenames_keep_distinct_evidence(tmp_path):
+    """Given nested suites with matching names, when discovering contracts, then neither is lost."""
+    for directory, requirement in (("harness", "ARC-001"), ("integration", "ARC-002")):
+        folder = tmp_path / directory
+        folder.mkdir()
+        (folder / "test_contract.py").write_text(
+            "import pytest\n"
+            f'@pytest.mark.spec("{requirement}")\n'
+            "def test_behavior():\n"
+            '    """Given a nested contract, when collected, then retain its identity."""\n'
+            "    assert True\n"
+        )
+    cases = scenarios(tmp_path)
+    assert set(cases) == {
+        "harness/test_contract.py::test_behavior",
+        "integration/test_contract.py::test_behavior",
+    }
+    assert cases["harness/test_contract.py::test_behavior"]["spec"] == {"ARC-001"}
+    assert cases["integration/test_contract.py::test_behavior"]["spec"] == {"ARC-002"}
 
 
 @pytest.mark.spec("GOV-001")
@@ -343,7 +366,9 @@ def test_extension_interfaces_cannot_silently_become_domain_terms():
 
 
 @pytest.mark.spec("GOV-001")
-@pytest.mark.parametrize("declaration", ["component Client", "interface Service", "package SDK"])
+@pytest.mark.parametrize(
+    "declaration", ["component Client", "interface Service", "package Harness"]
+)
 def test_architecture_concepts_cannot_silently_become_domain_terms(declaration):
     """Given a product component, when placed in a domain diagram, then reject the boundary."""
     with pytest.raises(AssertionError, match="undefined vocabulary term"):

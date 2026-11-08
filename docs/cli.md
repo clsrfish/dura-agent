@@ -1,17 +1,17 @@
 # Service and command-line client
 
-`duraagent.harness` is the infrastructure-independent agent SDK.
-`duraagent.services` composes the SDK with concrete infrastructure and exposes
+`duraagent.harness` is the infrastructure-independent Harness.
+`duraagent.services` composes the Harness with concrete infrastructure and exposes
 RESTful commands/queries plus WebSocket progress.
-Within the Service, `application` owns SDK-delegating use cases, `interfaces`
+Within the Service, `application` owns Harness-delegating use cases, `interfaces`
 owns REST/WebSocket transport, and `infrastructure` contains concrete adapters.
 The shared client contract lives in `duraagent.services.protocol`.
-The standalone SDK engine is `duraagent.harness.runtime`.
+The standalone Harness engine is `duraagent.harness.runtime`.
 `duraagent.clients.cli` contains the network CLI, console and Python connection.
-They ship as independent distributions in a uv workspace. The SDK is
+They ship as independent distributions in a uv workspace. The Harness is
 `duraagent-harness`, the host is `duraagent-services`, the client is
 `duraagent-clients-cli`, and both host and client depend on the lightweight
-`duraagent-services-protocol`. Installing the CLI does not install the SDK or host.
+`duraagent-services-protocol`. Installing the CLI does not install the Harness or host.
 The arithmetic extension ships separately as `duraagent-harness-extensions-arithmetic`.
 The shell commands are `dura-agent` and `dura-agent-service`.
 
@@ -53,17 +53,23 @@ The shared `duraagent`, `harness`, `extensions`, `services` and `clients` parent
 paths are native PEP 420 namespaces. Do not add `__init__.py` or duplicate files
 at shared namespace roots. Each distribution owns a distinct type marker; extension
 and protocol distributions keep theirs inside their leaf packages.
-The SDK's extension API is `duraagent.harness.extensions.api`; execution callback
+The Harness's extension API is `duraagent.harness.extensions.api`; execution callback
 types such as `CallContext` and `Decision` are exported by `duraagent.harness.runtime`.
 Concrete extensions import these public APIs, depend on the Harness distribution,
 and expose factories selected by the host. The arithmetic package provides
 `arithmetic` and `approved_arithmetic`; its recorded extension versions remain
 separate from its distribution version.
 
-Package acceptance builds the wheels and installs them into isolated environments,
-including removal of an extension without damaging the SDK. Registry dependencies
+Package acceptance in `tests/specs/test_distribution.py` builds the wheels and
+installs them into isolated environments. It runs the same `tests/specs/harness/`
+contracts against the Harness wheel without installing the host or clients, and
+checks extension removal without damaging the Harness. Registry and test dependencies
 are constrained by `uv.lock`; these installs may populate uv's dependency cache.
 They do not access a model provider or publish any package.
+
+```bash
+uv run pytest tests/specs/test_distribution.py
+```
 
 ## Start the Service
 
@@ -96,7 +102,7 @@ The Service listens on `127.0.0.1:8765`; `--port` changes its port.
 Without `--runtime`, it mounts `main` at `~/.local/share/dura-agent`.
 Runtime names must be unique. Each path selects a real SQLite store; deliberately
 using the same path also shares that store's Sessions and execution authority.
-Host extensions are trusted `MODULE:FACTORY` functions returning SDK Extensions.
+Host extensions are trusted `MODULE:FACTORY` functions returning Harness Extensions.
 The host initializes Runtime instances once, before accepting requests.
 
 `python -m duraagent.services` provides the same host commands.
@@ -166,7 +172,7 @@ uv run dura-agent confirm demo CALL_ID --outcome succeeded --result '"Known answ
 ```
 
 Answer/confirmation values must be finite JSON. Answers use the Question's
-expected kind/version and are interpreted by SDK Policy, not by the CLI.
+expected kind/version and are interpreted by Harness Policy, not by the CLI.
 Concurrent new Answers cannot both enter the queue, even with equal values.
 Confirmation cannot replace known definitive evidence or reopen a finished Call.
 
@@ -221,7 +227,7 @@ into successful Session data. A lost response may follow durable admission or
 an effect: inspect before retrying.
 
 The standalone host closes subscriptions on shutdown and drains HTTP handlers
-for up to 30 seconds. Interruption after that uses SDK recovery rules. Restarting
+for up to 30 seconds. Interruption after that uses Harness recovery rules. Restarting
 the Service does not automatically execute persisted work; inspect, then resume
 or answer/confirm explicitly.
 

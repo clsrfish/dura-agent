@@ -1,1 +1,1 @@
-"""Service-composed implementations of SDK ports."""
+"""Service-composed implementations of Harness ports."""

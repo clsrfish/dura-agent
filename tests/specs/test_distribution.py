@@ -1,14 +1,19 @@
+"""Workspace and installed-wheel acceptance, independent of editable source imports."""
+
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tomllib
 from email.parser import BytesParser
 from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
+SPECS = Path(__file__).resolve().parent
 MEMBERS = {
     "duraagent-harness": ("duraagent/harness", set()),
     "duraagent-services-protocol": ("duraagent/services/protocol", set()),
@@ -24,8 +29,10 @@ MEMBERS = {
 }
 
 
-def run(*arguments, cwd):
-    result = subprocess.run(arguments, cwd=cwd, capture_output=True, text=True, timeout=180)
+def run(*arguments, cwd, env=None):
+    result = subprocess.run(
+        arguments, cwd=cwd, env=env, capture_output=True, text=True, timeout=180
+    )
     assert result.returncode == 0, result.stdout + result.stderr
     return result.stdout
 
@@ -56,7 +63,6 @@ def wheels(tmp_path_factory):
         "export",
         "--locked",
         "--all-packages",
-        "--no-dev",
         "--no-emit-workspace",
         "--no-hashes",
         "--no-header",
@@ -76,7 +82,7 @@ def environment(tmp_path):
     return directory / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
-def install(environment, wheels, name):
+def install(environment, wheels, name, *test_dependencies):
     run(
         "uv",
         "pip",
@@ -88,6 +94,7 @@ def install(environment, wheels, name):
         "--find-links",
         str(wheels[name].parent),
         str(wheels[name]),
+        *test_dependencies,
         cwd=environment.parent,
     )
 
@@ -96,7 +103,37 @@ def inspect(environment, source):
     return run(str(environment), "-I", "-c", source, cwd=environment.parent)
 
 
+@pytest.mark.spec("ARC-004")
+@pytest.mark.diagram("architecture-overview:harness")
+def test_workspace_is_virtual_and_resolves_independent_distribution_members():
+    """Given the uv workspace, when resolving members, then each has independent metadata."""
+    manifest = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    settings = manifest["tool"]["uv"]
+    assert settings["package"] is False
+    workspace = settings["workspace"]
+    paths = {path for pattern in workspace["members"] for path in ROOT.glob(pattern)}
+    excluded = {path for pattern in workspace.get("exclude", []) for path in ROOT.glob(pattern)}
+    members = {}
+    for path in paths - excluded:
+        metadata = tomllib.loads((path / "pyproject.toml").read_text())
+        name = metadata["project"]["name"]
+        assert name == path.name and name not in members
+        assert metadata["project"]["version"]
+        assert metadata["build-system"]["build-backend"]
+        assert settings["sources"][name] == {"workspace": True}
+        members[name] = path
+    assert set(members) == set(MEMBERS)
+
+
+@pytest.mark.spec("ARC-001", "ARC-002", "ARC-003", "ARC-004")
+@pytest.mark.architecture("Harness", "Service", "Client protocol", "Client")
+@pytest.mark.diagram(
+    "architecture-overview:harness",
+    "architecture-overview:service",
+    "architecture-overview:clients",
+)
 def test_wheels_own_disjoint_files_and_declare_independent_dependencies(wheels):
+    """Given wheels, when inspecting payloads, then files and dependencies have distinct owners."""
     owners = {}
     shared = {
         "duraagent",
@@ -136,7 +173,67 @@ def test_wheels_own_disjoint_files_and_declare_independent_dependencies(wheels):
     assert "duraagent/harness/extensions/api/__init__.py" in owners
 
 
-def test_protocol_and_cli_install_without_sdk_or_server(wheels, environment):
+@pytest.mark.spec("ARC-001", "ARC-004")
+@pytest.mark.architecture("Harness")
+@pytest.mark.diagram("architecture-overview:harness")
+def test_harness_wheel_passes_its_pure_contracts_without_service_or_clients(
+    wheels, environment, tmp_path
+):
+    """Given only the Harness wheel, when running pure contracts outside the repo, then all pass."""
+    install(environment, wheels, "duraagent-harness", "pytest")
+    inspect(
+        environment,
+        """
+from importlib.metadata import distributions
+from importlib.util import find_spec
+import duraagent
+import duraagent.harness
+assert duraagent.__file__ is None
+assert duraagent.harness.__file__ is None
+assert {item.metadata["Name"] for item in distributions()
+        if item.metadata["Name"].startswith("duraagent-")} == {"duraagent-harness"}
+assert find_spec("duraagent.services") is None
+assert find_spec("duraagent.clients") is None
+assert find_spec("duraagent.harness.extensions.arithmetic") is None
+assert find_spec("aiohttp") is None
+assert find_spec("litellm") is None
+""",
+    )
+    cases = tmp_path / "harness-specs"
+    shutil.copytree(
+        SPECS / "harness", cases / "harness", ignore=shutil.ignore_patterns("__pycache__")
+    )
+    shutil.copy2(SPECS / "conftest.py", cases / "conftest.py")
+    markers = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["pytest"]["ini_options"][
+        "markers"
+    ]
+    (cases / "pytest.ini").write_text(
+        "[pytest]\naddopts = --strict-markers\nmarkers =\n"
+        + "".join(f"    {marker}\n" for marker in markers)
+    )
+    run(
+        str(environment),
+        "-I",
+        "-m",
+        "pytest",
+        "-q",
+        "--tb=short",
+        "harness",
+        cwd=cases,
+        env={
+            **os.environ,
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            "PYTEST_ADDOPTS": "",
+            "PYTEST_PLUGINS": "",
+        },
+    )
+
+
+@pytest.mark.spec("ARC-002", "ARC-003", "ARC-004")
+@pytest.mark.architecture("Service", "Client protocol", "Client")
+@pytest.mark.diagram("architecture-overview:service", "architecture-overview:clients")
+def test_protocol_and_cli_install_without_harness_or_server(wheels, environment):
+    """Given protocol and CLI wheels, when installing them, then no Harness or host is needed."""
     install(environment, wheels, "duraagent-services-protocol")
     inspect(
         environment,
@@ -168,8 +265,9 @@ assert find_spec("duraagent.services.application") is None
         """
 from importlib.util import find_spec
 from duraagent.services.interfaces.server import create_app
-from duraagent.services.infrastructure.storage.sqlite import SqliteStore
+from duraagent.services.testing import create_store
 assert callable(create_app)
+assert callable(create_store)
 assert find_spec("litellm") is None
 assert find_spec("duraagent.harness.extensions.arithmetic") is None
 """,
@@ -177,9 +275,13 @@ assert find_spec("duraagent.harness.extensions.arithmetic") is None
     run(str(environment), "-I", "-m", "duraagent.services", "--help", cwd=environment.parent)
 
 
-def test_extension_installs_against_sdk_only_and_uninstalls_without_removing_sdk(
+@pytest.mark.spec("ARC-001", "ARC-004")
+@pytest.mark.architecture("Harness")
+@pytest.mark.diagram("architecture-overview:harness")
+def test_extension_installs_against_harness_only_and_uninstalls_without_removing_harness(
     wheels, environment
 ):
+    """Given a separately installed extension, when removing it, then the Harness remains usable."""
     install(environment, wheels, "duraagent-harness-extensions-arithmetic")
     inspect(
         environment,

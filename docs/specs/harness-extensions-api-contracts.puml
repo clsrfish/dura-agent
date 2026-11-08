@@ -2,7 +2,7 @@
 !pragma layout smetana
 ' @boundary extension
 skinparam classAttributeIconSize 0
-title SDK extension contracts - separate from the domain model
+title Harness extension contracts - separate from the domain model
 
 class ExtensionSpec <<declaration>> {
   identity / version / configuration

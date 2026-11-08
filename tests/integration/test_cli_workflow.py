@@ -435,7 +435,10 @@ def test_provider_failure_is_durable_and_new_input_can_continue(invoke, store, p
     assert len(provider[0]) == 2
 
 
-def test_optional_sdk_is_not_needed_for_create_inspect_or_idle_resume(invoke, monkeypatch):
+def test_optional_litellm_is_not_needed_for_create_inspect_or_idle_resume(invoke, monkeypatch):
+    for name in tuple(sys.modules):
+        if name.startswith("litellm."):
+            monkeypatch.setitem(sys.modules, name, None)
     monkeypatch.setitem(sys.modules, "litellm", None)
     assert invoke("create", "demo", "--model", MODEL)[0] == 0
     assert invoke("status", "demo")[0] == 0

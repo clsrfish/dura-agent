@@ -64,7 +64,7 @@ def login() -> None:
         authenticator.get_access_token()
     token_file = Path(authenticator.access_token_file)
     if not token_file.is_file() or token_file.stat().st_size == 0:
-        raise OSError("Copilot credentials were not saved; check the SDK token directory")
+        raise OSError("Copilot credentials were not saved; check the LiteLLM token directory")
     print(json.dumps({"authentication": "cached", "model_access_verified": False}))
 
 

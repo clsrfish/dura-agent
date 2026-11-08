@@ -1,4 +1,4 @@
-"""Real infrastructure composition for independent SDK contract tests."""
+"""Real infrastructure composition for independent Harness contract tests."""
 
 from collections.abc import Callable
 from datetime import datetime

@@ -1,4 +1,4 @@
-"""Service application boundary translating requests into SDK operations."""
+"""Service application boundary translating requests into Harness operations."""
 
 from __future__ import annotations
 

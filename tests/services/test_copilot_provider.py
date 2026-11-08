@@ -41,7 +41,7 @@ TOOL = ToolDefinition(
 
 
 @pytest.fixture
-def sdk(monkeypatch, tmp_path):
+def litellm(monkeypatch, tmp_path):
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path / "credentials"))
 
@@ -65,8 +65,8 @@ def wire_calls(*, arguments='{"value":2}', name="add", identity="proposal"):
     ]
 
 
-def output(sdk, *, content="done", reason="stop", calls=None, refusal=None):
-    response = sdk.ModelResponse(
+def output(litellm, *, content="done", reason="stop", calls=None, refusal=None):
+    response = litellm.ModelResponse(
         model="gpt-4.1",
         choices=[
             {
@@ -96,7 +96,7 @@ def observed(kwargs, response):
 
 
 @pytest.fixture
-def completion(sdk, monkeypatch):
+def completion(litellm, monkeypatch):
     calls = []
     responses = []
 
@@ -108,7 +108,7 @@ def completion(sdk, monkeypatch):
             raise result
         return observed(kwargs, result)
 
-    monkeypatch.setattr(sdk, "acompletion", complete)
+    monkeypatch.setattr(litellm, "acompletion", complete)
     return calls, responses
 
 
@@ -128,9 +128,9 @@ def context(*, events=None, tools=(), settings=None, prompt=None, system="System
     )
 
 
-async def test_plain_completion_preserves_input_and_has_no_hidden_execution(sdk, completion):
+async def test_plain_completion_preserves_input_and_has_no_hidden_execution(litellm, completion):
     calls, responses = completion
-    responses.append(output(sdk))
+    responses.append(output(litellm))
     request = context(settings=ModelSettings(name=MODEL, reasoning_effort="high"), tools=(TOOL,))
     result = await CopilotProvider().complete(request)
     assert result.content == "done" and result.definitive
@@ -147,20 +147,20 @@ async def test_plain_completion_preserves_input_and_has_no_hidden_execution(sdk,
     assert sent["tools"][0]["function"]["parameters"] == TOOL.input_schema
     sent["tools"][0]["function"]["parameters"]["required"].clear()
     assert request.model_input.tools[0].input_schema["required"] == ["value"]
-    assert sdk.disable_copilot_system_to_assistant is True
+    assert litellm.disable_copilot_system_to_assistant is True
 
 
-async def test_child_prompt_is_sent_without_root_conversation(sdk, completion):
+async def test_child_prompt_is_sent_without_root_conversation(litellm, completion):
     calls, responses = completion
-    responses.append(output(sdk))
+    responses.append(output(litellm))
     await CopilotProvider().complete(context(events=(), prompt="Only this task", system=""))
     assert calls[0]["messages"] == [{"role": "user", "content": "Only this task"}]
     assert calls[0]["tools"] is None
 
 
-async def test_history_pairs_response_scoped_ids_and_preserves_failures(sdk, completion):
+async def test_history_pairs_response_scoped_ids_and_preserves_failures(litellm, completion):
     calls, responses = completion
-    responses.append(output(sdk))
+    responses.append(output(litellm))
     events = [UserInputEvent(session_id="session", content="Calculate")]
     for model_call in ("first", "second"):
         events.extend(
@@ -197,9 +197,9 @@ async def test_history_pairs_response_scoped_ids_and_preserves_failures(sdk, com
     assert json.loads(messages[6]["content"]) == {"outcome": "failed", "error": "Previous failure"}
 
 
-async def test_tool_calls_are_proposals_not_effects(sdk, completion):
+async def test_tool_calls_are_proposals_not_effects(litellm, completion):
     _, responses = completion
-    responses.append(output(sdk, content=None, reason="tool_calls", calls=wire_calls()))
+    responses.append(output(litellm, content=None, reason="tool_calls", calls=wire_calls()))
     result = await CopilotProvider().complete(context(tools=(TOOL,)))
     assert result.definitive and result.content == ""
     assert result.tool_calls == (
@@ -208,9 +208,9 @@ async def test_tool_calls_are_proposals_not_effects(sdk, completion):
 
 
 @pytest.mark.parametrize("reason", ["length", "content_filter", "unknown"])
-async def test_incomplete_response_never_becomes_a_definitive_result(sdk, completion, reason):
+async def test_incomplete_response_never_becomes_a_definitive_result(litellm, completion, reason):
     _, responses = completion
-    responses.append(output(sdk, content="Partial", reason=reason))
+    responses.append(output(litellm, content="Partial", reason=reason))
     result = await CopilotProvider().complete(context())
     assert result.content == "Partial" and result.stop_reason == reason
     assert not result.definitive
@@ -229,9 +229,9 @@ async def test_incomplete_response_never_becomes_a_definitive_result(sdk, comple
         '{"other":2}',
     ],
 )
-async def test_invalid_tool_arguments_are_rejected(sdk, completion, arguments):
+async def test_invalid_tool_arguments_are_rejected(litellm, completion, arguments):
     _, responses = completion
-    responses.append(output(sdk, reason="tool_calls", calls=wire_calls(arguments=arguments)))
+    responses.append(output(litellm, reason="tool_calls", calls=wire_calls(arguments=arguments)))
     with pytest.raises(ValueError):
         await CopilotProvider().complete(context(tools=(TOOL,)))
 
@@ -249,9 +249,9 @@ async def test_invalid_tool_arguments_are_rejected(sdk, completion, arguments):
         "wrong-finish",
     ],
 )
-async def test_malformed_responses_are_not_success_shaped(sdk, completion, fault):
+async def test_malformed_responses_are_not_success_shaped(litellm, completion, fault):
     _, responses = completion
-    result = output(sdk)
+    result = output(litellm)
     if fault == "no-choice":
         result.choices.clear()
     elif fault == "multiple-choices":
@@ -263,19 +263,19 @@ async def test_malformed_responses_are_not_success_shaped(sdk, completion, fault
     elif fault == "no-tool":
         result.choices[0].finish_reason = "tool_calls"
     elif fault == "unexpected-tool":
-        result = output(sdk, reason="tool_calls", calls=wire_calls(name="shell"))
+        result = output(litellm, reason="tool_calls", calls=wire_calls(name="shell"))
     elif fault == "duplicate-id":
-        result = output(sdk, reason="tool_calls", calls=wire_calls() * 2)
+        result = output(litellm, reason="tool_calls", calls=wire_calls() * 2)
     elif fault == "wrong-finish":
-        result = output(sdk, reason="stop", calls=wire_calls())
+        result = output(litellm, reason="stop", calls=wire_calls())
     responses.append(result)
     with pytest.raises(ValueError):
         await CopilotProvider().complete(context(tools=(TOOL,)))
 
 
-async def test_refusal_is_an_explicit_failure(sdk, completion):
+async def test_refusal_is_an_explicit_failure(litellm, completion):
     _, responses = completion
-    responses.append(output(sdk, content=None, refusal="Cannot comply"))
+    responses.append(output(litellm, content=None, refusal="Cannot comply"))
     result = await CopilotProvider().complete(context())
     assert result.outcome == "failed" and result.error == "Cannot comply"
 
@@ -303,30 +303,32 @@ def test_invalid_timeout_is_rejected(timeout):
 
 
 @pytest.mark.parametrize("error_type", ["AuthenticationError", "RateLimitError", "Timeout"])
-async def test_sdk_errors_propagate_without_retry(sdk, completion, error_type):
+async def test_litellm_errors_propagate_without_retry(litellm, completion, error_type):
     calls, responses = completion
-    error = getattr(sdk, error_type)(message="failure", model=MODEL, llm_provider="github_copilot")
+    error = getattr(litellm, error_type)(
+        message="failure", model=MODEL, llm_provider="github_copilot"
+    )
     responses.append(error)
     with pytest.raises(type(error)) as raised:
         await CopilotProvider().complete(context())
     assert raised.value is error and len(calls) == 1
 
 
-async def test_rate_limit_cooldown_is_shared_without_automatic_retry(sdk, completion):
+async def test_rate_limit_cooldown_is_shared_without_automatic_retry(litellm, completion):
     calls, responses = completion
     responses.extend(
         (
-            sdk.RateLimitError(
+            litellm.RateLimitError(
                 message="Rate limited",
                 model=MODEL,
                 llm_provider="github_copilot",
                 response=httpx.Response(429, headers={"Retry-After": "2"}),
             ),
-            output(sdk),
+            output(litellm),
         )
     )
     start = asyncio.get_running_loop().time()
-    with pytest.raises(sdk.RateLimitError):
+    with pytest.raises(litellm.RateLimitError):
         await CopilotProvider().complete(context())
     assert len(calls) == 1
     await CopilotProvider().complete(context())
@@ -334,7 +336,7 @@ async def test_rate_limit_cooldown_is_shared_without_automatic_retry(sdk, comple
     assert len(calls) == 2
 
 
-async def test_instances_share_copilot_rate_limit_and_serial_execution(sdk, monkeypatch):
+async def test_instances_share_copilot_rate_limit_and_serial_execution(litellm, monkeypatch):
     running = 0
     maximum = 0
     periods = []
@@ -348,23 +350,23 @@ async def test_instances_share_copilot_rate_limit_and_serial_execution(sdk, monk
         await asyncio.sleep(0.01)
         running -= 1
         periods.append((start, loop.time()))
-        return observed(kwargs, output(sdk))
+        return observed(kwargs, output(litellm))
 
-    monkeypatch.setattr(sdk, "acompletion", complete)
+    monkeypatch.setattr(litellm, "acompletion", complete)
     await asyncio.gather(*(CopilotProvider().complete(context()) for _ in range(3)))
     assert maximum == 1
     assert all(later[0] - earlier[1] >= 1.0 for earlier, later in pairwise(periods))
 
 
-async def test_waiting_timeout_does_not_cancel_the_active_request(sdk, monkeypatch):
+async def test_waiting_timeout_does_not_cancel_the_active_request(litellm, monkeypatch):
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def complete(**kwargs):
         entered.set()
         await release.wait()
-        return observed(kwargs, output(sdk))
+        return observed(kwargs, output(litellm))
 
-    monkeypatch.setattr(sdk, "acompletion", complete)
+    monkeypatch.setattr(litellm, "acompletion", complete)
     active = asyncio.create_task(CopilotProvider().complete(context()))
     try:
         await asyncio.wait_for(entered.wait(), 2)
@@ -376,7 +378,7 @@ async def test_waiting_timeout_does_not_cancel_the_active_request(sdk, monkeypat
         await active
 
 
-async def test_timeout_cancels_transport_and_releases_gate(sdk, monkeypatch):
+async def test_timeout_cancels_transport_and_releases_gate(litellm, monkeypatch):
     cancelled = asyncio.Event()
 
     async def complete(**kwargs):
@@ -385,20 +387,20 @@ async def test_timeout_cancels_transport_and_releases_gate(sdk, monkeypatch):
         finally:
             cancelled.set()
 
-    monkeypatch.setattr(sdk, "acompletion", complete)
+    monkeypatch.setattr(litellm, "acompletion", complete)
     with pytest.raises(TimeoutError):
         await CopilotProvider(timeout=0.01).complete(context())
     assert cancelled.is_set()
 
     async def recovered(**kwargs):
-        return observed(kwargs, output(sdk))
+        return observed(kwargs, output(litellm))
 
-    monkeypatch.setattr(sdk, "acompletion", recovered)
+    monkeypatch.setattr(litellm, "acompletion", recovered)
     assert (await CopilotProvider(timeout=2).complete(context())).definitive
 
 
 @pytest.mark.parametrize("reason", ["tool_calls", "length", "unknown", "error", None])
-async def test_real_sdk_serialization_over_mock_http(sdk, monkeypatch, reason):
+async def test_real_litellm_serialization_over_mock_http(litellm, monkeypatch, reason):
     from litellm.llms.github_copilot.authenticator import Authenticator
 
     monkeypatch.setattr(Authenticator, "get_api_key", lambda self: "offline-test-token")
@@ -452,7 +454,7 @@ class Arguments:
 
 @pytest.mark.parametrize("incomplete", [False, True])
 async def test_runtime_keeps_tool_execution_and_recovery_ownership(
-    sdk, completion, tmp_path, incomplete
+    litellm, completion, tmp_path, incomplete
 ):
     calls, responses = completion
     effects = []
@@ -479,10 +481,12 @@ async def test_runtime_keeps_tool_execution_and_recovery_ownership(
         )
 
     responses.append(
-        output(sdk, content="", reason="length" if incomplete else "tool_calls", calls=wire_calls())
+        output(
+            litellm, content="", reason="length" if incomplete else "tool_calls", calls=wire_calls()
+        )
     )
     if not incomplete:
-        responses.append(output(sdk, content="3"))
+        responses.append(output(litellm, content="3"))
     first = runtime()
     await first.initialize()
     await first.submit_message(session_id="session", content="Add one to two")
@@ -510,16 +514,16 @@ async def test_context_cannot_mix_session_owners(completion):
     assert calls == []
 
 
-async def test_sdk_missing_original_response_is_rejected(sdk, monkeypatch):
+async def test_litellm_missing_original_response_is_rejected(litellm, monkeypatch):
     async def complete(**kwargs):
-        return output(sdk)
+        return output(litellm)
 
-    monkeypatch.setattr(sdk, "acompletion", complete)
+    monkeypatch.setattr(litellm, "acompletion", complete)
     with pytest.raises(ValueError, match="original execution response"):
         await CopilotProvider().complete(context())
 
 
-async def test_real_sdk_preserves_truncated_anthropic_tool_output(sdk, monkeypatch):
+async def test_real_litellm_preserves_truncated_anthropic_tool_output(litellm, monkeypatch):
     from litellm.llms.github_copilot.authenticator import Authenticator
 
     monkeypatch.setattr(Authenticator, "get_api_key", lambda self: "offline-test-token")
@@ -551,7 +555,7 @@ async def test_real_sdk_preserves_truncated_anthropic_tool_output(sdk, monkeypat
     assert result.tool_calls[0].arguments == {"value": 2}
 
 
-async def test_real_sdk_does_not_retry_rate_limited_completions(sdk, monkeypatch):
+async def test_real_litellm_does_not_retry_rate_limited_completions(litellm, monkeypatch):
     from litellm.llms.github_copilot.authenticator import Authenticator
 
     monkeypatch.setattr(Authenticator, "get_api_key", lambda self: "offline-test-token")
@@ -566,22 +570,24 @@ async def test_real_sdk_does_not_retry_rate_limited_completions(sdk, monkeypatch
         )
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
-    with pytest.raises(sdk.RateLimitError):
+    with pytest.raises(litellm.RateLimitError):
         await CopilotProvider().complete(context())
     assert len(requests) == 1
 
 
 async def test_example_uses_real_runtime_and_resumes_without_new_model_work(
-    sdk, completion, tmp_path, capsys
+    litellm, completion, tmp_path, capsys
 ):
     calls, responses = completion
     responses.extend(
         (
-            output(sdk, reason="tool_calls", calls=wire_calls(arguments='{"left":2,"right":3}')),
-            output(sdk, content="5"),
+            output(
+                litellm, reason="tool_calls", calls=wire_calls(arguments='{"left":2,"right":3}')
+            ),
+            output(litellm, content="5"),
         )
     )
-    example = runpy.run_path(str(Path(__file__).parents[1] / "examples" / "copilot.py"))
+    example = runpy.run_path(str(Path(__file__).resolve().parents[2] / "examples" / "copilot.py"))
     args = Namespace(
         model=MODEL,
         store=tmp_path / "example",
@@ -598,11 +604,13 @@ async def test_example_uses_real_runtime_and_resumes_without_new_model_work(
     assert json.loads(calls[1]["messages"][-1]["content"])["result"] == 5
 
 
-def test_login_is_separate_and_does_not_print_the_credential(sdk, monkeypatch, capsys):
+def test_login_is_separate_and_does_not_print_the_credential(litellm, monkeypatch, capsys):
     from litellm.llms.github_copilot.authenticator import Authenticator
 
     monkeypatch.setattr(Authenticator, "get_access_token", lambda self: "offline-login-token")
     monkeypatch.setattr("sys.argv", ["copilot.py", "--login"])
-    runpy.run_path(str(Path(__file__).parents[1] / "examples" / "copilot.py"), run_name="__main__")
+    runpy.run_path(
+        str(Path(__file__).resolve().parents[2] / "examples" / "copilot.py"), run_name="__main__"
+    )
     output = capsys.readouterr().out
     assert "sign-in completed" in output and "offline-login-token" not in output

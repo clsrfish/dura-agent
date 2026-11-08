@@ -1,4 +1,4 @@
-"""Network acceptance uses real loopback sockets, SDK execution and durable storage."""
+"""Network acceptance uses real loopback sockets, Harness execution and durable storage."""
 
 import asyncio
 import json
@@ -38,10 +38,10 @@ def response(text="done"):
         ("runtime/path", "a?b#c%"),
     ],
 )
-async def test_rest_resources_preserve_sdk_creation_admission_and_final_results(
+async def test_rest_resources_preserve_harness_creation_admission_and_final_results(
     make_runtime, serve, runtime_id, session_id
 ):
-    """Given a socket Service, when resources are mutated, then SDK guarantees survive the wire."""
+    """Given a Service, when resources change, then Harness guarantees survive the wire."""
     provider = MockModelProvider([response()])
     runtime, _ = await make_runtime(provider)
     connection = client(await serve({runtime_id: runtime}), runtime_id)
@@ -74,8 +74,8 @@ async def test_rest_resources_preserve_sdk_creation_admission_and_final_results(
 @pytest.mark.spec("SVC-001", "POL-001")
 @pytest.mark.diagram("services-protocol:rest")
 @pytest.mark.parametrize("approved", [True, False])
-async def test_network_answers_are_interpreted_by_sdk_policy(make_runtime, serve, approved):
-    """Given a QuestionEvent, when answered over REST, then SDK Policy decides execution."""
+async def test_network_answers_are_interpreted_by_harness_policy(make_runtime, serve, approved):
+    """Given a QuestionEvent, when answered over REST, then Harness Policy decides execution."""
 
     class Approval:
         id = "approval"
@@ -117,7 +117,7 @@ async def test_network_answers_are_interpreted_by_sdk_policy(make_runtime, serve
 
 @pytest.mark.spec("SVC-001", "RUN-004")
 @pytest.mark.diagram("services-protocol:rest")
-async def test_network_confirmation_preserves_sdk_outcome_rules(make_runtime, serve):
+async def test_network_confirmation_preserves_harness_outcome_rules(make_runtime, serve):
     """Given uncertain output, when confirmed over REST, then validate without reexecution."""
     provider = MockModelProvider(
         [
@@ -329,7 +329,7 @@ async def test_live_subscription_rejects_query_parameters(make_runtime, serve, q
 
 @pytest.mark.spec("SVC-004", "SVC-002")
 @pytest.mark.diagram("services-protocol:failure", "services-protocol:routing")
-async def test_disconnect_does_not_cancel_shared_sdk_execution(make_runtime, serve):
+async def test_disconnect_does_not_cancel_shared_harness_execution(make_runtime, serve):
     """Given a running Call, when its HTTP client disconnects, then shared execution continues."""
     entered, release = asyncio.Event(), asyncio.Event()
     requests = []
@@ -455,7 +455,7 @@ async def test_websocket_redirect_cannot_forward_host_authority():
 
 @pytest.mark.spec("SVC-001", "ARC-003")
 @pytest.mark.diagram("services-protocol:rest")
-async def test_real_cli_process_uses_service_without_loading_sdk(make_runtime, serve):
+async def test_real_cli_process_uses_service_without_loading_harness(make_runtime, serve):
     """Given a running Service, when a new CLI process inspects, then it uses only the wire."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     url = await serve({"main": runtime})

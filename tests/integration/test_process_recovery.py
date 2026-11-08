@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 NOW = datetime(2030, 1, 1, tzinfo=UTC)
 TIMEOUT = 20
 
@@ -22,7 +22,7 @@ def worker(tmp_path):
             [
                 sys.executable,
                 "-u",
-                str(ROOT / "tests" / "_process_worker.py"),
+                str(Path(__file__).with_name("_process_worker.py")),
                 str(tmp_path),
                 pause_at,
                 "confirm" if confirm else "run",

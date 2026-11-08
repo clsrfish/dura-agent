@@ -18,7 +18,7 @@ from duraagent.harness.domain import (
 )
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 
-ROOT = Path(__file__).parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 FACTORY = "duraagent.harness.extensions.arithmetic:approved_arithmetic"
 
 
@@ -31,7 +31,7 @@ def application(tmp_path):
         result = subprocess.run(
             [
                 sys.executable,
-                str(ROOT / "tests" / "_cli_example_worker.py"),
+                str(Path(__file__).with_name("_cli_example_worker.py")),
                 str(journal),
                 "--store",
                 str(store.path.parent),

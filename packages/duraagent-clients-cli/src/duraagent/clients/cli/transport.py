@@ -1,4 +1,4 @@
-"""Network client; no SDK objects or server implementation imports."""
+"""Network client; no Harness objects or server implementation imports."""
 
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing, asynccontextmanager

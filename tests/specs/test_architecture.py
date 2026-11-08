@@ -1,4 +1,4 @@
-"""Target product boundaries; failures expose migration gaps, not transport acceptance."""
+"""Repository-wide architecture contracts, separate from product behavior acceptance."""
 
 import ast
 import subprocess
@@ -8,11 +8,20 @@ from pathlib import Path
 
 import pytest
 
+from duraagent.harness.domain import (
+    Event,
+    OutcomeConfirmation,
+    SessionRepository,
+    ToolProposal,
+    ToolReceipt,
+)
+
 PACKAGES = Path(__file__).resolve().parents[2] / "packages"
 HARNESS = PACKAGES / "duraagent-harness" / "src" / "duraagent" / "harness"
 SERVICE = PACKAGES / "duraagent-services" / "src" / "duraagent" / "services"
 PROTOCOL = PACKAGES / "duraagent-services-protocol" / "src" / "duraagent" / "services" / "protocol"
 CLIENT = PACKAGES / "duraagent-clients-cli" / "src" / "duraagent" / "clients" / "cli"
+SPECS = Path(__file__).parent
 
 
 def dependencies(root, package, files=None):
@@ -37,10 +46,10 @@ def within(name, package):
 
 
 @pytest.mark.spec("ARC-001")
-@pytest.mark.architecture("SDK", "Infrastructure port", "Infrastructure adapter")
-@pytest.mark.diagram("architecture-overview:sdk")
-def test_sdk_owns_agent_semantics_without_concrete_infrastructure_or_service_code():
-    """Given the SDK artifact, when inspecting its ownership, then outer adapters are absent."""
+@pytest.mark.architecture("Harness", "Infrastructure port", "Infrastructure adapter")
+@pytest.mark.diagram("architecture-overview:harness")
+def test_harness_owns_agent_semantics_without_concrete_infrastructure_or_service_code():
+    """Given the Harness artifact, when inspecting its ownership, then outer adapters are absent."""
     root = HARNESS
     imports = dependencies(root, "duraagent.harness")
     forbidden_surfaces = {
@@ -80,19 +89,94 @@ def test_sdk_owns_agent_semantics_without_concrete_infrastructure_or_service_cod
     }
     coupled = {path: names for path, names in coupled.items() if names}
     assert not misplaced and not coupled, (
-        f"SDK owns outer-layer code: {misplaced}; concrete/service/client dependencies: {coupled}"
+        f"Harness owns outer-layer code: {misplaced}; "
+        f"concrete/service/client dependencies: {coupled}"
+    )
+
+
+@pytest.mark.spec("ARC-001")
+@pytest.mark.architecture("Harness", "Runtime")
+@pytest.mark.diagram("architecture-overview:harness")
+@pytest.mark.parametrize(
+    ("layer", "forbidden"),
+    [
+        (
+            "domain",
+            (
+                "duraagent.harness.runtime",
+                "duraagent.harness.extensions",
+                "duraagent.harness.codec",
+                "duraagent.harness.testing",
+                "asyncio",
+            ),
+        ),
+        ("runtime", ("duraagent.harness.testing",)),
+    ],
+)
+def test_inner_layers_do_not_depend_on_execution_or_test_drivers(layer, forbidden):
+    """Given an inner layer, when inspecting imports, then outer concerns stay outside."""
+    imports = dependencies(HARNESS / layer, f"duraagent.harness.{layer}")
+    violations = {
+        path: sorted(
+            name for name in names if any(within(name, boundary) for boundary in forbidden)
+        )
+        for path, names in imports.items()
+    }
+    assert not any(violations.values()), f"Inner layer depends outward: {violations}"
+
+
+@pytest.mark.spec("EVT-001")
+@pytest.mark.terms("Event")
+@pytest.mark.diagram("harness-domain-model:events")
+def test_domain_event_types_use_the_event_suffix():
+    """Given domain Event types, when inspecting their names, then every type ends in Event."""
+    event_types = set()
+    pending = [Event]
+    while pending:
+        event_type = pending.pop()
+        if event_type in event_types:
+            continue
+        event_types.add(event_type)
+        pending.extend(event_type.__subclasses__())
+    domain_events = {
+        event_type
+        for event_type in event_types
+        if within(event_type.__module__, "duraagent.harness.domain")
+    }
+    assert len(domain_events) > 1
+    assert all(event_type.__name__.endswith("Event") for event_type in domain_events)
+
+
+@pytest.mark.spec("EVT-001")
+@pytest.mark.parametrize("value_type", [ToolProposal, ToolReceipt, OutcomeConfirmation])
+def test_reports_proposals_and_confirmation_values_are_not_events(value_type):
+    """Given a proposed value, when inspecting its type, then it is not an Event."""
+    assert not issubclass(value_type, Event)
+    assert not value_type.__name__.endswith("Event")
+
+
+@pytest.mark.spec("ARC-001")
+@pytest.mark.architecture("Session repository")
+@pytest.mark.diagram("architecture-overview:repository")
+def test_domain_repository_contract_does_not_own_execution_coordination():
+    """Given the Session repository, when inspecting its contract, then execution stays outside."""
+    assert callable(SessionRepository.create_session)
+    assert callable(SessionRepository.read_history)
+    assert not any(
+        hasattr(SessionRepository, operation)
+        for operation in ("append", "enqueue", "acquire_run", "read_tool_call", "read_snapshot")
     )
 
 
 @pytest.mark.spec("ARC-002")
 @pytest.mark.architecture("Service", "Infrastructure adapter", "Client protocol")
 @pytest.mark.diagram("architecture-overview:service")
-def test_service_hosts_sdk_and_owns_an_independently_usable_client_contract():
-    """Given a Service, when inspecting dependencies, then it uses SDK and owns a pure contract."""
+def test_service_hosts_harness_and_owns_an_independently_usable_client_contract():
+    """Given a Service, when inspecting imports, then it uses Harness and owns a pure contract."""
     root = SERVICE
     imports = dependencies(root, "duraagent.services")
     assert any(within(name, "duraagent.harness") for names in imports.values() for name in names), (
-        "Service must depend on the SDK rather than implement a separate agent engine"
+        "Service must depend on the Harness rather than implement a separate agent engine"
     )
     assert not any(
         within(name, "duraagent.clients") for names in imports.values() for name in names
@@ -148,9 +232,16 @@ def test_service_application_is_independent_of_interfaces_and_concrete_adapters(
 @pytest.mark.spec("ARC-003")
 @pytest.mark.architecture("Client", "Client protocol", "Client connection")
 @pytest.mark.diagram("architecture-overview:clients")
-def test_clients_do_not_depend_on_sdk_or_service_implementation_objects():
-    """Given a Client implementation, when inspecting imports, then only Service contracts cross."""
-    imports = dependencies(CLIENT, "duraagent.clients.cli")
+@pytest.mark.parametrize(
+    ("root", "package"),
+    [
+        (CLIENT, "duraagent.clients.cli"),
+        (SPECS.parent / "clients", "tests.clients"),
+    ],
+)
+def test_clients_do_not_depend_on_harness_or_service_implementation_objects(root, package):
+    """Given Client code or regressions, when inspecting imports, then only contracts cross."""
+    imports = dependencies(root, package)
     forbidden = {
         path: sorted(
             name
@@ -170,7 +261,7 @@ def test_clients_do_not_depend_on_sdk_or_service_implementation_objects():
 
 
 @pytest.mark.spec("ARC-001", "ARC-002", "ARC-003")
-@pytest.mark.architecture("SDK", "Service", "Client")
+@pytest.mark.architecture("Harness", "Service", "Client")
 def test_common_namespace_does_not_eagerly_load_product_boundaries():
     """Given the namespace root, when imported alone, then product boundaries remain unloaded."""
     for source in PACKAGES.glob("*/src"):
@@ -206,6 +297,7 @@ def test_common_namespace_does_not_eagerly_load_product_boundaries():
     [
         "import duraagent.harness.runtime",
         "from duraagent.harness import runtime",
+        "from duraagent.harness.runtime import create_runtime",
         "from ...runtime import create_runtime",
         "from ... import runtime as renamed",
     ],
@@ -217,6 +309,54 @@ def test_dependency_evidence_includes_relative_and_aliased_imports(tmp_path, sou
     (root / "module.py").write_text(source)
     imports = dependencies(tmp_path, "duraagent.harness.domain")
     assert any(within(name, "duraagent.harness.runtime") for name in imports["nested/module.py"])
+
+
+@pytest.mark.spec("GOV-001")
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from .. import value_objects",
+        "from ..value_objects import ModelSettings",
+        "import duraagent.harness.runtime_helpers",
+    ],
+)
+def test_dependency_evidence_distinguishes_inward_and_similarly_named_imports(tmp_path, source):
+    """Given an inward or similarly named import, when checked, then no outward edge is invented."""
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    (nested / "__init__.py").write_text(source)
+    imports = dependencies(tmp_path, "duraagent.harness.domain")
+    assert not any(
+        within(name, "duraagent.harness.runtime") for names in imports.values() for name in names
+    )
+
+
+@pytest.mark.spec("ARC-001", "ARC-004")
+@pytest.mark.architecture("Harness")
+@pytest.mark.diagram("architecture-overview:harness")
+def test_pure_harness_contracts_and_shared_fixtures_do_not_import_outer_packages():
+    """Given Harness scenarios, when checking fixtures, then no outer package is required."""
+    imports = dependencies(
+        SPECS,
+        "tests.specs",
+        files=[SPECS / "conftest.py", *(SPECS / "harness").rglob("*.py")],
+    )
+    forbidden = {
+        path: sorted(
+            name
+            for name in names
+            if (within(name, "duraagent") and not within(name, "duraagent.harness"))
+            or (
+                within(name, "duraagent.harness.extensions")
+                and not within(name, "duraagent.harness.extensions.api")
+            )
+            or any(within(name, item) for item in ("aiohttp", "litellm", "sqlite3"))
+        )
+        for path, names in imports.items()
+    }
+    assert not any(forbidden.values()), (
+        f"Pure Harness acceptance depends on outer packages: {forbidden}"
+    )
 
 
 @pytest.mark.spec("GOV-001")

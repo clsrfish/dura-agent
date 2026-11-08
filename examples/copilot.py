@@ -53,7 +53,7 @@ async def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--login", action="store_true", help="Run interactive SDK authentication only"
+        "--login", action="store_true", help="Run interactive Copilot authentication only"
     )
     parser.add_argument("--model", help="Explicit github_copilot/<model-id> from your account")
     parser.add_argument("--store", type=Path, default=Path(".local/copilot-example"))

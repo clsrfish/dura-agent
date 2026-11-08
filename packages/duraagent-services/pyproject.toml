@@ -1,7 +1,7 @@
 [project]
 name = "duraagent-services"
 version = "0.1.0"
-description = "REST and WebSocket hosting for the DuraAgent SDK"
+description = "REST and WebSocket hosting for the DuraAgent Harness"
 requires-python = ">=3.12"
 dependencies = [
     "duraagent-harness>=0.1.0,<0.2",

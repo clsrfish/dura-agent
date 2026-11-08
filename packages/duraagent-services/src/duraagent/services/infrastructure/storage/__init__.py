@@ -1,1 +1,1 @@
-"""Concrete implementations of SDK storage ports."""
+"""Concrete implementations of Harness storage ports."""

@@ -1,18 +1,18 @@
-# dura-agent architecture, ubiquitous language and SDK specification
+# dura-agent architecture, ubiquitous language and Harness specification
 
 This is the normative vocabulary and behavioral baseline for dura-agent.
 **MUST** and **MUST NOT** express required behavior. Requirement IDs are stable;
 changing an implementation does not change a requirement.
 
-The product has three boundaries: an infrastructure-independent **SDK**, an
-SDK-backed **Service** exposing a **RESTful + WebSocket** client protocol, and
-**Clients** implementing that protocol. The SDK is a complete agent execution
+The product has three boundaries: an infrastructure-independent **Harness**, a
+Harness-backed **Service** exposing a **RESTful + WebSocket** client protocol, and
+**Clients** implementing that protocol. The Harness is a complete agent execution
 implementation, not just domain records or an HTTP client. It defines the agent's
 capability boundary; neither a Service nor a Client supplies a second agent engine.
 
-The domain and execution requirements below govern the SDK. Architecture
+The domain and execution requirements below govern the Harness. Architecture
 requirements govern ownership and dependencies across the three boundaries.
-Network transport is outside the SDK, not outside the product. Performance,
+Network transport is outside the Harness, not outside the product. Performance,
 distributed scheduling, compression algorithms and billing remain outside this
 baseline. The Service protocol section defines the v1 REST resources, shared-host
 authentication and live committed-Event subscriptions. It is a local,
@@ -25,18 +25,18 @@ The three complementary representations are:
 | Representation | Purpose |
 | --- | --- |
 | This document | Definitions, ownership, invariants and required behavior |
-| [SDK, Service and Clients](architecture-overview.puml) | Product ownership and dependency boundaries |
+| [Harness, Service and Clients](architecture-overview.puml) | Product ownership and dependency boundaries |
 | [Service protocol](services-protocol.puml) | Authentication, resource routing, durable streaming and transport failures |
 | [Domain model](harness-domain-model.puml) | Required classes, responsibilities, relationships and invariants |
 | [Call lifecycle](harness-domain-call-lifecycle.puml), [Question lifecycle](harness-domain-question-lifecycle.puml) | Derived states, legal transitions and rejected input |
 | [Session progress](harness-session-progress.puml), [Call progress](harness-call-progress.puml) | Conversation, tool and child work; policy, waiting, failure and confirmation |
-| [Execution and recovery](harness-runtime-execution-recovery.puml) | SDK runtime execution and commitment mechanisms |
-| [Extension contracts](harness-extensions-api-contracts.puml), [extension assembly](harness-extensions-api-composition.puml) | SDK extension interfaces, permitted contributions and composition boundaries |
-| [`tests/specs/`](../../tests/specs/) | SDK behavior specifications, architecture conformance checks and traceability checks; these are distinct kinds of evidence |
+| [Execution and recovery](harness-runtime-execution-recovery.puml) | Harness runtime execution and commitment mechanisms |
+| [Extension contracts](harness-extensions-api-contracts.puml), [extension assembly](harness-extensions-api-composition.puml) | Harness extension interfaces, permitted contributions and composition boundaries |
+| [`tests/specs/`](../../tests/specs/) | Pure Harness contracts, cross-package integration, independent distribution acceptance and traceability; these are distinct kinds of evidence |
 
 Diagram files share this directory and use hyphenated package prefixes:
 `harness-domain-*`, `harness-runtime-*`, `harness-extensions-api-*` and
-`services-protocol`. SDK-wide business processes use `harness-*` rather than
+`services-protocol`. Harness-wide business processes use `harness-*` rather than
 assigning a cross-layer process to one implementation subpackage.
 `architecture-overview.puml` describes the boundaries between packages.
 
@@ -55,54 +55,58 @@ These are software-boundary terms, not new domain entities. The package names
 workspace members have independent distribution metadata and version constraints.
 
 Concrete adapters are grouped by capability under `duraagent.services.infrastructure`:
-`storage.sqlite` implements SDK storage ports, and `llm.providers.copilot` implements the
-SDK model provider port. Port contracts remain in the SDK, not in concrete
+`storage.sqlite` implements Harness storage ports, and `llm.providers.copilot` implements the
+Harness model provider port. Port contracts remain in the Harness, not in concrete
 adapter packages. The common Python namespace is `duraagent`; distribution and
 workspace directory names use hyphens, such as `duraagent-harness`.
 
 | Term | Definition and boundary | Required by |
 | --- | --- | --- |
-| SDK | `duraagent.harness`: the agent implementation, including its domain, execution, Policy, extension composition and recovery, operating through abstract infrastructure contracts. | ARC-001 |
-| Runtime | An SDK execution instance that invokes domain transitions and coordinates ports; not a network server or a client connection. | ARC-001 |
-| Infrastructure port | An SDK-owned abstract contract for model invocation, storage, execution evidence or another external capability. | ARC-001 |
+| Harness | `duraagent.harness`: the agent implementation, including its domain, execution, Policy, extension composition and recovery, operating through abstract infrastructure contracts. | ARC-001 |
+| Runtime | A Harness execution instance that invokes domain transitions and coordinates ports; not a network server or a client connection. | ARC-001 |
+| Infrastructure port | A Harness-owned abstract contract for model invocation, storage, execution evidence or another external capability. | ARC-001 |
 | Session repository | Domain-owned persistence contract for atomic Session creation and detached, ordered committed history. Execution-specific transactions extend it through runtime ports; it is not a repository for individual Calls. | ARC-001 |
-| Infrastructure adapter | An implementation of an SDK port, composed outside the SDK by the Service or another embedding application. | ARC-001, ARC-002 |
-| Service | `duraagent.services`: hosts SDK instances, composes adapters, and owns the client-facing RESTful and WebSocket boundary. It delegates agent semantics to the SDK. | ARC-002 |
-| Client protocol | Service-owned resource operations, wire data and errors, and WebSocket interaction rules. It is not the SDK's Python API or an in-process Runtime Protocol. | ARC-002, ARC-003 |
-| Client | CLI, web, desktop or another presentation/integration implementation using the Service's client protocol, not SDK objects or infrastructure ports. | ARC-003 |
+| Infrastructure adapter | An implementation of a Harness port, composed outside the Harness by the Service or another embedding application. | ARC-001, ARC-002 |
+| Service | `duraagent.services`: hosts Harness instances, composes adapters, and owns the client-facing RESTful and WebSocket boundary. It delegates agent semantics to the Harness. | ARC-002 |
+| Client protocol | Service-owned resource operations, wire data and errors, and WebSocket interaction rules. It is not the Harness's Python API or an in-process Runtime Protocol. | ARC-002, ARC-003 |
+| Client | CLI, web, desktop or another presentation/integration implementation using the Service's client protocol, not Harness objects or infrastructure ports. | ARC-003 |
 | Client connection | A Client's transport relationship with a Service; it is not a domain Session, Call or execution lease. | ARC-003 |
 
-### ARC-001 — Complete SDK, abstract infrastructure
+### ARC-001 — Complete Harness, abstract infrastructure
 
-The SDK MUST own agent execution semantics as well as the domain model: model and
+The Harness MUST own agent execution semantics as well as the domain model: model and
 tool execution, Policy sequencing, extension composition, durable continuation
-and recovery remain SDK responsibilities. An embedding application MUST be able
+and recovery remain Harness responsibilities. An embedding application MUST be able
 to use these capabilities without starting a Service or importing a Client.
-The SDK MUST define infrastructure ports, not contain concrete database/provider
+The Harness MUST define infrastructure ports, not contain concrete database/provider
 adapters, service transport schemas, server bootstrapping or client implementations.
-Domain, runtime and extension mechanisms remain internal SDK layers.
+Domain, runtime and extension mechanisms remain internal Harness layers.
+The domain MUST NOT depend on Runtime, extension composition, codecs, test drivers
+or asynchronous execution machinery. Runtime MUST NOT depend on test drivers.
+These dependency directions are repository-wide architecture contracts, not
+domain behavior or a fixed inventory of classes in particular source files.
 The domain MUST own the Session repository contract; infrastructure implements it.
 Runtime storage extends that contract with execution-specific operations, without
 moving inboxes, leases or tool execution ledgers into the domain.
 
 ### ARC-002 — Service ownership and delegation
 
-The Service MUST depend inward on the SDK, compose infrastructure adapters and own
+The Service MUST depend inward on the Harness, compose infrastructure adapters and own
 the RESTful + WebSocket client protocol. Hosting, transport routing and projection
-of SDK results belong here; domain transitions, execution authority and recovery
+of Harness results belong here; domain transitions, execution authority and recovery
 MUST NOT be reimplemented in transport handlers. The Service MUST NOT import a
 concrete Client. Shared protocol data MUST be usable without importing the
-Service's runtime, SDK objects or concrete infrastructure.
+Service's runtime, Harness objects or concrete infrastructure.
 
 Service use cases belong to `duraagent.services.application`; transport-independent
 result and error contracts live in `duraagent.services.protocol.contracts`.
 REST/WebSocket adapters belong to `duraagent.services.interfaces`. The Service-owned
 public protocol is independently distributed as `duraagent-services-protocol`,
-without SDK, server or concrete-adapter dependencies.
+without Harness, server or concrete-adapter dependencies.
 Interfaces MUST delegate to application use cases. Application use cases MUST
-depend inward on the SDK, not on interfaces, concrete adapters or clients.
+depend inward on the Harness, not on interfaces, concrete adapters or clients.
 The public protocol may expose application contract types, but importing it MUST
-NOT load application execution, the SDK or server implementation.
+NOT load application execution, the Harness or server implementation.
 
 The architecture checks establish package ownership and dependency direction,
 not REST or WebSocket behavior. Transport acceptance is separately tracked below.
@@ -110,17 +114,43 @@ An in-process facade is not evidence that these transports have been implemented
 
 ### ARC-003 — Clients use the Service contract
 
-Clients MUST depend on the Service's client protocol, not on SDK Runtime/Session
-objects, SDK ports, service internals or concrete infrastructure. CLI is one
+Clients MUST depend on the Service's client protocol, not on Harness Runtime/Session
+objects, Harness ports, service internals or concrete infrastructure. CLI is one
 Client, not the Service composition root. A Client may connect to several Services;
-several Clients may use one Service and its hosted SDK instances. Transport
+several Clients may use one Service and its hosted Harness instances. Transport
 connection identity MUST NOT become the identity or lifecycle of a domain Session.
 
-An application directly embedding the SDK is an **SDK caller**, not a Client in
+An application directly embedding the Harness is a **Harness caller**, not a Client in
 this architecture. Sharing a Python process does not remove these boundaries.
 The earlier many-to-many Client/Runtime relationship is mediated by the Service;
 it does not authorize direct Client-to-Runtime coupling. The Service may host
 multiple Runtime instances; no process-global singleton is implied.
+
+### ARC-004 — Independent distributions in a shared namespace
+
+The repository root is a virtual uv workspace, not a published application package.
+Each workspace member MUST have its own distribution metadata and build into an
+independently installable wheel. Workspace source mappings resolve development
+dependencies; built wheels MUST declare versioned distribution dependencies, not
+editable source paths or workspace-specific URLs.
+
+The shared parents `duraagent`, `duraagent.harness`,
+`duraagent.harness.extensions`, `duraagent.services` and `duraagent.clients`
+MUST remain native PEP 420 namespaces. Wheels MUST own disjoint files and MUST
+NOT install `__init__.py` at these shared roots. Each distribution MUST own its
+type marker without colliding with another distribution.
+
+Installing the Harness MUST NOT install the Service, Client or a concrete extension.
+The protocol MUST be installable without the Harness or server implementation; the
+CLI depends on that protocol, not the Harness or host. The Service depends on the Harness
+and protocol. A concrete extension depends on the Harness; removing that extension
+MUST NOT remove or break the Harness's extension API.
+
+Acceptance MUST build real wheels and exercise them in fresh environments outside
+the checkout, without editable installs or source-path injection. The same pure
+Harness behavior scenarios MUST pass with only the Harness distribution, its declared
+dependencies and test tooling installed. Passing cross-package integration tests
+in a fully populated workspace does not establish independent installation.
 
 ## Ubiquitous language
 
@@ -153,7 +183,7 @@ do not belong in this vocabulary.
 
 Use these terms in the domain diagram and behavior scenarios. Do not introduce a
 second concept merely because an implementation uses a different name. The
-execution/recovery diagram describes SDK runtime mechanisms; its participants
+execution/recovery diagram describes Harness runtime mechanisms; its participants
 are not additions to the domain vocabulary.
 
 The distinctions are intentional: a Tool proposal suggests work, a Call request
@@ -167,7 +197,7 @@ In particular, a Session is not an HTTP/WebSocket connection; a Call is not an
 HTTP request; and a Final result is not a successful transport response.
 `SessionView` is a Service projection, not an additional Session aggregate or
 persisted domain status. A Service request rejection is distinct from a failed
-Model/Tool Call. SDK post-commit observation is best-effort (EXT-006), not an
+Model/Tool Call. Harness post-commit observation is best-effort (EXT-006), not an
 implicit WebSocket delivery or replay guarantee.
 
 ## Ownership and model boundaries
@@ -185,7 +215,9 @@ implicit WebSocket delivery or replay guarantee.
 - Extensions own their payload semantics. Core owns shared identity, dependencies
   and lifecycle rules even when an extension proposes the events.
 
-The domain source is organized by these roles, without generic base classes:
+The current domain source groups these roles without generic base classes.
+The module map describes the implementation, not a required class inventory or
+direct Python inheritance layout:
 
 | Module under `duraagent.harness.domain` | Classification and responsibility |
 | --- | --- |
@@ -418,7 +450,7 @@ instead leaves finalization retryable under RUN-002.
 
 ## Durable execution requirements
 
-These are SDK runtime contracts preserving the domain, not responsibilities of
+These are Harness runtime contracts preserving the domain, not responsibilities of
 the Session aggregate or additional domain states.
 
 ### RUN-001 — Durable input admission
@@ -497,7 +529,7 @@ Reselecting concurrent evidence MUST NOT suppress an execution exception.
 
 Creation MUST atomically decide whether a Session is new. Strict creation MUST
 reject an existing identity without replacing its initial choices, metadata,
-binding or execution ownership. Idempotent SDK creation MUST preserve
+binding or execution ownership. Idempotent Harness creation MUST preserve
 the original Session. A competing strict creator MUST NOT claim success with
 another creator's configuration or mistake existence for a binding mismatch.
 
@@ -507,22 +539,22 @@ An observation combining accepted history and pending inputs MUST use one
 consistent storage snapshot. Inspection MUST NOT acquire execution ownership,
 advance work, or require compatible execution capabilities. A snapshot may be
 older than the state at delivery, but MUST NOT combine states from different
-commit points. This is an SDK runtime read result, not a new domain Event.
+commit points. This is a Harness runtime read result, not a new domain Event.
 
 ## Extension mechanism
 
-This is an SDK composition mechanism, not another domain aggregate or a
+This is a Harness composition mechanism, not another domain aggregate or a
 new kind of Agent. A domain Policy expresses a rule; an Interceptor adapts that
 rule to an execution point. A Wrapper surrounds an invocation, not the lifetime
 of a Call. Neither is a synonym for Extension.
 
 The following interface vocabulary is deliberately separate from ubiquitous
-language. The classes in the extension diagram describe SDK extension contracts,
+language. The classes in the extension diagram describe Harness extension contracts,
 not extra domain entities.
 
-The SDK retains the extension contracts, registry and composition mechanism.
+The Harness retains the extension contracts, registry and composition mechanism.
 Concrete extensions can ship as independently versioned Python distributions
-depending on `duraagent-harness`; the SDK does not depend on these concrete distributions.
+depending on `duraagent-harness`; the Harness does not depend on these concrete distributions.
 An embedding host or Service selects installed extensions through explicit
 factories. A distribution's name and version are separate from its Python import
 path and the extension identity/version recorded in Session bindings.
@@ -617,10 +649,10 @@ Each public name below has a semantic role and a model anchor. Behavior tests
 may import only these names from the implementation. Test-local data,
 interceptor/provider doubles and forwarding fault injectors are not
 production classes. These declarations do not generate the diagrams or tests.
-The table binds behavior scenarios to public SDK and Service APIs; it is not the
-Service wire schema. The real-store test factory is outside the SDK, under
-`duraagent.services.testing`. SDK tests retain real persistence/recovery assertions
-without making the SDK depend on that adapter or the network server.
+The table binds behavior scenarios to public Harness and Service APIs; it is not the
+Service wire schema. The real-store test factory is outside the Harness, under
+`duraagent.services.testing`. Harness tests retain real persistence/recovery assertions
+without making the Harness depend on that adapter or the network server.
 
 | Public contract | Responsibility | Model anchor |
 | --- | --- | --- |
@@ -655,8 +687,8 @@ without making the SDK depend on that adapter or the network server.
 | duraagent.harness.runtime.ChildCallRequest | Child proposal plus parent-scoped call-site key | harness-domain-model:children |
 | duraagent.harness.runtime.RunLeaseLostError | Report lost execution authority | harness-runtime-execution-recovery:lease |
 | duraagent.harness.runtime.prepare_model_input | Select and validate fixed conversation or child input | harness-call-progress:model |
-| duraagent.harness.runtime.create_runtime | Assemble SDK execution around injected infrastructure ports | harness-runtime-execution-recovery:admission |
-| duraagent.harness.runtime.Runtime | SDK execution instance with host-supplied infrastructure ports | harness-runtime-execution-recovery:admission |
+| duraagent.harness.runtime.create_runtime | Assemble Harness execution around injected infrastructure ports | harness-runtime-execution-recovery:admission |
+| duraagent.harness.runtime.Runtime | Harness execution instance with host-supplied infrastructure ports | harness-runtime-execution-recovery:admission |
 | duraagent.harness.runtime.SessionAlreadyExistsError | Strict creation did not create the requested Session | harness-runtime-execution-recovery:creation |
 | duraagent.harness.runtime.AnswerRejectedError | Atomic admission rejected a proposed Answer | harness-runtime-execution-recovery:admission |
 | duraagent.harness.runtime.create_runtime_for_profile | Apply Profile defaults only to new Sessions | harness-domain-model:profile |
@@ -671,8 +703,8 @@ without making the SDK depend on that adapter or the network server.
 | duraagent.harness.codec.encode_event | Serialize a proposed or accepted record without a storage envelope | harness-domain-model:events |
 | duraagent.harness.codec.decode_event | Validate and reconstruct the serialized record | harness-domain-model:events |
 | duraagent.harness.testing.MockModelProvider | Scripted provider exercising the real execution path | harness-runtime-execution-recovery:model |
-| duraagent.services.testing.create_store | Select the real persistence adapter outside the SDK for its contract suite | harness-runtime-execution-recovery:finalize |
-| duraagent.services.interfaces.server.create_app | Mount initialized SDK instances behind authenticated transports | services-protocol:routing |
+| duraagent.services.testing.create_store | Select the real persistence adapter outside the Harness for its contract suite | harness-runtime-execution-recovery:finalize |
+| duraagent.services.interfaces.server.create_app | Mount initialized Harness instances behind authenticated transports | services-protocol:routing |
 | duraagent.services.protocol.RequestError | Expected Service request rejection, distinct from an execution outcome or internal fault | services-protocol:rest |
 | duraagent.clients.cli.transport.HttpConnection | Client implementation of REST operations and live Event subscriptions | services-protocol:rest |
 | duraagent.clients.cli.transport.ServiceError | Explicit transport failure, never a successful agent result | services-protocol:failure |
@@ -708,7 +740,7 @@ Session's prepared tool catalog.
 
 `Session.accept_receipt(receipt)` validates a definitive Tool receipt and creates
 the corresponding ToolResultEvent; a receipt cannot be passed as an Event to `accept`.
-The SDK runtime stages receipts first, applies after Policy, and atomically
+The Harness runtime stages receipts first, applies after Policy, and atomically
 accepts all resulting Events. `Session.confirm(OutcomeConfirmation(...))` is the
 separate domain transition; `Runtime.confirm_outcome(...)` additionally validates
 durable evidence and execution authority. Ordinary final-result acceptance
@@ -742,7 +774,7 @@ position and time without changing the domain Events.
 `RuntimeStore` extends this contract with execution/recovery operations.
 Atomic updates still use `append`, committing Events and inbox acknowledgement
 under one execution fence; there is no separate unprotected `save` operation or
-Call repository. Concrete storage implements both contracts outside the SDK.
+Call repository. Concrete storage implements both contracts outside the Harness.
 `create_store(location=..., now=...)` selects the real
 adapter and injects its authoritative clock. Reopening the same location must
 recover the same records. The test driver MUST NOT substitute a second domain
@@ -761,13 +793,13 @@ returns both the report and its acknowledgement handle; `pending_result` reads
 only the report. These operations correspond to the
 execution/recovery diagram; they do not prescribe tables or backend classes.
 Storage `create_session` atomically persists the creation Event and returns `True`,
-or returns `False` without changing an existing Session. SDK
+or returns `False` without changing an existing Session. Harness
 `Runtime.create_session` remains idempotent by default; `exist_ok=False` requests
 strict creation and raises `SessionAlreadyExistsError` when the transaction did
 not create the Session. Client protocol creation uses this strict mode so a
 concurrent loser cannot report success with another request's choices or binding.
 `read_snapshot` returns a `SessionSnapshot` containing history entries and pending
-inputs from one consistent, read-only view. This is an SDK runtime read result,
+inputs from one consistent, read-only view. This is a Harness runtime read result,
 not a domain Event or another aggregate. `Runtime.inspect_state` reconstructs
 the Session and returns it together with those pending inputs without requiring
 execution ownership or matching capabilities. Client state projections use this
@@ -806,21 +838,21 @@ records, waiting states, transport connections or extension bundles.
 
 | Owner | Responsibility |
 | --- | --- |
-| SDK domain | Session aggregate root, owned Call entities, events, value objects, repository contract and pure model-input selection |
-| SDK runtime | Complete agent execution, Policy sequencing, recovery, storage/effect/model ports and coherent inspection |
-| SDK extensions | Capability declaration, validation and composition, not a transport plugin mechanism |
-| SDK record codec | Lossless durable record encoding; not a Service wire envelope or an execution engine |
-| Service application | Use cases delegating to SDK execution, request rejections and detached read projections |
+| Harness domain | Session aggregate root, owned Call entities, events, value objects, repository contract and pure model-input selection |
+| Harness runtime | Complete agent execution, Policy sequencing, recovery, storage/effect/model ports and coherent inspection |
+| Harness extensions | Capability declaration, validation and composition, not a transport plugin mechanism |
+| Harness record codec | Lossless durable record encoding; not a Service wire envelope or an execution engine |
+| Service application | Use cases delegating to Harness execution, request rejections and detached read projections |
 | Service interfaces | RESTful + WebSocket adapters and routing |
 | Service protocol | Independently installable transport contracts, schemas and detached result types |
-| Service composition | SDK hosting, adapter selection and process lifecycle |
-| External infrastructure adapters | SQLite and Copilot/LiteLLM or other implementations of SDK ports; their distribution is not prescribed |
+| Service composition | Harness hosting, adapter selection and process lifecycle |
+| External infrastructure adapters | SQLite and Copilot/LiteLLM or other implementations of Harness ports; their distribution is not prescribed |
 | Clients | CLI, web, desktop and other protocol consumers, with presentation and connection management |
-| Test composition | Real infrastructure selection plus deterministic providers/clocks, outside the SDK's production dependency boundary |
+| Test composition | Real infrastructure selection plus deterministic providers/clocks, outside the Harness's production dependency boundary |
 
 Domain-owned binding values and assignment terms contain no executable callbacks.
 Their public exports through the runtime/extension namespaces do not introduce
-outward domain imports. SDK orchestration depends on ports, not SQLite or LiteLLM.
+outward domain imports. Harness orchestration depends on ports, not SQLite or LiteLLM.
 `create_runtime` composes those ports explicitly; merely importing a package
 creates no database, starts no work and performs no network access.
 Response-schema references resolve locally; domain validation never retrieves
@@ -828,17 +860,21 @@ remote schema resources.
 
 | Implementation | Ownership | Acceptance evidence |
 | --- | --- | --- |
-| `duraagent.harness.domain`, `.runtime`, `.extensions.api` | Complete SDK execution through injected ports | Independent behavior scenarios and real-adapter recovery |
-| `duraagent.services.infrastructure`, `.bootstrap`, `.testing` | Concrete integration, process composition and real test-store selection outside SDK | ARC-001/ARC-002 structural checks and existing adapter/process regressions |
-| `duraagent.services.application` | SDK-delegating use cases | ARC-002 inward-dependency checks and request/snapshot scenarios |
+| `duraagent.harness.domain`, `.runtime`, `.extensions.api` | Complete Harness execution through injected ports | Independent behavior scenarios and real-adapter recovery |
+| `duraagent.services.infrastructure`, `.bootstrap`, `.testing` | Concrete integration, process composition and real test-store selection outside Harness | ARC-001/ARC-002 structural checks and existing adapter/process regressions |
+| `duraagent.services.application` | Harness-delegating use cases | ARC-002 inward-dependency checks and request/snapshot scenarios |
 | `duraagent.services.interfaces` | REST/WebSocket transport | ARC-002 plus SVC-001 through SVC-005 over real loopback sockets |
 | `duraagent.services.protocol` | Independently installed public protocol and result contracts | ARC-002/ARC-003 checks and isolated wheel installation |
 | `duraagent.clients.cli` | Network CLI, console and Python connection implementation | ARC-003, real CLI subprocess and shared-instance network scenarios |
 | `duraagent.harness.extensions.arithmetic` | Independently packaged concrete tools and approval policy | Approval scenarios and isolated plugin installation |
-| Creation, Answer admission and coherent inspection | SDK guarantees, not transport-specific business rules | RUN-008, RUN-001 and RUN-009 plus real SQLite race tests |
+| Creation, Answer admission and coherent inspection | Harness guarantees, not transport-specific business rules | RUN-008, RUN-001 and RUN-009 plus real SQLite race tests |
 
-`tests/test_domain_architecture.py` guards the SDK's inner layers.
-`tests/specs/test_architecture.py` guards product ownership and dependencies.
+`tests/specs/test_architecture.py` guards repository-wide ownership, dependency
+directions (including Harness inner layers), domain Event naming and repository
+responsibilities. It does not prescribe exact class locations, direct base
+classes or literal PlantUML declarations.
+`tests/specs/test_distribution.py` verifies workspace membership, wheel ownership
+and independent installation, including running pure Harness contracts without the host.
 Source checks are intentionally limited to structural evidence: they cannot
 prove that a handler delegates correctly, nor that a network endpoint works.
 The [CLI guide](../cli.md) describes separate Service/Client processes and an
@@ -852,11 +888,11 @@ The v1 baseline uses REST for commands/queries and WebSocket for newly committed
 Events. It does not expose a second agent engine, arbitrary remote method
 invocation, token streaming, automatic execution scheduling or cancellation commands.
 
-### SVC-001 — REST resources preserve SDK semantics
+### SVC-001 — REST resources preserve Harness semantics
 
 All paths below start with `/v1/runtimes/{runtime}/sessions`. Path identifiers are
 URL-encoded strings. POST bodies MUST be finite JSON objects with the declared
-fields; unknown fields, duplicate keys and wrong types are rejected before SDK
+fields; unknown fields, duplicate keys and wrong types are rejected before Harness
 admission. Session responses use `SessionView`; history returns `HistoryItem[]`.
 The machine-readable request/response shapes are in `duraagent.services.protocol`.
 
@@ -865,8 +901,8 @@ The machine-readable request/response shapes are in `duraagent.services.protocol
 | `POST` collection (no trailing slash) | `session_id`, `model`; optional `system_prompt`, `reasoning_effort` | 201, strict creation |
 | `GET /{session_id}` | None | 200, coherent state inspection |
 | `GET /{session_id}/history` | None | 200, all accepted Events with zero-based `index`, `recorded_at`, `event` |
-| `POST /{session_id}/messages` | `content`; optional `input_id` | 200, admission plus SDK advancement |
-| `POST /{session_id}/continuations` | `{}` | 200, SDK advancement without new input |
+| `POST /{session_id}/messages` | `content`; optional `input_id` | 200, admission plus Harness advancement |
+| `POST /{session_id}/continuations` | `{}` | 200, Harness advancement without new input |
 | `POST /{session_id}/questions/{question_id}/answers` | `value` | 200, Answer admission and advancement |
 | `POST /{session_id}/calls/{call_id}/confirmations` | `outcome`, `result` | 200, confirmation and advancement |
 
@@ -886,8 +922,8 @@ one client may select different Runtime names or different Service URLs.
 Multiple clients may concurrently subscribe to and operate on the same Session.
 The Session belongs to the host, not to a connection; each client owns its local
 read model and synchronization progress, not an independent execution of that Session.
-The Service composition root initializes SDK instances, not individual requests.
-Clients closing their HTTP sessions or subscriptions MUST NOT stop shared SDK
+The Service composition root initializes Harness instances, not individual requests.
+Clients closing their HTTP sessions or subscriptions MUST NOT stop shared Harness
 instances. Store selection is host configuration; deliberately sharing storage
 also shares its Session namespace and execution authority.
 
@@ -917,7 +953,7 @@ subscription gap. Non-event state, such as pending inputs, is queried separately
 
 Reconnection starts at the current tail; the server does not replay missed Events
 or persist client synchronization progress. REST history remains available for
-client-driven catch-up; the baseline retains full SDK history with no silent
+client-driven catch-up; the baseline retains full Harness history with no silent
 truncation. Neither subscription nor history inspection executes tools.
 Client frames after authentication are rejected; commands use REST.
 Errors use `{"type":"error","error":...}` and close
@@ -929,11 +965,11 @@ closes subscriptions with 1001; clients decide whether and when to reconnect.
 Unexpected handler/execution failures MUST be logged by the Service and returned
 as HTTP 500 `internal_error`, without putting private exception diagnostics in
 that response. Cancellation is not converted into success. Disconnecting an HTTP
-client MUST NOT itself cancel an admitted SDK run; the Service runner disables
-handler cancellation on disconnect. The SDK remains responsible for durable
+client MUST NOT itself cancel an admitted Harness run; the Service runner disables
+handler cancellation on disconnect. The Harness remains responsible for durable
 outcomes and interruption recovery. Inspect after an ambiguous response; a lost
 HTTP reply does not undo admission or effects. Shutdown drains HTTP handlers for
-up to 30 seconds in the standalone host, then SDK interruption/recovery rules
+up to 30 seconds in the standalone host, then Harness interruption/recovery rules
 apply. No automatic replay of side-effecting requests is introduced.
 
 ### SVC-005 — Local, explicit host authority
@@ -974,6 +1010,43 @@ Traceability means a scenario exists; conformance additionally requires it to pa
 Scenario adapters may evolve with a new implementation; existing
 Python import paths and constructors do not prescribe its architecture.
 
+Scenarios are grouped by their evidence boundary, not duplicated per distribution:
+
+| Location | Evidence |
+| --- | --- |
+| `tests/specs/harness/` | Pure Harness behavior using only Harness public contracts |
+| `tests/specs/conftest.py` | Shared Harness-only fixtures, reusable in isolated-wheel acceptance |
+| `tests/specs/integration/` | Runtime, extension, repository and network behavior with concrete SQLite/Service adapters |
+| `tests/specs/integration/conftest.py` | Concrete storage and network fixtures, unavailable to sibling suites |
+| `tests/specs/test_distribution.py` | Virtual workspace and real-wheel installation, coexistence and removal |
+| `tests/specs/test_architecture.py` | Repository-wide ownership, dependency directions and architectural naming/role constraints |
+| `tests/specs/test_specification.py` | Vocabulary, requirement and diagram traceability |
+
+Governance MUST discover all nested specification modules and fixtures. Scenario
+identities include their relative path, so equal filenames in different evidence
+groups cannot overwrite one another. Isolated Harness acceptance copies the same
+`harness/` scenarios and shared fixtures outside the checkout; it does not substitute
+a second, weaker set of smoke assertions. SQLite-backed execution and recovery
+remain integration evidence even though their behavioral requirements belong to
+the Harness.
+
+Implementation regressions outside `specs/` remain separate from normative
+acceptance. They may inspect concrete adapters, private implementation details
+or platform-specific behavior; they are not automatically specification evidence.
+Their placement follows the tested boundary:
+
+| Location | Regression scope |
+| --- | --- |
+| `tests/services/` | Service application and concrete provider behavior |
+| `tests/clients/` | Client protocol handling and console behavior without Harness or host implementations |
+| `tests/integration/` | Cross-package composition, SQLite races, real processes and example workflows |
+
+Client-only cases are separated from Service-backed cases even when they exercise
+similar commands. Process workers and the test Service harness live beside their
+integration callers, not at the test root. These tests complement specs; moving
+them does not change domain assertions or turn implementation details into
+normative requirements.
+
 Each vocabulary term MUST be necessary to at least one numbered rule and have a
 behavior scenario tagged `@pytest.mark.terms("Term")`. Together, its scenarios'
 requirement tags MUST cover the rules explaining that term. Domain diagram
@@ -988,7 +1061,7 @@ with `@pytest.mark.diagram("filename:name")`, without the `.puml` suffix.
 References MUST resolve in both directions and cover the region's requirements.
 These annotations do not generate diagrams, prose or behavioral assertions.
 Extension diagrams declare `' @boundary extension` and use the separate
-SDK extension interface vocabulary. Their interfaces use `mechanism` scenario
+Harness extension interface vocabulary. Their interfaces use `mechanism` scenario
 markers; they MUST NOT be added to the domain `terms` vocabulary merely to pass
 cross-checking. Architecture diagrams declare `' @boundary architecture`, use
 the architecture vocabulary and `architecture` scenario markers, and may model
@@ -1005,16 +1078,26 @@ Check product boundaries and real network behavior separately:
 
 ```bash
 uv run pytest tests/specs/test_architecture.py
-uv run pytest tests/specs/test_service.py
+uv run pytest tests/specs/test_distribution.py
+uv run pytest tests/specs/integration/test_service.py
 ```
 
 The domain gate precedes changes to orchestration or infrastructure:
 
 ```bash
-uv run pytest tests/test_domain_architecture.py tests/specs/test_events.py \
-  tests/specs/test_call.py tests/specs/test_dependencies.py tests/specs/test_session.py \
-  tests/specs/test_profile.py tests/specs/test_model_input.py
+uv run pytest tests/specs/test_architecture.py tests/specs/harness
 ```
+
+For the Harness's installed-artifact gate alone:
+
+```bash
+uv run pytest tests/specs/test_distribution.py -k harness_wheel
+```
+
+Distribution acceptance builds every member with `uv build --all-packages` and
+uses isolated Python processes without checkout imports. Test dependencies and
+runtime dependencies are constrained by `uv.lock`; these installs may populate
+uv's dependency cache but never call a model provider.
 
 Missing implementation imports are unmet contracts, not reasons to skip scenarios
 or add fake passing implementations. Run the complete acceptance suite, including
@@ -1028,7 +1111,7 @@ uv run ruff check packages tests examples
 uv build --all-packages
 ```
 
-`tests/test_process_recovery.py` kills real subprocesses at input admission,
+`tests/integration/test_process_recovery.py` kills real subprocesses at input admission,
 model staging, effect execution, ledger completion and final-commit boundaries,
 then restores through a new process and the actual SQLite adapter. It also checks
 competing live owners and explicit confirmation of an unrecorded effect.

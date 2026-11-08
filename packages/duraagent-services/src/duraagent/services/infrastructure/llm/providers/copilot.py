@@ -136,10 +136,10 @@ def _response(
     context: CallContext, value: ModelInput, response: object, reason: str
 ) -> ModelResponse:
     from litellm.types.utils import Choices
-    from litellm.types.utils import ModelResponse as SDKResponse
+    from litellm.types.utils import ModelResponse as LiteLLMResponse
 
     if (
-        not isinstance(response, SDKResponse)
+        not isinstance(response, LiteLLMResponse)
         or len(response.choices) != 1
         or not isinstance(response.choices[0], Choices)
     ):

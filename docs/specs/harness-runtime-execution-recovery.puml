@@ -1,7 +1,7 @@
 @startuml harness_runtime_execution_recovery
-title SDK durable execution, commitment and recovery (not a network protocol)
+title Harness durable execution, commitment and recovery (not a network protocol)
 autonumber
-actor "SDK caller\nService or embedding application" as Application
+actor "Harness caller\nService or embedding application" as Application
 participant Runtime
 participant "Storage port\nhistory / inbox / lease" as Store <<port>>
 participant "Before policy" as Before

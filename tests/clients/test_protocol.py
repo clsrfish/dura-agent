@@ -4,21 +4,14 @@ import os
 import subprocess
 import sys
 from copy import deepcopy
-from datetime import UTC, datetime
 from unittest.mock import Mock
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-import duraagent.harness.extensions.arithmetic as arithmetic_extension
 from duraagent.clients import cli
 from duraagent.clients.cli.transport import HttpConnection, ServiceError
-from duraagent.harness.domain import ToolProposal
-from duraagent.harness.runtime import ModelResponse, create_runtime
-from duraagent.harness.testing import MockModelProvider
-from duraagent.services.application.runtime import RuntimeEndpoint
-from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from duraagent.services.protocol import RequestError, RuntimeProtocol
 
 
@@ -227,48 +220,3 @@ assert callable(console.run)
         timeout=30,
     )
     assert result.returncode == 0, result.stderr
-
-
-async def test_runtime_endpoint_returns_detached_json_data(tmp_path):
-    store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
-    provider = MockModelProvider(
-        [
-            ModelResponse(
-                session_id="template",
-                call_id="template",
-                content="",
-                tool_calls=(
-                    ToolProposal(proposal_id="one", name="add", arguments={"left": 2, "right": 3}),
-                ),
-            ),
-        ]
-    )
-    runtime = create_runtime(
-        store=store,
-        tool_executions=store,
-        provider=provider,
-        extensions=(arithmetic_extension.approved_arithmetic(),),
-    )
-    await runtime.initialize()
-    connection: RuntimeProtocol = RuntimeEndpoint(runtime)
-    with pytest.raises(RequestError) as error:
-        await connection.send(session_id="missing", content="Do not implicitly create")
-    assert error.value.code == "session_not_found"
-    assert await store.read_history(session_id="missing") == ()
-    created = await connection.create(session_id="session", model="github_copilot/model")
-    assert json.loads(json.dumps(created, allow_nan=False)) == created
-    waiting = await connection.send(session_id="session", content="Add 2 and 3", input_id="input")
-    assert waiting["state"] == "waiting"
-    assert json.loads(json.dumps(waiting, allow_nan=False)) == waiting
-    original = deepcopy(waiting)
-    waiting["questions"][0]["value"]["arguments"]["left"] = 999
-    waiting["active_calls"][0]["dependencies"].clear()
-    waiting["choices"]["model"]["name"] = "changed"
-    refreshed = await connection.status(session_id="session")
-    original.pop("admission")
-    assert refreshed == original
-    history = await connection.history(session_id="session")
-    assert json.loads(json.dumps(history, allow_nan=False)) == history
-    history[0]["event"].clear()
-    assert (await connection.history(session_id="session"))[0]["event"]
-    assert len(provider.requests) == 1

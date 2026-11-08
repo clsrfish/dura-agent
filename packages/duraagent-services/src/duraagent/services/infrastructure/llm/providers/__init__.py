@@ -1,1 +1,1 @@
-"""Concrete LLM providers implementing SDK model provider ports."""
+"""Concrete LLM providers implementing Harness model provider ports."""

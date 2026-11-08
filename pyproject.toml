@@ -1,7 +1,7 @@
 [project]
 name = "duraagent-workspace"
 version = "0.1.0"
-description = "Development workspace for the DuraAgent SDK, service and clients"
+description = "Development workspace for the DuraAgent Harness, service and clients"
 requires-python = ">=3.12"
 dependencies = []
 
@@ -37,7 +37,7 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 addopts = "--strict-markers"
 markers = [
-    "spec(*requirement_ids): executable SDK behavior, architecture or governance contract",
+    "spec(*requirement_ids): executable Harness behavior, architecture or governance contract",
     "terms(*names): domain vocabulary exercised by a behavior scenario",
     "diagram(*regions): diagram contract regions exercised by a behavior scenario",
     "mechanism(*names): extension interface contracts exercised by a behavior scenario",

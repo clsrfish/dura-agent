@@ -1,4 +1,4 @@
-"""Service-owned client contracts, independent of SDK and host implementation objects."""
+"""Service-owned client contracts, independent of Harness and host implementation objects."""
 
 import json
 from typing import Any, Protocol

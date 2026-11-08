@@ -1,5 +1,5 @@
 @startuml architecture_overview
-title SDK / Service / Clients ownership
+title Harness / Service / Clients ownership
 top to bottom direction
 skinparam componentStyle rectangle
 ' @boundary architecture
@@ -9,20 +9,24 @@ package "Service\nduraagent.services" as Service {
   interface "Client protocol\nduraagent.services.protocol" as Protocol
   component "Infrastructure adapter\nduraagent.services.infrastructure" as Adapter
 }
-package "SDK\nduraagent.harness" as SDK {
+package "Harness\nduraagent.harness" as Harness {
   component "Runtime\nduraagent.harness.runtime" as Runtime
   interface "Infrastructure port" as Port
   interface "Infrastructure port\nRuntimeStore" as Store
   interface "Session repository\nduraagent.harness.domain.repositories" as Repository
 }
 
-' @contract sdk ARC-001
+' @contract harness ARC-001 ARC-004
 Runtime --> Port : invokes abstract contracts
-note bottom of SDK
+note bottom of Harness
   Complete agent engine: domain, execution,
   Policy, extensions, persistence and recovery semantics.
   Extension mechanism: duraagent.harness.extensions.api
   Concrete extensions are separate distributions.
+  The root uv workspace is not an installed distribution.
+  Shared parents use native PEP 420 namespaces.
+  Wheels own disjoint files and type markers.
+  Harness contracts also run against its isolated wheel.
   No concrete database/provider, transport or client.
 end note
 ' @endcontract
@@ -34,33 +38,35 @@ note bottom of Repository
   Domain-owned SessionRepository; not a Call repository.
   Atomic creation and detached, ordered committed history.
   Reconstruct the aggregate through Session replay.
-  SQLite implements it outside the SDK.
+  SQLite implements it outside the Harness.
   Updates stay in RuntimeStore's atomic commitment boundary;
   no separate unfenced aggregate save.
 end note
 ' @endcontract
 
-' @contract service ARC-002
-Service ..> SDK : hosts / invokes SDK instances
-Adapter ..> Port : implements SDK contracts
+' @contract service ARC-002 ARC-004
+Service ..> Harness : hosts / invokes Harness instances
+Adapter ..> Port : implements Harness contracts
 note top of Service
   Owns RESTful + WebSocket contracts and host lifecycle.
   Public protocol is a separate lightweight distribution.
+  Host and protocol wheels do not share owned files.
   interfaces: transport; protocol: shared wire contracts.
-  application: use cases delegating to SDK runtime.
-  interfaces -> application -> SDK.
+  application: use cases delegating to Harness runtime.
+  interfaces -> application -> Harness.
   Application has no transport or concrete-adapter dependency.
-  Composes concrete adapters outside SDK.
+  Composes concrete adapters outside Harness.
   Does not reimplement the agent engine.
 end note
 ' @endcontract
 
-' @contract clients ARC-003
+' @contract clients ARC-003 ARC-004
 ' @role Client connection
 Client --> Protocol : RESTful + WebSocket\nClient connection
 note top of Client
   CLI / web / desktop / other clients.
-  No direct SDK or Service-internal dependency.
+  No direct Harness or Service-internal dependency.
+  The CLI wheel installs without the Harness or host.
   Multiple Clients may share hosted Runtime instances.
   One Client may target multiple instances via Service routing.
 end note
