@@ -11,10 +11,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from dura_agent.application import RunLeaseLostError, create_runtime
-from dura_agent.clients import cli
 from dura_agent.extensions import Extension
 from dura_agent.infrastructure.copilot import CopilotProvider
 from dura_agent.infrastructure.sqlite import SqliteStore
+from dura_agent.interfaces.runtime import RuntimeEndpoint
+from dura_agent_client import cli
 
 
 def _extensions(specifications: list[str]) -> tuple[Extension, ...]:
@@ -46,7 +47,7 @@ async def _run(args: argparse.Namespace) -> int:
     )
     if not inspecting:
         await runtime.initialize()
-    return await cli.execute(args, runtime)
+    return await cli.execute(args, RuntimeEndpoint(runtime))
 
 
 def main(argv: list[str] | None = None) -> int:

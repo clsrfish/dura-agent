@@ -7,10 +7,11 @@ from unittest.mock import AsyncMock
 import pytest
 
 from dura_agent.application import ModelResponse, create_runtime
-from dura_agent.clients import cli
-from dura_agent.domain import ModelSettings, SessionChoices, ToolProposal, ToolResult
+from dura_agent.domain import ModelSettings, SessionChoices, ToolProposal, ToolResult, UserInput
 from dura_agent.infrastructure.sqlite import SqliteStore
+from dura_agent.interfaces.runtime import RuntimeEndpoint
 from dura_agent.testing import MockModelProvider
+from dura_agent_client import cli
 from examples import copilot
 
 
@@ -49,10 +50,11 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(tmp_path, mon
         extensions=(copilot.approved_arithmetic(),),
     )
     await runtime.initialize()
+    connection = RuntimeEndpoint(runtime)
     assert (
         await cli.execute(
             cli.parser().parse_args(["create", "shared", "--model", "github_copilot/cli-model"]),
-            runtime,
+            connection,
         )
         == 0
     )
@@ -60,7 +62,7 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(tmp_path, mon
     assert (
         await cli.execute(
             cli.parser().parse_args(["send", "shared", "Add 2 and 3", "--input-id", "message"]),
-            runtime,
+            connection,
         )
         == 3
     )
@@ -69,11 +71,12 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(tmp_path, mon
     assert (await runtime.inspect(session_id="shared")).required_questions[0].fact_id == question_id
     assert effects == []
 
-    await runtime.answer_question(session_id="shared", question_id=question_id, value=True)
-    api_run = asyncio.create_task(runtime.run(session_id="shared"))
+    api_run = asyncio.create_task(
+        connection.answer(session_id="shared", question_id=question_id, value=True)
+    )
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
-        assert await cli.execute(cli.parser().parse_args(["resume", "shared"]), runtime) == 3
+        assert await cli.execute(cli.parser().parse_args(["resume", "shared"]), connection) == 3
         assert json.loads(capsys.readouterr().out)["state"] == "pending"
     finally:
         release.set()
@@ -81,7 +84,7 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(tmp_path, mon
     assert effects == [(os.getpid(), asyncio.get_running_loop())]
     assert len(provider.requests) == 2
     before = (await runtime.restore(session_id="shared")).history
-    assert await cli.execute(cli.parser().parse_args(["resume", "shared"]), runtime) == 0
+    assert await cli.execute(cli.parser().parse_args(["resume", "shared"]), connection) == 0
     assert json.loads(capsys.readouterr().out)["latest_model_result"]["content"] == "5"
     assert (await runtime.inspect(session_id="shared")).history == before
     assert len([fact for fact in before if isinstance(fact, ToolResult)]) == 1
@@ -99,6 +102,7 @@ async def test_clients_can_choose_session_models_without_mutating_shared_default
     )
     runtime = create_runtime(store=store, tool_executions=store, provider=provider)
     await runtime.initialize()
+    connection = RuntimeEndpoint(runtime)
     await cli.execute(
         cli.parser().parse_args(
             [
@@ -110,18 +114,15 @@ async def test_clients_can_choose_session_models_without_mutating_shared_default
                 "CLI instructions",
             ]
         ),
-        runtime,
+        connection,
     )
-    await runtime.create_session(
+    await connection.create(
         session_id="api",
-        config=SessionChoices(
-            model=ModelSettings(name="github_copilot/api-model"),
-            system_prompt="API instructions",
-        ),
+        model="github_copilot/api-model",
+        system_prompt="API instructions",
     )
-    await runtime.submit_message(session_id="api", content="API input")
-    await runtime.run(session_id="api")
-    await cli.execute(cli.parser().parse_args(["send", "cli", "CLI input"]), runtime)
+    await connection.send(session_id="api", content="API input")
+    await cli.execute(cli.parser().parse_args(["send", "cli", "CLI input"]), connection)
     capsys.readouterr()
     assert [(request.model.name, request.system_prompt) for request in provider.requests] == [
         ("github_copilot/api-model", "API instructions"),
@@ -152,6 +153,167 @@ async def test_shared_runtime_inspection_does_not_require_execution_binding(tmp_
     await writer.initialize()
     await writer.create_session(session_id="bound")
     reader = create_runtime(store=store, tool_executions=store, provider=MockModelProvider([]))
-    assert (await reader.inspect(session_id="bound")).session_id == "bound"
+    assert (await RuntimeEndpoint(reader).status(session_id="bound"))["session_id"] == "bound"
     with pytest.raises(ValueError, match="binding"):
         await reader.restore(session_id="bound")
+
+
+async def test_cli_and_python_clients_target_multiple_runtimes_with_the_same_session_id(
+    tmp_path, capsys
+):
+    runtimes, providers, connections = {}, {}, {}
+    for name in ("left", "right"):
+        store = SqliteStore(location=tmp_path / name, now=lambda: datetime.now(UTC))
+        provider = MockModelProvider(
+            [
+                ModelResponse(session_id="template", call_id="template", content=f"API {name}"),
+                ModelResponse(session_id="template", call_id="template", content=f"CLI {name}"),
+            ]
+        )
+        runtime = create_runtime(store=store, tool_executions=store, provider=provider)
+        await runtime.initialize()
+        runtimes[name], providers[name] = runtime, provider
+        connections[name] = RuntimeEndpoint(runtime)
+        assert (
+            await cli.execute(
+                cli.parser().parse_args(
+                    [
+                        "create",
+                        "same-session",
+                        "--model",
+                        f"github_copilot/{name}",
+                        "--system-prompt",
+                        name,
+                    ]
+                ),
+                connections[name],
+            )
+            == 0
+        )
+        capsys.readouterr()
+
+    for name, connection in connections.items():
+        await connection.send(
+            session_id="same-session",
+            content=f"API input {name}",
+            input_id="same-api-input",
+        )
+
+    arguments = cli.parser().parse_args(
+        [
+            "send",
+            "same-session",
+            "CLI input",
+            "--input-id",
+            "same-cli-input",
+        ]
+    )
+    histories = {}
+    for name, runtime in runtimes.items():
+        assert await cli.execute(arguments, connections[name]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["latest_model_result"]["content"] == f"CLI {name}"
+        assert report["admission"]["created"]
+        session = await runtime.inspect(session_id="same-session")
+        histories[name] = session.history
+        assert [fact.content for fact in session.history if isinstance(fact, UserInput)] == [
+            f"API input {name}",
+            "CLI input",
+        ]
+        assert len(providers[name].requests) == 2
+        assert all(
+            request.model.name == f"github_copilot/{name}" and request.system_prompt == name
+            for request in providers[name].requests
+        )
+        assert runtime.defaults == SessionChoices()
+
+    for name in ("right", "left"):
+        runtime = runtimes[name]
+        assert (
+            await cli.execute(
+                cli.parser().parse_args(["resume", "same-session"]), connections[name]
+            )
+            == 0
+        )
+        assert (
+            json.loads(capsys.readouterr().out)["latest_model_result"]["content"] == f"CLI {name}"
+        )
+        assert (await runtime.inspect(session_id="same-session")).history == histories[name]
+        assert len(providers[name].requests) == 2
+
+
+async def test_question_routing_uses_target_runtime_not_session_id_alone(tmp_path, capsys):
+    runtimes, providers, questions, connections = {}, {}, {}, {}
+    for name in ("left", "right"):
+        store = SqliteStore(location=tmp_path / name, now=lambda: datetime.now(UTC))
+        provider = MockModelProvider(
+            [
+                ModelResponse(
+                    session_id="template",
+                    call_id="template",
+                    content="",
+                    tool_calls=(
+                        ToolProposal(
+                            proposal_id="same-proposal",
+                            name="add",
+                            arguments={"left": 2, "right": 3},
+                        ),
+                    ),
+                ),
+                ModelResponse(
+                    session_id="template", call_id="template", content=f"Finished {name}"
+                ),
+            ]
+        )
+        runtime = create_runtime(
+            store=store,
+            tool_executions=store,
+            provider=provider,
+            extensions=(copilot.approved_arithmetic(),),
+            default_session_config=SessionChoices(
+                model=ModelSettings(name=f"github_copilot/{name}")
+            ),
+        )
+        await runtime.initialize()
+        await runtime.create_session(session_id="same-session")
+        connections[name] = RuntimeEndpoint(runtime)
+        assert (
+            await cli.execute(
+                cli.parser().parse_args(["send", "same-session", "Add 2 and 3"]),
+                connections[name],
+            )
+            == 3
+        )
+        questions[name] = json.loads(capsys.readouterr().out)["questions"][0]["question_id"]
+        runtimes[name], providers[name] = runtime, provider
+
+    before = (await runtimes["right"].inspect(session_id="same-session")).history
+    with pytest.raises(ValueError, match="Question is not open"):
+        await cli.execute(
+            cli.parser().parse_args(["answer", "same-session", questions["left"], "true"]),
+            connections["right"],
+        )
+    assert (await runtimes["right"].inspect(session_id="same-session")).history == before
+    assert await runtimes["right"].store.pending_inputs(session_id="same-session") == ()
+
+    assert (
+        await cli.execute(
+            cli.parser().parse_args(["answer", "same-session", questions["left"], "true"]),
+            connections["left"],
+        )
+        == 0
+    )
+    capsys.readouterr()
+    right = await runtimes["right"].inspect(session_id="same-session")
+    assert right.required_questions[0].fact_id == questions["right"]
+    assert len(providers["right"].requests) == 1
+    await connections["right"].answer(
+        session_id="same-session",
+        question_id=questions["right"],
+        value=False,
+    )
+    for name, outcome in (("left", "succeeded"), ("right", "failed")):
+        session = await runtimes[name].inspect(session_id="same-session")
+        result = next(fact for fact in session.history if isinstance(fact, ToolResult))
+        assert result.outcome == outcome
+        assert not session.open_questions and len(providers[name].requests) == 2

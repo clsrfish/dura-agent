@@ -1,26 +1,64 @@
 # Command-line interface
 
-The CLI is one client of the shared application core, not the composition root.
-The host owns one Runtime and its lifecycle; CLI and other in-process clients use
-that same instance. Clients do not construct providers or stores, initialize the
-core, implement business transitions, or execute tools themselves.
+The CLI lives in the separate `dura_agent_client` Python package. It depends on
+the public interaction protocol in `dura_agent.interfaces`, not on Runtime,
+domain objects, storage ports or infrastructure. The two packages currently ship
+in the same distribution; they are not independently versioned installations.
+Clients and Runtime instances have a many-to-many relationship: one Runtime can
+serve multiple clients, and one client can communicate with multiple Runtimes.
+The host owns the Runtime instances and their lifecycles. Clients do not construct
+providers or stores, initialize the core, implement business transitions, or
+execute tools themselves.
 Commands print JSON to standard output;
 interactive device-login instructions go to standard error.
 
 ## Shared-process hosting
 
-`dura_agent.clients.cli.execute(arguments, runtime)` is asynchronous and accepts
-the host's existing Runtime. It does not create an event loop or core instance.
-Other Python clients use that same Runtime's `create_session`, `submit_message`,
-`inspect`, `answer_question`, `confirm_outcome` and `run` operations.
-The host initializes Runtime once, then can mount multiple client adapters in
-one process/event loop. Session leases still protect concurrent execution.
+`dura_agent_client.cli.execute(arguments, connection: RuntimeProtocol)` is
+asynchronous and selects a protocol endpoint for that operation. Reusing the same
+client with another endpoint does not require reconstructing or rebinding the
+client. It does not create an event loop or core instance. Other clients implement
+their own interaction using the same `create`, `send`, `resume`, `status`,
+`history`, `answer` and `confirm` protocol operations.
 
-Creation can supply explicit `SessionChoices` through `config=` without mutating
-shared defaults or another Session's choices. Answer construction belongs to
-Runtime, preserving the Question's protocol and origin for every client.
-`inspect` reconstructs accepted state without requiring the execution binding;
-`restore` and execution operations still require matching capabilities.
+The host initializes each Runtime once, then exposes it through
+`dura_agent.interfaces.runtime.RuntimeEndpoint`. This server-side adapter maps
+protocol requests into application operations and returns detached, JSON-compatible
+views. Clients receive neither Sessions nor storage handles; accepted Facts use
+the existing versioned JSON envelopes. Importing the public protocol does not
+import the adapter or core implementations.
+
+The host can mount multiple clients and multiple Runtimes in the same process
+and event loop. For example, with two host-initialized Runtime instances:
+
+```python
+from dura_agent.interfaces.runtime import RuntimeEndpoint
+from dura_agent_client import cli
+
+left = RuntimeEndpoint(left_runtime)
+right = RuntimeEndpoint(right_runtime)
+arguments = cli.parser().parse_args(["status", "same-session"])
+await cli.execute(arguments, left)
+await cli.execute(arguments, right)
+await left.status(session_id="same-session")  # Another client's protocol operation.
+```
+
+Session leases still protect concurrent execution against shared storage.
+
+Routing must retain both the target Runtime and the Session identity. Session
+and Question identifiers alone do not select a Runtime. Independent state can
+use separate stores; instances intentionally given the same store share its
+Session history and lease coordination, rather than gaining automatic storage
+isolation merely by being different Python objects.
+
+Protocol creation supplies model, system-prompt and reasoning choices; the
+server-side adapter constructs `SessionChoices` without mutating shared defaults
+or another Session's choices. Answer construction belongs to Runtime, preserving
+the Question's protocol and origin for every client. `send`, `answer` and `confirm`
+also advance execution; `resume` advances without submitting another input.
+`status` reconstructs accepted state without requiring the execution binding;
+execution operations still require matching capabilities. Invalid or unknown
+requests raise errors rather than yielding successful views.
 
 The `dura-agent` command below uses `bootstrap.py` as a small standalone console
 host. `--store`, `--extension` and login are host setup, not client-owned core
@@ -28,7 +66,56 @@ configuration. Each standalone invocation starts its own process and exits:
 it is useful for direct operation and restart/recovery examples, **not** a
 resident multi-client server. Sharing a SQLite file is not sharing a live core.
 This version supplies the in-process client boundary, not an HTTP/IPC transport
-or daemon; a multi-client host injects its one Runtime into all clients.
+or daemon; a multi-client host supplies the selected protocol endpoint to each operation.
+The standalone command selects one Runtime at startup, which is a mode of this
+host, not a one-Runtime-per-process restriction on the architecture.
+
+## Interactive shared-process example
+
+The checkout includes a host that keeps named Runtime instances alive across
+commands, with the approval-gated arithmetic tool mounted in each instance:
+
+```bash
+uv run dura-agent login
+uv run python -m examples.shared_runtime \
+  --runtime left=.local/shared-left --runtime right=.local/shared-right
+```
+
+In the console, prefix every Session command with its target Runtime. Model
+choices below must name a Chat Completions-capable model enabled on your account.
+Shell-style quoting keeps messages and JSON values together:
+
+```text
+runtimes
+left create demo --model github_copilot/<your-chat-model>
+right create demo --model github_copilot/<your-chat-model>
+left send demo "Use add to calculate 2 + 3" --input-id first
+right status demo
+left status demo
+left answer demo <question-id-from-left> true
+left history demo
+quit
+```
+
+`help` lists console usage and Session commands. Errors in individual commands
+are printed to stderr without disconnecting the console; `quit` or end-of-input
+ends that client. This example host chooses to exit when its console ends, and
+accepted state remains in each store. Restarting it does not automatically
+advance stored work: use `status`, then `resume` or an explicit answer/confirmation.
+Authentication and store configuration remain host setup, outside the console.
+
+The reusable `dura_agent_client.console.run(connections, commands)` consumes an
+asynchronous stream of command strings and only knows named `RuntimeProtocol`
+endpoints. `terminal_commands()` supplies stdin for the example using cancellable
+asynchronous pipes on POSIX, or redirected regular-file input; it does not leave
+a blocking input thread behind on interruption. Other platforms can provide
+their own asynchronous command stream. An embedding
+host can run several such clients and Python protocol callers against the same
+endpoint mapping. Each console processes commands sequentially; other clients
+can inspect or submit work concurrently, and ending one console does not stop
+another client's execution or initialize/reconstruct the shared Runtime.
+The host still owns its event loop and shutdown policy. No socket server,
+cross-process connection or autonomous background scheduler is introduced.
 
 ## Installation and first conversation
 
@@ -97,7 +184,7 @@ uv run dura-agent confirm demo CALL_ID --outcome succeeded --result '"Known answ
 ```
 
 Answer values and confirmation results must be valid, finite JSON. Quote JSON
-strings explicitly; for example, `'"yes"'`, not `'yes'`. The CLI constructs an
+strings explicitly; for example, `'"yes"'`, not `'yes'`. Runtime constructs an
 Answer through the existing Question, preserving its expected kind, version and
 origin. Closed or unknown Questions are rejected.
 

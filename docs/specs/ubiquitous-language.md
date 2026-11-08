@@ -610,12 +610,21 @@ attempts must never change accepted state.
 
 ## Implementation layering
 
-The [CLI](../cli.md) is one inbound client, not the core or its composition root.
-Multiple client types share one host-owned Runtime in the same process. The host
-owns initialization and capability composition; clients receive the existing
-Runtime and delegate execution, answering and confirmation to it. Standalone
-console restarts exercise recovery, not the normal shared-process architecture.
-No new domain concepts are introduced by client or host boundaries.
+The interface layer exposes client interaction protocols and data contracts.
+Concrete clients, including the [CLI](../cli.md), live in a separate module and
+depend on those contracts, not on application Runtime objects, domain objects or
+storage ports. A host-side interface adapter translates protocol requests into
+application operations and projects detached JSON-compatible responses.
+
+Clients and Runtime instances have a many-to-many relationship: one Runtime can
+serve multiple clients, and one client can communicate with multiple Runtimes.
+A host process can own multiple Runtime instances and their initialization and
+capability composition. Each client operation explicitly selects a protocol
+endpoint for its target Runtime; neither a process-global singleton nor a fixed
+client-to-Runtime binding is required. Session and Question identifiers alone do
+not identify that endpoint. Standalone console restarts exercise recovery, not
+the normal shared-process architecture. No new domain concepts are introduced
+by client or host boundaries.
 
 The optional [Copilot adapter](../copilot.md) uses LiteLLM for a single model
 completion. Tool execution, outcome confirmation and durable continuation remain
@@ -630,7 +639,8 @@ records, waiting states, or extension bundles:
 | `application/` | Execution, Policy sequencing, recovery and storage/effect ports |
 | `extensions/` | Application-level declaration validation and capability composition |
 | `infrastructure/` | Application port implementations: SQLite history, admission, leases and effect evidence; optional Copilot provider |
-| `clients/` | Input/output adapters using the same injected Runtime; CLI is the first client |
+| `interfaces/` | Pure interaction protocols and data contracts; a host-side adapter exposes an existing Runtime through them |
+| `dura_agent_client/` (sibling package) | Concrete clients using only the public interaction protocol; CLI is the first client |
 | `bootstrap.py` / `__main__.py` | Standalone process composition and lifecycle, separate from clients |
 | `codec.py` | Lossless record encoding without business transitions |
 | `testing.py` | Scripted provider and a factory for the real adapter |
