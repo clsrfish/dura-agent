@@ -35,7 +35,7 @@ end note
 
 ' @contract repository ARC-001 RUN-008 SES-004
 Store --|> Repository : extends
-Runtime --> Store : fenced commits\ninbox / snapshots / leases
+Runtime -right-> Store : fenced commits\ninbox / snapshots / leases
 note bottom of Repository
   Atomic creation and committed history.
   Detached reads; reconstruct by replay.
@@ -49,8 +49,6 @@ Host -down-> Runtime : hosts / invokes
 Host -right-> Adapter : composes via bootstrap
 Adapter ..|> Port : implements
 Adapter ..|> Store : implements storage
-' Layout only: keep the complete Service above the Harness.
-Adapter -[hidden]down-> Runtime
 ' @contract-end
 
 ' @contract clients ARC-003 ARC-004

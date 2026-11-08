@@ -1160,3 +1160,6 @@ namespaces from independently installed distributions: in particular, the
 Service-owned public protocol is a separate wheel, not part of the host wheel.
 Its ownership layers read from top to bottom: Clients, Service, then Harness.
 Hidden layout links constrain placement only; they do not declare dependencies.
+The Call lifecycle reads left to right, keeping prerequisite wait/resume loops
+beside their owning states. Reduce crossings without removing transitions or
+associations, and keep relationship labels clear of other lines.

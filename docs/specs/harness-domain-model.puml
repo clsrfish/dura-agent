@@ -87,11 +87,11 @@ Profile .down.> Session : supplies initial choices
 ' @contract-end
 ' @contract events EVT-001 SES-001 SES-002
 Session "1" *-- "1..*" Event : accepted record
-CallRequestEvent -up-|> Event
-ToolAssignmentEvent -up-|> Event
-FinalResultEvent -up-|> Event
-Question -up-|> Event
-Answer -up-|> Event
+CallRequestEvent --|> Event
+ToolAssignmentEvent --|> Event
+FinalResultEvent --|> Event
+Question --|> Event
+Answer --|> Event
 ' @contract-end
 ' @contract calls CAL-001
 Session "1" *-- "0..*" Call : owns requested work

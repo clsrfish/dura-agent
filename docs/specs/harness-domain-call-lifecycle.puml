@@ -2,10 +2,9 @@
 title Call lifecycle - meaning derived from accepted Events
 hide empty description
 skinparam shadowing false
-top to bottom direction
-skinparam nodesep 50
-skinparam ranksep 55
-skinparam linetype polyline
+left to right direction
+skinparam nodesep 25
+skinparam ranksep 25
 
 state Admission <<choice>>
 state "Call\nready to progress" as Ready
@@ -18,50 +17,50 @@ state "Final result\nfailed" as Failed
 
 ' @contract request CAL-001
 [*] --> Admission : Call request accepted
-Admission -down-> Ready : [prerequisites complete]
+Admission --> Ready : [prerequisites complete]
 ' @contract-end
 ' @contract dependent-request DEP-004
-Admission -[norank]-> Waiting : [Child Call;\nprerequisites pending]
+Admission --> Waiting : [Child Call;\nprerequisites pending]
 ' @contract-end
 ' @contract wait DEP-003
-Ready --> Waiting : wait for prerequisites
+Ready -up-> Waiting : wait for prerequisites
 Waiting --> Waiting : some complete
 Waiting -[norank]-> Ready : prerequisites complete
 ' @contract-end
 ' @contract consumer-wait DEP-003 CAL-003
-Dispatched --> ConsumerWaiting : consumer child wait
+Dispatched -up-> ConsumerWaiting : consumer child wait
 ConsumerWaiting --> ConsumerWaiting : some complete
 ConsumerWaiting -[norank]-> Dispatched : resume consumer
 Waiting -[hidden]down-> ConsumerWaiting
 ' @contract-end
 ' @contract assign CAL-002 CAL-003
-Ready -down-> Dispatched : assign Tool Call
+Ready --> Dispatched : assign Tool Call
 ' @contract-end
 ' @contract model-success CAL-001 DEP-003
-Ready -[norank]-> Succeeded : accept Model success
+Ready --> Succeeded : accept Model success
 ' @contract-end
 ' @contract rejection POL-001 DEP-006
-Ready -[norank]-> Failed : reject / abandon
+Ready --> Failed : reject / abandon
 ' @contract-end
 ' @contract execution-failure CAL-003 RUN-006
-Ready -[norank]-> Failed : execution failure
+Ready --> Failed : execution failure
 ' @contract-end
 ' @contract tool-success CAL-003 CAL-004
-Dispatched -[norank]-> Succeeded : accept Tool success
+Dispatched --> Succeeded : accept Tool success
 ' @contract-end
 ' @contract tool-failure CAL-004 RUN-007
-Dispatched -[norank]-> Failed : failure / timeout
+Dispatched --> Failed : failure / timeout
 ' @contract-end
 ' @contract uncertain RUN-004
 Ready --> Unresolved : finalization uncertainty
-Dispatched -down-> Unresolved : effect / finalization\nuncertainty
+Dispatched --> Unresolved : effect / finalization\nuncertainty
 ' @contract-end
 ' @contract confirmation RUN-004
 Unresolved --> Succeeded : confirm success
 Unresolved --> Failed : confirm failure
 ' @contract-end
 ' @contract abandonment DEP-006
-Waiting -[norank]-> Failed : queued abandonment
+Waiting --> Failed : queued abandonment
 ' @contract-end
 ' @contract final CAL-001 CAL-004
 Succeeded --> [*]
