@@ -67,13 +67,13 @@ def store_proxy():
 
 @pytest.fixture
 def make_session():
-    from duraagent.harness.domain import Session, SessionChoices, SessionCreated
+    from duraagent.harness.domain import Session, SessionChoices, SessionCreatedEvent
     from duraagent.harness.extensions.api import SessionBinding
 
     def create(*events, session_id="session", config=None, binding=None, metadata=None):
         return Session.replay(
             (
-                SessionCreated(
+                SessionCreatedEvent(
                     session_id=session_id,
                     config=config or SessionChoices(max_operations_per_run=16),
                     binding=binding or SessionBinding(),
@@ -88,10 +88,10 @@ def make_session():
 
 @pytest.fixture
 def finish_model():
-    from duraagent.harness.domain import ModelResult
+    from duraagent.harness.domain import ModelResultEvent
 
     def result(request, *, content="done", outcome="succeeded", **fields):
-        return ModelResult(
+        return ModelResultEvent(
             session_id=request.session_id,
             call_id=request.call_id,
             outcome=outcome,
@@ -104,12 +104,17 @@ def finish_model():
 
 @pytest.fixture
 def tool_session(make_session, finish_model):
-    from duraagent.harness.domain import ModelCallRequest, ToolAssignment, ToolProposal, UserInput
+    from duraagent.harness.domain import (
+        ModelCallRequestEvent,
+        ToolAssignmentEvent,
+        ToolProposal,
+        UserInputEvent,
+    )
     from duraagent.harness.runtime import AssignmentTerms
 
-    model = ModelCallRequest(session_id="session")
+    model = ModelCallRequestEvent(session_id="session")
     session = make_session(
-        UserInput(session_id="session", content="Read the value"),
+        UserInputEvent(session_id="session", content="Read the value"),
         model,
         finish_model(
             model,
@@ -119,7 +124,7 @@ def tool_session(make_session, finish_model):
     )
     request = session.next_request()
     session = session.accept(request)
-    dispatch = ToolAssignment(
+    dispatch = ToolAssignmentEvent(
         session_id=session.session_id,
         call_id=request.call_id,
         tool_name=request.name,
@@ -131,10 +136,12 @@ def tool_session(make_session, finish_model):
 
 @pytest.fixture
 def policy_session(make_session):
-    from duraagent.harness.domain import ModelCallRequest
+    from duraagent.harness.domain import ModelCallRequestEvent
     from duraagent.harness.extensions.api import InterceptorBinding, SessionBinding
 
-    request = ModelCallRequest(session_id="session", call_id="parent", correlation_id="interaction")
+    request = ModelCallRequestEvent(
+        session_id="session", call_id="parent", correlation_id="interaction"
+    )
     binding = SessionBinding(
         interceptors=(
             InterceptorBinding(

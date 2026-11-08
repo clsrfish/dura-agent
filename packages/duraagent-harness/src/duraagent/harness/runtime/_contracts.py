@@ -7,16 +7,17 @@ from typing import Protocol
 
 from duraagent.harness.domain import (
     Call,
-    ContributedFact,
-    ModelResult,
-    Question,
-    ToolAssignment,
+    ContributedEvent,
+    ModelResultEvent,
+    QuestionEvent,
+    ToolAssignmentEvent,
     ToolProposal,
     ToolReceipt,
 )
-from duraagent.harness.domain._model_input import ModelInput
-from duraagent.harness.domain._records import CallRequest, Fact, new_id
 from duraagent.harness.domain._validation import Json, nonblank
+from duraagent.harness.domain.events import CallRequestEvent, Event, new_id
+from duraagent.harness.domain.model_input import ModelInput
+from duraagent.harness.domain.repositories import HistoryEntry
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -42,13 +43,13 @@ class ModelResponse:
             "tool_calls",
         }
 
-    def final_result(self) -> ModelResult:
+    def final_result(self) -> ModelResultEvent:
         if not self.definitive:
             raise ValueError("An incomplete model report requires Outcome confirmation")
         return self._validated_output()
 
-    def _validated_output(self) -> ModelResult:
-        return ModelResult(
+    def _validated_output(self) -> ModelResultEvent:
+        return ModelResultEvent(
             session_id=self.session_id,
             call_id=self.call_id,
             outcome=self.outcome,
@@ -64,24 +65,24 @@ type Report = ModelResponse | ToolReceipt
 @dataclass(frozen=True, kw_only=True)
 class ChildCallRequest:
     key: str
-    request: CallRequest
+    request: CallRequestEvent
 
     def __post_init__(self):
         nonblank(self.key, "child call site")
-        if not isinstance(self.request, CallRequest):
+        if not isinstance(self.request, CallRequestEvent):
             raise ValueError("Child work requires a Call request")
 
 
 @dataclass(frozen=True, kw_only=True)
 class Continue:
-    facts: tuple[Fact, ...] = ()
+    events: tuple[Event, ...] = ()
     children: tuple[ChildCallRequest, ...] = ()
 
 
 @dataclass(frozen=True, kw_only=True)
 class Reject:
     reason: str
-    facts: tuple[Fact, ...] = ()
+    events: tuple[Event, ...] = ()
 
     def __post_init__(self):
         nonblank(self.reason, "rejection reason")
@@ -90,7 +91,7 @@ class Reject:
 @dataclass(frozen=True, kw_only=True)
 class Wait:
     dependencies: tuple[str, ...]
-    facts: tuple[Fact, ...] = ()
+    events: tuple[Event, ...] = ()
     children: tuple[ChildCallRequest, ...] = ()
 
     def __post_init__(self):
@@ -106,21 +107,21 @@ type Decision = Continue | Reject | Wait
 @dataclass(frozen=True, kw_only=True)
 class CallContext:
     session_id: str
-    request: CallRequest
+    request: CallRequestEvent
     parent: Call | None = None
     children: tuple[Call, ...] = ()
-    assignment: ToolAssignment | None = None
+    assignment: ToolAssignmentEvent | None = None
     model_input: ModelInput | None = None
     result: Report | None = None
-    facts: tuple[ContributedFact, ...] = ()
+    events: tuple[ContributedEvent, ...] = ()
     origin_id: str | None = None
     origin_version: str | None = None
     phase: str = "before"
 
-    def fact(self, name: str, value: Json) -> ContributedFact:
+    def event(self, name: str, value: Json) -> ContributedEvent:
         if self.origin_id is None or self.origin_version is None:
-            raise ValueError("Only a bound interceptor may propose contributed Facts")
-        return ContributedFact(
+            raise ValueError("Only a bound interceptor may propose contributed Events")
+        return ContributedEvent(
             session_id=self.session_id,
             call_id=self.request.call_id,
             origin_id=self.origin_id,
@@ -134,20 +135,20 @@ class CallContext:
 
     def question(
         self, name: str, value: Json, *, answer_kind: str, answer_version: int
-    ) -> Question:
-        fact = self.fact(name, value)
-        return Question(
-            session_id=fact.session_id,
-            call_id=fact.call_id,
-            origin_id=fact.origin_id,
-            origin_version=fact.origin_version,
-            hook=fact.hook,
-            phase=fact.phase,
-            name=fact.name,
-            value=fact.value,
+    ) -> QuestionEvent:
+        event = self.event(name, value)
+        return QuestionEvent(
+            session_id=event.session_id,
+            call_id=event.call_id,
+            origin_id=event.origin_id,
+            origin_version=event.origin_version,
+            hook=event.hook,
+            phase=event.phase,
+            name=event.name,
+            value=event.value,
             answer_kind=answer_kind,
             answer_version=answer_version,
-            correlation_id=fact.correlation_id,
+            correlation_id=event.correlation_id,
         )
 
 
@@ -158,22 +159,15 @@ class RunContext:
 
 
 @dataclass(frozen=True, kw_only=True)
-class HistoryEntry:
-    index: int
-    fact: Fact
-    recorded_at: datetime
-
-
-@dataclass(frozen=True, kw_only=True)
 class SessionSnapshot:
     history: tuple[HistoryEntry, ...]
-    pending_inputs: tuple[Fact, ...]
+    pending_inputs: tuple[Event, ...]
 
 
 @dataclass(frozen=True, kw_only=True)
 class Admission:
     created: bool
-    item: Fact | ToolReceipt
+    item: Event | ToolReceipt
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -203,11 +197,11 @@ class SessionBindingError(ValueError):
 
 
 class QuestionNotOpenError(ValueError):
-    """The requested Question is not open in this Session."""
+    """The requested QuestionEvent is not open in this Session."""
 
 
 class AnswerRejectedError(ValueError):
-    """An Answer cannot be admitted against accepted state and earlier queued inputs."""
+    """An AnswerEvent cannot be admitted against accepted state and earlier queued inputs."""
 
 
 class ConfirmationRejectedError(ValueError):

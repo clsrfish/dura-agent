@@ -9,12 +9,12 @@ from pathlib import Path
 import pytest
 
 from duraagent.harness.domain import (
-    Answer,
-    Question,
+    AnswerEvent,
+    QuestionEvent,
     Session,
-    ToolAssignment,
-    ToolCallRequest,
-    ToolResult,
+    ToolAssignmentEvent,
+    ToolCallRequestEvent,
+    ToolResultEvent,
 )
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 
@@ -55,7 +55,7 @@ def application(tmp_path):
 
     def session():
         history = asyncio.run(store.read_history(session_id="approval"))
-        return Session.replay(entry.fact for entry in history)
+        return Session.replay(entry.event for entry in history)
 
     def effects():
         return (
@@ -93,7 +93,7 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
         "arguments": {"left": 2, "right": 3},
     }
     assert [entry["kind"] for entry in effects()] == ["model"]
-    assert not any(isinstance(fact, ToolAssignment) for fact in session().history)
+    assert not any(isinstance(event, ToolAssignmentEvent) for event in session().history)
 
     before = session().history
     assert command("status", "approval", factory="missing:factory")["questions"] == [question]
@@ -117,7 +117,7 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
         ["model", "tool", "model"] if approved else ["model", "model"]
     )
     assert calls[0]["pid"] != calls[-1]["pid"]
-    tool_results = [fact for fact in session().history if isinstance(fact, ToolResult)]
+    tool_results = [event for event in session().history if isinstance(event, ToolResultEvent)]
     assert len(tool_results) == 1
     assert tool_results[0].outcome == ("succeeded" if approved else "failed")
     if approved:
@@ -131,8 +131,10 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
         )
         assert tool_results[0].result == reason
         assert completed["latest_model_result"]["content"] == f"Denied: {reason}"
-    assert sum(isinstance(fact, ToolAssignment) for fact in session().history) == int(approved)
-    accepted_answer = next(fact for fact in session().history if isinstance(fact, Answer))
+    assert sum(isinstance(event, ToolAssignmentEvent) for event in session().history) == int(
+        approved
+    )
+    accepted_answer = next(event for event in session().history if isinstance(event, AnswerEvent))
     assert accepted_answer.name == "approved" and accepted_answer.data_version == 1
     assert accepted_answer.origin_id == "tool-approval"
 
@@ -155,8 +157,8 @@ def test_approval_is_scoped_to_each_tool_call_not_the_whole_session(application)
     assert [item["kind"] for item in effects()] == ["model", "tool", "model", "model"]
     command("answer", "approval", second_question, "true")
     history = session().history
-    assert sum(isinstance(fact, Question) for fact in history) == 2
-    requests = [fact for fact in history if isinstance(fact, ToolCallRequest)]
+    assert sum(isinstance(event, QuestionEvent) for event in history) == 2
+    requests = [event for event in history if isinstance(event, ToolCallRequestEvent)]
     assert len(requests) == 2 and requests[0].call_id != requests[1].call_id
     assert requests[0].proposal_id == requests[1].proposal_id == "addition"
     assert [item["kind"] for item in effects()].count("tool") == 2

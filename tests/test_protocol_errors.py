@@ -173,7 +173,7 @@ async def test_confirmation_rejection_preserves_state_and_allows_correct_confirm
 async def test_busy_run_stays_pending_but_confirmation_reports_execution_conflict(core):
     endpoint, runtime, store = core
     await endpoint.create(session_id="session", model="github_copilot/model")
-    await runtime.submit_message(session_id="session", content="work", fact_id="input")
+    await runtime.submit_message(session_id="session", content="work", event_id="input")
     assert await store.acquire_run(session_id="session", owner="other", lease_seconds=60)
     try:
         assert (await endpoint.resume(session_id="session"))["state"] == "pending"

@@ -1,4 +1,4 @@
-@startuml extension_composition
+@startuml harness_extensions_api_composition
 ' @boundary extension
 title Extension assembly - validate, compose and bind before execution
 
@@ -53,7 +53,7 @@ else (waiting or rejected)
 endif
 ' @endcontract
 ' @contract commit EXT-004 EXT-006
-:Runtime validates and commits eligible Facts;
+:Runtime validates and commits eligible Events;
 :Publish detached observations after commitment;
 ' @endcontract
 ' @contract return EXT-005

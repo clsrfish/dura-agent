@@ -3,13 +3,12 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Protocol
 
-from duraagent.harness.domain import SessionCreated, ToolReceipt
-from duraagent.harness.domain._records import CallRequest, Fact
+from duraagent.harness.domain import SessionRepository, ToolReceipt
 from duraagent.harness.domain._validation import Json
+from duraagent.harness.domain.events import CallRequestEvent, Event
 
 from ._contracts import (
     Admission,
-    HistoryEntry,
     Report,
     SessionSnapshot,
     StagedResult,
@@ -17,24 +16,16 @@ from ._contracts import (
 )
 
 
-class RuntimeStore(Protocol):
+class RuntimeStore(SessionRepository, Protocol):
     def now(self) -> datetime: ...
 
     async def initialize(self) -> None: ...
-
-    async def create_session(self, *, fact: SessionCreated) -> bool:
-        """Atomically persist creation and return True, or return False without
-        changing an existing Session.
-        """
-        ...
-
-    async def read_history(self, *, session_id: str) -> tuple[HistoryEntry, ...]: ...
 
     async def read_snapshot(self, *, session_id: str) -> SessionSnapshot:
         """Read history and pending inputs from one consistent, read-only snapshot."""
         ...
 
-    async def enqueue(self, *, session_id: str, item: Fact | ToolReceipt) -> Admission:
+    async def enqueue(self, *, session_id: str, item: Event | ToolReceipt) -> Admission:
         """Admit input atomically against history and earlier queued inputs.
 
         State-incompatible Answers raise AnswerRejectedError without changing the inbox.
@@ -42,7 +33,7 @@ class RuntimeStore(Protocol):
         """
         ...
 
-    async def pending_inputs(self, *, session_id: str) -> tuple[Fact, ...]: ...
+    async def pending_inputs(self, *, session_id: str) -> tuple[Event, ...]: ...
 
     async def read_response(self, *, session_id: str, assignment_id: str) -> ToolReceipt | None: ...
 
@@ -69,7 +60,7 @@ class RuntimeStore(Protocol):
         owner: str,
         lease_seconds: float,
         expected_next_index: int,
-        facts: tuple[Fact, ...],
+        events: tuple[Event, ...],
         consume_result: str | None = None,
     ) -> None: ...
 
@@ -78,14 +69,14 @@ class ToolExecutions(Protocol):
     async def read_tool_call(self, *, session_id: str, call_id: str) -> ToolExecution | None: ...
 
     async def claim_tool_call(
-        self, *, session_id: str, request: CallRequest, owner: str
+        self, *, session_id: str, request: CallRequestEvent, owner: str
     ) -> ToolExecution: ...
 
     async def complete_tool_call(
         self,
         *,
         session_id: str,
-        request: CallRequest,
+        request: CallRequestEvent,
         owner: str,
         outcome: str,
         result: Json,

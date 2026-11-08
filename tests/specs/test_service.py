@@ -4,7 +4,6 @@ import asyncio
 import json
 import os
 import sys
-from contextlib import aclosing
 
 import pytest
 from aiohttp import ClientSession, web
@@ -28,7 +27,7 @@ def response(text="done"):
 
 
 @pytest.mark.spec("SVC-001", "RUN-008", "RUN-001")
-@pytest.mark.diagram("service-protocol:rest")
+@pytest.mark.diagram("services-protocol:rest")
 @pytest.mark.parametrize(
     ("runtime_id", "session_id"),
     [
@@ -54,8 +53,17 @@ async def test_rest_resources_preserve_sdk_creation_admission_and_final_results(
     result = await connection.send(session_id=session_id, content="work", input_id="input")
     assert result["latest_model_result"]["content"] == "done"
     history = await connection.history(session_id=session_id)
+    assert all(set(item) == {"index", "recorded_at", "event"} for item in history)
+    assert [item["event"]["record"]["type"] for item in history] == [
+        "SessionCreatedEvent",
+        "UserInputEvent",
+        "ModelCallRequestEvent",
+        "ModelResultEvent",
+    ]
+    assert all(item["event"]["version"] == 1 for item in history)
+    assert history[1]["event"]["record"]["fields"]["event_id"] == "input"
     retry = await connection.send(session_id=session_id, content="ignored", input_id="input")
-    assert retry["admission"] == {"created": False, "fact_id": "input"}
+    assert retry["admission"] == {"created": False, "event_id": "input"}
     assert await connection.history(session_id=session_id) == history
     assert await connection.resume(session_id=session_id) == await connection.status(
         session_id=session_id
@@ -64,10 +72,10 @@ async def test_rest_resources_preserve_sdk_creation_admission_and_final_results(
 
 
 @pytest.mark.spec("SVC-001", "POL-001")
-@pytest.mark.diagram("service-protocol:rest")
+@pytest.mark.diagram("services-protocol:rest")
 @pytest.mark.parametrize("approved", [True, False])
 async def test_network_answers_are_interpreted_by_sdk_policy(make_runtime, serve, approved):
-    """Given a Question, when answered over REST, then SDK Policy decides execution."""
+    """Given a QuestionEvent, when answered over REST, then SDK Policy decides execution."""
 
     class Approval:
         id = "approval"
@@ -79,13 +87,13 @@ async def test_network_answers_are_interpreted_by_sdk_policy(make_runtime, serve
             return {}
 
         async def intercept(self, context):
-            answer = next((fact for fact in context.facts if fact.name == "approved"), None)
+            answer = next((event for event in context.events if event.name == "approved"), None)
             if answer is not None:
                 return Continue() if answer.value else Reject(reason="Denied")
             question = context.question(
                 "permission", None, answer_kind="approved", answer_version=1
             )
-            return Wait(facts=(question,), dependencies=(question.fact_id,))
+            return Wait(events=(question,), dependencies=(question.event_id,))
 
     extension = Extension(
         id="approval", version="1", model_call=CallContributions(interceptors=(Approval(),))
@@ -108,7 +116,7 @@ async def test_network_answers_are_interpreted_by_sdk_policy(make_runtime, serve
 
 
 @pytest.mark.spec("SVC-001", "RUN-004")
-@pytest.mark.diagram("service-protocol:rest")
+@pytest.mark.diagram("services-protocol:rest")
 async def test_network_confirmation_preserves_sdk_outcome_rules(make_runtime, serve):
     """Given uncertain output, when confirmed over REST, then validate without reexecution."""
     provider = MockModelProvider(
@@ -136,7 +144,7 @@ async def test_network_confirmation_preserves_sdk_outcome_rules(make_runtime, se
 
 
 @pytest.mark.spec("SVC-001")
-@pytest.mark.diagram("service-protocol:rest")
+@pytest.mark.diagram("services-protocol:rest")
 @pytest.mark.parametrize(
     "body",
     [
@@ -169,7 +177,7 @@ async def test_invalid_wire_requests_do_not_admit_input(make_runtime, serve, bod
 
 
 @pytest.mark.spec("SVC-002", "ARC-003")
-@pytest.mark.diagram("service-protocol:routing")
+@pytest.mark.diagram("services-protocol:routing")
 async def test_clients_share_instances_and_select_other_runtimes_and_services(
     make_runtime, make_store, serve
 ):
@@ -197,27 +205,84 @@ async def test_clients_share_instances_and_select_other_runtimes_and_services(
     assert rejected.value.code == "runtime_not_found"
 
 
+@pytest.mark.spec("SVC-002", "SVC-003")
+@pytest.mark.diagram("services-protocol:stream")
+async def test_live_subscribers_share_new_events_without_replaying_history(make_runtime, serve):
+    """Given two subscribed clients, when either submits work, then both receive every new Event."""
+    provider = MockModelProvider([response("old"), response("shared"), response("remaining")])
+    runtime, _ = await make_runtime(provider)
+    url = await serve({"main": runtime})
+    first, second = client(url), client(url)
+    await first.create(session_id="session", model="test")
+    await first.send(session_id="session", content="before subscription")
+    before = await first.history(session_id="session")
+    async with second.events(session_id="session") as right:
+        async with first.events(session_id="session") as left:
+            await first.send(session_id="session", content="shared work")
+            expected = (await first.history(session_id="session"))[len(before) :]
+            assert [await asyncio.wait_for(anext(left), timeout=5) for _ in expected] == expected
+            assert [await asyncio.wait_for(anext(right), timeout=5) for _ in expected] == expected
+        await second.send(session_id="session", content="after the other client leaves")
+        remaining = (await second.history(session_id="session"))[len(before) + len(expected) :]
+        assert [await asyncio.wait_for(anext(right), timeout=5) for _ in remaining] == remaining
+    assert len(provider.requests) == 3
+
+
 @pytest.mark.spec("SVC-003")
-@pytest.mark.diagram("service-protocol:stream")
-async def test_websocket_reconnect_replays_ordered_committed_history(make_runtime, serve):
-    """Given a processed cursor, when reconnecting after new work, then replay only later Facts."""
-    runtime, _ = await make_runtime(MockModelProvider([response()]))
+@pytest.mark.diagram("services-protocol:stream")
+async def test_reconnecting_client_pulls_missed_history_and_applies_only_new_pushes(
+    make_runtime, serve
+):
+    """Given an offline client, when reconnecting, then it pulls history before applying pushes."""
+    runtime, _ = await make_runtime(MockModelProvider([response("offline"), response("live")]))
     connection = client(await serve({"main": runtime}))
     await connection.create(session_id="session", model="test")
-    async with aclosing(connection.events(session_id="session")) as stream:
-        first = await asyncio.wait_for(anext(stream), timeout=5)
-        assert first["index"] == 0
-    await connection.send(session_id="session", content="work", input_id="input")
-    expected = (await connection.history(session_id="session"))[1:]
-    async with aclosing(connection.events(session_id="session", after=first["index"])) as stream:
-        actual = [await asyncio.wait_for(anext(stream), timeout=5) for _ in expected]
-    assert actual == expected
+    async with connection.events(session_id="session"):
+        local = await connection.history(session_id="session")
+    await connection.send(session_id="session", content="while disconnected")
+    async with connection.events(session_id="session") as stream:
+        restored = await connection.history(session_id="session")
+        assert len(restored) > len(local)
+        local = restored.copy()
+        await connection.send(session_id="session", content="while connected")
+        expected = await connection.history(session_id="session")
+        for _ in expected[len(restored) :]:
+            item = await asyncio.wait_for(anext(stream), timeout=5)
+            assert item["index"] == len(local)
+            local.append(item)
+        assert local == expected
+
+
+@pytest.mark.spec("SVC-003")
+@pytest.mark.diagram("services-protocol:stream")
+async def test_client_deduplicates_history_and_live_overlap_without_losing_events(
+    make_runtime, serve
+):
+    """Given writes during catch-up, when merging pushes, then local state stays complete."""
+    runtime, _ = await make_runtime(MockModelProvider([response("overlap"), response("live")]))
+    connection = client(await serve({"main": runtime}))
+    await connection.create(session_id="session", model="test")
+    before = await connection.history(session_id="session")
+    async with connection.events(session_id="session") as stream:
+        await connection.send(session_id="session", content="before history read")
+        local = await connection.history(session_id="session")
+        await connection.send(session_id="session", content="after history read")
+        expected = await connection.history(session_id="session")
+        for _ in expected[len(before) :]:
+            item = await asyncio.wait_for(anext(stream), timeout=5)
+            if item["index"] < len(local):
+                assert local[item["index"]] == item
+                continue
+            assert item["index"] == len(local)
+            local.append(item)
+        assert local == expected
+        assert local[-1]["event"]["record"]["fields"]["content"] == "live"
 
 
 @pytest.mark.spec("SVC-003", "RUN-009")
-@pytest.mark.diagram("service-protocol:stream")
+@pytest.mark.diagram("services-protocol:stream")
 async def test_subscription_never_publishes_pending_input_as_accepted_history(make_runtime, serve):
-    """Given a lease-blocked input, when observing progress, then stream only committed Facts."""
+    """Given a lease-blocked input, when observing progress, then stream only committed Events."""
     provider = MockModelProvider([response()])
     runtime, store = await make_runtime(provider)
     url = await serve({"main": runtime})
@@ -227,7 +292,7 @@ async def test_subscription_never_publishes_pending_input_as_accepted_history(ma
     try:
         async with (
             ClientSession() as http,
-            http.ws_connect(connection.session_url("session") + "/events?after=0") as ws,
+            http.ws_connect(connection.session_url("session") + "/events") as ws,
         ):
             await ws.send_json({"type": "authenticate", "token": TOKEN})
             assert await ws.receive_json(timeout=5) == {"type": "checkpoint", "cursor": 0}
@@ -238,22 +303,24 @@ async def test_subscription_never_publishes_pending_input_as_accepted_history(ma
             await store.release_run(session_id="session", owner="held")
             await connection.resume(session_id="session")
             event = await ws.receive_json(timeout=5)
-            assert event["type"] == "fact" and event["item"]["index"] == 1
+            assert event["type"] == "event" and event["item"]["index"] == 1
+            assert event["item"]["event"]["record"]["type"] == "UserInputEvent"
+            assert event["item"]["event"]["record"]["fields"]["event_id"] == "input"
     finally:
         await store.release_run(session_id="session", owner="held")
 
 
 @pytest.mark.spec("SVC-003")
-@pytest.mark.diagram("service-protocol:stream")
-@pytest.mark.parametrize("after", [-2, 1, 100])
-async def test_invalid_websocket_cursor_is_an_explicit_rejection(make_runtime, serve, after):
-    """Given an invalid history position, when subscribing, then reject rather than skip Facts."""
+@pytest.mark.diagram("services-protocol:stream")
+@pytest.mark.parametrize("query", ["after=-1", "after=0", "after=100", "unexpected=value"])
+async def test_live_subscription_rejects_query_parameters(make_runtime, serve, query):
+    """Given subscription query parameters, when connecting, then reject rather than replay."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     connection = client(await serve({"main": runtime}))
     await connection.create(session_id="session", model="test")
     async with (
         ClientSession() as http,
-        http.ws_connect(connection.session_url("session") + f"/events?after={after}") as ws,
+        http.ws_connect(connection.session_url("session") + f"/events?{query}") as ws,
     ):
         await ws.send_json({"type": "authenticate", "token": TOKEN})
         frame = await ws.receive_json(timeout=5)
@@ -261,7 +328,7 @@ async def test_invalid_websocket_cursor_is_an_explicit_rejection(make_runtime, s
 
 
 @pytest.mark.spec("SVC-004", "SVC-002")
-@pytest.mark.diagram("service-protocol:failure", "service-protocol:routing")
+@pytest.mark.diagram("services-protocol:failure", "services-protocol:routing")
 async def test_disconnect_does_not_cancel_shared_sdk_execution(make_runtime, serve):
     """Given a running Call, when its HTTP client disconnects, then shared execution continues."""
     entered, release = asyncio.Event(), asyncio.Event()
@@ -304,7 +371,7 @@ async def test_disconnect_does_not_cancel_shared_sdk_execution(make_runtime, ser
 
 
 @pytest.mark.spec("SVC-004")
-@pytest.mark.diagram("service-protocol:failure")
+@pytest.mark.diagram("services-protocol:failure")
 async def test_internal_failure_is_logged_and_is_not_a_successful_response(
     make_runtime, serve, caplog
 ):
@@ -319,7 +386,7 @@ async def test_internal_failure_is_logged_and_is_not_a_successful_response(
 
 
 @pytest.mark.spec("SVC-005")
-@pytest.mark.diagram("service-protocol:authentication")
+@pytest.mark.diagram("services-protocol:authentication")
 @pytest.mark.parametrize(
     "headers",
     [
@@ -338,7 +405,7 @@ async def test_http_requires_explicit_same_origin_authority(make_runtime, serve,
 
 
 @pytest.mark.spec("SVC-005")
-@pytest.mark.diagram("service-protocol:authentication")
+@pytest.mark.diagram("services-protocol:authentication")
 async def test_websocket_authenticates_before_disclosing_runtime_or_session_existence(
     make_runtime, serve
 ):
@@ -356,7 +423,7 @@ async def test_websocket_authenticates_before_disclosing_runtime_or_session_exis
 
 
 @pytest.mark.spec("SVC-005")
-@pytest.mark.diagram("service-protocol:authentication")
+@pytest.mark.diagram("services-protocol:authentication")
 async def test_websocket_redirect_cannot_forward_host_authority():
     """Given a redirected handshake, when connecting, then no credentials reach another endpoint."""
     received = []
@@ -379,15 +446,15 @@ async def test_websocket_redirect_cannot_forward_host_authority():
         app.router.add_get("/v1/runtimes/main/sessions/session/events", redirect)
         async with (
             TestServer(app) as source,
-            aclosing(client(str(source.make_url("/"))).events(session_id="session")) as stream,
         ):
             with pytest.raises(ServiceError, match="redirect"):
-                await asyncio.wait_for(anext(stream), timeout=5)
+                async with client(str(source.make_url("/"))).events(session_id="session"):
+                    pytest.fail("Redirected subscription must not become ready")
         assert received == []
 
 
 @pytest.mark.spec("SVC-001", "ARC-003")
-@pytest.mark.diagram("service-protocol:rest")
+@pytest.mark.diagram("services-protocol:rest")
 async def test_real_cli_process_uses_service_without_loading_sdk(make_runtime, serve):
     """Given a running Service, when a new CLI process inspects, then it uses only the wire."""
     runtime, _ = await make_runtime(MockModelProvider([]))

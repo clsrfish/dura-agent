@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from duraagent.harness.domain import ModelResult, ToolProposal, ToolResult
+from duraagent.harness.domain import ModelResultEvent, ToolProposal, ToolResultEvent
 from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
 from duraagent.harness.runtime import ModelResponse, create_runtime
 from duraagent.services.testing import create_store
@@ -43,7 +43,7 @@ async def main():
     class Provider:
         async def complete(self, context):
             record("model.jsonl", context.request.call_id)
-            done = any(isinstance(fact, ToolResult) for fact in context.model_input.facts)
+            done = any(isinstance(event, ToolResultEvent) for event in context.model_input.events)
             return ModelResponse(
                 session_id=context.session_id,
                 call_id=context.request.call_id,
@@ -81,10 +81,10 @@ async def main():
         async def append(self, **kwargs):
             await store.append(**kwargs)
             if kwargs.get("consume_result") is not None:
-                for fact in kwargs["facts"]:
-                    if isinstance(fact, ModelResult):
+                for event in kwargs["events"]:
+                    if isinstance(event, ModelResultEvent):
                         barrier("model-final-committed")
-                    elif isinstance(fact, ToolResult):
+                    elif isinstance(event, ToolResultEvent):
                         barrier("tool-final-committed")
 
     ports = Boundaries()
@@ -116,7 +116,7 @@ async def main():
         ),
     )
     await runtime.initialize()
-    await runtime.submit_message(session_id="session", fact_id="input", content="Write")
+    await runtime.submit_message(session_id="session", event_id="input", content="Write")
     barrier("input-admitted")
     if confirm:
         session = await runtime.restore(session_id="session")
@@ -130,18 +130,18 @@ async def main():
     print(
         json.dumps(
             {
-                "facts": [fact.fact_id for fact in session.history],
+                "events": [event.event_id for event in session.history],
                 "active": session.active_call is not None,
                 "blocked": session.active_call is not None and session.active_call.blocked,
                 "model_pending": session.model_pending,
                 "tool_results": [
                     {
-                        "outcome": fact.outcome,
-                        "result": fact.result,
-                        "confirmed": fact.confirmation is not None,
+                        "outcome": event.outcome,
+                        "result": event.result,
+                        "confirmed": event.confirmation is not None,
                     }
-                    for fact in session.history
-                    if isinstance(fact, ToolResult)
+                    for event in session.history
+                    if isinstance(event, ToolResultEvent)
                 ],
             }
         ),

@@ -1,28 +1,44 @@
+import json
+
 import pytest
 
-from duraagent.harness.codec import decode_fact, encode_fact
+from duraagent.harness.codec import decode_event, encode_event
 from duraagent.harness.domain import (
-    ContributedFact,
-    ModelCallRequest,
-    ModelResult,
+    ContributedEvent,
+    Event,
+    ModelCallRequestEvent,
+    ModelResultEvent,
     ToolProposal,
     ToolReceipt,
-    UserInput,
+    UserInputEvent,
 )
 
 
 @pytest.mark.spec("EVT-001")
 def test_event_roundtrip_preserves_owner_identity_and_distinct_causal_roles():
-    """Given an owned fact, when serialized alone, then every causal role survives."""
-    event = UserInput(
+    """Given an owned event, when serialized alone, then every causal role survives."""
+    event = UserInputEvent(
         session_id="s",
-        fact_id="message",
+        event_id="message",
         content="work",
         causation_id="cause",
         correlation_id="interaction",
         dependencies=("prerequisite",),
     )
-    restored = decode_fact(encode_fact(event))
+    restored = decode_event(encode_event(event))
+    assert isinstance(restored, Event)
+    encoded = json.loads(encode_event(event))
+    assert encoded["version"] == 1
+    assert encoded["record"]["type"] == "UserInputEvent"
+    assert encoded["record"]["fields"]["event_id"] == "message"
+    assert set(encoded["record"]["fields"]) == {
+        "session_id",
+        "event_id",
+        "causation_id",
+        "correlation_id",
+        "dependencies",
+        "content",
+    }
     assert restored == event
     assert (restored.causation_id, restored.correlation_id, restored.dependencies) == (
         "cause",
@@ -32,26 +48,36 @@ def test_event_roundtrip_preserves_owner_identity_and_distinct_causal_roles():
 
 
 @pytest.mark.spec("EVT-001")
-@pytest.mark.parametrize("field", ["session_id", "fact_id", "call_id"])
+@pytest.mark.parametrize("version", [0, 2, 3, True, "1", None])
+def test_event_encoding_requires_its_declared_format_version(version):
+    """Given an unsupported encoding version, when decoding, then reject without migration."""
+    data = json.loads(encode_event(UserInputEvent(session_id="s", content="work")))
+    data["version"] = version
+    with pytest.raises(ValueError, match="Unsupported Event encoding"):
+        decode_event(json.dumps(data))
+
+
+@pytest.mark.spec("EVT-001")
+@pytest.mark.parametrize("field", ["session_id", "event_id", "call_id"])
 @pytest.mark.parametrize("value", [None, ""])
-def test_call_fact_requires_its_business_identity(field, value):
+def test_call_event_requires_its_business_identity(field, value):
     """Given a result candidate, when an identity is absent, then construction fails."""
-    fields = dict(session_id="s", fact_id="fact", call_id="call", content="done")
+    fields = dict(session_id="s", event_id="event", call_id="call", content="done")
     fields[field] = value
     with pytest.raises(ValueError):
-        ModelResult(**fields)
+        ModelResultEvent(**fields)
 
 
 @pytest.mark.spec("EVT-002")
 @pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
 @pytest.mark.parametrize("location", ["proposal", "extension", "receipt"])
-def test_nonfinite_json_is_rejected_before_it_can_become_a_fact(number, location):
+def test_nonfinite_json_is_rejected_before_it_can_become_a_event(number, location):
     """Given nonfinite nested data, when proposed for persistence, then it is rejected."""
     with pytest.raises(ValueError):
         if location == "proposal":
             ToolProposal(proposal_id="tool", name="read", arguments={"nested": [number]})
         elif location == "extension":
-            ContributedFact(
+            ContributedEvent(
                 session_id="s",
                 call_id="call",
                 origin_id="policy",
@@ -89,19 +115,19 @@ def test_model_cannot_propose_an_unidentifiable_tool_call():
         {"outcome": "unknown", "content": "maybe"},
     ],
 )
-def test_model_outcomes_cannot_express_contradictory_facts(fields):
+def test_model_outcomes_cannot_express_contradictory_events(fields):
     """Given a model outcome, when success and failure conflict, then it is rejected."""
     with pytest.raises(ValueError):
-        ModelResult(session_id="s", call_id="call", **fields)
+        ModelResultEvent(session_id="s", call_id="call", **fields)
 
 
 @pytest.mark.spec("CAL-004")
 @pytest.mark.terms("Model Call")
-@pytest.mark.diagram("domain:proposal")
+@pytest.mark.diagram("harness-domain-model:proposal")
 def test_successful_model_output_may_request_tools_without_text():
     """Given a tool proposal, when text is empty, then successful output remains valid."""
-    request = ModelCallRequest(session_id="s")
-    result = ModelResult(
+    request = ModelCallRequestEvent(session_id="s")
+    result = ModelResultEvent(
         session_id="s",
         call_id=request.call_id,
         content="",
@@ -114,7 +140,7 @@ def test_successful_model_output_may_request_tools_without_text():
 
 @pytest.mark.spec("CAL-002", "CAL-004")
 @pytest.mark.terms("Tool proposal")
-@pytest.mark.diagram("domain:proposal")
+@pytest.mark.diagram("harness-domain-model:proposal")
 def test_one_model_response_cannot_reuse_a_proposal_identity():
     """Given duplicate identities in one response, when proposing a Final result, then reject it."""
     proposals = (
@@ -122,4 +148,4 @@ def test_one_model_response_cannot_reuse_a_proposal_identity():
         ToolProposal(proposal_id="same", name="read", arguments={"key": "b"}),
     )
     with pytest.raises(ValueError):
-        ModelResult(session_id="session", call_id="model", content="", tool_calls=proposals)
+        ModelResultEvent(session_id="session", call_id="model", content="", tool_calls=proposals)

@@ -13,7 +13,13 @@ import _service_harness as bootstrap
 import httpx
 import pytest
 
-from duraagent.harness.domain import Answer, ModelSettings, Session, SessionChoices, ToolProposal
+from duraagent.harness.domain import (
+    AnswerEvent,
+    ModelSettings,
+    Session,
+    SessionChoices,
+    ToolProposal,
+)
 from duraagent.harness.extensions.api import BoundTool, CallContributions, Extension, ToolDefinition
 from duraagent.harness.runtime import (
     AssignmentTerms,
@@ -87,7 +93,7 @@ def install_extension(monkeypatch):
 
 def restored(store):
     history = asyncio.run(store.read_history(session_id="demo"))
-    return Session.replay(entry.fact for entry in history)
+    return Session.replay(entry.event for entry in history)
 
 
 def test_create_send_and_idempotent_resume_use_fixed_choices(invoke, store, provider):
@@ -109,7 +115,7 @@ def test_create_send_and_idempotent_resume_use_fixed_choices(invoke, store, prov
     code, report, error = invoke("send", "demo", "2 + 3?", "--input-id", "message-1")
     assert code == 0 and not error
     assert report["latest_model_result"]["content"] == "5"
-    assert report["admission"] == {"created": True, "fact_id": "message-1"}
+    assert report["admission"] == {"created": True, "event_id": "message-1"}
     original = restored(store).history
     code, report, _ = invoke("send", "demo", "ignored replacement", "--input-id", "message-1")
     assert code == 0 and not report["admission"]["created"]
@@ -121,7 +127,7 @@ def test_create_send_and_idempotent_resume_use_fixed_choices(invoke, store, prov
     code, history, _ = invoke("history", "demo")
     assert code == 0 and len(history) == len(original)
     assert [entry["index"] for entry in history] == list(range(len(history)))
-    assert history[-1]["fact"]["record"]["type"] == "ModelResult"
+    assert history[-1]["event"]["record"]["type"] == "ModelResultEvent"
 
 
 @pytest.mark.parametrize("command", ["send", "resume", "status", "history", "answer", "confirm"])
@@ -149,7 +155,7 @@ def test_lease_competition_reports_pending_admission(invoke, store, provider):
     assert asyncio.run(store.acquire_run(session_id="demo", owner="other", lease_seconds=60))
     code, report, _ = invoke("send", "demo", "queued", "--input-id", "queued")
     assert code == 3 and report["state"] == "pending"
-    assert report["pending_inputs"] == [{"fact_id": "queued", "type": "UserInput"}]
+    assert report["pending_inputs"] == [{"event_id": "queued", "type": "UserInputEvent"}]
     assert requests == []
     assert invoke("status", "demo")[1]["state"] == "pending"
     asyncio.run(store.release_run(session_id="demo", owner="other"))
@@ -165,13 +171,13 @@ class Approval:
     binding: ClassVar[dict[str, object]] = {}
 
     async def intercept(self, context):
-        answer = next((fact for fact in context.facts if isinstance(fact, Answer)), None)
+        answer = next((event for event in context.events if isinstance(event, AnswerEvent)), None)
         if answer is not None:
             return Continue() if answer.value else Reject(reason="Permission denied")
         question = context.question(
             "permission", {"prompt": "Continue?"}, answer_kind="decision", answer_version=7
         )
-        return Wait(facts=(question,), dependencies=(question.fact_id,))
+        return Wait(events=(question,), dependencies=(question.event_id,))
 
 
 @pytest.mark.parametrize("approved", [True, False])
@@ -199,7 +205,7 @@ def test_question_answers_preserve_protocol_and_resume(
     assert code == (0 if approved else 1)
     assert report["state"] == ("idle" if approved else "failed")
     assert report["questions"] == [] and len(requests) == int(approved)
-    answer = next(fact for fact in restored(store).history if isinstance(fact, Answer))
+    answer = next(event for event in restored(store).history if isinstance(event, AnswerEvent))
     assert answer.name == "decision" and answer.data_version == 7
     assert answer.origin_id == "approval" and answer.question_id == question["question_id"]
     assert invoke(*flags, "answer", "demo", question["question_id"], "true")[0] == 1

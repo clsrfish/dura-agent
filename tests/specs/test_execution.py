@@ -3,15 +3,15 @@ from dataclasses import dataclass
 import pytest
 
 from duraagent.harness.domain import (
-    ContributedFact,
-    ModelCallRequest,
-    ModelResult,
+    ContributedEvent,
+    ModelCallRequestEvent,
+    ModelResultEvent,
     ModelSettings,
-    PrerequisitesRequired,
+    PrerequisitesRequiredEvent,
     Profile,
-    Question,
+    QuestionEvent,
     SessionChoices,
-    UserInput,
+    UserInputEvent,
 )
 from duraagent.harness.extensions.api import (
     BoundTool,
@@ -67,19 +67,21 @@ def test_wait_requires_a_real_prerequisite():
 
 @pytest.mark.spec("POL-001", "DEP-006")
 @pytest.mark.diagram(
-    "execution-recovery:reject", "call-lifecycle:rejection", "call-progress:reject"
+    "harness-runtime-execution-recovery:reject",
+    "harness-domain-call-lifecycle:rejection",
+    "harness-call-progress:reject",
 )
-async def test_rejection_commits_facts_and_abandons_children_without_model_execution(make_runtime):
+async def test_rejection_commits_events_and_abandons_children_without_model_execution(make_runtime):
     """Given queued child work, when a later policy rejects, then parent and child fail together."""
 
     def propose(context):
-        child = ModelCallRequest(session_id=context.session_id, prompt="Prepare")
+        child = ModelCallRequestEvent(session_id=context.session_id, prompt="Prepare")
         return Continue(children=(ChildCallRequest(key="prepare", request=child),))
 
     first = InterceptorStub(propose, phases=("before",))
     second = InterceptorStub(
         lambda context: Reject(
-            reason="Not permitted", facts=(context.fact("denied", {"reason": "policy"}),)
+            reason="Not permitted", events=(context.event("denied", {"reason": "policy"}),)
         ),
         phases=("before",),
     )
@@ -97,8 +99,8 @@ async def test_rejection_commits_facts_and_abandons_children_without_model_execu
     assert all(call.outcome == "failed" for call in session.calls.values())
     parent = next(call for call in session.calls.values() if call.parent is None)
     child = next(call for call in session.calls.values() if call.parent is not None)
-    assert child.result.causation_id == parent.result.fact_id
-    assert session.contributed_facts[-1].name == "denied"
+    assert child.result.causation_id == parent.result.event_id
+    assert session.contributed_events[-1].name == "denied"
     assert session.active_call is None
 
 
@@ -106,14 +108,14 @@ async def test_rejection_commits_facts_and_abandons_children_without_model_execu
 @pytest.mark.architecture("Runtime")
 @pytest.mark.terms("Answer", "Policy")
 @pytest.mark.diagram(
-    "domain:policy",
-    "domain:questions",
-    "question-lifecycle:answer",
-    "execution-recovery:wait",
-    "execution-recovery:continue",
-    "execution-recovery:prerequisite-wait",
-    "call-progress:policy",
-    "call-progress:wait",
+    "harness-domain-model:policy",
+    "harness-domain-model:questions",
+    "harness-domain-question-lifecycle:answer",
+    "harness-runtime-execution-recovery:wait",
+    "harness-runtime-execution-recovery:continue",
+    "harness-runtime-execution-recovery:prerequisite-wait",
+    "harness-call-progress:policy",
+    "harness-call-progress:wait",
 )
 @pytest.mark.parametrize("approved", [False, True])
 async def test_wait_reenters_policy_and_only_committed_reply_allows_execution(
@@ -125,12 +127,12 @@ async def test_wait_reenters_policy_and_only_committed_reply_allows_execution(
     def decide(context):
         phases.append(context.phase)
         if context.phase == "after":
-            return Continue(facts=(context.fact("usage", {"calls": 1}),))
-        answer = next((event for event in context.facts if event.name == "approved"), None)
+            return Continue(events=(context.event("usage", {"calls": 1}),))
+        answer = next((event for event in context.events if event.name == "approved"), None)
         if answer is not None:
             return Continue() if answer.value else Reject(reason="Permission denied")
         inquiry = context.question("approval", None, answer_kind="approved", answer_version=1)
-        return Wait(facts=(inquiry,), dependencies=(inquiry.fact_id,))
+        return Wait(events=(inquiry,), dependencies=(inquiry.event_id,))
 
     extension = policy_extension(InterceptorStub(decide))
     provider = MockModelProvider([response()])
@@ -152,13 +154,17 @@ async def test_wait_reenters_policy_and_only_committed_reply_allows_execution(
     assert phases == ["before", "before"] + (["after"] if approved else [])
     assert len(provider.requests) == int(approved)
     assert finished.active_call is None
-    assert isinstance(finished.history[-1], ModelResult)
+    assert isinstance(finished.history[-1], ModelResultEvent)
     assert finished.history[-1].outcome == ("succeeded" if approved else "failed")
-    assert [event.name for event in finished.contributed_facts].count("usage") == int(approved)
+    assert [event.name for event in finished.contributed_events].count("usage") == int(approved)
 
 
 @pytest.mark.spec("POL-002", "RUN-004")
-@pytest.mark.diagram("domain:policy", "call-progress:after", "execution-recovery:after-failure")
+@pytest.mark.diagram(
+    "harness-domain-model:policy",
+    "harness-call-progress:after",
+    "harness-runtime-execution-recovery:after-failure",
+)
 @pytest.mark.parametrize(
     "violation", ["reject", "wait", "child", "change-result", "question", "answer", "lifecycle"]
 )
@@ -172,18 +178,18 @@ async def test_after_policy_cannot_retroactively_control_execution(make_runtime,
         if violation == "reject":
             return Reject(reason="Too late")
         if violation == "wait":
-            return Wait(dependencies=(context.request.fact_id,))
+            return Wait(dependencies=(context.request.event_id,))
         if violation == "lifecycle":
-            return Continue(facts=(ModelCallRequest(session_id=context.session_id),))
+            return Continue(events=(ModelCallRequestEvent(session_id=context.session_id),))
         if violation in {"question", "answer"}:
             question = context.question("late", None, answer_kind="answer", answer_version=1)
             return Continue(
-                facts=(question if violation == "question" else question.answer("answer", True),)
+                events=(question if violation == "question" else question.answer("answer", True),)
             )
         return Continue(
             children=(
                 ChildCallRequest(
-                    key="late", request=ModelCallRequest(session_id=context.session_id)
+                    key="late", request=ModelCallRequestEvent(session_id=context.session_id)
                 ),
             )
         )
@@ -207,7 +213,7 @@ async def test_after_policy_cannot_retroactively_control_execution(make_runtime,
 
 
 @pytest.mark.spec("MOD-002")
-@pytest.mark.diagram("call-progress:policy")
+@pytest.mark.diagram("harness-call-progress:policy")
 async def test_policy_cannot_mutate_the_prepared_model_input(make_runtime):
     """Given bound input, when policy changes it, then Provider execution is prevented."""
 
@@ -229,7 +235,7 @@ async def test_policy_cannot_mutate_the_prepared_model_input(make_runtime):
 
 @pytest.mark.spec("PRO-002")
 @pytest.mark.terms("Profile", "Session")
-@pytest.mark.diagram("domain:profile")
+@pytest.mark.diagram("harness-domain-model:profile")
 async def test_restore_keeps_creation_settings_and_rejects_changed_execution_binding(make_runtime):
     """Given a stored Session, when defaults change, then its original settings still apply."""
     original = SessionChoices(max_operations_per_run=3, system_prompt="Original")
@@ -249,7 +255,7 @@ async def test_restore_keeps_creation_settings_and_rejects_changed_execution_bin
 
 
 @pytest.mark.spec("RUN-008")
-@pytest.mark.diagram("execution-recovery:creation")
+@pytest.mark.diagram("harness-runtime-execution-recovery:creation")
 async def test_storage_creation_reports_one_winner_without_replacing_initial_choices(
     make_store, make_session
 ):
@@ -258,16 +264,16 @@ async def test_storage_creation_reports_one_winner_without_replacing_initial_cho
     second = make_session(metadata={"title": "Changed"}).history[0]
     store = make_store()
     await store.initialize()
-    assert await store.create_session(fact=first) is True
+    assert await store.create_session(event=first) is True
     resumed = make_store()
-    assert await resumed.create_session(fact=second) is False
-    assert tuple(entry.fact for entry in await resumed.read_history(session_id="session")) == (
+    assert await resumed.create_session(event=second) is False
+    assert tuple(entry.event for entry in await resumed.read_history(session_id="session")) == (
         first,
     )
 
 
 @pytest.mark.spec("RUN-008", "PRO-002")
-@pytest.mark.diagram("execution-recovery:creation")
+@pytest.mark.diagram("harness-runtime-execution-recovery:creation")
 async def test_strict_creation_rejects_existence_before_execution_binding_mismatch(make_runtime):
     """Given a stored Session, when a differently bound creator requests it, then reject reuse."""
     original, _ = await make_runtime(MockModelProvider([]))
@@ -288,12 +294,12 @@ async def test_strict_creation_rejects_existence_before_execution_binding_mismat
 
 
 @pytest.mark.spec("RUN-009")
-@pytest.mark.diagram("execution-recovery:inspection")
+@pytest.mark.diagram("harness-runtime-execution-recovery:inspection")
 async def test_inspection_observes_pending_or_committed_input_without_executing(make_runtime):
     """Given queued input and an owner, when an incompatible reader inspects, then only read."""
     provider = MockModelProvider([response()])
     writer, store = await make_runtime(provider)
-    await writer.submit_message(session_id="session", content="Work", fact_id="input")
+    await writer.submit_message(session_id="session", content="Work", event_id="input")
     reader, _ = await make_runtime(
         MockModelProvider([]),
         extensions=(policy_extension(InterceptorStub(lambda context: Continue())),),
@@ -302,10 +308,10 @@ async def test_inspection_observes_pending_or_committed_input_without_executing(
     assert await store.acquire_run(session_id="session", owner="held", lease_seconds=60)
     try:
         session, pending = await reader.inspect_state(session_id="session")
-        assert session.history == tuple(entry.fact for entry in before.history)
+        assert session.history == tuple(entry.event for entry in before.history)
         assert pending == before.pending_inputs
-        assert [fact.fact_id for fact in pending] == ["input"]
-        assert "input" not in {fact.fact_id for fact in session.history}
+        assert [event.event_id for event in pending] == ["input"]
+        assert "input" not in {event.event_id for event in session.history}
         assert provider.requests == []
         assert await store.read_snapshot(session_id="session") == before
         assert not await store.acquire_run(session_id="session", owner="other", lease_seconds=60)
@@ -314,21 +320,21 @@ async def test_inspection_observes_pending_or_committed_input_without_executing(
     await writer.run(session_id="session")
     completed, pending = await reader.inspect_state(session_id="session")
     assert pending == ()
-    assert "input" in {fact.fact_id for fact in completed.history}
+    assert "input" in {event.event_id for event in completed.history}
     assert completed.history[-1].content == "done"
     assert len(provider.requests) == 1
 
 
 @pytest.mark.spec("RUN-001", "DEP-003")
-@pytest.mark.diagram("execution-recovery:admission")
+@pytest.mark.diagram("harness-runtime-execution-recovery:admission")
 async def test_conflicting_answer_is_rejected_against_an_already_pending_answer(make_runtime):
     """Given a queued Answer, when another arrives before execution, then admission rejects it."""
 
     def decide(context):
-        if any(fact.name == "approved" for fact in context.facts):
+        if any(event.name == "approved" for event in context.events):
             return Continue()
         question = context.question("approval", None, answer_kind="approved", answer_version=1)
-        return Wait(facts=(question,), dependencies=(question.fact_id,))
+        return Wait(events=(question,), dependencies=(question.event_id,))
 
     extension = policy_extension(InterceptorStub(decide, phases=("before",)))
     provider = MockModelProvider([response()])
@@ -343,19 +349,19 @@ async def test_conflicting_answer_is_rejected_against_an_already_pending_answer(
     with pytest.raises(AnswerRejectedError):
         await resumed.submit_event(second)
     await resumed.submit_event(first)
-    assert [fact.fact_id for fact in await store.pending_inputs(session_id="session")] == [
-        first.fact_id
+    assert [event.event_id for event in await store.pending_inputs(session_id="session")] == [
+        first.event_id
     ]
     await resumed.run(session_id="session")
     finished = await resumed.restore(session_id="session")
-    assert first.fact_id in {fact.fact_id for fact in finished.history}
-    assert second.fact_id not in {fact.fact_id for fact in finished.history}
+    assert first.event_id in {event.event_id for event in finished.history}
+    assert second.event_id not in {event.event_id for event in finished.history}
     assert finished.history[-1].content == "done" and len(provider.requests) == 1
 
 
 @pytest.mark.spec("PRO-001", "PRO-002")
 @pytest.mark.terms("Profile", "Session")
-@pytest.mark.diagram("domain:profile")
+@pytest.mark.diagram("harness-domain-model:profile")
 async def test_profile_choices_initialize_sessions_without_owning_their_lifetime(
     make_store, altered
 ):
@@ -396,30 +402,30 @@ async def test_profile_choices_initialize_sessions_without_owning_their_lifetime
 
 
 @pytest.mark.spec("RUN-001")
-@pytest.mark.diagram("execution-recovery:admission")
+@pytest.mark.diagram("harness-runtime-execution-recovery:admission")
 async def test_input_admission_is_durable_and_first_payload_wins(make_runtime):
     """Given accepted input, when retried and processed after restart, then it executes once."""
     runtime, _ = await make_runtime(MockModelProvider([]))
-    first = await runtime.submit_message(session_id="session", fact_id="input", content="Original")
+    first = await runtime.submit_message(session_id="session", event_id="input", content="Original")
     duplicate = await runtime.submit_message(
-        session_id="session", fact_id="input", content="Replacement"
+        session_id="session", event_id="input", content="Replacement"
     )
     assert first.created and (not duplicate.created)
     assert duplicate.item == first.item
     assert not any(
-        isinstance(event, UserInput)
+        isinstance(event, UserInputEvent)
         for event in (await runtime.restore(session_id="session")).history
     )
     provider = MockModelProvider([response()])
     resumed, _ = await make_runtime(provider)
     await resumed.run(session_id="session")
-    assert provider.requests[0].facts[0].content == "Original"
-    late = await resumed.submit_message(session_id="session", fact_id="input", content="Another")
+    assert provider.requests[0].events[0].content == "Original"
+    late = await resumed.submit_message(session_id="session", event_id="input", content="Another")
     assert not late.created and late.item == first.item
     await resumed.run(session_id="session")
     assert len(provider.requests) == 1
     assert not any(
-        isinstance(event, ContributedFact)
+        isinstance(event, ContributedEvent)
         for event in (await resumed.restore(session_id="session")).history
     )
 
@@ -430,13 +436,15 @@ async def test_blank_input_identity_is_rejected_instead_of_allocating_a_replacem
     provider = MockModelProvider([])
     runtime, _ = await make_runtime(provider)
     with pytest.raises(ValueError):
-        await runtime.submit_message(session_id="session", fact_id="", content="Invalid input")
+        await runtime.submit_message(session_id="session", event_id="", content="Invalid input")
     await runtime.run(session_id="session")
     assert provider.requests == []
 
 
 @pytest.mark.spec("RUN-006")
-@pytest.mark.diagram("call-lifecycle:execution-failure", "call-progress:failure")
+@pytest.mark.diagram(
+    "harness-domain-call-lifecycle:execution-failure", "harness-call-progress:failure"
+)
 async def test_definitive_provider_failure_is_final_and_not_automatically_retried(make_runtime):
     """Given a definitive provider error, when a run fails, then later runs do not repeat it."""
     provider = MockModelProvider([RuntimeError("Unavailable")])
@@ -452,8 +460,8 @@ async def test_definitive_provider_failure_is_final_and_not_automatically_retrie
 
 
 @pytest.mark.spec("POL-001")
-@pytest.mark.diagram("execution-recovery:wait", "call-progress:wait")
-async def test_wait_and_its_proposed_facts_share_one_commit_boundary(
+@pytest.mark.diagram("harness-runtime-execution-recovery:wait", "harness-call-progress:wait")
+async def test_wait_and_its_proposed_events_share_one_commit_boundary(
     make_runtime, make_store, store_proxy
 ):
     """Given proposed work, when its wait cannot commit, then no proposal is orphaned."""
@@ -461,19 +469,19 @@ async def test_wait_and_its_proposed_facts_share_one_commit_boundary(
 
     class RefuseWaitStore(store_proxy):
         async def append(self, **kwargs):
-            events = kwargs["facts"]
-            if any(isinstance(event, PrerequisitesRequired) for event in events):
+            events = kwargs["events"]
+            if any(isinstance(event, PrerequisitesRequiredEvent) for event in events):
                 batches.append(tuple(events))
                 raise RuntimeError("wait transaction rejected")
             return await super().append(**kwargs)
 
     def decide(context):
         inquiry = context.question("terms", None, answer_kind="reply", answer_version=1)
-        child = ModelCallRequest(session_id=context.session_id, prompt="Prepare")
+        child = ModelCallRequestEvent(session_id=context.session_id, prompt="Prepare")
         return Wait(
-            facts=(inquiry,),
+            events=(inquiry,),
             children=(ChildCallRequest(key="prepare", request=child),),
-            dependencies=(inquiry.fact_id, child.fact_id),
+            dependencies=(inquiry.event_id, child.event_id),
         )
 
     provider = MockModelProvider([])
@@ -487,18 +495,18 @@ async def test_wait_and_its_proposed_facts_share_one_commit_boundary(
         await runtime.run(session_id="session")
     assert len(batches) == 1
     assert {type(event) for event in batches[0]} == {
-        Question,
-        ModelCallRequest,
-        PrerequisitesRequired,
+        QuestionEvent,
+        ModelCallRequestEvent,
+        PrerequisitesRequiredEvent,
     }
     session = await runtime.restore(session_id="session")
-    assert session.contributed_facts == [] and session.open_questions == ()
+    assert session.contributed_events == [] and session.open_questions == ()
     assert len(session.calls) == 1 and provider.requests == []
 
 
 @pytest.mark.spec("POL-001", "DEP-003")
 @pytest.mark.terms("Child Call", "Waiting for prerequisites")
-@pytest.mark.diagram("call-progress:children", "session-progress:progress")
+@pytest.mark.diagram("harness-call-progress:children", "harness-session-progress:progress")
 async def test_permitted_child_work_must_finish_before_parent_execution(make_runtime):
     """Given permitted child work, when advancing, then the child finishes before its parent."""
     visits = []
@@ -513,7 +521,7 @@ async def test_permitted_child_work_must_finish_before_parent_execution(make_run
             children=(
                 ChildCallRequest(
                     key="inspect",
-                    request=ModelCallRequest(
+                    request=ModelCallRequestEvent(
                         session_id=context.session_id, prompt="Inspect before answering"
                     ),
                 ),
@@ -534,7 +542,7 @@ async def test_permitted_child_work_must_finish_before_parent_execution(make_run
     assert session.history.index(child.result) < session.history.index(parent.result)
     assert provider.requests[0].prompt == "Inspect before answering"
     assert provider.requests[1].prompt is None
-    assert all(event != child.result for event in provider.requests[1].facts)
+    assert all(event != child.result for event in provider.requests[1].events)
     assert visits == [(False, ()), (True, ()), (False, (True,))]
 
 

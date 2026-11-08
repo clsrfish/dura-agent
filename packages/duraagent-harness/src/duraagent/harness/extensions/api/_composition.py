@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from duraagent.harness.domain._validation import revalidated
-from duraagent.harness.domain._values import (
+from duraagent.harness.domain.value_objects import (
     ExtensionRequirement,
     InterceptorBinding,
     SessionBinding,

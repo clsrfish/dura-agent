@@ -146,7 +146,7 @@ REQUEST_SCHEMAS = {
     "confirm": object_schema({"outcome": {"enum": ["succeeded", "failed"]}, "result": {}}),
 }
 HISTORY_ITEM_SCHEMA = object_schema(
-    {"index": {"type": "integer", "minimum": 0}, "recorded_at": TEXT, "fact": {"type": "object"}}
+    {"index": {"type": "integer", "minimum": 0}, "recorded_at": TEXT, "event": {"type": "object"}}
 )
 HISTORY_SCHEMA = {"type": "array", "items": HISTORY_ITEM_SCHEMA}
 SESSION_SCHEMA = object_schema(
@@ -169,7 +169,7 @@ SESSION_SCHEMA = object_schema(
         "state": {"enum": ["idle", "pending", "waiting", "unresolved", "failed"]},
         "pending_inputs": {
             "type": "array",
-            "items": object_schema({"fact_id": TEXT, "type": TEXT}),
+            "items": object_schema({"event_id": TEXT, "type": TEXT}),
         },
         "active_calls": {
             "type": "array",
@@ -209,7 +209,7 @@ SESSION_SCHEMA = object_schema(
                 ),
             ]
         },
-        "admission": object_schema({"created": {"type": "boolean"}, "fact_id": TEXT}),
+        "admission": object_schema({"created": {"type": "boolean"}, "event_id": TEXT}),
     },
     [
         "session_id",

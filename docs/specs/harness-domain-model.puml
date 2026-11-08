@@ -1,20 +1,20 @@
-@startuml domain
+@startuml harness_domain_model
 !pragma layout smetana
 skinparam classAttributeIconSize 0
 title Core domain - classes, responsibilities and constraints
 top to bottom direction
 
-class Profile <<configuration>> {
+class Profile <<value object>> {
   instructions
   model and tool choices
 }
-class Session <<entity>> {
+class Session <<aggregate root>> {
   initial choices
   accepted record
-  accept Facts together or reject all
+  accept Events together or reject all
   enforce ownership and ordering
 }
-class Fact <<record>> {
+class Event <<domain event>> {
   owning Session
   statement and immediate cause
   creation, input, contributions or progress record
@@ -22,38 +22,38 @@ class Fact <<record>> {
 abstract class Call <<entity>> {
   fixed request
   parent and prerequisites
-  progress derived from accepted Facts
+  progress derived from accepted Events
   at most one Final result
 }
-class "Model Call" as ModelCall {
+class "Model Call" as ModelCall <<entity>> {
   selected conversation or explicit child task
   response may suggest tools
 }
-class "Tool Call" as ToolCall {
+class "Tool Call" as ToolCall <<entity>> {
   requested tool and input
   assignment before successful completion
 }
-class "Call request" as CallRequest <<record>> {
+class "Call request\nCallRequestEvent" as CallRequestEvent <<domain event>> {
   Session-unique Call identity
   requested work
   fixed input
   originating Model Call and proposal for tool work
 }
-class "Tool proposal" as ToolProposal <<value>> {
+class "Tool proposal" as ToolProposal <<value object>> {
   identity within one Model Call response
   suggested tool
   suggested input
 }
-class "Tool assignment" as ToolAssignment <<record>> {
+class "Tool assignment\nToolAssignmentEvent" as ToolAssignmentEvent <<domain event>> {
   assigned work
   executor input
   expected response and deadline
 }
-class "Tool receipt" as ToolReceipt <<report>> {
+class "Tool receipt" as ToolReceipt <<value object>> {
   reported outcome and response
   may be uncertain or invalid
 }
-class "Final result" as FinalResult <<record>> {
+class "Final result\nFinalResultEvent" as FinalResultEvent <<domain event>> {
   success or failure
   response or failure reason
   cannot be replaced
@@ -62,20 +62,20 @@ class Dependency <<relationship>> {
   one prerequisite
   required completion
 }
-class Question <<record>> {
+class "Question\nQuestionEvent" as Question <<domain event>> {
   requested information or permission
   expected kind of Answer
-  disposition derived from accepted Facts
+  disposition derived from accepted Events
 }
-class Answer <<record>> {
+class "Answer\nAnswerEvent" as Answer <<domain event>> {
   answered Question
   supplied information or decision
 }
 class Policy <<rule>> {
   permit, require prerequisites or reject
-  contribute Facts after execution
+  contribute Events after execution
 }
-class "Outcome confirmation" as OutcomeConfirmation <<decision>> {
+class "Outcome confirmation" as OutcomeConfirmation <<value object>> {
   proposed final outcome and response
   must respect definitive known evidence
 }
@@ -83,40 +83,40 @@ class "Outcome confirmation" as OutcomeConfirmation <<decision>> {
 ' @contract profile PRO-001 PRO-002
 Profile .down.> Session : supplies initial choices
 ' @endcontract
-' @contract facts EVT-001 SES-001 SES-002
-Session "1" *-- "1..*" Fact : accepted record
-CallRequest --|> Fact
-ToolAssignment --|> Fact
-FinalResult --|> Fact
-Question --|> Fact
-Answer --|> Fact
+' @contract events EVT-001 SES-001 SES-002
+Session "1" *-- "1..*" Event : accepted record
+CallRequestEvent --|> Event
+ToolAssignmentEvent --|> Event
+FinalResultEvent --|> Event
+Question --|> Event
+Answer --|> Event
 ' @endcontract
 ' @contract calls CAL-001
-Session "1" o-- "0..*" Call : requested work
+Session "1" *-- "0..*" Call : owns requested work
 ModelCall --|> Call
 ToolCall --|> Call
 ' @endcontract
 ' @contract request CAL-001 CAL-002
-Call "1" --> "1" CallRequest : fixed intent
+Call "1" --> "1" CallRequestEvent : fixed intent
 ' @endcontract
 ' @contract children DEP-002 DEP-003
 ' @role Child Call
 Call "0..*" --> "0..1" Call : children / parent
 ' @endcontract
 ' @contract proposal CAL-002 CAL-004
-FinalResult "1" *-- "0..*" ToolProposal : successful Model Call only
-ToolProposal .down.> CallRequest : may be accepted as tool work
+FinalResultEvent "1" *-- "0..*" ToolProposal : successful Model Call only
+ToolProposal .down.> CallRequestEvent : may be accepted as tool work
 ' @endcontract
 ' @contract assignment CAL-002 CAL-003
-ToolCall "1" --> "0..1" ToolAssignment : delivered work
-ToolReceipt "0..*" --> "1" ToolAssignment : reported candidates
+ToolCall "1" --> "0..1" ToolAssignmentEvent : delivered work
+ToolReceipt "0..*" --> "1" ToolAssignmentEvent : reported candidates
 ' @endcontract
 ' @contract final CAL-001 CAL-004
-Call "1" --> "0..1" FinalResult : settled outcome
+Call "1" --> "0..1" FinalResultEvent : settled outcome
 ' @endcontract
 ' @contract prerequisites DEP-001 DEP-003 DEP-004
 Call "1" *-- "0..*" Dependency : prerequisites
-Dependency ..> Fact : ordinary Fact accepted
+Dependency ..> Event : ordinary Event accepted
 Dependency ..> Call : Final result accepted
 Dependency ..> Question : matching Answer accepted
 ' @endcontract
@@ -127,18 +127,21 @@ Policy ..> Question : may ask
 ' @endcontract
 ' @contract policy POL-001 POL-002
 Policy ..> Call : governs progress
-Policy ..> Fact : may contribute
+Policy ..> Event : may contribute
 ' @endcontract
 ' @contract confirmation RUN-004
 OutcomeConfirmation --> "1" Call : only with an Unresolved outcome
-OutcomeConfirmation ..> FinalResult : establishes without repeating work
+OutcomeConfirmation ..> FinalResultEvent : establishes without repeating work
 ' @endcontract
 
 note left of Session
+  The only aggregate root and atomic transition boundary.
+  Calls are entities inside this aggregate.
+  They have no independent repository.
   Initial choices belong to this Session.
   Later Profile changes do not replace them.
   Changed defaults alone do not prevent restoration.
-  All related Facts and Calls have the same owner.
+  All related Events and Calls have the same owner.
 end note
 note bottom of Dependency
   Exactly one prerequisite, not all three kinds.
@@ -163,7 +166,7 @@ note bottom of ToolProposal
   Call identity is not the proposal's identity scope.
 end note
 note bottom of ToolReceipt
-  A report is not yet a Fact or Final result.
+  A report is a value object, not an Event or Final result.
   Rejected reports do not consume the assignment.
 end note
 note bottom of OutcomeConfirmation
@@ -171,4 +174,12 @@ note bottom of OutcomeConfirmation
   Cannot replace a definitive received result
   or an existing Final result.
 end note
+
+legend bottom
+  Aggregate root: owns atomic changes and aggregate identity.
+  Entity: has work identity and a lifecycle within its Session.
+  Value object: describes configuration, a proposal, report or decision.
+  Domain event: immutable record; acceptance adds it to Session history.
+  A record's identity does not make it an independently mutable entity.
+endlegend
 @enduml

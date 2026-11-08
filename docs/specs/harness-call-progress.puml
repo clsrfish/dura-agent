@@ -1,4 +1,4 @@
-@startuml call_progress
+@startuml harness_call_progress
 title Core process - advancing one Call
 
 ' @contract select CAL-001
@@ -40,13 +40,13 @@ if (No Tool assignment yet?) then (yes)
 if (Policy rejects work?) then (yes)
 ' @endcontract
 ' @contract reject POL-001 DEP-006
-  :Accept contributed Facts and failed Final result together;
+  :Accept contributed Events and failed Final result together;
   :Fail queued children without executing them;
   stop
 ' @endcontract
 ' @contract wait POL-001
 elseif (Policy requires prerequisites?) then (yes)
-  :Accept proposed Facts, Questions, Child Calls and wait together;
+  :Accept proposed Events, Questions, Child Calls and wait together;
   :Allow required child work or collect Answers;
   stop
 endif
@@ -109,14 +109,14 @@ if (Outcome cannot be determined safely?) then (yes)
 endif
 ' @endcontract
 ' @contract after POL-002 RUN-004
-:Allow Policy to contribute Facts without changing the result;
+:Allow Policy to contribute Events without changing the result;
 if (Cannot safely complete that assessment?) then (yes)
   :Preserve the received result and require Outcome confirmation;
   stop
 endif
 ' @endcontract
 ' @contract final POL-002 RUN-002 DEP-003
-:Accept contributed Facts and the Final result together;
+:Accept contributed Events and the Final result together;
 :Return the result to the owning parent or Session;
 stop
 ' @endcontract

@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
 from duraagent.harness.domain._validation import Json, finite_json, nonblank
-from duraagent.harness.domain._values import AssignmentTerms, ToolDefinition
+from duraagent.harness.domain.value_objects import AssignmentTerms, ToolDefinition
 
 if TYPE_CHECKING:
     from duraagent.harness.runtime._contracts import CallContext, Decision

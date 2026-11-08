@@ -12,14 +12,14 @@ import httpx
 import pytest
 
 from duraagent.harness.domain import (
-    ModelCallRequest,
-    ModelResult,
+    ModelCallRequestEvent,
+    ModelResultEvent,
     ModelSettings,
     SessionChoices,
-    ToolAssignment,
+    ToolAssignmentEvent,
     ToolProposal,
-    ToolResult,
-    UserInput,
+    ToolResultEvent,
+    UserInputEvent,
 )
 from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
 from duraagent.harness.runtime import ModelInput, create_runtime
@@ -112,12 +112,14 @@ def completion(sdk, monkeypatch):
     return calls, responses
 
 
-def context(*, facts=None, tools=(), settings=None, prompt=None, system="System instructions"):
+def context(*, events=None, tools=(), settings=None, prompt=None, system="System instructions"):
     return CallContext(
         session_id="session",
-        request=ModelCallRequest(session_id="session", call_id="current"),
+        request=ModelCallRequestEvent(session_id="session", call_id="current"),
         model_input=ModelInput(
-            facts=(UserInput(session_id="session", content="Hello"),) if facts is None else facts,
+            events=(UserInputEvent(session_id="session", content="Hello"),)
+            if events is None
+            else events,
             model=settings or ModelSettings(name=MODEL),
             tools=tools,
             prompt=prompt,
@@ -151,7 +153,7 @@ async def test_plain_completion_preserves_input_and_has_no_hidden_execution(sdk,
 async def test_child_prompt_is_sent_without_root_conversation(sdk, completion):
     calls, responses = completion
     responses.append(output(sdk))
-    await CopilotProvider().complete(context(facts=(), prompt="Only this task", system=""))
+    await CopilotProvider().complete(context(events=(), prompt="Only this task", system=""))
     assert calls[0]["messages"] == [{"role": "user", "content": "Only this task"}]
     assert calls[0]["tools"] is None
 
@@ -159,11 +161,11 @@ async def test_child_prompt_is_sent_without_root_conversation(sdk, completion):
 async def test_history_pairs_response_scoped_ids_and_preserves_failures(sdk, completion):
     calls, responses = completion
     responses.append(output(sdk))
-    facts = [UserInput(session_id="session", content="Calculate")]
+    events = [UserInputEvent(session_id="session", content="Calculate")]
     for model_call in ("first", "second"):
-        facts.extend(
+        events.extend(
             (
-                ModelResult(
+                ModelResultEvent(
                     session_id="session",
                     call_id=model_call,
                     content="",
@@ -171,7 +173,7 @@ async def test_history_pairs_response_scoped_ids_and_preserves_failures(sdk, com
                         ToolProposal(proposal_id="same", name="add", arguments={"value": 2}),
                     ),
                 ),
-                ToolResult(
+                ToolResultEvent(
                     session_id="session",
                     call_id=f"tool-{model_call}",
                     model_call_id=model_call,
@@ -181,12 +183,12 @@ async def test_history_pairs_response_scoped_ids_and_preserves_failures(sdk, com
                 ),
             )
         )
-    facts.append(
-        ModelResult(
+    events.append(
+        ModelResultEvent(
             session_id="session", call_id="failed", outcome="failed", error="Previous failure"
         )
     )
-    await CopilotProvider().complete(context(facts=tuple(facts)))
+    await CopilotProvider().complete(context(events=tuple(events)))
     messages = calls[0]["messages"]
     first, second = messages[2]["tool_calls"][0]["id"], messages[4]["tool_calls"][0]["id"]
     assert first != second and len(first) <= 64
@@ -491,7 +493,7 @@ async def test_runtime_keeps_tool_execution_and_recovery_ownership(
     assert len(calls) == before
     if incomplete:
         assert restored.active_call.blocked and effects == []
-        assert not any(isinstance(fact, ToolAssignment) for fact in restored.history)
+        assert not any(isinstance(event, ToolAssignmentEvent) for event in restored.history)
     else:
         assert restored.active_call is None and effects == [2]
         assert len(calls) == 2 and restored.history[-1].content == "3"

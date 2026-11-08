@@ -3,7 +3,7 @@ from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import replace
 
-from duraagent.harness.domain._model_input import ModelInput
+from duraagent.harness.domain.model_input import ModelInput
 from duraagent.harness.runtime._contracts import CallContext, ModelResponse
 
 

@@ -1,3 +1,5 @@
+"""Configuration, proposals, reports and decisions without independent lifecycles."""
+
 from __future__ import annotations
 
 from copy import deepcopy
@@ -165,3 +167,53 @@ class AssignmentTerms:
         aware_time(self.expires_at)
         object.__setattr__(self, "arguments", deepcopy(self.arguments))
         object.__setattr__(self, "result_schema", deepcopy(self.result_schema))
+
+
+@dataclass(frozen=True, kw_only=True)
+class ToolProposal:
+    proposal_id: str
+    name: str
+    arguments: dict[str, Json]
+
+    def __post_init__(self):
+        nonblank(self.proposal_id, "proposal identity")
+        nonblank(self.name, "tool name")
+        if not isinstance(self.arguments, dict):
+            raise ValueError("Tool arguments must be a JSON object")
+        finite_json(self.arguments)
+        object.__setattr__(self, "arguments", deepcopy(self.arguments))
+
+
+@dataclass(frozen=True, kw_only=True)
+class ToolReceipt:
+    session_id: str
+    call_id: str
+    assignment_id: str
+    result: Json
+    outcome: str = "succeeded"
+    received_at: datetime | None = None
+
+    def __post_init__(self):
+        for name in ("session_id", "call_id", "assignment_id"):
+            nonblank(getattr(self, name), name)
+        if self.outcome not in {"succeeded", "failed", "unknown"}:
+            raise ValueError("Invalid tool report outcome")
+        finite_json(self.result)
+        aware_time(self.received_at)
+        object.__setattr__(self, "result", deepcopy(self.result))
+
+
+@dataclass(frozen=True, kw_only=True)
+class OutcomeConfirmation:
+    session_id: str
+    call_id: str
+    outcome: str
+    result: Json
+
+    def __post_init__(self):
+        nonblank(self.session_id, "Session identity")
+        nonblank(self.call_id, "Call identity")
+        if self.outcome not in {"succeeded", "failed"}:
+            raise ValueError("Confirmation must establish a definitive outcome")
+        finite_json(self.result)
+        object.__setattr__(self, "result", deepcopy(self.result))

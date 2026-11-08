@@ -7,7 +7,7 @@ import pytest
 
 import duraagent.harness.extensions.arithmetic as arithmetic_extension
 from duraagent.clients.cli import console
-from duraagent.harness.domain import Answer, ToolProposal, ToolResult
+from duraagent.harness.domain import AnswerEvent, ToolProposal, ToolResultEvent
 from duraagent.harness.extensions.api import CallContributions, Extension
 from duraagent.harness.runtime import (
     AnswerRejectedError,
@@ -77,7 +77,7 @@ async def test_concurrent_clients_get_one_admission_and_one_protocol_rejection(
     enqueue = SqliteStore.enqueue
 
     async def synchronized_enqueue(self, *, session_id, item):
-        if isinstance(item, Answer):
+        if isinstance(item, AnswerEvent):
             await asyncio.wait_for(barrier.wait(), timeout=5)
         return await enqueue(self, session_id=session_id, item=item)
 
@@ -87,7 +87,7 @@ async def test_concurrent_clients_get_one_admission_and_one_protocol_rejection(
     try:
         results = await asyncio.gather(
             *(
-                endpoint.answer(session_id="session", question_id=question.fact_id, value=value)
+                endpoint.answer(session_id="session", question_id=question.event_id, value=value)
                 for endpoint, value in zip(endpoints, values, strict=True)
             ),
             return_exceptions=True,
@@ -97,8 +97,8 @@ async def test_concurrent_clients_get_one_admission_and_one_protocol_rejection(
         assert len(admitted) == len(rejected) == 1, results
         assert rejected[0].code == "answer_rejected"
         pending = await store.pending_inputs(session_id="session")
-        assert len(pending) == 1 and isinstance(pending[0], Answer)
-        assert admitted[0]["admission"] == {"created": True, "fact_id": pending[0].fact_id}
+        assert len(pending) == 1 and isinstance(pending[0], AnswerEvent)
+        assert admitted[0]["admission"] == {"created": True, "event_id": pending[0].event_id}
         assert await store.read_history(session_id="session") == before
         assert effects == []
     finally:
@@ -114,9 +114,9 @@ async def test_concurrent_clients_get_one_admission_and_one_protocol_rejection(
     final = await RuntimeEndpoint(resumed).resume(session_id="session")
     assert final["state"] == "idle"
     history = (await resumed.inspect(session_id="session")).history
-    answers = [fact for fact in history if isinstance(fact, Answer)]
+    answers = [event for event in history if isinstance(event, AnswerEvent)]
     assert answers == list(pending)
-    results = [fact for fact in history if isinstance(fact, ToolResult)]
+    results = [event for event in history if isinstance(event, ToolResultEvent)]
     assert len(results) == 1
     assert results[0].outcome == ("succeeded" if pending[0].value else "failed")
     assert effects == ([(2, 3)] if pending[0].value else [])
@@ -146,7 +146,7 @@ async def test_independent_transactions_admit_only_one_answer_and_preserve_ident
     rejected = [item for item in outcomes if isinstance(item, AnswerRejectedError)]
     assert len(admitted) == len(rejected) == 1, outcomes
     winner = admitted[0].item
-    assert isinstance(winner, Answer)
+    assert isinstance(winner, AnswerEvent)
     assert await store.pending_inputs(session_id="session") == (winner,)
     retry = replace(winner, value=not winner.value)
     assert await store.enqueue(session_id="session", item=retry) == Admission(
@@ -175,8 +175,8 @@ async def test_console_remains_connected_after_an_answer_admission_conflict(wait
     runtime, store, provider, effects, question = waiting
 
     async def commands():
-        yield f"shared answer session {question.fact_id} true"
-        yield f"shared answer session {question.fact_id} false"
+        yield f"shared answer session {question.event_id} true"
+        yield f"shared answer session {question.event_id} false"
         yield "shared status session"
         yield "quit"
 
@@ -240,7 +240,7 @@ async def test_open_question_without_a_required_dependency_is_a_request_rejectio
 
         async def intercept(self, context):
             return Continue(
-                facts=(
+                events=(
                     context.question("information", None, answer_kind="reply", answer_version=1),
                 )
             )

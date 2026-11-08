@@ -4,14 +4,14 @@ import json
 from dataclasses import fields, is_dataclass
 from datetime import datetime
 
-from duraagent.harness.domain import _records, _values
-from duraagent.harness.domain._records import Fact
+from duraagent.harness.domain import events, value_objects
 from duraagent.harness.domain._validation import finite_json, revalidated
+from duraagent.harness.domain.events import Event
 from duraagent.harness.runtime._contracts import ModelResponse
 
 _TYPES = {
     value.__name__: value
-    for module in (_records, _values)
+    for module in (events, value_objects)
     for value in vars(module).values()
     if isinstance(value, type) and is_dataclass(value)
 }
@@ -58,13 +58,13 @@ def _decode(value: object) -> object:
     raise ValueError("Unknown serialized value")
 
 
-def encode_fact(fact: Fact) -> str:
-    if not isinstance(fact, Fact):
-        raise ValueError("Only Fact records have a Fact encoding")
-    return json.dumps({"version": 1, "record": _encode(revalidated(fact))}, allow_nan=False)
+def encode_event(event: Event) -> str:
+    if not isinstance(event, Event):
+        raise ValueError("Only Event records have an Event encoding")
+    return json.dumps({"version": 1, "record": _encode(revalidated(event))}, allow_nan=False)
 
 
-def decode_fact(serialized: str) -> Fact:
+def decode_event(serialized: str) -> Event:
     data = json.loads(serialized)
     if (
         not isinstance(data, dict)
@@ -72,8 +72,8 @@ def decode_fact(serialized: str) -> Fact:
         or type(data["version"]) is not int
         or data["version"] != 1
     ):
-        raise ValueError("Unsupported Fact encoding")
+        raise ValueError("Unsupported Event encoding")
     record = _decode(data["record"])
-    if not isinstance(record, Fact):
-        raise ValueError("Encoding does not contain a Fact")
+    if not isinstance(record, Event):
+        raise ValueError("Encoding does not contain an Event")
     return record

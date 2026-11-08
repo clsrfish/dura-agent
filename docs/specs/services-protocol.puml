@@ -1,5 +1,5 @@
-@startuml service_protocol
-title Service v1: REST commands and durable WebSocket history
+@startuml services_protocol
+title Service v1: REST commands and live Event synchronization
 autonumber
 ' @boundary architecture
 ' @role Client
@@ -28,14 +28,20 @@ Service --> Client : 201 / 200 data or 400 / 404 / 409 error\ntransport success 
 ' @endcontract
 
 ' @contract stream SVC-003
-Client -> Service : subscribe / reconnect with processed history cursor
+Client -> Service : subscribe / reconnect without a history cursor
+Service -> Runtime : read current committed history tail
+Runtime --> Service : current position N
+Service --> Client : initial checkpoint N; subscription is ready
+Client -> Service : REST history query while live Events are buffered
 Service -> Runtime : read accepted durable history
-Runtime --> Service : committed Facts with positions
-Service --> Client : ordered fact frames + checkpoint
-Client -> Client : process and persist cursor; deduplicate after ambiguous disconnect
+Runtime --> Service : committed Events with positions
+Service --> Client : history query response
+Service --> Client : ordered new Event frames after N + checkpoints
+Client -> Client : rebuild local state; deduplicate overlap\napply each new Event in order
 note over Service, Runtime
+  No historical Event push, including on reconnect.
   No pending input publication.
-  No tool execution during subscription replay.
+  No tool execution during observation or history reads.
   Observation does not use best-effort callbacks.
 end note
 ' @endcontract

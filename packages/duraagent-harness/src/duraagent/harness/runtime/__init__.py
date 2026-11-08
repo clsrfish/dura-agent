@@ -1,5 +1,5 @@
-from duraagent.harness.domain._model_input import ModelInput, prepare_model_input
-from duraagent.harness.domain._values import AssignmentTerms
+from duraagent.harness.domain.model_input import ModelInput, prepare_model_input
+from duraagent.harness.domain.value_objects import AssignmentTerms
 
 from ._contracts import (
     AnswerRejectedError,

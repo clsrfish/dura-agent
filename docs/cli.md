@@ -16,8 +16,8 @@ The arithmetic extension ships separately as `duraagent-harness-extensions-arith
 The shell commands are `dura-agent` and `dura-agent-service`.
 
 The [normative specification](specs/ubiquitous-language.md#service-protocol) defines
-the wire contract. The [architecture diagram](specs/architecture.puml) shows
-ownership, and [the protocol diagram](specs/service-protocol.puml) shows interaction.
+the wire contract. The [architecture diagram](specs/architecture-overview.puml) shows
+ownership, and [the protocol diagram](specs/services-protocol.puml) shows interaction.
 
 ## Workspace and independent packages
 
@@ -109,7 +109,7 @@ With the same token configured in the Client environment:
 
 ```bash
 uv run dura-agent create demo --model 'github_copilot/<your-chat-model>' \
-  --system-prompt 'Answer briefly.'
+  --system-prompt 'AnswerEvent briefly.'
 uv run dura-agent send demo 'What is 2 + 3?' --input-id first-message
 uv run dura-agent status demo
 uv run dura-agent history demo
@@ -147,7 +147,11 @@ Inspection does not execute work or acquire its lease, and does not require the
 reader's execution capabilities to match the Session. The Service itself must
 be running; the Client does not open the database offline.
 
-`history` returns accepted Facts with zero-based positions, recorded times and
+Event records use encoding version `1`, type names ending in `Event`, and
+`event_id`. Use a fresh store directory for this development format; existing
+stores are not automatically migrated.
+
+`history` returns accepted Events with zero-based positions, recorded times and
 versioned record envelopes. A latest result may precede pending work.
 `resume` advances existing work without submitting a new message. It preserves
 durable results and effect evidence, does not reopen final failures, and does not
@@ -169,29 +173,42 @@ Commands print JSON on stdout and errors on stderr. Mutation exit codes:
 error. Successful inspection returns `0` regardless of reported execution state;
 argument errors return `2`, and Ctrl-C returns `130`.
 
-## Python client and durable WebSocket progress
+## Python client and live Event synchronization
 
 ```python
 import os
-from contextlib import aclosing
-
 from duraagent.clients.cli.transport import HttpConnection
 
 connection = HttpConnection(
     "http://127.0.0.1:8765", runtime="main", token=os.environ["DURA_AGENT_TOKEN"]
 )
-view = await connection.status(session_id="demo")
-async with aclosing(connection.events(session_id="demo", after=-1)) as events:
+async with connection.events(session_id="demo") as events:
+    local_history = await connection.history(session_id="demo")
     async for item in events:
-        print(item["index"], item["fact"])
+        if item["index"] < len(local_history):
+            continue
+        if item["index"] != len(local_history):
+            raise RuntimeError("Local history needs synchronization")
+        local_history.append(item)
+        print(item["index"], item["event"])
 ```
 
 The connection uses only Service contracts. Each HTTP operation owns and closes
 its transport session; a subscription owns its socket until closed/cancelled.
-WebSocket authentication is the first frame, not a URL parameter. The stream
-contains only committed history, not pending inputs or transient model tokens.
-Keep the last **processed** position durably and supply it as `after` on reconnect.
-An ambiguous disconnect can cause replay; deduplicate by position/Fact identity.
+WebSocket authentication is the first frame, not a URL parameter. Entering
+`connection.events(...)` waits for the server's initial checkpoint, establishing
+the live subscription before the history query. The server pushes every newly
+committed Event after that boundary, never existing history, pending inputs or
+transient model tokens. Multiple clients can subscribe to the same Session
+independently; leaving one subscription does not stop another or the Session.
+
+The client owns its local read model and last applied position. Query history
+inside the subscription context on each connection, then merge buffered and live
+Events, deduplicating the overlap by position/Event identity as above. Rebuild
+the local projection from the fetched history before applying new Events.
+On a gap or disconnect, explicitly reconnect and repeat this catch-up sequence;
+the server does not replay missed Events or store client synchronization progress.
+Query `status` separately for non-event state such as pending inputs.
 No automatic reconnect or exactly-once delivery is promised.
 
 Expected rejections raise Service `RequestError` with a stable `code`.

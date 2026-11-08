@@ -9,16 +9,16 @@ from functools import wraps
 from types import CoroutineType
 from typing import Any
 
-from duraagent.harness.codec import encode_fact
+from duraagent.harness.codec import encode_event
 from duraagent.harness.domain import (
-    ModelResult,
+    ModelResultEvent,
     ModelSettings,
     OutcomeConfirmation,
     SessionChoices,
-    UserInput,
+    UserInputEvent,
 )
-from duraagent.harness.domain._records import Fact, new_id
 from duraagent.harness.domain._validation import finite_json, nonblank
+from duraagent.harness.domain.events import Event, new_id
 from duraagent.harness.runtime import (
     AnswerRejectedError,
     ConfirmationRejectedError,
@@ -73,10 +73,10 @@ def _request_values() -> Iterator[None]:
         raise RequestError(code="invalid_request", message=str(error)) from error
 
 
-def _fact(fact: Fact) -> dict[str, Json]:
-    value = json.loads(encode_fact(fact))
+def _event(event: Event) -> dict[str, Json]:
+    value = json.loads(encode_event(event))
     if not isinstance(value, dict):
-        raise TypeError("A Fact encoding must be a JSON object")
+        raise TypeError("An Event encoding must be a JSON object")
     return value
 
 
@@ -117,10 +117,10 @@ class RuntimeEndpoint:
         input_id: str | None = None,
     ) -> SessionView:
         with _request_values():
-            message = UserInput(
+            message = UserInputEvent(
                 session_id=session_id,
                 content=content,
-                fact_id=new_id() if input_id is None else input_id,
+                event_id=new_id() if input_id is None else input_id,
             )
         admission = await self._runtime.submit_event(message)
         return await self._advance(session_id, admission)
@@ -148,7 +148,7 @@ class RuntimeEndpoint:
             {
                 "index": entry.index,
                 "recorded_at": entry.recorded_at.isoformat(),
-                "fact": _fact(entry.fact),
+                "event": _event(entry.event),
             }
             for entry in entries
         ]
@@ -201,9 +201,12 @@ class RuntimeEndpoint:
         await self._runtime.run(session_id=session_id)
         report = await self._snapshot(session_id)
         if admission is not None:
-            if not isinstance(admission.item, Fact):
-                raise TypeError("Client input admission must contain a Fact")
-            report["admission"] = {"created": admission.created, "fact_id": admission.item.fact_id}
+            if not isinstance(admission.item, Event):
+                raise TypeError("Client input admission must contain an Event")
+            report["admission"] = {
+                "created": admission.created,
+                "event_id": admission.item.event_id,
+            }
         return report
 
     async def _snapshot(self, session_id: str) -> SessionView:
@@ -213,9 +216,9 @@ class RuntimeEndpoint:
         current = calls.get(request.call_id) if request is not None else None
         latest = next(
             (
-                fact
-                for fact in reversed(session.history)
-                if isinstance(fact, ModelResult) and calls[fact.call_id].parent is None
+                event
+                for event in reversed(session.history)
+                if isinstance(event, ModelResultEvent) and calls[event.call_id].parent is None
             ),
             None,
         )
@@ -230,7 +233,7 @@ class RuntimeEndpoint:
             state = "failed"
         else:
             state = "idle"
-        required = {question.fact_id for question in session.required_questions}
+        required = {question.event_id for question in session.required_questions}
         config = session.config
         return {
             "session_id": session.session_id,
@@ -246,27 +249,27 @@ class RuntimeEndpoint:
             },
             "state": state,
             "pending_inputs": [
-                {"fact_id": fact.fact_id, "type": type(fact).__name__} for fact in pending
+                {"event_id": event.event_id, "type": type(event).__name__} for event in pending
             ],
             "active_calls": [
                 {
                     "call_id": call.request.call_id,
                     "kind": call.request.kind,
                     "dependencies": list(call.dependencies),
-                    "assignment": _fact(call.assignment) if call.assignment is not None else None,
-                    "unresolved": _fact(call.unresolved) if call.unresolved is not None else None,
+                    "assignment": _event(call.assignment) if call.assignment is not None else None,
+                    "unresolved": _event(call.unresolved) if call.unresolved is not None else None,
                 }
                 for call in calls.values()
                 if not call.finished
             ],
             "questions": [
                 {
-                    "question_id": question.fact_id,
+                    "question_id": question.event_id,
                     "call_id": question.call_id,
                     "value": question.value,
                     "answer_kind": question.answer_kind,
                     "answer_version": question.answer_version,
-                    "required": question.fact_id in required,
+                    "required": question.event_id in required,
                 }
                 for question in session.open_questions
             ],

@@ -46,14 +46,16 @@ def parser() -> argparse.ArgumentParser:
     for name, help_text in (
         ("resume", "Continue existing work without submitting a new message"),
         ("status", "Inspect choices, pending work, questions and unresolved outcomes"),
-        ("history", "Read accepted Fact history"),
+        ("history", "Read accepted Event history"),
     ):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("session")
-    answer = commands.add_parser("answer", help="Answer an open Question and continue execution")
+    answer = commands.add_parser(
+        "answer", help="AnswerEvent an open QuestionEvent and continue execution"
+    )
     answer.add_argument("session")
     answer.add_argument("question_id")
-    answer.add_argument("value", type=_json_value, help="Answer value as JSON")
+    answer.add_argument("value", type=_json_value, help="AnswerEvent value as JSON")
     confirm = commands.add_parser(
         "confirm", help="Explicitly resolve an uncertain outcome and continue execution"
     )

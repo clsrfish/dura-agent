@@ -1,3 +1,5 @@
+"""Immutable domain events; acceptance adds them to Session history."""
+
 from __future__ import annotations
 
 from copy import deepcopy
@@ -7,7 +9,13 @@ from typing import ClassVar
 from uuid import uuid4
 
 from ._validation import Json, aware_time, finite_json, nonblank
-from ._values import AssignmentTerms, SessionBinding, SessionChoices
+from .value_objects import (
+    AssignmentTerms,
+    OutcomeConfirmation,
+    SessionBinding,
+    SessionChoices,
+    ToolProposal,
+)
 
 
 def new_id() -> str:
@@ -15,16 +23,16 @@ def new_id() -> str:
 
 
 @dataclass(frozen=True, kw_only=True)
-class Fact:
+class Event:
     session_id: str
-    fact_id: str = field(default_factory=new_id)
+    event_id: str = field(default_factory=new_id)
     causation_id: str | None = None
     correlation_id: str | None = None
     dependencies: tuple[str, ...] = ()
 
     def __post_init__(self):
         nonblank(self.session_id, "Session identity")
-        nonblank(self.fact_id, "Fact identity")
+        nonblank(self.event_id, "Event identity")
         for name in ("causation_id", "correlation_id"):
             if getattr(self, name) is not None:
                 nonblank(getattr(self, name), name)
@@ -34,13 +42,13 @@ class Fact:
             nonblank(dependency, "prerequisite")
         if len(set(self.dependencies)) != len(self.dependencies):
             raise ValueError("Duplicate prerequisites")
-        if self.fact_id in self.dependencies:
-            raise ValueError("A Fact cannot depend on itself")
+        if self.event_id in self.dependencies:
+            raise ValueError("An Event cannot depend on itself")
         object.__setattr__(self, "dependencies", tuple(self.dependencies))
 
 
 @dataclass(frozen=True, kw_only=True)
-class SessionCreated(Fact):
+class SessionCreatedEvent(Event):
     config: SessionChoices = field(default_factory=SessionChoices)
     binding: SessionBinding = field(default_factory=SessionBinding)
     metadata: dict[str, Json] = field(default_factory=dict)
@@ -58,7 +66,7 @@ class SessionCreated(Fact):
 
 
 @dataclass(frozen=True, kw_only=True)
-class UserInput(Fact):
+class UserInputEvent(Event):
     content: str
 
     def __post_init__(self):
@@ -68,7 +76,7 @@ class UserInput(Fact):
 
 
 @dataclass(frozen=True, kw_only=True)
-class CallFact(Fact):
+class CallEvent(Event):
     call_id: str
 
     def __post_init__(self):
@@ -77,7 +85,7 @@ class CallFact(Fact):
 
 
 @dataclass(frozen=True, kw_only=True)
-class CallRequest(CallFact):
+class CallRequestEvent(CallEvent):
     call_id: str = field(default_factory=new_id)
     parent_request_id: str | None = None
     child_key: str | None = None
@@ -91,7 +99,7 @@ class CallRequest(CallFact):
         if self.parent_request_id is not None:
             nonblank(self.parent_request_id, "parent request")
             nonblank(self.child_key, "child key")
-            if self.parent_request_id == self.fact_id:
+            if self.parent_request_id == self.event_id:
                 raise ValueError("A Call cannot own itself")
         if self.origin_id is not None:
             nonblank(self.origin_id, "creator")
@@ -100,7 +108,7 @@ class CallRequest(CallFact):
 
 
 @dataclass(frozen=True, kw_only=True)
-class ModelCallRequest(CallRequest):
+class ModelCallRequestEvent(CallRequestEvent):
     kind: ClassVar[str] = "model"
     prompt: str | None = None
 
@@ -111,7 +119,7 @@ class ModelCallRequest(CallRequest):
 
 
 @dataclass(frozen=True, kw_only=True)
-class ToolCallRequest(CallRequest):
+class ToolCallRequestEvent(CallRequestEvent):
     kind: ClassVar[str] = "tool"
     name: str
     arguments: dict[str, Json]
@@ -133,22 +141,7 @@ class ToolCallRequest(CallRequest):
 
 
 @dataclass(frozen=True, kw_only=True)
-class ToolProposal:
-    proposal_id: str
-    name: str
-    arguments: dict[str, Json]
-
-    def __post_init__(self):
-        nonblank(self.proposal_id, "proposal identity")
-        nonblank(self.name, "tool name")
-        if not isinstance(self.arguments, dict):
-            raise ValueError("Tool arguments must be a JSON object")
-        finite_json(self.arguments)
-        object.__setattr__(self, "arguments", deepcopy(self.arguments))
-
-
-@dataclass(frozen=True, kw_only=True)
-class ToolAssignment(CallFact):
+class ToolAssignmentEvent(CallEvent):
     tool_name: str
     tool_version: str
     terms: AssignmentTerms
@@ -162,42 +155,7 @@ class ToolAssignment(CallFact):
 
 
 @dataclass(frozen=True, kw_only=True)
-class ToolReceipt:
-    session_id: str
-    call_id: str
-    assignment_id: str
-    result: Json
-    outcome: str = "succeeded"
-    received_at: datetime | None = None
-
-    def __post_init__(self):
-        for name in ("session_id", "call_id", "assignment_id"):
-            nonblank(getattr(self, name), name)
-        if self.outcome not in {"succeeded", "failed", "unknown"}:
-            raise ValueError("Invalid tool report outcome")
-        finite_json(self.result)
-        aware_time(self.received_at)
-        object.__setattr__(self, "result", deepcopy(self.result))
-
-
-@dataclass(frozen=True, kw_only=True)
-class OutcomeConfirmation:
-    session_id: str
-    call_id: str
-    outcome: str
-    result: Json
-
-    def __post_init__(self):
-        nonblank(self.session_id, "Session identity")
-        nonblank(self.call_id, "Call identity")
-        if self.outcome not in {"succeeded", "failed"}:
-            raise ValueError("Confirmation must establish a definitive outcome")
-        finite_json(self.result)
-        object.__setattr__(self, "result", deepcopy(self.result))
-
-
-@dataclass(frozen=True, kw_only=True)
-class FinalResult(CallFact):
+class FinalResultEvent(CallEvent):
     outcome: str = "succeeded"
     confirmation: OutcomeConfirmation | None = None
 
@@ -210,7 +168,7 @@ class FinalResult(CallFact):
 
 
 @dataclass(frozen=True, kw_only=True)
-class ModelResult(FinalResult):
+class ModelResultEvent(FinalResultEvent):
     content: str | None = None
     error: str | None = None
     tool_calls: tuple[ToolProposal, ...] = ()
@@ -234,7 +192,7 @@ class ModelResult(FinalResult):
 
 
 @dataclass(frozen=True, kw_only=True)
-class ToolResult(FinalResult):
+class ToolResultEvent(FinalResultEvent):
     result: Json
     model_call_id: str | None = None
     proposal_id: str | None = None
@@ -251,7 +209,7 @@ class ToolResult(FinalResult):
 
 
 @dataclass(frozen=True, kw_only=True)
-class ContributedFact(CallFact):
+class ContributedEvent(CallEvent):
     origin_id: str
     origin_version: str
     hook: str
@@ -273,7 +231,7 @@ class ContributedFact(CallFact):
 
 
 @dataclass(frozen=True, kw_only=True)
-class Question(ContributedFact):
+class QuestionEvent(ContributedEvent):
     answer_kind: str
     answer_version: int
 
@@ -283,8 +241,8 @@ class Question(ContributedFact):
         if type(self.answer_version) is not int or self.answer_version <= 0:
             raise ValueError("Invalid expected answer version")
 
-    def answer(self, kind: str, value: Json) -> Answer:
-        return Answer(
+    def answer(self, kind: str, value: Json) -> AnswerEvent:
+        return AnswerEvent(
             session_id=self.session_id,
             call_id=self.call_id,
             origin_id=self.origin_id,
@@ -294,23 +252,23 @@ class Question(ContributedFact):
             name=kind,
             data_version=self.answer_version,
             value=value,
-            question_id=self.fact_id,
-            causation_id=self.fact_id,
+            question_id=self.event_id,
+            causation_id=self.event_id,
             correlation_id=self.correlation_id,
         )
 
 
 @dataclass(frozen=True, kw_only=True)
-class Answer(ContributedFact):
+class AnswerEvent(ContributedEvent):
     question_id: str
 
     def __post_init__(self):
         super().__post_init__()
-        nonblank(self.question_id, "answered Question")
+        nonblank(self.question_id, "answered QuestionEvent")
 
 
 @dataclass(frozen=True, kw_only=True)
-class PrerequisitesRequired(CallFact):
+class PrerequisitesRequiredEvent(CallEvent):
     origin_id: str | None = None
 
     def __post_init__(self):
@@ -322,9 +280,9 @@ class PrerequisitesRequired(CallFact):
 
 
 @dataclass(frozen=True, kw_only=True)
-class OutcomeUnresolved(CallFact):
+class OutcomeUnresolvedEvent(CallEvent):
     reason: str
-    evidence: ModelResult | ToolResult | None = None
+    evidence: ModelResultEvent | ToolResultEvent | None = None
 
     def __post_init__(self):
         super().__post_init__()
@@ -332,7 +290,7 @@ class OutcomeUnresolved(CallFact):
         if self.dependencies:
             raise ValueError("Unresolved outcomes are not prerequisite waits")
         if self.evidence is not None and (
-            not isinstance(self.evidence, ModelResult | ToolResult)
+            not isinstance(self.evidence, ModelResultEvent | ToolResultEvent)
             or self.evidence.session_id != self.session_id
             or self.evidence.call_id != self.call_id
         ):

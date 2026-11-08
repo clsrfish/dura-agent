@@ -6,7 +6,7 @@ from duraagent.harness.extensions.api import SessionBinding, ToolDefinition
 
 @pytest.mark.spec("PRO-001")
 @pytest.mark.terms("Profile")
-@pytest.mark.diagram("domain:profile")
+@pytest.mark.diagram("harness-domain-model:profile")
 def test_profile_is_a_standalone_configuration_template():
     """Given instructions and choices, when defining a Profile, then no Runtime is needed."""
     profile = Profile(

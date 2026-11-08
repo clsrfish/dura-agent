@@ -13,11 +13,11 @@ from email.utils import parsedate_to_datetime
 from weakref import WeakKeyDictionary
 
 from duraagent.harness.domain import (
-    ModelCallRequest,
-    ModelResult,
+    ModelCallRequestEvent,
+    ModelResultEvent,
     ToolProposal,
-    ToolResult,
-    UserInput,
+    ToolResultEvent,
+    UserInputEvent,
 )
 from duraagent.harness.domain._validation import Json, finite_json, matches_schema, revalidated
 from duraagent.harness.runtime import ModelInput, ModelResponse
@@ -66,37 +66,37 @@ def _messages(value: ModelInput) -> list[dict[str, Json]]:
         messages.append({"role": "system", "content": value.system_prompt})
     if value.prompt is not None:
         messages.append({"role": "user", "content": value.prompt})
-    for fact in value.facts:
-        if isinstance(fact, UserInput):
-            messages.append({"role": "user", "content": fact.content})
-        elif isinstance(fact, ModelResult):
+    for event in value.events:
+        if isinstance(event, UserInputEvent):
+            messages.append({"role": "user", "content": event.content})
+        elif isinstance(event, ModelResultEvent):
             message: dict[str, Json] = {
                 "role": "assistant",
-                "content": fact.content
-                if fact.outcome == "succeeded"
-                else _json({"outcome": fact.outcome, "error": fact.error}),
+                "content": event.content
+                if event.outcome == "succeeded"
+                else _json({"outcome": event.outcome, "error": event.error}),
             }
-            if fact.tool_calls:
+            if event.tool_calls:
                 message["tool_calls"] = [
                     {
-                        "id": _wire_id(fact.call_id, proposal.proposal_id),
+                        "id": _wire_id(event.call_id, proposal.proposal_id),
                         "type": "function",
                         "function": {
                             "name": proposal.name,
                             "arguments": _json(proposal.arguments),
                         },
                     }
-                    for proposal in fact.tool_calls
+                    for proposal in event.tool_calls
                 ]
             messages.append(message)
-        elif isinstance(fact, ToolResult):
-            if fact.model_call_id is None or fact.proposal_id is None:
+        elif isinstance(event, ToolResultEvent):
+            if event.model_call_id is None or event.proposal_id is None:
                 raise ValueError("Conversation tool result lacks its proposal origin")
             messages.append(
                 {
                     "role": "tool",
-                    "tool_call_id": _wire_id(fact.model_call_id, fact.proposal_id),
-                    "content": _json({"outcome": fact.outcome, "result": fact.result}),
+                    "tool_call_id": _wire_id(event.model_call_id, event.proposal_id),
+                    "content": _json({"outcome": event.outcome, "result": event.result}),
                 }
             )
     if not any(message["role"] == "user" for message in messages):
@@ -203,13 +203,13 @@ class CopilotProvider:
 
     async def complete(self, context: CallContext) -> ModelResponse:
         if (
-            not isinstance(context.request, ModelCallRequest)
+            not isinstance(context.request, ModelCallRequestEvent)
             or context.model_input is None
             or context.request.session_id != context.session_id
         ):
             raise ValueError("Copilot requires a model Call with prepared input")
         value = revalidated(context.model_input)
-        if any(fact.session_id != context.session_id for fact in value.facts):
+        if any(event.session_id != context.session_id for event in value.events):
             raise ValueError("Copilot input belongs to another Session")
         model = value.model.name
         if (

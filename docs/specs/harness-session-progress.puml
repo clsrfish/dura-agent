@@ -1,9 +1,9 @@
-@startuml session_progress
+@startuml harness_session_progress
 title Core process - continuing a Session across model, tool and child work
 
 ' @contract session SES-001
 start
-:Use this Session's initial choices and accepted Facts;
+:Use this Session's initial choices and accepted Events;
 ' @endcontract
 ' @contract select CAL-001 DEP-003
 while (Current interaction still needs work?) is (yes)

@@ -2,7 +2,7 @@ from dataclasses import dataclass
 
 import pytest
 
-from duraagent.harness.domain import ModelResult, Profile, ToolAssignment, ToolProposal
+from duraagent.harness.domain import ModelResultEvent, Profile, ToolAssignmentEvent, ToolProposal
 from duraagent.harness.extensions.api import (
     BoundTool,
     CallContributions,
@@ -83,7 +83,9 @@ class Rule:
 
 @pytest.mark.spec("EXT-001")
 @pytest.mark.mechanism("ExtensionSpec", "ExtensionRegistry", "ExtensionFactory")
-@pytest.mark.diagram("extension-mechanism:resolution", "extension-composition:resolve")
+@pytest.mark.diagram(
+    "harness-extensions-api-contracts:resolution", "harness-extensions-api-composition:resolve"
+)
 @pytest.mark.parametrize("fault", ["name", "version", "unknown-field", "wrong-type", "range"])
 def test_extension_selection_and_configuration_fail_before_factory_execution(fault):
     """Given an invalid declaration, when resolving it, then no factory executes."""
@@ -162,7 +164,9 @@ def test_extension_defaults_are_validated_before_the_factory_runs():
 
 @pytest.mark.spec("EXT-002", "EXT-003")
 @pytest.mark.mechanism("Extension", "BoundTool", "CallContributions", "Composition")
-@pytest.mark.diagram("extension-mechanism:contributions", "extension-composition:validate")
+@pytest.mark.diagram(
+    "harness-extensions-api-contracts:contributions", "harness-extensions-api-composition:validate"
+)
 @pytest.mark.parametrize(
     "fault",
     ["empty", "call-wrapper", "run-wrapper", "event-wrapper", "unbound-tool", "unbound-policy"],
@@ -230,10 +234,10 @@ async def test_composition_rejects_colliding_names_and_invalid_interception_phas
     "BoundTool", "CallContributions", "Interceptor", "PipelineWrapper", "CallContext", "RunContext"
 )
 @pytest.mark.diagram(
-    "extension-mechanism:interception",
-    "extension-mechanism:wrapping",
-    "extension-composition:execute",
-    "extension-composition:return",
+    "harness-extensions-api-contracts:interception",
+    "harness-extensions-api-contracts:wrapping",
+    "harness-extensions-api-composition:execute",
+    "harness-extensions-api-composition:return",
 )
 async def test_all_execution_points_keep_policy_order_and_wrapper_nesting(make_runtime):
     """Given two bundles, when work runs, then all hooks retain their declared order."""
@@ -254,7 +258,7 @@ async def test_all_execution_points_keep_policy_order_and_wrapper_nesting(make_r
         return arguments.value
 
     async def observe(envelope, call_next):
-        if isinstance(envelope.fact, ToolAssignment):
+        if isinstance(envelope.event, ToolAssignmentEvent):
             trace.append("assignment")
         return await call_next(envelope)
 
@@ -295,7 +299,9 @@ async def test_all_execution_points_keep_policy_order_and_wrapper_nesting(make_r
 
 @pytest.mark.spec("EXT-003")
 @pytest.mark.mechanism("Extension", "Composition", "SessionBinding")
-@pytest.mark.diagram("extension-mechanism:binding", "extension-composition:bind")
+@pytest.mark.diagram(
+    "harness-extensions-api-contracts:binding", "harness-extensions-api-composition:bind"
+)
 @pytest.mark.parametrize("change", ["identity", "version", "configuration", "point", "order"])
 async def test_execution_requirements_cannot_change_when_restoring_a_session(
     make_runtime, change, altered
@@ -326,15 +332,15 @@ async def test_execution_requirements_cannot_change_when_restoring_a_session(
 
 @pytest.mark.spec("EXT-001", "EXT-004")
 @pytest.mark.mechanism("ExtensionSpec", "ExtensionFactory", "Interceptor")
-@pytest.mark.diagram("extension-composition:commit")
-async def test_profile_selected_policy_facts_keep_interceptor_origin(make_runtime):
-    """Given a declared bundle, when its Policy contributes Facts, then origin names the Policy."""
+@pytest.mark.diagram("harness-extensions-api-composition:commit")
+async def test_profile_selected_policy_events_keep_interceptor_origin(make_runtime):
+    """Given a declared bundle, when its Policy contributes Events, then origin names the Policy."""
 
     class Contributor(Rule):
         phases = ("after",)
 
         async def intercept(self, context):
-            return Continue(facts=(context.fact("usage", {"limit": self.limit}),))
+            return Continue(events=(context.event("usage", {"limit": self.limit}),))
 
     def factory(settings):
         policy = Contributor("usage-policy")
@@ -361,12 +367,12 @@ async def test_profile_selected_policy_facts_keep_interceptor_origin(make_runtim
     await runtime.submit_message(session_id="session", content="Work")
     await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
-    fact = session.contributed_facts[0]
-    assert fact.origin_id == "usage-policy" and fact.origin_version == "1"
-    assert fact.phase == "after" and fact.value == {"limit": 3}
+    event = session.contributed_events[0]
+    assert event.origin_id == "usage-policy" and event.origin_version == "1"
+    assert event.phase == "after" and event.value == {"limit": 3}
     assert session.binding.extensions[0].id == "bundle"
     assert session.binding.extensions[0].config == {"limit": 3}
-    assert session.history[-2] == fact and isinstance(session.history[-1], ModelResult)
+    assert session.history[-2] == event and isinstance(session.history[-1], ModelResultEvent)
 
 
 @pytest.mark.spec("EXT-005")
@@ -375,7 +381,7 @@ async def test_profile_selected_policy_facts_keep_interceptor_origin(make_runtim
 async def test_wrappers_cannot_replace_fixed_input_or_result_ownership(
     make_runtime, fault, altered
 ):
-    """Given a wrapping adapter, when it substitutes ownership, then no foreign Fact is accepted."""
+    """Given a wrapper, when it substitutes ownership, then no foreign Event is accepted."""
 
     async def substitute(context, call_next):
         if fault == "input":
@@ -397,23 +403,26 @@ async def test_wrappers_cannot_replace_fixed_input_or_result_ownership(
     session = await runtime.restore(session_id="session")
     assert all(event.session_id == "session" for event in session.history)
     assert not any(
-        isinstance(event, ModelResult) and event.outcome == "succeeded" for event in session.history
+        isinstance(event, ModelResultEvent) and event.outcome == "succeeded"
+        for event in session.history
     )
 
 
 @pytest.mark.spec("EXT-003", "EXT-006")
 @pytest.mark.mechanism("EventObserver", "EventEnvelope", "SessionBinding")
-@pytest.mark.diagram("extension-mechanism:observation", "extension-composition:commit")
-async def test_observer_failure_is_reported_without_rewriting_facts_or_replaying_observation(
+@pytest.mark.diagram(
+    "harness-extensions-api-contracts:observation", "harness-extensions-api-composition:commit"
+)
+async def test_observer_failure_is_reported_without_rewriting_events_or_replaying_observation(
     make_runtime, caplog
 ):
-    """Given a failing observer, when work commits, then Facts survive and replay stays silent."""
+    """Given a failing observer, when work commits, then Events survive and replay stays silent."""
     observed = []
 
     async def fail(envelope, call_next):
-        observed.append(envelope.fact.fact_id)
-        if isinstance(envelope.fact, ModelResult):
-            object.__setattr__(envelope.fact, "content", "Observer rewrite")
+        observed.append(envelope.event.event_id)
+        if isinstance(envelope.event, ModelResultEvent):
+            object.__setattr__(envelope.event, "content", "Observer rewrite")
         raise RuntimeError("observer unavailable")
 
     runtime, _ = await make_runtime(
@@ -430,7 +439,7 @@ async def test_observer_failure_is_reported_without_rewriting_facts_or_replaying
     replacement_observed = []
 
     async def observe_replacement(envelope, call_next):
-        replacement_observed.append(envelope.fact.fact_id)
+        replacement_observed.append(envelope.event.event_id)
         return await call_next(envelope)
 
     resumed, _ = await make_runtime(
@@ -446,4 +455,4 @@ async def test_observer_failure_is_reported_without_rewriting_facts_or_replaying
     await resumed.submit_message(session_id="session", content="New work")
     await resumed.run(session_id="session")
     assert replacement_observed
-    assert not set(replacement_observed) & {fact.fact_id for fact in session.history}
+    assert not set(replacement_observed) & {event.event_id for event in session.history}

@@ -1,4 +1,4 @@
-@startuml extension_mechanism
+@startuml harness_extensions_api_contracts
 !pragma layout smetana
 ' @boundary extension
 skinparam classAttributeIconSize 0
@@ -39,7 +39,7 @@ class CallContributions {
 class Interceptor <<protocol>> {
   identity / version / binding / phases
   before: permit / reject / wait
-  after: contribute Facts only
+  after: contribute Events only
 }
 class PipelineWrapper <<callable>> {
   invoke(detached context, continuation): result
@@ -55,7 +55,7 @@ class RunContext {
   no durable continuation
 }
 class EventEnvelope {
-  committed Fact / position / time
+  committed Event / position / time
   detached observation
 }
 
@@ -84,7 +84,7 @@ PipelineWrapper ..> RunContext : leased execution attempt
 ' @contract observation EXT-006
 ' @role EventObserver
 Extension --> PipelineWrapper : post-commit observation role
-PipelineWrapper ..> EventEnvelope : already committed Fact
+PipelineWrapper ..> EventEnvelope : already committed Event
 ' @endcontract
 
 note bottom of Interceptor
@@ -97,6 +97,6 @@ note bottom of PipelineWrapper
   scheduler or exactly-once effect guarantee.
   A consumer may propose a domain child wait;
   Runtime records it and re-enters with its results.
-  Observers cannot undo committed Facts.
+  Observers cannot undo committed Events.
 end note
 @enduml

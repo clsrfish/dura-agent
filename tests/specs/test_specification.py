@@ -387,7 +387,7 @@ def test_test_code_cannot_silently_define_the_production_model(source):
     """Given an undeclared API or implementation dependency, when linked, then reject it."""
     with pytest.raises(AssertionError):
         assert_public_imports(
-            ast.parse(source), {"duraagent.harness.domain.Session": "domain:facts"}
+            ast.parse(source), {"duraagent.harness.domain.Session": "harness-domain-model:events"}
         )
 
 
@@ -395,11 +395,13 @@ def test_test_code_cannot_silently_define_the_production_model(source):
 @pytest.mark.parametrize(
     "row",
     [
-        "| duraagent.harness.domain.Session | | domain:facts |",
-        "| duraagent.harness.domain.Session | Own accepted Facts | missing:anchor |",
+        "| duraagent.harness.domain.Session | | harness-domain-model:events |",
+        "| duraagent.harness.domain.Session | Own accepted Events | missing:anchor |",
     ],
 )
 def test_public_contracts_need_a_role_and_real_model_anchor(row):
     """Given an unjustified declaration, when inspected, then reject the public contract."""
     with pytest.raises(AssertionError, match="Unmodeled public contract"):
-        public_contracts("## Public behavior contracts\n" + row, {"domain:facts": {"SES-001"}})
+        public_contracts(
+            "## Public behavior contracts\n" + row, {"harness-domain-model:events": {"SES-001"}}
+        )

@@ -65,7 +65,7 @@ def records(root, name):
 
 def assert_completed(state, root, *, confirmed=False):
     assert not state["active"] and not state["model_pending"]
-    assert len(state["facts"]) == len(set(state["facts"]))
+    assert len(state["events"]) == len(set(state["events"]))
     assert state["tool_results"] == [{"outcome": "succeeded", "result": 7, "confirmed": confirmed}]
     assert records(root, "effects.jsonl") == ["a"]
     invocations = records(root, "model.jsonl")

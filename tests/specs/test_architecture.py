@@ -38,7 +38,7 @@ def within(name, package):
 
 @pytest.mark.spec("ARC-001")
 @pytest.mark.architecture("SDK", "Infrastructure port", "Infrastructure adapter")
-@pytest.mark.diagram("architecture:sdk")
+@pytest.mark.diagram("architecture-overview:sdk")
 def test_sdk_owns_agent_semantics_without_concrete_infrastructure_or_service_code():
     """Given the SDK artifact, when inspecting its ownership, then outer adapters are absent."""
     root = HARNESS
@@ -86,7 +86,7 @@ def test_sdk_owns_agent_semantics_without_concrete_infrastructure_or_service_cod
 
 @pytest.mark.spec("ARC-002")
 @pytest.mark.architecture("Service", "Infrastructure adapter", "Client protocol")
-@pytest.mark.diagram("architecture:service")
+@pytest.mark.diagram("architecture-overview:service")
 def test_service_hosts_sdk_and_owns_an_independently_usable_client_contract():
     """Given a Service, when inspecting dependencies, then it uses SDK and owns a pure contract."""
     root = SERVICE
@@ -115,7 +115,7 @@ def test_service_hosts_sdk_and_owns_an_independently_usable_client_contract():
 
 @pytest.mark.spec("ARC-002")
 @pytest.mark.architecture("Service", "Client protocol", "Infrastructure adapter")
-@pytest.mark.diagram("architecture:service")
+@pytest.mark.diagram("architecture-overview:service")
 def test_service_application_is_independent_of_interfaces_and_concrete_adapters():
     """Given service use cases, when checking dependencies, then only inward contracts are used."""
     imports = dependencies(SERVICE / "application", "duraagent.services.application")
@@ -147,7 +147,7 @@ def test_service_application_is_independent_of_interfaces_and_concrete_adapters(
 
 @pytest.mark.spec("ARC-003")
 @pytest.mark.architecture("Client", "Client protocol", "Client connection")
-@pytest.mark.diagram("architecture:clients")
+@pytest.mark.diagram("architecture-overview:clients")
 def test_clients_do_not_depend_on_sdk_or_service_implementation_objects():
     """Given a Client implementation, when inspecting imports, then only Service contracts cross."""
     imports = dependencies(CLIENT, "duraagent.clients.cli")

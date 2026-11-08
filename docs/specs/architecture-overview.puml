@@ -1,4 +1,4 @@
-@startuml architecture
+@startuml architecture_overview
 title SDK / Service / Clients ownership
 top to bottom direction
 skinparam componentStyle rectangle
@@ -12,6 +12,8 @@ package "Service\nduraagent.services" as Service {
 package "SDK\nduraagent.harness" as SDK {
   component "Runtime\nduraagent.harness.runtime" as Runtime
   interface "Infrastructure port" as Port
+  interface "Infrastructure port\nRuntimeStore" as Store
+  interface "Session repository\nduraagent.harness.domain.repositories" as Repository
 }
 
 ' @contract sdk ARC-001
@@ -22,6 +24,19 @@ note bottom of SDK
   Extension mechanism: duraagent.harness.extensions.api
   Concrete extensions are separate distributions.
   No concrete database/provider, transport or client.
+end note
+' @endcontract
+
+' @contract repository ARC-001 RUN-008 SES-004
+Store --|> Repository : extends creation / committed-history contract
+Runtime --> Store : atomic fenced writes / inbox / snapshots / leases
+note bottom of Repository
+  Domain-owned SessionRepository; not a Call repository.
+  Atomic creation and detached, ordered committed history.
+  Reconstruct the aggregate through Session replay.
+  SQLite implements it outside the SDK.
+  Updates stay in RuntimeStore's atomic commitment boundary;
+  no separate unfenced aggregate save.
 end note
 ' @endcontract
 

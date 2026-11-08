@@ -8,15 +8,86 @@ from datetime import UTC, datetime
 from unittest.mock import Mock
 
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 import duraagent.harness.extensions.arithmetic as arithmetic_extension
 from duraagent.clients import cli
+from duraagent.clients.cli.transport import HttpConnection, ServiceError
 from duraagent.harness.domain import ToolProposal
 from duraagent.harness.runtime import ModelResponse, create_runtime
 from duraagent.harness.testing import MockModelProvider
 from duraagent.services.application.runtime import RuntimeEndpoint
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from duraagent.services.protocol import RequestError, RuntimeProtocol
+
+
+@pytest.mark.parametrize(
+    "initial",
+    [
+        {"type": "checkpoint", "cursor": True},
+        {"type": "checkpoint", "cursor": -2},
+        {"type": "checkpoint", "cursor": "0"},
+        {"type": "checkpoint"},
+        {"type": "event", "item": {}},
+        [],
+    ],
+)
+async def test_live_subscription_requires_a_valid_initial_checkpoint(initial):
+    async def events(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json(timeout=5)
+        await ws.send_json(initial)
+        await ws.close()
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/v1/runtimes/main/sessions/session/events", events)
+    async with TestServer(app) as server:
+        connection = HttpConnection(str(server.make_url("/")), runtime="main", token="test-token")
+        with pytest.raises(ServiceError):
+            async with connection.events(session_id="session"):
+                pytest.fail("Invalid checkpoint must not establish subscription readiness")
+
+
+@pytest.mark.parametrize(
+    ("kind", "position", "message"),
+    [
+        ("event", 7, "not contiguous"),
+        ("event", 5, "not contiguous"),
+        ("checkpoint", 6, "checkpoint skips history"),
+        ("checkpoint", True, "checkpoint skips history"),
+        ("unknown", 5, "Unknown WebSocket envelope"),
+    ],
+)
+async def test_live_client_rejects_gaps_duplicates_and_invalid_checkpoints(kind, position, message):
+    async def events(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json(timeout=5)
+        await ws.send_json({"type": "checkpoint", "cursor": 5})
+        frame = {"type": kind, "cursor": position}
+        if kind == "event":
+            frame = {
+                "type": "event",
+                "item": {
+                    "index": position,
+                    "recorded_at": "2026-01-01T00:00:00+00:00",
+                    "event": {"version": 1, "record": {"type": "UserInputEvent", "fields": {}}},
+                },
+            }
+        await ws.send_json(frame)
+        await ws.close()
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/v1/runtimes/main/sessions/session/events", events)
+    async with TestServer(app) as server:
+        connection = HttpConnection(str(server.make_url("/")), runtime="main", token="test-token")
+        async with connection.events(session_id="session") as stream:
+            with pytest.raises(ServiceError, match=message):
+                await anext(stream)
 
 
 @pytest.fixture
@@ -198,6 +269,6 @@ async def test_runtime_endpoint_returns_detached_json_data(tmp_path):
     assert refreshed == original
     history = await connection.history(session_id="session")
     assert json.loads(json.dumps(history, allow_nan=False)) == history
-    history[0]["fact"].clear()
-    assert (await connection.history(session_id="session"))[0]["fact"]
+    history[0]["event"].clear()
+    assert (await connection.history(session_id="session"))[0]["event"]
     assert len(provider.requests) == 1

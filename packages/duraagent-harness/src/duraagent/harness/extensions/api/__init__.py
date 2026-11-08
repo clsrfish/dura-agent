@@ -1,5 +1,9 @@
 from duraagent.harness.domain._validation import Json
-from duraagent.harness.domain._values import InterceptorBinding, SessionBinding, ToolDefinition
+from duraagent.harness.domain.value_objects import (
+    InterceptorBinding,
+    SessionBinding,
+    ToolDefinition,
+)
 
 from ._contracts import BoundTool, CallContributions, Extension, ExtensionSpec
 from ._registry import ExtensionRegistry

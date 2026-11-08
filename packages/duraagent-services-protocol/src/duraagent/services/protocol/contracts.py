@@ -50,7 +50,7 @@ class ChoicesView(TypedDict):
 
 
 class PendingInputView(TypedDict):
-    fact_id: str
+    event_id: str
     type: str
 
 
@@ -80,7 +80,7 @@ class ModelResultView(TypedDict):
 
 class AdmissionView(TypedDict):
     created: bool
-    fact_id: str
+    event_id: str
 
 
 class SessionView(TypedDict):
@@ -97,4 +97,4 @@ class SessionView(TypedDict):
 class HistoryItem(TypedDict):
     index: int
     recorded_at: str
-    fact: dict[str, Json]
+    event: dict[str, Json]

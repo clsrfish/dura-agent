@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from duraagent.harness.domain import (
-    ModelResult,
+    ModelResultEvent,
     ModelSettings,
     SessionChoices,
 )
@@ -33,7 +33,7 @@ async def run(args):
     await runtime.initialize()
     if args.message is not None:
         await runtime.submit_message(
-            session_id=args.session, content=args.message, fact_id=args.input_id
+            session_id=args.session, content=args.message, event_id=args.input_id
         )
     await runtime.run(session_id=args.session)
     session = await runtime.restore(session_id=args.session)
@@ -43,7 +43,7 @@ async def run(args):
             "inspect its history before resuming or explicitly confirming an uncertain outcome"
         )
     result = next(
-        (fact for fact in reversed(session.history) if isinstance(fact, ModelResult)), None
+        (event for event in reversed(session.history) if isinstance(event, ModelResultEvent)), None
     )
     if result is None or result.outcome != "succeeded":
         raise RuntimeError(result.error if result is not None else "No model result")

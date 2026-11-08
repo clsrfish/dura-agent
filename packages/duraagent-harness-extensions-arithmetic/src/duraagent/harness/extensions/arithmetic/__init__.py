@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from duraagent.harness.domain import Answer, ToolCallRequest
+from duraagent.harness.domain import AnswerEvent, ToolCallRequestEvent
 from duraagent.harness.extensions.api import (
     BoundTool,
     CallContributions,
@@ -56,13 +56,13 @@ class ToolApproval:
 
     async def intercept(self, context: CallContext) -> Continue | Reject | Wait:
         request = context.request
-        if not isinstance(request, ToolCallRequest):
+        if not isinstance(request, ToolCallRequestEvent):
             raise ValueError("Tool approval requires a Tool Call")
         answer = next(
             (
-                fact
-                for fact in context.facts
-                if isinstance(fact, Answer) and fact.name == "approved"
+                event
+                for event in context.events
+                if isinstance(event, AnswerEvent) and event.name == "approved"
             ),
             None,
         )
@@ -84,7 +84,7 @@ class ToolApproval:
             answer_kind="approved",
             answer_version=1,
         )
-        return Wait(facts=(question,), dependencies=(question.fact_id,))
+        return Wait(events=(question,), dependencies=(question.event_id,))
 
 
 def approved_arithmetic() -> Extension:

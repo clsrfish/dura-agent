@@ -1,4 +1,4 @@
-@startuml execution_recovery
+@startuml harness_runtime_execution_recovery
 title SDK durable execution, commitment and recovery (not a network protocol)
 autonumber
 actor "SDK caller\nService or embedding application" as Application
@@ -28,23 +28,23 @@ Runtime -> Store : atomically validate against history + pending inputs;\naccept
 ' @endcontract
 ' @contract lease RUN-005
 Application -> Runtime : run Session
-Runtime -> Store : acquire lease; restore facts; promote input
+Runtime -> Store : acquire lease; restore events; promote input
 ' @endcontract
 ' @contract prepare MOD-002
 Runtime -> Store : commit Call request
 Runtime -> Runtime : prepare pinned input for a model Call
-Runtime -> Before : inspect bound input and committed facts
+Runtime -> Before : inspect bound input and committed events
 ' @endcontract
 ' @contract wait POL-001
 alt Wait
-  Before --> Runtime : proposed facts / children / prerequisites
+  Before --> Runtime : proposed events / children / prerequisites
   Runtime -> Store : atomically commit proposals + prerequisite wait
   Runtime --> Application : suspended; resume after prerequisites complete
 ' @endcontract
 ' @contract reject POL-001 DEP-006
 else Reject
-  Before --> Runtime : reason + proposed facts
-  Runtime -> Store : atomically commit facts + failed results\nincluding abandoned queued children
+  Before --> Runtime : reason + proposed events
+  Runtime -> Store : atomically commit events + failed results\nincluding abandoned queued children
 ' @endcontract
 ' @contract continue POL-001
 else Continue
@@ -115,11 +115,11 @@ else Continue
 ' @endcontract
 ' @contract after-success POL-002 RUN-002
     else Valid descriptive contributions
-    After --> Runtime : Continue(descriptive facts only)
-    Runtime -> Store : atomic: contributed Facts + Final result + inbox acknowledgement
+    After --> Runtime : Continue(descriptive events only)
+    Runtime -> Store : atomic: contributed Events + Final result + inbox acknowledgement
 ' @endcontract
 ' @contract observe SES-004
-    Runtime -> Observer : publish committed facts (best effort)
+    Runtime -> Observer : publish committed events (best effort)
 ' @endcontract
     end
   end

@@ -6,26 +6,27 @@ from copy import deepcopy
 
 from duraagent.harness.domain import (
     Call,
-    ContributedFact,
-    ModelCallRequest,
-    ModelResult,
+    ContributedEvent,
+    ModelCallRequestEvent,
+    ModelResultEvent,
     OutcomeConfirmation,
-    OutcomeUnresolved,
-    PrerequisitesRequired,
+    OutcomeUnresolvedEvent,
+    PrerequisitesRequiredEvent,
     Profile,
     Session,
     SessionChoices,
-    SessionCreated,
-    ToolAssignment,
-    ToolCallRequest,
+    SessionCreatedEvent,
+    ToolAssignmentEvent,
+    ToolCallRequestEvent,
     ToolReceipt,
-    ToolResult,
-    UserInput,
+    ToolResultEvent,
+    UserInputEvent,
 )
-from duraagent.harness.domain._model_input import prepare_model_input
-from duraagent.harness.domain._records import Fact, new_id
 from duraagent.harness.domain._validation import Json, json_equal, matches_schema, revalidated
-from duraagent.harness.domain._values import AssignmentTerms
+from duraagent.harness.domain.events import Event, new_id
+from duraagent.harness.domain.model_input import prepare_model_input
+from duraagent.harness.domain.repositories import HistoryEntry
+from duraagent.harness.domain.value_objects import AssignmentTerms
 from duraagent.harness.extensions.api import Extension, ExtensionRegistry, ExtensionSpec
 from duraagent.harness.extensions.api._composition import Composition
 from duraagent.harness.extensions.api._contracts import BoundTool, Wrapper
@@ -37,7 +38,6 @@ from ._contracts import (
     ConfirmationRejectedError,
     Continue,
     Decision,
-    HistoryEntry,
     ModelResponse,
     Provider,
     QuestionNotOpenError,
@@ -68,7 +68,7 @@ def _same_context(left: object, right: object) -> bool:
                     "assignment",
                     "model_input",
                     "result",
-                    "facts",
+                    "events",
                     "origin_id",
                     "origin_version",
                     "phase",
@@ -142,7 +142,7 @@ class Runtime:
         exist_ok: bool = True,
     ) -> Session:
         created = await self.store.create_session(
-            fact=SessionCreated(
+            event=SessionCreatedEvent(
                 session_id=session_id,
                 config=self.defaults if config is None else self._validated_config(config),
                 binding=self.composition.binding,
@@ -159,14 +159,14 @@ class Runtime:
         history = await self.store.read_history(session_id=session_id)
         if not history:
             raise SessionNotFoundError(f"Unknown Session: {session_id}")
-        return Session.replay(entry.fact for entry in history)
+        return Session.replay(entry.event for entry in history)
 
-    async def inspect_state(self, *, session_id: str) -> tuple[Session, tuple[Fact, ...]]:
+    async def inspect_state(self, *, session_id: str) -> tuple[Session, tuple[Event, ...]]:
         """Inspect accepted and pending state together, without an execution binding check."""
         snapshot = await self.store.read_snapshot(session_id=session_id)
         if not snapshot.history:
             raise SessionNotFoundError(f"Unknown Session: {session_id}")
-        return Session.replay(entry.fact for entry in snapshot.history), snapshot.pending_inputs
+        return Session.replay(entry.event for entry in snapshot.history), snapshot.pending_inputs
 
     async def restore(self, *, session_id: str) -> Session:
         session = await self.inspect(session_id=session_id)
@@ -181,29 +181,29 @@ class Runtime:
         *,
         session_id: str,
         content: str,
-        fact_id: str | None = None,
+        event_id: str | None = None,
     ) -> Admission:
         await self.create_session(session_id=session_id)
         return await self.store.enqueue(
             session_id=session_id,
-            item=UserInput(
+            item=UserInputEvent(
                 session_id=session_id,
                 content=content,
-                fact_id=new_id() if fact_id is None else fact_id,
+                event_id=new_id() if event_id is None else event_id,
             ),
         )
 
-    async def submit_event(self, fact: Fact) -> Admission:
-        await self.restore(session_id=fact.session_id)
-        return await self.store.enqueue(session_id=fact.session_id, item=fact)
+    async def submit_event(self, event: Event) -> Admission:
+        await self.restore(session_id=event.session_id)
+        return await self.store.enqueue(session_id=event.session_id, item=event)
 
     async def answer_question(self, *, session_id: str, question_id: str, value: Json) -> Admission:
         session = await self.restore(session_id=session_id)
         question = next(
-            (item for item in session.open_questions if item.fact_id == question_id), None
+            (item for item in session.open_questions if item.event_id == question_id), None
         )
         if question is None:
-            raise QuestionNotOpenError(f"Question is not open: {question_id}")
+            raise QuestionNotOpenError(f"QuestionEvent is not open: {question_id}")
         return await self.submit_event(question.answer(question.answer_kind, value))
 
     async def submit_tool_result(
@@ -282,7 +282,7 @@ class Runtime:
                 return True
             session = prepared
             call = session.calls[call.request.call_id]
-        if isinstance(call.request, ModelCallRequest):
+        if isinstance(call.request, ModelCallRequestEvent):
             context = self._context(session, call)
 
             async def invoke(current: object) -> ModelResponse:
@@ -333,21 +333,21 @@ class Runtime:
             model_input=prepare_model_input(
                 request, session, tuple(tool.definition for tool in self.composition.tools.values())
             )
-            if isinstance(request, ModelCallRequest)
+            if isinstance(request, ModelCallRequestEvent)
             else None,
             result=deepcopy(report),
             origin_id=origin_id,
             origin_version=origin_version,
             phase=phase,
-            facts=tuple(
-                fact
-                for fact in session.contributed_facts
-                if fact.call_id == request.call_id and fact.origin_id == origin_id
+            events=tuple(
+                event
+                for event in session.contributed_events
+                if event.call_id == request.call_id and event.origin_id == origin_id
             ),
         )
 
     async def _before(self, session: Session, call: Call, owner: str) -> Session | None:
-        proposed: list[Fact] = []
+        proposed: list[Event] = []
         working = session
         decision: Decision = Continue()
         try:
@@ -367,7 +367,7 @@ class Runtime:
                     raise ValueError("Policy changed fixed execution input")
                 if not isinstance(decision, Continue | Reject | Wait):
                     raise TypeError("Policy returned an unsupported decision")
-                additions = list(decision.facts)
+                additions = list(decision.events)
                 self._check_contributions(additions, context, after=False)
                 if isinstance(decision, Continue | Wait):
                     additions.extend(
@@ -384,7 +384,7 @@ class Runtime:
                     )
                     break
                 if isinstance(decision, Wait):
-                    wait = PrerequisitesRequired(
+                    wait = PrerequisitesRequiredEvent(
                         session_id=session.session_id,
                         call_id=current.request.call_id,
                         origin_id=interceptor.id,
@@ -395,14 +395,14 @@ class Runtime:
                     break
             else:
                 pending = tuple(
-                    child.request.fact_id
+                    child.request.event_id
                     for child in working.calls[call.request.call_id].children
                     if not child.finished
                 )
                 if pending:
                     decision = Wait(dependencies=pending)
                     proposed.append(
-                        PrerequisitesRequired(
+                        PrerequisitesRequiredEvent(
                             session_id=session.session_id,
                             call_id=call.request.call_id,
                             dependencies=pending,
@@ -417,19 +417,19 @@ class Runtime:
         return session if isinstance(decision, Continue) else None
 
     @staticmethod
-    def _check_contributions(facts: list[Fact], context: CallContext, *, after: bool) -> None:
-        for fact in facts:
-            if not isinstance(fact, ContributedFact) or (
-                after and type(fact) is not ContributedFact
+    def _check_contributions(events: list[Event], context: CallContext, *, after: bool) -> None:
+        for event in events:
+            if not isinstance(event, ContributedEvent) or (
+                after and type(event) is not ContributedEvent
             ):
-                raise ValueError("Policy may contribute descriptive Facts, not lifecycle commands")
+                raise ValueError("Policy may contribute descriptive Events, not lifecycle commands")
             if (
-                fact.session_id != context.session_id
-                or fact.call_id != context.request.call_id
-                or fact.origin_id != context.origin_id
-                or fact.origin_version != context.origin_version
-                or fact.hook != f"{context.request.kind}_call"
-                or fact.phase != context.phase
+                event.session_id != context.session_id
+                or event.call_id != context.request.call_id
+                or event.origin_id != context.origin_id
+                or event.origin_version != context.origin_version
+                or event.hook != f"{context.request.kind}_call"
+                or event.phase != context.phase
             ):
                 raise ValueError("Policy contribution changed its bound origin")
 
@@ -439,24 +439,24 @@ class Runtime:
             raise ValueError("Execution report belongs to another Call")
         if isinstance(report, ToolReceipt):
             assignment = call.assignment
-            if assignment is None or report.assignment_id != assignment.fact_id:
+            if assignment is None or report.assignment_id != assignment.event_id:
                 raise ValueError("Execution report belongs to another assignment")
 
-    def _failures(self, session: Session, call_id: str, reason: str) -> tuple[Fact, ...]:
-        facts: list[Fact] = []
+    def _failures(self, session: Session, call_id: str, reason: str) -> tuple[Event, ...]:
+        events: list[Event] = []
 
         def close(call: Call, cause: str | None = None) -> None:
             request = call.request
-            if isinstance(request, ModelCallRequest):
-                result = ModelResult(
+            if isinstance(request, ModelCallRequestEvent):
+                result = ModelResultEvent(
                     session_id=session.session_id,
                     call_id=request.call_id,
                     outcome="failed",
                     error=reason,
                     causation_id=cause,
                 )
-            elif isinstance(request, ToolCallRequest):
-                result = ToolResult(
+            elif isinstance(request, ToolCallRequestEvent):
+                result = ToolResultEvent(
                     session_id=session.session_id,
                     call_id=request.call_id,
                     model_call_id=request.model_call_id,
@@ -467,13 +467,13 @@ class Runtime:
                 )
             else:
                 raise ValueError("Unknown Call family")
-            facts.append(result)
+            events.append(result)
             for child in call.children:
                 if not child.finished:
-                    close(child, result.fact_id)
+                    close(child, result.event_id)
 
         close(session.calls[call_id])
-        return tuple(facts)
+        return tuple(events)
 
     async def _fail(self, session: Session, call: Call, owner: str, reason: str) -> Session:
         return await self._commit(
@@ -482,7 +482,7 @@ class Runtime:
 
     async def _tool(self, session: Session, call: Call, owner: str) -> bool:
         request = call.request
-        if not isinstance(request, ToolCallRequest):
+        if not isinstance(request, ToolCallRequestEvent):
             raise ValueError("Tool execution requires a Tool Call")
         tool = self.composition.tools.get(request.name)
         if tool is None or (
@@ -498,7 +498,7 @@ class Runtime:
                     if tool.prepare is not None
                     else AssignmentTerms(arguments=request.arguments)
                 )
-                assignment = ToolAssignment(
+                assignment = ToolAssignmentEvent(
                     session_id=session.session_id,
                     call_id=request.call_id,
                     tool_name=request.name,
@@ -515,7 +515,7 @@ class Runtime:
         if assignment is None:
             raise ValueError("Missing accepted assignment")
         report = await self.store.read_response(
-            session_id=session.session_id, assignment_id=assignment.fact_id
+            session_id=session.session_id, assignment_id=assignment.event_id
         )
         execution = await self.tool_executions.read_tool_call(
             session_id=session.session_id, call_id=request.call_id
@@ -536,7 +536,7 @@ class Runtime:
             report = ToolReceipt(
                 session_id=session.session_id,
                 call_id=request.call_id,
-                assignment_id=assignment.fact_id,
+                assignment_id=assignment.event_id,
                 outcome=execution.outcome,
                 result=execution.result,
                 received_at=execution.received_at,
@@ -575,7 +575,7 @@ class Runtime:
             produced = ToolReceipt(
                 session_id=session.session_id,
                 call_id=request.call_id,
-                assignment_id=assignment.fact_id,
+                assignment_id=assignment.event_id,
                 result=value,
             )
             return produced
@@ -590,12 +590,12 @@ class Runtime:
                 children = tuple(
                     call.request_child(child.request, key=child.key) for child in outcome.children
                 )
-                wait = PrerequisitesRequired(
+                wait = PrerequisitesRequiredEvent(
                     session_id=session.session_id,
                     call_id=request.call_id,
                     dependencies=outcome.dependencies,
                 )
-                proposed = (*outcome.facts, *children, wait)
+                proposed = (*outcome.events, *children, wait)
                 session.accept(*proposed)
             else:
                 if not isinstance(outcome, ToolReceipt):
@@ -634,7 +634,7 @@ class Runtime:
         return True
 
     @staticmethod
-    def _arguments(tool: BoundTool, request: ToolCallRequest) -> object:
+    def _arguments(tool: BoundTool, request: ToolCallRequestEvent) -> object:
         matches_schema(request.arguments, tool.definition.input_schema)
         return typed_value(tool.arguments_type, request.arguments)
 
@@ -655,12 +655,12 @@ class Runtime:
         call: Call,
         owner: str,
         reason: str,
-        evidence: ModelResult | ToolResult | None = None,
+        evidence: ModelResultEvent | ToolResultEvent | None = None,
     ) -> None:
         await self._commit(
             session,
             (
-                OutcomeUnresolved(
+                OutcomeUnresolvedEvent(
                     session_id=session.session_id,
                     call_id=call.request.call_id,
                     reason=reason,
@@ -686,7 +686,7 @@ class Runtime:
         )
         if final is None:
             raise ValueError("Definitive report did not produce a result")
-        contributions: list[Fact] = []
+        contributions: list[Event] = []
         try:
             for interceptor in self.composition.interceptors[f"{call.request.kind}_call"]:
                 if "after" not in interceptor.phases:
@@ -705,9 +705,9 @@ class Runtime:
                 if not _same_context(context, baseline):
                     raise ValueError("After Policy changed the received result or fixed input")
                 if not isinstance(decision, Continue) or decision.children:
-                    raise ValueError("After Policy may only contribute descriptive Facts")
-                self._check_contributions(list(decision.facts), context, after=True)
-                contributions.extend(decision.facts)
+                    raise ValueError("After Policy may only contribute descriptive Events")
+                self._check_contributions(list(decision.events), context, after=True)
+                contributions.extend(decision.events)
             session.accept(*contributions, final)
         except Exception as error:
             await self._unresolved(
@@ -785,26 +785,26 @@ class Runtime:
     async def _commit(
         self,
         session: Session,
-        facts: tuple[Fact, ...],
+        events: tuple[Event, ...],
         owner: str,
         *,
         consume_result: str | None = None,
     ) -> Session:
-        prepared = session.accept(*facts)
+        prepared = session.accept(*events)
         try:
             await self.store.append(
                 session_id=session.session_id,
                 owner=owner,
                 lease_seconds=self.lease_seconds,
                 expected_next_index=len(session.history),
-                facts=facts,
+                events=events,
                 consume_result=consume_result,
             )
         except (RunLeaseLostError, ReceiptPendingError):
             raise
         except Exception:
             history = await self.store.read_history(session_id=session.session_id)
-            if tuple(entry.fact for entry in history) != prepared.history:
+            if tuple(entry.event for entry in history) != prepared.history:
                 raise
             logger.warning(
                 "Commit acknowledgement failed; verified the complete durable transition",

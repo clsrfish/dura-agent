@@ -1,4 +1,4 @@
-"""REST operations and durable-history WebSocket subscriptions over SDK instances."""
+"""REST operations and live committed-Event subscriptions over SDK instances."""
 
 import asyncio
 import hmac
@@ -112,12 +112,11 @@ def create_app(runtimes: Mapping[str, Runtime], *, token: str) -> web.Applicatio
             ):
                 raise RequestError(code="unauthorized", message="WebSocket authentication required")
             target = endpoint(request)
-            try:
-                cursor = int(request.query.get("after", "-1"))
-            except ValueError as error:
+            if request.query:
                 raise RequestError(
-                    code="invalid_request", message="Invalid history cursor"
-                ) from error
+                    code="invalid_request",
+                    message="Live subscriptions do not accept query parameters",
+                )
 
             async def read_history():
                 history = await target.history(session_id=request.match_info["session_id"])
@@ -129,17 +128,15 @@ def create_app(runtimes: Mapping[str, Runtime], *, token: str) -> web.Applicatio
                 return history
 
             history = await read_history()
-            if cursor < -1 or cursor >= len(history):
-                raise RequestError(code="invalid_request", message="History cursor is out of range")
-            initial = True
+            cursor = len(history) - 1
+            await ws.send_json({"type": "checkpoint", "cursor": cursor})
             while not ws.closed:
                 batch = [item for item in history if item["index"] > cursor]
                 for item in batch:
-                    await ws.send_json({"type": "fact", "item": item})
+                    await ws.send_json({"type": "event", "item": item})
                     cursor = item["index"]
-                if initial or batch:
+                if batch:
                     await ws.send_json({"type": "checkpoint", "cursor": cursor})
-                    initial = False
                 try:
                     message = await asyncio.wait_for(ws.receive(), timeout=0.1)
                 except TimeoutError:

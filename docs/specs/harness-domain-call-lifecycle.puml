@@ -1,6 +1,6 @@
-@startuml call_lifecycle
+@startuml harness_domain_call_lifecycle
 !pragma layout smetana
-title Call lifecycle - meaning derived from accepted Facts
+title Call lifecycle - meaning derived from accepted Events
 hide empty description
 
 state "Call\nready to progress" as Ready

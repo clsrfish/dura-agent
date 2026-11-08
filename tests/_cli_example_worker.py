@@ -10,7 +10,7 @@ import httpx
 from _service_harness import main
 
 import duraagent.harness.extensions.arithmetic as arithmetic_extension
-from duraagent.harness.domain import ToolProposal, ToolResult
+from duraagent.harness.domain import ToolProposal, ToolResultEvent
 from duraagent.harness.runtime import ModelResponse
 from duraagent.services.infrastructure.llm.providers.copilot import CopilotProvider
 
@@ -24,8 +24,8 @@ def run() -> int:
 
     async def complete(self, context):
         record("model", call_id=context.request.call_id)
-        last = context.model_input.facts[-1]
-        if isinstance(last, ToolResult):
+        last = context.model_input.events[-1]
+        if isinstance(last, ToolResultEvent):
             return ModelResponse(
                 session_id=context.session_id,
                 call_id=context.request.call_id,

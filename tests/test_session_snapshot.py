@@ -26,7 +26,7 @@ async def test_status_does_not_mix_old_history_with_a_newly_consumed_inbox(tmp_p
         provider=provider,
     )
     await writer.initialize()
-    await writer.submit_message(session_id="session", content="work", fact_id="input")
+    await writer.submit_message(session_id="session", content="work", event_id="input")
     reader_store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
     reader = create_runtime(
         store=reader_store,
@@ -57,7 +57,7 @@ async def test_status_does_not_mix_old_history_with_a_newly_consumed_inbox(tmp_p
                 read_started.set()
                 advancing.result(timeout=10)
     assert report["state"] == "pending"
-    assert report["pending_inputs"] == [{"fact_id": "input", "type": "UserInput"}]
+    assert report["pending_inputs"] == [{"event_id": "input", "type": "UserInputEvent"}]
     assert report["latest_model_result"] is None
     refreshed = await RuntimeEndpoint(reader).status(session_id="session")
     assert refreshed["state"] == "idle"
@@ -77,7 +77,7 @@ async def test_snapshot_inspection_is_read_only_and_does_not_take_execution_owne
     )
     await runtime.initialize()
     await runtime.create_session(session_id="session", metadata={"nested": {"value": "original"}})
-    await runtime.submit_message(session_id="session", content="work", fact_id="input")
+    await runtime.submit_message(session_id="session", content="work", event_id="input")
     assert await store.acquire_run(session_id="session", owner="held", lease_seconds=60)
     original = await store.read_snapshot(session_id="session")
     statements = []
@@ -103,7 +103,7 @@ async def test_snapshot_inspection_is_read_only_and_does_not_take_execution_owne
             ):
                 patch.setattr(store, name, AsyncMock(side_effect=AssertionError(name)))
             session, pending = await runtime.inspect_state(session_id="session")
-            assert session.history == tuple(entry.fact for entry in original.history)
+            assert session.history == tuple(entry.event for entry in original.history)
             assert pending == original.pending_inputs
             assert statements[0] == "BEGIN"
             assert all(statement.startswith("SELECT") for statement in statements[1:])
@@ -111,8 +111,8 @@ async def test_snapshot_inspection_is_read_only_and_does_not_take_execution_owne
         assert await store.read_snapshot(session_id="session") == original
     finally:
         await store.release_run(session_id="session", owner="held")
-    original.history[0].fact.metadata["nested"]["value"] = "changed"
-    assert (await store.read_snapshot(session_id="session")).history[0].fact.metadata == {
+    original.history[0].event.metadata["nested"]["value"] = "changed"
+    assert (await store.read_snapshot(session_id="session")).history[0].event.metadata == {
         "nested": {"value": "original"},
     }
 

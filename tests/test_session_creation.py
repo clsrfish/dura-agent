@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 import duraagent.harness.extensions.arithmetic as arithmetic_extension
-from duraagent.harness.domain import ModelSettings, SessionChoices, SessionCreated
+from duraagent.harness.domain import ModelSettings, SessionChoices, SessionCreatedEvent
 from duraagent.harness.runtime import SessionAlreadyExistsError, create_runtime
 from duraagent.harness.testing import MockModelProvider
 from duraagent.services.application.runtime import RuntimeEndpoint
@@ -42,9 +42,9 @@ async def test_concurrent_client_creation_has_one_winner(
     barrier = asyncio.Barrier(2)
     create = SqliteStore.create_session
 
-    async def synchronized_create(self, *, fact):
+    async def synchronized_create(self, *, event):
         await asyncio.wait_for(barrier.wait(), timeout=5)
-        return await create(self, fact=fact)
+        return await create(self, event=event)
 
     with monkeypatch.context() as patch:
         patch.setattr(SqliteStore, "create_session", synchronized_create)
@@ -69,7 +69,7 @@ async def test_concurrent_client_creation_has_one_winner(
     assert succeeded[0]["choices"]["model"]["name"] == f"github_copilot/model-{choice}"
     assert succeeded[0]["choices"]["system_prompt"] == f"instructions-{choice}"
     history = await store.read_history(session_id="same")
-    assert len(history) == 1 and isinstance(history[0].fact, SessionCreated)
+    assert len(history) == 1 and isinstance(history[0].event, SessionCreatedEvent)
     restored = await runtimes[winner].restore(session_id="same")
     assert restored.binding == runtimes[winner].composition.binding
     assert restored.config.model.name == f"github_copilot/model-{choice}"
@@ -82,8 +82,8 @@ async def test_concurrent_client_creation_has_one_winner(
 async def test_storage_creation_reports_one_winner_across_independent_transactions(tmp_path):
     store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
     await store.initialize()
-    facts = [
-        SessionCreated(
+    events = [
+        SessionCreatedEvent(
             session_id="same",
             config=SessionChoices(model=ModelSettings(name=f"model-{index}")),
             metadata={"writer": index},
@@ -92,18 +92,18 @@ async def test_storage_creation_reports_one_winner_across_independent_transactio
     ]
     gate = Barrier(2, timeout=5)
 
-    def create(fact):
+    def create(event):
         independent = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
         gate.wait()
-        return asyncio.run(independent.create_session(fact=fact))
+        return asyncio.run(independent.create_session(event=event))
 
-    results = await asyncio.gather(*(asyncio.to_thread(create, fact) for fact in facts))
+    results = await asyncio.gather(*(asyncio.to_thread(create, event) for event in events))
     assert all(type(result) is bool for result in results)
     assert sorted(results) == [False, True]
     winner = results.index(True)
     history = await store.read_history(session_id="same")
-    assert len(history) == 1 and history[0].fact == facts[winner]
-    assert await store.create_session(fact=facts[1 - winner]) is False
+    assert len(history) == 1 and history[0].event == events[winner]
+    assert await store.create_session(event=events[1 - winner]) is False
     assert await store.read_history(session_id="same") == history
 
 
@@ -149,16 +149,16 @@ async def test_failed_creation_rolls_back_before_a_successful_retry(tmp_path):
     clock = Mock(return_value=datetime.now(UTC), side_effect=OSError("Clock unavailable"))
     store = SqliteStore(location=tmp_path, now=clock)
     await store.initialize()
-    fact = SessionCreated(session_id="session")
+    event = SessionCreatedEvent(session_id="session")
     with pytest.raises(OSError, match="Clock unavailable"):
-        await store.create_session(fact=fact)
+        await store.create_session(event=event)
     assert await store.read_history(session_id="session") == ()
     clock.side_effect = None
-    assert await store.create_session(fact=fact) is True
+    assert await store.create_session(event=event) is True
     history = await store.read_history(session_id="session")
-    assert len(history) == 1 and history[0].fact == fact
+    assert len(history) == 1 and history[0].event == event
     clock.side_effect = AssertionError("Duplicate creation must not record a new timestamp")
-    assert await store.create_session(fact=SessionCreated(session_id="session")) is False
+    assert await store.create_session(event=SessionCreatedEvent(session_id="session")) is False
     assert await store.read_history(session_id="session") == history
 
 

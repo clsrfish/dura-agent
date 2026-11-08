@@ -1,10 +1,11 @@
 """Network client; no SDK objects or server implementation imports."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing, asynccontextmanager
 from typing import NoReturn, cast
 from urllib.parse import quote
 
-from aiohttp import ClientSession, ClientTimeout, TraceConfig, WSMsgType
+from aiohttp import ClientSession, ClientTimeout, TraceConfig, WSMessage, WSMsgType
 from jsonschema import Draft202012Validator
 from yarl import URL
 
@@ -45,6 +46,17 @@ async def _deny_redirect(session, context, parameters) -> None:
     raise ServiceError("WebSocket redirects are not allowed")
 
 
+def _frame(message: WSMessage) -> dict[str, Json]:
+    if message.type != WSMsgType.TEXT:
+        raise ServiceError("WebSocket did not deliver a JSON text frame")
+    frame = load_json(message.data)
+    if not isinstance(frame, dict):
+        raise ServiceError("Invalid WebSocket envelope")
+    if frame.get("type") == "error":
+        _reject(frame.get("error"), "WebSocket")
+    return frame
+
+
 class HttpConnection:
     def __init__(self, base_url: str, *, runtime: str, token: str):
         if not base_url.startswith(("http://", "https://")) or not runtime.strip() or not token:
@@ -75,45 +87,45 @@ class HttpConnection:
             Draft202012Validator(HISTORY_SCHEMA if history else SESSION_SCHEMA).validate(payload)
             return payload
 
-    async def events(self, *, session_id: str, after: int = -1) -> AsyncIterator[HistoryItem]:
-        """Yield committed Facts after a processed cursor; reconnection is caller-controlled."""
-        if type(after) is not int or after < -1:
-            raise ValueError("History cursor must be an integer >= -1")
+    @asynccontextmanager
+    async def events(self, *, session_id: str) -> AsyncIterator[AsyncIterator[HistoryItem]]:
+        """Establish a live subscription before yielding; callers own history catch-up and state."""
         trace = TraceConfig()
         trace.on_request_redirect.append(_deny_redirect)
         async with (
             ClientSession(
                 timeout=ClientTimeout(total=None, sock_connect=30), trace_configs=[trace]
             ) as client,
-            client.ws_connect(
-                URL(self.session_url(session_id) + f"/events?after={after}", encoded=True)
-            ) as ws,
+            client.ws_connect(URL(self.session_url(session_id) + "/events", encoded=True)) as ws,
         ):
             await ws.send_json({"type": "authenticate", "token": self._token})
-            cursor = after
-            async for message in ws:
-                if message.type != WSMsgType.TEXT:
-                    raise ServiceError("WebSocket did not deliver a JSON text frame")
-                frame = load_json(message.data)
-                if not isinstance(frame, dict):
-                    raise ServiceError("Invalid WebSocket envelope")
-                if frame.get("type") == "error":
-                    _reject(frame.get("error"), "WebSocket")
-                if frame.get("type") == "fact":
-                    item = frame.get("item")
-                    Draft202012Validator(HISTORY_ITEM_SCHEMA).validate(item)
-                    event = cast(HistoryItem, item)
-                    if event["index"] != cursor + 1:
-                        raise ServiceError("WebSocket history is not contiguous")
-                    cursor = event["index"]
-                    yield event
-                elif frame.get("type") == "checkpoint":
-                    if type(frame.get("cursor")) is not int or frame["cursor"] != cursor:
-                        raise ServiceError("WebSocket checkpoint skips history")
-                else:
-                    raise ServiceError("Unknown WebSocket envelope")
-            if ws.close_code not in {1000, 1001}:
-                raise ServiceError(f"WebSocket closed unexpectedly: {ws.close_code}")
+            initial = _frame(await ws.receive())
+            position = initial.get("cursor")
+            if initial.get("type") != "checkpoint" or type(position) is not int or position < -1:
+                raise ServiceError("WebSocket subscription requires an initial checkpoint")
+
+            async def read_events() -> AsyncGenerator[HistoryItem, None]:
+                cursor = position
+                async for message in ws:
+                    frame = _frame(message)
+                    if frame.get("type") == "event":
+                        item = frame.get("item")
+                        Draft202012Validator(HISTORY_ITEM_SCHEMA).validate(item)
+                        event = cast(HistoryItem, item)
+                        if event["index"] != cursor + 1:
+                            raise ServiceError("WebSocket history is not contiguous")
+                        cursor = event["index"]
+                        yield event
+                    elif frame.get("type") == "checkpoint":
+                        if type(frame.get("cursor")) is not int or frame["cursor"] != cursor:
+                            raise ServiceError("WebSocket checkpoint skips history")
+                    else:
+                        raise ServiceError("Unknown WebSocket envelope")
+                if ws.close_code not in {1000, 1001}:
+                    raise ServiceError(f"WebSocket closed unexpectedly: {ws.close_code}")
+
+            async with aclosing(read_events()) as stream:
+                yield stream
 
     async def create(
         self,

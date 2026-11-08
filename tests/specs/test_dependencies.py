@@ -1,23 +1,23 @@
 import pytest
 
 from duraagent.harness.domain import (
-    Answer,
-    ModelCallRequest,
-    OutcomeUnresolved,
-    PrerequisitesRequired,
-    Question,
+    AnswerEvent,
+    ModelCallRequestEvent,
+    OutcomeUnresolvedEvent,
+    PrerequisitesRequiredEvent,
+    QuestionEvent,
     Session,
-    ToolAssignment,
-    ToolCallRequest,
+    ToolAssignmentEvent,
+    ToolCallRequestEvent,
     ToolReceipt,
-    UserInput,
+    UserInputEvent,
 )
 from duraagent.harness.extensions.api import InterceptorBinding, SessionBinding
 from duraagent.harness.runtime import AssignmentTerms
 
 
 def question(parent, *, name="permission"):
-    return Question(
+    return QuestionEvent(
         session_id=parent.session_id,
         call_id=parent.call_id,
         origin_id="policy",
@@ -33,7 +33,7 @@ def question(parent, *, name="permission"):
 
 
 def waiting(parent, dependencies, *, origin_id=None):
-    return PrerequisitesRequired(
+    return PrerequisitesRequiredEvent(
         session_id=parent.session_id,
         call_id=parent.call_id,
         origin_id=origin_id,
@@ -44,53 +44,57 @@ def waiting(parent, dependencies, *, origin_id=None):
 @pytest.mark.spec("DEP-001")
 @pytest.mark.parametrize("dependencies", [("",), (" \t",), ("x", "x"), ("input",), "other"])
 def test_prerequisite_ids_cannot_be_empty_duplicate_or_self_referential(dependencies):
-    """Given a new fact, when its dependency list is malformed, then construction fails."""
+    """Given a new event, when its dependency list is malformed, then construction fails."""
     with pytest.raises(ValueError):
-        UserInput(session_id="session", fact_id="input", content="work", dependencies=dependencies)
+        UserInputEvent(
+            session_id="session", event_id="input", content="work", dependencies=dependencies
+        )
 
 
 @pytest.mark.spec("DEP-001")
 @pytest.mark.terms("Dependency")
-@pytest.mark.diagram("domain:prerequisites")
+@pytest.mark.diagram("harness-domain-model:prerequisites")
 @pytest.mark.parametrize("prerequisite", ["unknown", "foreign", "unfinished"])
-def test_ordinary_facts_require_already_completed_same_session_prerequisites(
+def test_ordinary_events_require_already_completed_same_session_prerequisites(
     make_session, prerequisite
 ):
-    """Given an ordinary fact, when its prerequisite is unavailable, then no fact commits."""
-    root = ModelCallRequest(session_id="session")
+    """Given an ordinary event, when its prerequisite is unavailable, then no event commits."""
+    root = ModelCallRequestEvent(session_id="session")
     session = make_session(root)
     foreign = make_session(session_id="other").history[0]
-    dependency = {"unknown": "missing", "foreign": foreign.fact_id, "unfinished": root.fact_id}[
+    dependency = {"unknown": "missing", "foreign": foreign.event_id, "unfinished": root.event_id}[
         prerequisite
     ]
     with pytest.raises(ValueError):
-        session.accept(UserInput(session_id="session", content="work", dependencies=(dependency,)))
-    valid = UserInput(
-        session_id="session", content="work", dependencies=(session.history[0].fact_id,)
+        session.accept(
+            UserInputEvent(session_id="session", content="work", dependencies=(dependency,))
+        )
+    valid = UserInputEvent(
+        session_id="session", content="work", dependencies=(session.history[0].event_id,)
     )
     assert session.accept(valid).history[-1] == valid
 
 
 @pytest.mark.spec("DEP-002", "CAL-002")
 @pytest.mark.terms("Child Call")
-@pytest.mark.diagram("domain:children")
+@pytest.mark.diagram("harness-domain-model:children")
 def test_child_assignment_preserves_input_and_uses_parent_and_creator_scoped_keys(
     policy_session, finish_model, altered
 ):
     """Given a parent, when child work is assigned, then input is retained and keys stay scoped."""
     session, parent = policy_session
-    proposal = ModelCallRequest(session_id="session", prompt="Prepare")
+    proposal = ModelCallRequestEvent(session_id="session", prompt="Prepare")
     child = session.calls[parent.call_id].request_child(proposal, key="prepare", origin_id="policy")
-    assert child.fact_id == proposal.fact_id and child.call_id == proposal.call_id
+    assert child.event_id == proposal.event_id and child.call_id == proposal.call_id
     assert child.prompt == proposal.prompt
-    assert child.parent_request_id == parent.fact_id
+    assert child.parent_request_id == parent.event_id
     assert child.correlation_id == parent.correlation_id
     assert proposal.parent_request_id is None
-    session = session.accept(child, waiting(parent, (child.fact_id,)))
+    session = session.accept(child, waiting(parent, (child.event_id,)))
     session = session.accept(finish_model(child))
-    duplicate = ModelCallRequest(
+    duplicate = ModelCallRequestEvent(
         session_id="session",
-        parent_request_id=parent.fact_id,
+        parent_request_id=parent.event_id,
         child_key="prepare",
         origin_id="policy",
         prompt="Again",
@@ -115,14 +119,14 @@ def test_child_assignment_preserves_input_and_uses_parent_and_creator_scoped_key
 def test_child_origin_requires_a_valid_parent_and_call_site(fields):
     """Given proposed child work, when ownership is incomplete, then it cannot be requested."""
     with pytest.raises(ValueError):
-        ModelCallRequest(session_id="session", fact_id="child", **fields)
+        ModelCallRequestEvent(session_id="session", event_id="child", **fields)
 
 
 @pytest.mark.spec("DEP-002")
 @pytest.mark.parametrize("fault", ["foreign-session", "unknown-parent", "wrong-hook", "after-only"])
 def test_child_requires_a_same_session_runnable_parent_and_bound_creator(make_session, fault):
     """Given an interceptor child, when its owner or creator is invalid, then reject it."""
-    parent = ModelCallRequest(session_id="session")
+    parent = ModelCallRequestEvent(session_id="session")
     binding = SessionBinding(
         interceptors=(
             InterceptorBinding(
@@ -134,9 +138,9 @@ def test_child_requires_a_same_session_runnable_parent_and_bound_creator(make_se
         )
     )
     session = make_session(parent, binding=binding)
-    child = ModelCallRequest(
+    child = ModelCallRequestEvent(
         session_id="other" if fault == "foreign-session" else "session",
-        parent_request_id="missing" if fault == "unknown-parent" else parent.fact_id,
+        parent_request_id="missing" if fault == "unknown-parent" else parent.event_id,
         child_key="check",
         origin_id="policy",
     )
@@ -148,11 +152,11 @@ def test_child_requires_a_same_session_runnable_parent_and_bound_creator(make_se
 @pytest.mark.spec("DEP-003", "SES-004")
 @pytest.mark.terms("Dependency", "Waiting for prerequisites", "Final result")
 @pytest.mark.diagram(
-    "domain:prerequisites",
-    "call-lifecycle:wait",
-    "call-lifecycle:model-success",
-    "call-progress:prerequisites",
-    "session-progress:suspend",
+    "harness-domain-model:prerequisites",
+    "harness-domain-call-lifecycle:wait",
+    "harness-domain-call-lifecycle:model-success",
+    "harness-call-progress:prerequisites",
+    "harness-session-progress:suspend",
 )
 @pytest.mark.parametrize("reply_first", [False, True])
 @pytest.mark.parametrize("child_outcome", ["succeeded", "failed"])
@@ -162,11 +166,11 @@ def test_all_prerequisites_must_finish_and_child_failure_does_not_decide_parent_
     """Given mixed prerequisites, when both finish in either order, then the parent resumes."""
     session, parent = policy_session
     inquiry = question(parent)
-    child = ModelCallRequest(
-        session_id="session", parent_request_id=parent.fact_id, child_key="check", prompt="Check"
+    child = ModelCallRequestEvent(
+        session_id="session", parent_request_id=parent.event_id, child_key="check", prompt="Check"
     )
     session = session.accept(
-        inquiry, child, waiting(parent, (inquiry.fact_id, child.fact_id), origin_id="policy")
+        inquiry, child, waiting(parent, (inquiry.event_id, child.event_id), origin_id="policy")
     )
     reply = inquiry.answer("answered", {"approved": False})
     completion = finish_model(child, outcome=child_outcome)
@@ -191,11 +195,11 @@ def test_all_prerequisites_must_finish_and_child_failure_does_not_decide_parent_
 def test_child_cannot_depend_on_parent_or_future_sibling(policy_session, dependency):
     """Given a parent, when a child introduces a backward cycle or future edge, then reject."""
     session, parent = policy_session
-    child = ModelCallRequest(
+    child = ModelCallRequestEvent(
         session_id="session",
-        parent_request_id=parent.fact_id,
+        parent_request_id=parent.event_id,
         child_key="prepare",
-        dependencies=(parent.fact_id if dependency == "parent" else "future",),
+        dependencies=(parent.event_id if dependency == "parent" else "future",),
     )
     with pytest.raises(ValueError):
         session.accept(child)
@@ -203,20 +207,22 @@ def test_child_cannot_depend_on_parent_or_future_sibling(policy_session, depende
 
 
 @pytest.mark.spec("DEP-004")
-@pytest.mark.diagram("domain:prerequisites", "call-lifecycle:dependent-request")
+@pytest.mark.diagram(
+    "harness-domain-model:prerequisites", "harness-domain-call-lifecycle:dependent-request"
+)
 def test_earlier_sibling_dependency_runs_before_its_dependent_child(policy_session, finish_model):
     """Given siblings with an explicit edge, when the parent waits, then prerequisite runs first."""
     session, parent = policy_session
-    first = ModelCallRequest(
-        session_id="session", parent_request_id=parent.fact_id, child_key="first"
+    first = ModelCallRequestEvent(
+        session_id="session", parent_request_id=parent.event_id, child_key="first"
     )
-    second = ModelCallRequest(
+    second = ModelCallRequestEvent(
         session_id="session",
-        parent_request_id=parent.fact_id,
+        parent_request_id=parent.event_id,
         child_key="second",
-        dependencies=(first.fact_id,),
+        dependencies=(first.event_id,),
     )
-    session = session.accept(first, second, waiting(parent, (second.fact_id,)))
+    session = session.accept(first, second, waiting(parent, (second.event_id,)))
     assert session.active_call.request == first
     session = session.accept(finish_model(first))
     assert session.active_call.request == second
@@ -228,15 +234,18 @@ def test_earlier_sibling_dependency_runs_before_its_dependent_child(policy_sessi
 def test_recursive_interceptor_call_site_is_rejected(policy_session):
     """Given a policy-created child, when the same hook and site recurse, then reject the cycle."""
     session, parent = policy_session
-    child = ModelCallRequest(
+    child = ModelCallRequestEvent(
         session_id="session",
-        parent_request_id=parent.fact_id,
+        parent_request_id=parent.event_id,
         child_key="check",
         origin_id="policy",
     )
-    session = session.accept(child, waiting(parent, (child.fact_id,)))
-    grandchild = ModelCallRequest(
-        session_id="session", parent_request_id=child.fact_id, child_key="check", origin_id="policy"
+    session = session.accept(child, waiting(parent, (child.event_id,)))
+    grandchild = ModelCallRequestEvent(
+        session_id="session",
+        parent_request_id=child.event_id,
+        child_key="check",
+        origin_id="policy",
     )
     with pytest.raises(ValueError):
         session.accept(grandchild)
@@ -246,10 +255,10 @@ def test_recursive_interceptor_call_site_is_rejected(policy_session):
 @pytest.mark.spec("DEP-004", "DEP-005")
 @pytest.mark.terms("Question", "Answer")
 @pytest.mark.diagram(
-    "domain:questions",
-    "question-lifecycle:invalid",
-    "question-lifecycle:answer",
-    "question-lifecycle:final",
+    "harness-domain-model:questions",
+    "harness-domain-question-lifecycle:invalid",
+    "harness-domain-question-lifecycle:answer",
+    "harness-domain-question-lifecycle:final",
 )
 @pytest.mark.parametrize(
     "field",
@@ -270,10 +279,10 @@ def test_extension_reply_cannot_answer_a_different_request(policy_session, field
     """Given a pending extension request, when reply identity differs, then waiting is preserved."""
     session, parent = policy_session
     inquiry = question(parent)
-    session = session.accept(inquiry, waiting(parent, (inquiry.fact_id,), origin_id="policy"))
+    session = session.accept(inquiry, waiting(parent, (inquiry.event_id,), origin_id="policy"))
     reply = inquiry.answer("answered", True)
-    assert isinstance(inquiry, Question) and isinstance(reply, Answer)
-    assert not isinstance(reply, Question)
+    assert isinstance(inquiry, QuestionEvent) and isinstance(reply, AnswerEvent)
+    assert not isinstance(reply, QuestionEvent)
     value = 2 if field == "data_version" else "tool_call" if field == "hook" else "other"
     with pytest.raises(ValueError):
         session.accept(altered(reply, {field: value}))
@@ -285,27 +294,27 @@ def test_extension_reply_cannot_answer_a_different_request(policy_session, field
 
 
 @pytest.mark.spec("DEP-006")
-@pytest.mark.diagram("call-lifecycle:abandonment")
+@pytest.mark.diagram("harness-domain-call-lifecycle:abandonment")
 @pytest.mark.parametrize("dependent", [False, True])
 def test_abandoned_child_failure_must_be_caused_by_its_failed_parent(
     policy_session, finish_model, dependent, altered
 ):
     """Given queued work, when its parent fails, then only a linked failure can close it."""
     session, parent = policy_session
-    first = ModelCallRequest(
-        session_id="session", parent_request_id=parent.fact_id, child_key="first"
+    first = ModelCallRequestEvent(
+        session_id="session", parent_request_id=parent.event_id, child_key="first"
     )
-    child = ModelCallRequest(
+    child = ModelCallRequestEvent(
         session_id="session",
-        parent_request_id=parent.fact_id,
+        parent_request_id=parent.event_id,
         child_key="unused",
-        dependencies=(first.fact_id,) if dependent else (),
+        dependencies=(first.event_id,) if dependent else (),
     )
     session = session.accept(first, child) if dependent else session.accept(child)
     assert bool(session.calls[child.call_id].dependency_wait) == dependent
     parent_failure = finish_model(parent, outcome="failed", content="Policy denied")
     child_failure = finish_model(
-        child, outcome="failed", content="Parent failed", causation_id=parent_failure.fact_id
+        child, outcome="failed", content="Parent failed", causation_id=parent_failure.event_id
     )
     with pytest.raises(ValueError):
         session.accept(child_failure)
@@ -315,7 +324,7 @@ def test_abandoned_child_failure_must_be_caused_by_its_failed_parent(
         session.accept(parent_failure, altered(child_failure, {"causation_id": "wrong"}))
     results = (parent_failure, child_failure)
     if dependent:
-        results += (finish_model(first, outcome="failed", causation_id=parent_failure.fact_id),)
+        results += (finish_model(first, outcome="failed", causation_id=parent_failure.event_id),)
     completed = session.accept(*results)
     assert all(call.outcome == "failed" for call in completed.calls.values())
     assert completed.active_call is None
@@ -323,17 +332,22 @@ def test_abandoned_child_failure_must_be_caused_by_its_failed_parent(
 
 @pytest.mark.spec("DEP-003", "SES-004")
 @pytest.mark.diagram(
-    "domain:children", "call-progress:final", "session-progress:select", "session-progress:return"
+    "harness-domain-model:children",
+    "harness-call-progress:final",
+    "harness-session-progress:select",
+    "harness-session-progress:return",
 )
 def test_nested_completion_returns_to_the_immediate_parent(policy_session, finish_model):
     """Given three levels of Calls, when the leaf finishes, then each parent resumes separately."""
     session, root = policy_session
-    child = ModelCallRequest(
-        session_id="session", parent_request_id=root.fact_id, child_key="child"
+    child = ModelCallRequestEvent(
+        session_id="session", parent_request_id=root.event_id, child_key="child"
     )
-    leaf = ModelCallRequest(session_id="session", parent_request_id=child.fact_id, child_key="leaf")
-    session = session.accept(child, waiting(root, (child.fact_id,)))
-    session = session.accept(leaf, waiting(child, (leaf.fact_id,)))
+    leaf = ModelCallRequestEvent(
+        session_id="session", parent_request_id=child.event_id, child_key="leaf"
+    )
+    session = session.accept(child, waiting(root, (child.event_id,)))
+    session = session.accept(leaf, waiting(child, (leaf.event_id,)))
     assert session.active_call.request == leaf
     session = Session.replay(session.accept(finish_model(leaf)).history)
     assert session.active_call.request == child
@@ -353,7 +367,7 @@ def test_child_cannot_be_added_to_a_nonrunnable_parent(policy_session, finish_mo
         session = session.accept(finish_model(parent))
     elif parent_state == "blocked":
         session = session.accept(
-            OutcomeUnresolved(
+            OutcomeUnresolvedEvent(
                 session_id="session",
                 call_id=parent.call_id,
                 reason="Confirm",
@@ -361,9 +375,9 @@ def test_child_cannot_be_added_to_a_nonrunnable_parent(policy_session, finish_mo
         )
     else:
         inquiry = question(parent)
-        session = session.accept(inquiry, waiting(parent, (inquiry.fact_id,), origin_id="policy"))
-    child = ModelCallRequest(
-        session_id="session", parent_request_id=parent.fact_id, child_key="late"
+        session = session.accept(inquiry, waiting(parent, (inquiry.event_id,), origin_id="policy"))
+    child = ModelCallRequestEvent(
+        session_id="session", parent_request_id=parent.event_id, child_key="late"
     )
     with pytest.raises(ValueError):
         session.accept(child)
@@ -380,14 +394,16 @@ def test_parent_wait_cannot_capture_another_extension_request(policy_session, fa
     )
     session = session.accept(inquiry)
     with pytest.raises(ValueError):
-        session.accept(waiting(parent, (inquiry.fact_id,), origin_id="policy"))
+        session.accept(waiting(parent, (inquiry.event_id,), origin_id="policy"))
     assert session.calls[parent.call_id].dependency_wait is None
 
 
 @pytest.mark.spec("DEP-005", "POL-001", "CAL-001")
 @pytest.mark.terms("Question", "Answer")
 @pytest.mark.diagram(
-    "question-lifecycle:ask", "question-lifecycle:close", "question-lifecycle:final"
+    "harness-domain-question-lifecycle:ask",
+    "harness-domain-question-lifecycle:close",
+    "harness-domain-question-lifecycle:final",
 )
 @pytest.mark.parametrize("outcome", ["succeeded", "failed"])
 def test_optional_question_does_not_block_its_call_and_closes_with_that_call(
@@ -415,15 +431,15 @@ def test_optional_question_does_not_block_its_call_and_closes_with_that_call(
 def test_queued_child_tool_cannot_be_assigned_before_its_parent_waits(policy_session, receipt_time):
     """Given queued tool work, when assigning it, then the owning continuation must require it."""
     session, parent = policy_session
-    child = ToolCallRequest(
+    child = ToolCallRequestEvent(
         session_id="session",
-        parent_request_id=parent.fact_id,
+        parent_request_id=parent.event_id,
         child_key="inspect",
         name="read",
         arguments={},
     )
     session = session.accept(child)
-    assignment = ToolAssignment(
+    assignment = ToolAssignmentEvent(
         session_id="session",
         call_id=child.call_id,
         tool_name="read",
@@ -432,12 +448,12 @@ def test_queued_child_tool_cannot_be_assigned_before_its_parent_waits(policy_ses
     )
     with pytest.raises(ValueError):
         session.accept(assignment)
-    session = session.accept(waiting(parent, (child.fact_id,)), assignment)
+    session = session.accept(waiting(parent, (child.event_id,)), assignment)
     completed = session.accept_receipt(
         ToolReceipt(
             session_id="session",
             call_id=child.call_id,
-            assignment_id=assignment.fact_id,
+            assignment_id=assignment.event_id,
             received_at=receipt_time,
             result=7,
         )

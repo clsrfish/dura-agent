@@ -12,8 +12,8 @@ from duraagent.harness.domain import (
     ModelSettings,
     SessionChoices,
     ToolProposal,
-    ToolResult,
-    UserInput,
+    ToolResultEvent,
+    UserInputEvent,
 )
 from duraagent.harness.runtime import ModelResponse, create_runtime
 from duraagent.harness.testing import MockModelProvider
@@ -75,7 +75,9 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(tmp_path, mon
     )
     report = json.loads(capsys.readouterr().out)
     question_id = report["questions"][0]["question_id"]
-    assert (await runtime.inspect(session_id="shared")).required_questions[0].fact_id == question_id
+    assert (await runtime.inspect(session_id="shared")).required_questions[
+        0
+    ].event_id == question_id
     assert effects == []
 
     api_run = asyncio.create_task(
@@ -94,7 +96,7 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(tmp_path, mon
     assert await cli.execute(cli.parser().parse_args(["resume", "shared"]), connection) == 0
     assert json.loads(capsys.readouterr().out)["latest_model_result"]["content"] == "5"
     assert (await runtime.inspect(session_id="shared")).history == before
-    assert len([fact for fact in before if isinstance(fact, ToolResult)]) == 1
+    assert len([event for event in before if isinstance(event, ToolResultEvent)]) == 1
     initialize.assert_awaited_once()
     assert runtime.provider is provider and runtime.store is store
 
@@ -223,7 +225,9 @@ async def test_cli_and_python_clients_target_multiple_runtimes_with_the_same_ses
         assert report["admission"]["created"]
         session = await runtime.inspect(session_id="same-session")
         histories[name] = session.history
-        assert [fact.content for fact in session.history if isinstance(fact, UserInput)] == [
+        assert [
+            event.content for event in session.history if isinstance(event, UserInputEvent)
+        ] == [
             f"API input {name}",
             "CLI input",
         ]
@@ -295,7 +299,7 @@ async def test_question_routing_uses_target_runtime_not_session_id_alone(tmp_pat
         runtimes[name], providers[name] = runtime, provider
 
     before = (await runtimes["right"].inspect(session_id="same-session")).history
-    with pytest.raises(RequestError, match="Question is not open") as error:
+    with pytest.raises(RequestError, match="QuestionEvent is not open") as error:
         await cli.execute(
             cli.parser().parse_args(["answer", "same-session", questions["left"], "true"]),
             connections["right"],
@@ -313,7 +317,7 @@ async def test_question_routing_uses_target_runtime_not_session_id_alone(tmp_pat
     )
     capsys.readouterr()
     right = await runtimes["right"].inspect(session_id="same-session")
-    assert right.required_questions[0].fact_id == questions["right"]
+    assert right.required_questions[0].event_id == questions["right"]
     assert len(providers["right"].requests) == 1
     await connections["right"].answer(
         session_id="same-session",
@@ -322,6 +326,6 @@ async def test_question_routing_uses_target_runtime_not_session_id_alone(tmp_pat
     )
     for name, outcome in (("left", "succeeded"), ("right", "failed")):
         session = await runtimes[name].inspect(session_id="same-session")
-        result = next(fact for fact in session.history if isinstance(fact, ToolResult))
+        result = next(event for event in session.history if isinstance(event, ToolResultEvent))
         assert result.outcome == outcome
         assert not session.open_questions and len(providers[name].requests) == 2
