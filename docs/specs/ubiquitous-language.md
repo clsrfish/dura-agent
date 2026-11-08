@@ -843,7 +843,7 @@ Source checks are intentionally limited to structural evidence: they cannot
 prove that a handler delegates correctly, nor that a network endpoint works.
 The [CLI guide](../cli.md) describes separate Service/Client processes and an
 optional shared-process example that still communicates over HTTP.
-The optional [Copilot adapter](../copilot.md) remains a
+The optional Copilot adapter remains a
 single-completion provider; it does not own tools, confirmation or continuation.
 
 ## Service protocol

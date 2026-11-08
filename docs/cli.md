@@ -74,8 +74,10 @@ uv run dura-agent-service login
 
 Login runs on the host synchronously, saves Copilot credentials through LiteLLM
 and does not invoke a model. Choose a Chat Completions-capable model available to
-your account; see the [Copilot guide](copilot.md). Execution may consume your
-subscription allowance.
+your account. Execution may consume your subscription allowance.
+LiteLLM stores credentials in `~/.config/litellm/github_copilot` by default;
+`GITHUB_COPILOT_TOKEN_DIR` can select another directory outside the repository.
+Login in another Copilot application does not replace this login.
 
 Set the same `DURA_AGENT_TOKEN` in the Service and Client environments. Generate a
 random secret of at least 32 characters and keep it out of source control, URLs
