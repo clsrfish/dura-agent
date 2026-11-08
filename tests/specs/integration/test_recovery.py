@@ -252,8 +252,8 @@ async def test_interrupted_tool_effect_is_recovered_or_blocked_without_reexecuti
 @pytest.mark.spec("RUN-004", "EXT-004")
 @pytest.mark.terms("Unresolved outcome", "Outcome confirmation")
 @pytest.mark.diagram(
-    "harness-domain-call-lifecycle:uncertain",
-    "harness-domain-call-lifecycle:confirmation",
+    "harness-domain-call-state-machine:uncertain",
+    "harness-domain-call-state-machine:confirmation",
     "harness-runtime-execution-recovery:uncertain-result",
     "harness-runtime-execution-recovery:confirmed-wait",
     "harness-domain-model:confirmation",
@@ -331,7 +331,7 @@ async def test_uncertain_results_require_explicit_final_confirmation(make_runtim
 @pytest.mark.terms("Outcome confirmation")
 @pytest.mark.diagram(
     "harness-domain-model:confirmation",
-    "harness-domain-call-lifecycle:confirmation",
+    "harness-domain-call-state-machine:confirmation",
     "harness-call-progress:confirmation",
     "harness-call-progress:after",
 )
@@ -467,7 +467,7 @@ async def test_operation_bound_splits_an_interaction_without_losing_work(make_ru
 
 @pytest.mark.spec("RUN-007")
 @pytest.mark.diagram(
-    "harness-domain-call-lifecycle:tool-failure",
+    "harness-domain-call-state-machine:tool-failure",
     "harness-runtime-execution-recovery:receipt",
     "harness-call-progress:expiry",
 )
@@ -813,7 +813,7 @@ async def test_recovery_distinguishes_unstarted_work_from_an_external_pending_as
 @pytest.mark.mechanism("PipelineWrapper", "CallContext")
 @pytest.mark.diagram(
     "harness-call-progress:consumer-wait",
-    "harness-domain-call-lifecycle:consumer-wait",
+    "harness-domain-call-state-machine:consumer-wait",
     "harness-runtime-execution-recovery:consumer-wait",
     "harness-runtime-execution-recovery:consumer-continuation",
 )

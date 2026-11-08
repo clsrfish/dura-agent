@@ -1,5 +1,5 @@
-@startuml harness_domain_question_lifecycle
-title Question lifecycle - an Answer is not permission or a Call result
+@startuml harness_domain_question_state_machine
+title Question state machine - an Answer is not permission or a Call result
 hide empty description
 skinparam shadowing false
 

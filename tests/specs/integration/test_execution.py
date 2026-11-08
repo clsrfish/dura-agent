@@ -68,7 +68,7 @@ def test_wait_requires_a_real_prerequisite():
 @pytest.mark.spec("POL-001", "DEP-006")
 @pytest.mark.diagram(
     "harness-runtime-execution-recovery:reject",
-    "harness-domain-call-lifecycle:rejection",
+    "harness-domain-call-state-machine:rejection",
     "harness-call-progress:reject",
 )
 async def test_rejection_commits_events_and_abandons_children_without_model_execution(make_runtime):
@@ -110,7 +110,7 @@ async def test_rejection_commits_events_and_abandons_children_without_model_exec
 @pytest.mark.diagram(
     "harness-domain-model:policy",
     "harness-domain-model:questions",
-    "harness-domain-question-lifecycle:answer",
+    "harness-domain-question-state-machine:answer",
     "harness-runtime-execution-recovery:wait",
     "harness-runtime-execution-recovery:continue",
     "harness-runtime-execution-recovery:prerequisite-wait",
@@ -443,7 +443,7 @@ async def test_blank_input_identity_is_rejected_instead_of_allocating_a_replacem
 
 @pytest.mark.spec("RUN-006")
 @pytest.mark.diagram(
-    "harness-domain-call-lifecycle:execution-failure", "harness-call-progress:failure"
+    "harness-domain-call-state-machine:execution-failure", "harness-call-progress:failure"
 )
 async def test_definitive_provider_failure_is_final_and_not_automatically_retried(make_runtime):
     """Given a definitive provider error, when a run fails, then later runs do not repeat it."""

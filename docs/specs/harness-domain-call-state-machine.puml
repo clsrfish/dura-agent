@@ -1,5 +1,5 @@
-@startuml harness_domain_call_lifecycle
-title Call lifecycle - meaning derived from accepted Events
+@startuml harness_domain_call_state_machine
+title Call state machine - meaning derived from accepted Events
 hide empty description
 skinparam shadowing false
 left to right direction

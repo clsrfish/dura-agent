@@ -153,8 +153,8 @@ def test_child_requires_a_same_session_runnable_parent_and_bound_creator(make_se
 @pytest.mark.terms("Dependency", "Waiting for prerequisites", "Final result")
 @pytest.mark.diagram(
     "harness-domain-model:prerequisites",
-    "harness-domain-call-lifecycle:wait",
-    "harness-domain-call-lifecycle:model-success",
+    "harness-domain-call-state-machine:wait",
+    "harness-domain-call-state-machine:model-success",
     "harness-call-progress:prerequisites",
     "harness-session-progress:suspend",
 )
@@ -208,7 +208,7 @@ def test_child_cannot_depend_on_parent_or_future_sibling(policy_session, depende
 
 @pytest.mark.spec("DEP-004")
 @pytest.mark.diagram(
-    "harness-domain-model:prerequisites", "harness-domain-call-lifecycle:dependent-request"
+    "harness-domain-model:prerequisites", "harness-domain-call-state-machine:dependent-request"
 )
 def test_earlier_sibling_dependency_runs_before_its_dependent_child(policy_session, finish_model):
     """Given siblings with an explicit edge, when the parent waits, then prerequisite runs first."""
@@ -256,9 +256,9 @@ def test_recursive_interceptor_call_site_is_rejected(policy_session):
 @pytest.mark.terms("Question", "Answer")
 @pytest.mark.diagram(
     "harness-domain-model:questions",
-    "harness-domain-question-lifecycle:invalid",
-    "harness-domain-question-lifecycle:answer",
-    "harness-domain-question-lifecycle:final",
+    "harness-domain-question-state-machine:invalid",
+    "harness-domain-question-state-machine:answer",
+    "harness-domain-question-state-machine:final",
 )
 @pytest.mark.parametrize(
     "field",
@@ -294,7 +294,7 @@ def test_extension_reply_cannot_answer_a_different_request(policy_session, field
 
 
 @pytest.mark.spec("DEP-006")
-@pytest.mark.diagram("harness-domain-call-lifecycle:abandonment")
+@pytest.mark.diagram("harness-domain-call-state-machine:abandonment")
 @pytest.mark.parametrize("dependent", [False, True])
 def test_abandoned_child_failure_must_be_caused_by_its_failed_parent(
     policy_session, finish_model, dependent, altered
@@ -401,9 +401,9 @@ def test_parent_wait_cannot_capture_another_extension_request(policy_session, fa
 @pytest.mark.spec("DEP-005", "POL-001", "CAL-001")
 @pytest.mark.terms("Question", "Answer")
 @pytest.mark.diagram(
-    "harness-domain-question-lifecycle:ask",
-    "harness-domain-question-lifecycle:close",
-    "harness-domain-question-lifecycle:final",
+    "harness-domain-question-state-machine:ask",
+    "harness-domain-question-state-machine:close",
+    "harness-domain-question-state-machine:final",
 )
 @pytest.mark.parametrize("outcome", ["succeeded", "failed"])
 def test_optional_question_does_not_block_its_call_and_closes_with_that_call(

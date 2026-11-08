@@ -28,7 +28,7 @@ The three complementary representations are:
 | [Harness, Service and Clients](architecture-overview.puml) | Product ownership and dependency boundaries |
 | [Service protocol](services-protocol.puml) | Authentication, resource routing, durable streaming and transport failures |
 | [Domain model](harness-domain-model.puml) | Required classes, responsibilities, relationships and invariants |
-| [Call lifecycle](harness-domain-call-lifecycle.puml), [Question lifecycle](harness-domain-question-lifecycle.puml) | Derived states, legal transitions and rejected input |
+| [Call state machine](harness-domain-call-state-machine.puml), [Question state machine](harness-domain-question-state-machine.puml) | Derived states, legal transitions and rejected input |
 | [Session progress](harness-session-progress.puml), [Call progress](harness-call-progress.puml) | Conversation, tool and child work; policy, waiting, failure and confirmation |
 | [Execution and recovery](harness-runtime-execution-recovery.puml) | Harness runtime execution and commitment mechanisms |
 | [Extension contracts](harness-extensions-api-contracts.puml), [extension assembly](harness-extensions-api-composition.puml) | Harness extension interfaces, permitted contributions and composition boundaries |
@@ -41,7 +41,7 @@ assigning a cross-layer process to one implementation subpackage.
 `architecture-overview.puml` describes the boundaries between packages.
 
 Diagrams describe concepts, not a required Python class hierarchy. States in the
-lifecycle diagram are derived views, not additional persisted status fields.
+state machine diagrams are derived views, not additional persisted status fields.
 Tests assert observable behavior through the public contracts listed below,
 not private attributes, filenames, cache strategies or a particular database
 schema. Constructing an Event proposes a record; only acceptance changes Session
@@ -675,8 +675,8 @@ without making the Harness depend on that adapter or the network server.
 | duraagent.harness.domain.QuestionEvent | Expected information or permission, not execution | harness-domain-model:questions |
 | duraagent.harness.domain.AnswerEvent | Response to exactly one Question | harness-domain-model:questions |
 | duraagent.harness.domain.ContributedEvent | Descriptive extension-owned Event, not a lifecycle command | harness-domain-model:policy |
-| duraagent.harness.domain.PrerequisitesRequiredEvent | Event recording incomplete prerequisites, not uncertainty | harness-domain-call-lifecycle:wait |
-| duraagent.harness.domain.OutcomeUnresolvedEvent | Event recording unsafe finalization, not a self-dependency | harness-domain-call-lifecycle:uncertain |
+| duraagent.harness.domain.PrerequisitesRequiredEvent | Event recording incomplete prerequisites, not uncertainty | harness-domain-call-state-machine:wait |
+| duraagent.harness.domain.OutcomeUnresolvedEvent | Event recording unsafe finalization, not a self-dependency | harness-domain-call-state-machine:uncertain |
 | duraagent.harness.domain.OutcomeConfirmation | Explicit decision used by the confirmation path | harness-domain-model:confirmation |
 | duraagent.harness.runtime.ModelInput | Fixed prepared input of a Model Call | harness-call-progress:model |
 | duraagent.harness.runtime.ModelResponse | Unaccepted model report, including truncated output | harness-runtime-execution-recovery:model |
@@ -1160,6 +1160,6 @@ namespaces from independently installed distributions: in particular, the
 Service-owned public protocol is a separate wheel, not part of the host wheel.
 Its ownership layers read from top to bottom: Clients, Service, then Harness.
 Hidden layout links constrain placement only; they do not declare dependencies.
-The Call lifecycle reads left to right, keeping prerequisite wait/resume loops
+The Call state machine reads left to right, keeping prerequisite wait/resume loops
 beside their owning states. Reduce crossings without removing transitions or
 associations, and keep relationship labels clear of other lines.
