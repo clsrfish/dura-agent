@@ -5,15 +5,20 @@ from threading import Barrier
 
 import pytest
 
-from dura_agent.application import AnswerRejectedError, Continue, ModelResponse, create_runtime
-from dura_agent.application._contracts import Admission
-from dura_agent.domain import Answer, ToolProposal, ToolResult
-from dura_agent.extensions import CallContributions, Extension
-from dura_agent.infrastructure.sqlite import SqliteStore
-from dura_agent.interfaces import RequestError
-from dura_agent.interfaces.runtime import RuntimeEndpoint
-from dura_agent.testing import MockModelProvider
-from dura_agent_client import console
+from duraagent.clients import console
+from duraagent.harness.application import (
+    AnswerRejectedError,
+    Continue,
+    ModelResponse,
+    create_runtime,
+)
+from duraagent.harness.application._contracts import Admission
+from duraagent.harness.domain import Answer, ToolProposal, ToolResult
+from duraagent.harness.extensions import CallContributions, Extension
+from duraagent.harness.testing import MockModelProvider
+from duraagent.service.infrastructure.storage.sqlite import SqliteStore
+from duraagent.service.protocol import RequestError
+from duraagent.service.runtime import RuntimeEndpoint
 from examples import copilot
 
 

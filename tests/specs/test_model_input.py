@@ -1,7 +1,7 @@
 import pytest
 
-from dura_agent.application import ModelInput, prepare_model_input
-from dura_agent.domain import (
+from duraagent.harness.application import ModelInput, prepare_model_input
+from duraagent.harness.domain import (
     ContributedFact,
     ModelCallRequest,
     ModelSettings,
@@ -13,7 +13,7 @@ from dura_agent.domain import (
     ToolResult,
     UserInput,
 )
-from dura_agent.extensions import ToolDefinition
+from duraagent.harness.extensions import ToolDefinition
 
 
 @pytest.mark.spec("MOD-001", "DEP-003")

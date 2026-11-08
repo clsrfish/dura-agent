@@ -34,7 +34,10 @@ def diagram_concepts(text):
         line = line.strip()
         if line.startswith("' @role "):
             concepts.add(line.removeprefix("' @role "))
-        declaration = re.match(r'(?:abstract )?(?:class|state) (?:"([^"]+)"|(\w+))', line)
+        declaration = re.match(
+            r'(?:abstract )?(?:class|state|package|component|interface) (?:"([^"]+)"|(\w+))',
+            line,
+        )
         if declaration and "<<choice>>" not in line:
             concepts.add((declaration[1] or declaration[2]).split(r"\n")[0])
     return concepts
@@ -44,7 +47,9 @@ def diagram_boundary(text):
     declarations = re.findall(r"^' @boundary (.+)$", text, re.MULTILINE)
     assert len(declarations) <= 1, "Duplicate diagram boundary"
     boundary = declarations[0] if declarations else "domain"
-    assert boundary in {"domain", "extension"}, f"Unknown diagram boundary: {boundary}"
+    assert boundary in {"domain", "extension", "architecture"}, (
+        f"Unknown diagram boundary: {boundary}"
+    )
     return boundary
 
 
@@ -73,7 +78,7 @@ def diagram_regions(name, text, requirements, terms):
             assert active is not None, f"{name}: unlinked diagram behavior: {line}"
             claims += 1
         for term in diagram_concepts(line):
-            assert term in terms, f"{name}: undefined domain term: {term}"
+            assert term in terms, f"{name}: undefined vocabulary term: {term}"
     assert active is None, f"{name}: unclosed contract region"
     assert regions, f"{name}: missing diagram contracts"
     references = set(re.findall(r"\b[A-Z]+-\d{3}\b", text))
@@ -101,7 +106,8 @@ def scenarios():
                 "test_"
             ):
                 cases[f"{path.name}::{node.name}"] = {
-                    name: markers(node, name) for name in ("spec", "terms", "mechanism", "diagram")
+                    name: markers(node, name)
+                    for name in ("spec", "terms", "mechanism", "architecture", "diagram")
                 }
     return cases
 
@@ -116,7 +122,7 @@ def assert_evidence(definitions, cases, marker):
             evidence[name].update(relevant)
     for name, requirements in definitions.items():
         missing = requirements - evidence[name]
-        assert not missing, f"{marker} missing behavioral evidence: {name}: {sorted(missing)}"
+        assert not missing, f"{marker} missing scenario evidence: {name}: {sorted(missing)}"
 
 
 def assert_no_bypass(tree):
@@ -149,7 +155,7 @@ def public_contracts(text, regions):
     section = text.split("## Public behavior contracts\n", 1)[1].split("\n## ", 1)[0]
     declarations = {}
     for line in section.splitlines():
-        if not line.startswith("| dura_agent."):
+        if not line.startswith("| duraagent."):
             continue
         name, role, anchor = (cell.strip() for cell in line.strip("|").split("|"))
         assert name not in declarations, f"Duplicate public contract: {name}"
@@ -161,7 +167,9 @@ def public_contracts(text, regions):
 
 def assert_public_imports(tree, declarations):
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("dura_agent"):
+        if isinstance(node, ast.ImportFrom) and (
+            node.module == "duraagent" or (node.module or "").startswith("duraagent.")
+        ):
             for name in node.names:
                 qualified = f"{node.module}.{name.name}"
                 assert name.asname is None, (
@@ -169,9 +177,10 @@ def assert_public_imports(tree, declarations):
                 )
                 assert qualified in declarations, f"Undeclared production contract: {qualified}"
         elif isinstance(node, ast.Import):
-            assert not any(name.name.startswith("dura_agent") for name in node.names), (
-                "Production imports must identify declared contracts"
-            )
+            assert not any(
+                name.name == "duraagent" or name.name.startswith("duraagent.")
+                for name in node.names
+            ), "Production imports must identify declared contracts"
         elif isinstance(node, ast.Attribute):
             assert node.attr not in {
                 "model_copy",
@@ -239,12 +248,14 @@ def test_vocabulary_and_diagrams_have_requirement_aligned_behavioral_evidence():
     requirements = set(re.findall(r"^### ([A-Z]+-\d{3})\b", text, re.MULTILINE))
     terms = vocabulary(text, requirements)
     mechanisms = vocabulary(text, requirements, heading="Extension mechanism")
-    assert not set(terms) & set(mechanisms), "Domain and application vocabulary must stay distinct"
+    architecture = vocabulary(text, requirements, heading="Architecture vocabulary")
     files = sorted(SPEC.parent.glob("*.puml"))
     links = set(re.findall(r"\]\(([^()/]+\.puml)\)", text))
     assert {path.name for path in files} == links, "Document and diagram inventory disagree"
     regions = {}
-    vocabularies = {"domain": terms, "extension": mechanisms}
+    vocabularies = {"domain": terms, "extension": mechanisms, "architecture": architecture}
+    names = [name for definitions in vocabularies.values() for name in definitions]
+    assert len(names) == len(set(names)), "Vocabulary boundaries must stay distinct"
     modeled = {boundary: set() for boundary in vocabularies}
     for path in files:
         source = path.read_text()
@@ -262,6 +273,7 @@ def test_vocabulary_and_diagrams_have_requirement_aligned_behavioral_evidence():
     cases = scenarios()
     assert_evidence(terms, cases, "terms")
     assert_evidence(mechanisms, cases, "mechanism")
+    assert_evidence(architecture, cases, "architecture")
     assert_evidence(regions, cases, "diagram")
 
 
@@ -269,7 +281,7 @@ def test_vocabulary_and_diagrams_have_requirement_aligned_behavioral_evidence():
 @pytest.mark.parametrize(
     ("text", "message"),
     [
-        ("class Agent", "undefined domain term"),
+        ("class Agent", "undefined vocabulary term"),
         ("Session --> Call", "unlinked diagram behavior"),
         ("' @contract ownership MISSING-001", "Undefined diagram requirement"),
         ("' @contract ownership CAL-001\n' @endcontract", "empty or unmatched"),
@@ -288,13 +300,13 @@ def test_diagram_drift_is_rejected(text, message):
 
 
 @pytest.mark.spec("GOV-001")
-@pytest.mark.parametrize("marker", ["terms", "mechanism", "diagram"])
+@pytest.mark.parametrize("marker", ["terms", "mechanism", "architecture", "diagram"])
 @pytest.mark.parametrize("fault", ["missing-case", "unknown-name", "unrelated-rule"])
 def test_traceability_drift_is_rejected(marker, fault):
     """Given broken scenario evidence, when vocabulary or diagram links are checked, then reject."""
     definitions = {"name": {"CAL-001"}}
     cases = {"scenario": {"spec": {"CAL-001"}, marker: {"name"}}}
-    message = "missing behavioral evidence"
+    message = "missing scenario evidence"
     if fault == "missing-case":
         cases = {}
     elif fault == "unknown-name":
@@ -324,10 +336,19 @@ def test_vocabulary_requires_unique_justified_concepts(fault):
 @pytest.mark.spec("GOV-001")
 def test_extension_interfaces_cannot_silently_become_domain_terms():
     """Given an application class, when put into a domain diagram, then the boundary rejects it."""
-    with pytest.raises(AssertionError, match="undefined domain term"):
+    with pytest.raises(AssertionError, match="undefined vocabulary term"):
         diagram_regions("domain", "class ExtensionRegistry", {"EXT-001"}, {"Session", "Call"})
     with pytest.raises(AssertionError, match="Unknown diagram boundary"):
         diagram_boundary("' @boundary unchecked")
+
+
+@pytest.mark.spec("GOV-001")
+@pytest.mark.parametrize("declaration", ["component Client", "interface Service", "package SDK"])
+def test_architecture_concepts_cannot_silently_become_domain_terms(declaration):
+    """Given a product component, when placed in a domain diagram, then reject the boundary."""
+    with pytest.raises(AssertionError, match="undefined vocabulary term"):
+        diagram_regions("domain", declaration, {"ARC-001"}, {"Session", "Call"})
+    assert diagram_boundary("' @boundary architecture") == "architecture"
 
 
 @pytest.mark.spec("GOV-001")
@@ -353,10 +374,11 @@ def test_module_parameter_and_aliased_bypasses_are_rejected(source):
 @pytest.mark.parametrize(
     "source",
     [
-        "from dura_agent.domain import InventedEntity",
-        "from dura_agent.infrastructure.sqlite import SqliteRuntimeStore",
-        "from dura_agent.domain import Session as AgentSession",
-        "import dura_agent.domain as domain",
+        "from duraagent.harness.domain import InventedEntity",
+        "from duraagent.service.infrastructure.storage.sqlite import SqliteRuntimeStore",
+        "from duraagent.clients.transport import UndeclaredClient",
+        "from duraagent.harness.domain import Session as AgentSession",
+        "import duraagent.harness.domain as domain",
         "value.model_copy(update={})",
         "value.fingerprint",
     ],
@@ -364,15 +386,17 @@ def test_module_parameter_and_aliased_bypasses_are_rejected(source):
 def test_test_code_cannot_silently_define_the_production_model(source):
     """Given an undeclared API or implementation dependency, when linked, then reject it."""
     with pytest.raises(AssertionError):
-        assert_public_imports(ast.parse(source), {"dura_agent.domain.Session": "domain:facts"})
+        assert_public_imports(
+            ast.parse(source), {"duraagent.harness.domain.Session": "domain:facts"}
+        )
 
 
 @pytest.mark.spec("GOV-001")
 @pytest.mark.parametrize(
     "row",
     [
-        "| dura_agent.domain.Session | | domain:facts |",
-        "| dura_agent.domain.Session | Own accepted Facts | missing:anchor |",
+        "| duraagent.harness.domain.Session | | domain:facts |",
+        "| duraagent.harness.domain.Session | Own accepted Facts | missing:anchor |",
     ],
 )
 def test_public_contracts_need_a_role_and_real_model_anchor(row):

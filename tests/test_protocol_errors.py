@@ -6,18 +6,18 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from dura_agent.application import (
+from duraagent.clients import console
+from duraagent.harness.application import (
     ConfirmationRejectedError,
     ModelResponse,
     RunLeaseLostError,
     SessionNotFoundError,
     create_runtime,
 )
-from dura_agent.infrastructure.sqlite import SqliteStore
-from dura_agent.interfaces import RequestError, RuntimeProtocol
-from dura_agent.interfaces.runtime import RuntimeEndpoint
-from dura_agent.testing import MockModelProvider
-from dura_agent_client import console
+from duraagent.harness.testing import MockModelProvider
+from duraagent.service.infrastructure.storage.sqlite import SqliteStore
+from duraagent.service.protocol import RequestError, RuntimeProtocol
+from duraagent.service.runtime import RuntimeEndpoint
 from examples import copilot
 
 
@@ -212,7 +212,7 @@ async def test_run_lease_loss_is_reported_without_retrying(core, monkeypatch):
 )
 async def test_internal_faults_and_cancellation_are_not_reclassified(core, monkeypatch, failure):
     endpoint, _, store = core
-    monkeypatch.setattr(store, "read_history", AsyncMock(side_effect=failure))
+    monkeypatch.setattr(store, "read_snapshot", AsyncMock(side_effect=failure))
     with pytest.raises(type(failure)) as caught:
         await endpoint.status(session_id="session")
     assert caught.value is failure

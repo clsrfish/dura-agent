@@ -5,12 +5,12 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from dura_agent.application import SessionAlreadyExistsError, create_runtime
-from dura_agent.domain import ModelSettings, SessionChoices, SessionCreated
-from dura_agent.infrastructure.sqlite import SqliteStore
-from dura_agent.interfaces import RequestError
-from dura_agent.interfaces.runtime import RuntimeEndpoint
-from dura_agent.testing import MockModelProvider
+from duraagent.harness.application import SessionAlreadyExistsError, create_runtime
+from duraagent.harness.domain import ModelSettings, SessionChoices, SessionCreated
+from duraagent.harness.testing import MockModelProvider
+from duraagent.service.infrastructure.storage.sqlite import SqliteStore
+from duraagent.service.protocol import RequestError
+from duraagent.service.runtime import RuntimeEndpoint
 from examples import copilot
 
 

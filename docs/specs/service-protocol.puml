@@ -1,0 +1,51 @@
+@startuml service_protocol
+title Service v1: REST commands and durable WebSocket history
+autonumber
+' @boundary architecture
+' @role Client
+' @role Service
+' @role Runtime
+actor Client
+participant Service
+participant Runtime
+
+' @contract authentication SVC-005
+Client -> Service : HTTP Bearer token / first WebSocket authentication frame
+Service -> Service : validate authority and browser origin\nbefore looking up target data
+' @endcontract
+
+' @contract routing SVC-002
+Client -> Service : select Service URL, Runtime name and Session identity
+Service -> Service : resolve a host-owned initialized Runtime\nshared across clients
+' @endcontract
+
+' @contract rest SVC-001
+Client -> Service : REST resource operation + finite JSON body
+Service -> Service : validate declared request shape
+Service -> Runtime : delegate SDK operation
+Runtime --> Service : detached state/history or explicit rejection
+Service --> Client : 201 / 200 data or 400 / 404 / 409 error\ntransport success != Call success
+' @endcontract
+
+' @contract stream SVC-003
+Client -> Service : subscribe / reconnect with processed history cursor
+Service -> Runtime : read accepted durable history
+Runtime --> Service : committed Facts with positions
+Service --> Client : ordered fact frames + checkpoint
+Client -> Client : process and persist cursor; deduplicate after ambiguous disconnect
+note over Service, Runtime
+  No pending input publication.
+  No tool execution during subscription replay.
+  Observation does not use best-effort callbacks.
+end note
+' @endcontract
+
+' @contract failure SVC-004
+Client -> Service : disconnect during admitted execution
+Service -> Runtime : retain host-owned execution
+Runtime --> Service : finish or record interrupted/uncertain state under SDK rules
+Service -> Service : log unexpected errors; never fabricate success
+Client -> Service : inspect durable outcome after an ambiguous response
+Service --> Client : state, or generic internal_error for handler failure
+' @endcontract
+@enduml

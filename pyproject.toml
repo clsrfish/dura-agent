@@ -1,14 +1,16 @@
 [project]
-name = "dura-agent"
+name = "duraagent"
 version = "0.1.0"
 description = "Domain-first durable agent execution"
 requires-python = ">=3.12"
 dependencies = ["jsonschema>=4.23", "referencing>=0.35"]
 
 [project.scripts]
-dura-agent = "dura_agent.bootstrap:main"
+dura-agent = "duraagent.clients.cli:main"
+dura-agent-service = "duraagent.service.bootstrap:main"
 
 [project.optional-dependencies]
+service = ["aiohttp>=3.12,<4", "yarl>=1.17,<2"]
 copilot = [
     "httpx[socks]>=0.28.1",
     "litellm[mcp]>=1.108.2,<1.109",
@@ -19,12 +21,14 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/dura_agent", "src/dura_agent_client"]
+packages = ["src/duraagent"]
 
 [dependency-groups]
 dev = [
     "pytest>=8.3",
     "pytest-asyncio>=0.25",
+    "aiohttp>=3.12,<4",
+    "yarl>=1.17,<2",
     "pyright>=1.1.400",
     "ruff>=0.11",
     "litellm[mcp]>=1.108.2,<1.109",
@@ -37,10 +41,11 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 addopts = "--strict-markers"
 markers = [
-    "spec(*requirement_ids): executable core domain behavior contract",
+    "spec(*requirement_ids): executable SDK behavior, architecture or governance contract",
     "terms(*names): domain vocabulary exercised by a behavior scenario",
     "diagram(*regions): diagram contract regions exercised by a behavior scenario",
     "mechanism(*names): extension interface contracts exercised by a behavior scenario",
+    "architecture(*names): product boundary vocabulary exercised by a conformance scenario",
 ]
 
 [tool.ruff]
@@ -51,7 +56,7 @@ line-length = 100
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["dura_agent", "dura_agent_client"]
+known-first-party = ["duraagent"]
 
 [tool.pyright]
 include = ["src", "examples"]

@@ -1,5 +1,6 @@
 """Independent fixtures for the core behavior specification."""
 
+from contextlib import AsyncExitStack
 from copy import deepcopy
 from datetime import UTC, datetime
 
@@ -32,7 +33,7 @@ def storage_clock():
 
 @pytest.fixture
 def make_store(tmp_path, storage_clock):
-    from dura_agent.testing import create_store
+    from duraagent.service.testing import create_store
 
     def create(name="contracts"):
         return create_store(location=tmp_path / name, now=storage_clock.now)
@@ -66,8 +67,8 @@ def store_proxy():
 
 @pytest.fixture
 def make_session():
-    from dura_agent.domain import Session, SessionChoices, SessionCreated
-    from dura_agent.extensions import SessionBinding
+    from duraagent.harness.domain import Session, SessionChoices, SessionCreated
+    from duraagent.harness.extensions import SessionBinding
 
     def create(*events, session_id="session", config=None, binding=None, metadata=None):
         return Session.replay(
@@ -87,7 +88,7 @@ def make_session():
 
 @pytest.fixture
 def finish_model():
-    from dura_agent.domain import ModelResult
+    from duraagent.harness.domain import ModelResult
 
     def result(request, *, content="done", outcome="succeeded", **fields):
         return ModelResult(
@@ -103,8 +104,8 @@ def finish_model():
 
 @pytest.fixture
 def tool_session(make_session, finish_model):
-    from dura_agent.application import AssignmentTerms
-    from dura_agent.domain import ModelCallRequest, ToolAssignment, ToolProposal, UserInput
+    from duraagent.harness.application import AssignmentTerms
+    from duraagent.harness.domain import ModelCallRequest, ToolAssignment, ToolProposal, UserInput
 
     model = ModelCallRequest(session_id="session")
     session = make_session(
@@ -130,8 +131,8 @@ def tool_session(make_session, finish_model):
 
 @pytest.fixture
 def policy_session(make_session):
-    from dura_agent.domain import ModelCallRequest
-    from dura_agent.extensions import InterceptorBinding, SessionBinding
+    from duraagent.harness.domain import ModelCallRequest
+    from duraagent.harness.extensions import InterceptorBinding, SessionBinding
 
     request = ModelCallRequest(session_id="session", call_id="parent", correlation_id="interaction")
     binding = SessionBinding(
@@ -151,7 +152,7 @@ def receipt_time():
 
 @pytest.fixture
 def make_runtime(make_store):
-    from dura_agent.application import create_runtime
+    from duraagent.harness.application import create_runtime
 
     async def create(provider, *, extensions=(), config=None, store=None):
         storage = store if store is not None else make_store()
@@ -166,3 +167,20 @@ def make_runtime(make_store):
         return (runtime, storage)
 
     return create
+
+
+@pytest.fixture
+async def serve():
+    from aiohttp.test_utils import TestServer
+
+    from duraagent.service.server import create_app
+
+    async with AsyncExitStack() as stack:
+
+        async def open_service(runtimes):
+            server = await stack.enter_async_context(
+                TestServer(create_app(runtimes, token="test-only-service-token-not-a-credential"))
+            )
+            return str(server.make_url("/")).rstrip("/")
+
+        yield open_service

@@ -1,7 +1,7 @@
 import pytest
 
-from dura_agent.application import AssignmentTerms
-from dura_agent.domain import (
+from duraagent.harness.application import AssignmentTerms
+from duraagent.harness.domain import (
     Answer,
     ModelCallRequest,
     OutcomeUnresolved,
@@ -13,7 +13,7 @@ from dura_agent.domain import (
     ToolReceipt,
     UserInput,
 )
-from dura_agent.extensions import InterceptorBinding, SessionBinding
+from duraagent.harness.extensions import InterceptorBinding, SessionBinding
 
 
 def question(parent, *, name="permission"):

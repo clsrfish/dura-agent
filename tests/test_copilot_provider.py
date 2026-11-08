@@ -11,9 +11,9 @@ from pathlib import Path
 import httpx
 import pytest
 
-from dura_agent.application import ModelInput, create_runtime
-from dura_agent.application._contracts import CallContext
-from dura_agent.domain import (
+from duraagent.harness.application import ModelInput, create_runtime
+from duraagent.harness.application._contracts import CallContext
+from duraagent.harness.domain import (
     ModelCallRequest,
     ModelResult,
     ModelSettings,
@@ -23,9 +23,9 @@ from dura_agent.domain import (
     ToolResult,
     UserInput,
 )
-from dura_agent.extensions import BoundTool, Extension, ToolDefinition
-from dura_agent.infrastructure.copilot import CopilotProvider
-from dura_agent.infrastructure.sqlite import SqliteStore
+from duraagent.harness.extensions import BoundTool, Extension, ToolDefinition
+from duraagent.service.infrastructure.llm.providers.copilot import CopilotProvider
+from duraagent.service.infrastructure.storage.sqlite import SqliteStore
 
 MODEL = "github_copilot/gpt-4.1"
 TOOL = ToolDefinition(

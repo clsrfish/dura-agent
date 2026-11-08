@@ -5,17 +5,18 @@ import select
 import signal
 import subprocess
 import sys
+from contextlib import AsyncExitStack
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from dura_agent.application import ModelResponse
-from dura_agent.domain import ToolProposal
-from dura_agent.infrastructure.sqlite import SqliteStore
-from dura_agent.interfaces import RequestError, RuntimeProtocol
-from dura_agent.testing import MockModelProvider
-from dura_agent_client import console
+from duraagent.clients import console
+from duraagent.harness.application import ModelResponse
+from duraagent.harness.domain import ToolProposal
+from duraagent.harness.testing import MockModelProvider
+from duraagent.service.infrastructure.storage.sqlite import SqliteStore
+from duraagent.service.protocol import RequestError, RuntimeProtocol
 from examples import copilot, shared_runtime
 
 
@@ -54,7 +55,7 @@ async def test_console_selects_an_endpoint_on_every_command(capsys):
         ("missing status same", "Unknown Runtime endpoint"),
         ("left", "required"),
         ("left answer same question NaN", "error:"),
-        ("left login", "Login belongs to host setup"),
+        ("left login", "invalid choice"),
         ("left resume absent", "Unknown Session"),
     ],
 )
@@ -214,7 +215,7 @@ def test_host_validates_locations_before_starting_runtimes(arguments, monkeypatc
 
 
 async def test_live_host_shares_runtimes_across_console_and_python_clients(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, network_hosts
 ):
     entered, release = asyncio.Event(), asyncio.Event()
     effects, initialized = [], []
@@ -254,7 +255,7 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
     ]
     provider_iterator = iter(providers)
     monkeypatch.setattr(shared_runtime, "CopilotProvider", lambda: next(provider_iterator))
-    connections = await shared_runtime.create_endpoints(
+    connections = await network_hosts(
         {
             "left": tmp_path / "left",
             "right": tmp_path / "right",
@@ -312,3 +313,13 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
     assert effects == [(2, 3)]
     assert len(initialized) == 2 and len(set(initialized)) == 2
     assert [len(provider.requests) for provider in providers] == [2, 2]
+
+
+@pytest.fixture
+async def network_hosts():
+    async with AsyncExitStack() as stack:
+
+        async def open_host(locations):
+            return await stack.enter_async_context(shared_runtime.connect(locations))
+
+        yield open_host

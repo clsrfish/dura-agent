@@ -6,13 +6,19 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from dura_agent.application import Continue, Reject, Wait, create_runtime
-from dura_agent.application._contracts import CallContext
-from dura_agent.domain import Answer, ModelResult, ModelSettings, SessionChoices, ToolCallRequest
-from dura_agent.domain._validation import Json
-from dura_agent.extensions import BoundTool, CallContributions, Extension, ToolDefinition
-from dura_agent.infrastructure.copilot import CopilotProvider
-from dura_agent.infrastructure.sqlite import SqliteStore
+from duraagent.harness.application import Continue, Reject, Wait, create_runtime
+from duraagent.harness.application._contracts import CallContext
+from duraagent.harness.domain import (
+    Answer,
+    ModelResult,
+    ModelSettings,
+    SessionChoices,
+    ToolCallRequest,
+)
+from duraagent.harness.domain._validation import Json
+from duraagent.harness.extensions import BoundTool, CallContributions, Extension, ToolDefinition
+from duraagent.service.infrastructure.llm.providers.copilot import CopilotProvider
+from duraagent.service.infrastructure.storage.sqlite import SqliteStore
 
 
 @dataclass(frozen=True)

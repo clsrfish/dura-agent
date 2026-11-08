@@ -1,0 +1,108 @@
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from copy import deepcopy
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Protocol
+
+from duraagent.harness.domain._validation import Json, finite_json, nonblank
+from duraagent.harness.domain._values import AssignmentTerms, ToolDefinition
+
+if TYPE_CHECKING:
+    from duraagent.harness.application._contracts import CallContext, Decision
+
+
+class Interceptor(Protocol):
+    id: str
+    version: str
+    phases: tuple[str, ...]
+    binding: dict[str, Json]
+
+    async def intercept(self, context: CallContext) -> Decision: ...
+
+
+type Wrapper = Callable[[object, Callable[[object], Awaitable[object]]], Awaitable[object]]
+
+
+@dataclass(frozen=True, kw_only=True)
+class ExtensionSpec:
+    id: str
+    version: str
+    config: dict[str, Json] = field(default_factory=dict)
+
+    def __post_init__(self):
+        nonblank(self.id, "extension identity")
+        nonblank(self.version, "extension version")
+        if not isinstance(self.config, dict):
+            raise ValueError("Extension configuration must be a JSON object")
+        finite_json(self.config)
+        object.__setattr__(self, "config", deepcopy(self.config))
+
+
+@dataclass(frozen=True, kw_only=True)
+class BoundTool[T]:
+    definition: ToolDefinition
+    arguments_type: type[T]
+    handler: Callable[[T], Awaitable[Json]] | None = None
+    prepare: Callable[[T], Awaitable[AssignmentTerms]] | None = None
+
+    def __post_init__(self):
+        if not isinstance(self.definition, ToolDefinition) or not isinstance(
+            self.arguments_type, type
+        ):
+            raise TypeError("Tool requires a definition and a typed argument value")
+        if self.handler is not None and not callable(self.handler):
+            raise TypeError("Tool handler must be callable")
+        if self.prepare is not None and not callable(self.prepare):
+            raise TypeError("Tool assignment preparation must be callable")
+
+
+@dataclass(frozen=True, kw_only=True)
+class CallContributions:
+    interceptors: tuple[Interceptor, ...] = ()
+    wrappers: tuple[Wrapper, ...] = ()
+
+    def __post_init__(self):
+        if any(not callable(wrapper) for wrapper in self.wrappers):
+            raise TypeError("Invocation wrappers must be callable")
+
+
+@dataclass(frozen=True, kw_only=True)
+class Extension:
+    id: str
+    version: str
+    config: dict[str, Json] = field(default_factory=dict)
+    tools: tuple[BoundTool, ...] = ()
+    model_call: CallContributions = field(default_factory=CallContributions)
+    tool_call: CallContributions = field(default_factory=CallContributions)
+    run: tuple[Wrapper, ...] = ()
+    event_commit: tuple[Wrapper, ...] = ()
+    bind_to_session: bool = True
+
+    def __post_init__(self):
+        nonblank(self.id, "extension identity")
+        nonblank(self.version, "extension version")
+        if not isinstance(self.config, dict):
+            raise ValueError("Extension configuration must be a JSON object")
+        finite_json(self.config)
+        if not isinstance(self.model_call, CallContributions) or not isinstance(
+            self.tool_call, CallContributions
+        ):
+            raise TypeError("Call contributions must be declared explicitly")
+        if any(not callable(wrapper) for wrapper in (*self.run, *self.event_commit)):
+            raise TypeError("Run and event wrappers must be callable")
+        if not (
+            self.tools
+            or self.model_call.interceptors
+            or self.tool_call.interceptors
+            or self.model_call.wrappers
+            or self.tool_call.wrappers
+            or self.run
+            or self.event_commit
+        ):
+            raise ValueError("An Extension must contribute a capability")
+        if not self.bind_to_session and (
+            self.tools or self.model_call.interceptors or self.tool_call.interceptors
+        ):
+            raise ValueError("Tools and durable interceptors must bind to the Session")
+        object.__setattr__(self, "config", deepcopy(self.config))

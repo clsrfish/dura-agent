@@ -7,11 +7,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+from _service_harness import main
 
-from dura_agent.application import ModelResponse
-from dura_agent.bootstrap import main
-from dura_agent.domain import ToolProposal, ToolResult
-from dura_agent.infrastructure.copilot import CopilotProvider
+from duraagent.harness.application import ModelResponse
+from duraagent.harness.domain import ToolProposal, ToolResult
+from duraagent.service.infrastructure.llm.providers.copilot import CopilotProvider
 from examples import copilot
 
 

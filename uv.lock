@@ -527,7 +527,7 @@ wheels = [
 ]
 
 [[package]]
-name = "dura-agent"
+name = "duraagent"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
@@ -540,34 +540,44 @@ copilot = [
     { name = "httpx", extra = ["socks"] },
     { name = "litellm", extra = ["mcp"] },
 ]
+service = [
+    { name = "aiohttp" },
+    { name = "yarl" },
+]
 
 [package.dev-dependencies]
 dev = [
+    { name = "aiohttp" },
     { name = "httpx", extra = ["socks"] },
     { name = "litellm", extra = ["mcp"] },
     { name = "pyright" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "ruff" },
+    { name = "yarl" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "aiohttp", marker = "extra == 'service'", specifier = ">=3.12,<4" },
     { name = "httpx", extras = ["socks"], marker = "extra == 'copilot'", specifier = ">=0.28.1" },
     { name = "jsonschema", specifier = ">=4.23" },
     { name = "litellm", extras = ["mcp"], marker = "extra == 'copilot'", specifier = ">=1.108.2,<1.109" },
     { name = "referencing", specifier = ">=0.35" },
+    { name = "yarl", marker = "extra == 'service'", specifier = ">=1.17,<2" },
 ]
-provides-extras = ["copilot"]
+provides-extras = ["service", "copilot"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "aiohttp", specifier = ">=3.12,<4" },
     { name = "httpx", extras = ["socks"], specifier = ">=0.28.1" },
     { name = "litellm", extras = ["mcp"], specifier = ">=1.108.2,<1.109" },
     { name = "pyright", specifier = ">=1.1.400" },
     { name = "pytest", specifier = ">=8.3" },
     { name = "pytest-asyncio", specifier = ">=0.25" },
     { name = "ruff", specifier = ">=0.11" },
+    { name = "yarl", specifier = ">=1.17,<2" },
 ]
 
 [[package]]

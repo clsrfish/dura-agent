@@ -9,11 +9,11 @@ from pathlib import Path
 from types import ModuleType
 from typing import ClassVar
 
+import _service_harness as bootstrap
 import httpx
 import pytest
 
-from dura_agent import bootstrap
-from dura_agent.application import (
+from duraagent.harness.application import (
     AssignmentTerms,
     Continue,
     ModelResponse,
@@ -21,10 +21,10 @@ from dura_agent.application import (
     Wait,
     create_runtime,
 )
-from dura_agent.domain import Answer, ModelSettings, Session, SessionChoices, ToolProposal
-from dura_agent.extensions import BoundTool, CallContributions, Extension, ToolDefinition
-from dura_agent.infrastructure.copilot import CopilotProvider
-from dura_agent.infrastructure.sqlite import SqliteStore
+from duraagent.harness.domain import Answer, ModelSettings, Session, SessionChoices, ToolProposal
+from duraagent.harness.extensions import BoundTool, CallContributions, Extension, ToolDefinition
+from duraagent.service.infrastructure.llm.providers.copilot import CopilotProvider
+from duraagent.service.infrastructure.storage.sqlite import SqliteStore
 
 MODEL = "github_copilot/gpt-4.1"
 
@@ -125,15 +125,15 @@ def test_create_send_and_idempotent_resume_use_fixed_choices(invoke, store, prov
 
 
 @pytest.mark.parametrize("command", ["send", "resume", "status", "history", "answer", "confirm"])
-def test_missing_store_is_not_created(invoke, store, command):
+def test_missing_session_is_not_created_by_a_non_creation_request(invoke, store, command):
     trailing = {
         "send": ["message"],
         "answer": ["question", "true"],
         "confirm": ["call", "--outcome", "succeeded", "--result", '"known"'],
     }.get(command, [])
     code, report, error = invoke(command, "demo", *trailing)
-    assert code == 1 and report is None and "Store does not exist" in error
-    assert not store.path.parent.exists()
+    assert code == 1 and report is None and "Unknown Session" in error
+    assert asyncio.run(store.read_history(session_id="demo")) == ()
 
 
 def test_missing_session_is_not_implicitly_created(invoke, store, provider):
@@ -265,7 +265,7 @@ def test_confirmation_cannot_contradict_known_staged_result(
     invoke(*flags, "create", "demo", "--model", MODEL)
     provider[1].append({"content": "authoritative"})
     code, _, error = invoke(*flags, "send", "demo", "work")
-    assert code == 1 and "After policy failed" in error
+    assert code == 1 and "Internal service failure" in error
     call_id = restored(store).active_call.request.call_id
     code, _, error = invoke(
         *flags, "confirm", "demo", call_id, "--outcome", "succeeded", "--result", '"invented"'
@@ -379,7 +379,7 @@ def test_uncertain_tool_is_confirmed_without_repeating_the_effect(
     invoke(*flags, "create", "demo", "--model", MODEL)
     provider[1].extend([tool_response(), {"content": "5"}])
     code, _, error = invoke(*flags, "send", "demo", "add")
-    assert code == 1 and "Effect result was lost" in error
+    assert code == 1 and "Internal service failure" in error
     code, report, _ = invoke(*flags, "resume", "demo")
     assert code == 3 and report["state"] == "unresolved"
     call_id = report["active_calls"][0]["call_id"]
@@ -398,8 +398,8 @@ def test_invalid_json_fails_before_creating_a_store(invoke, store, value):
     assert error.value.code == 2 and not store.path.exists()
 
 
-@pytest.mark.parametrize("value", ["", "gpt-4.1", "github_copilot/", "github_copilot/ "])
-def test_create_requires_an_explicit_copilot_model(invoke, store, value):
+@pytest.mark.parametrize("value", ["", " "])
+def test_create_requires_a_nonblank_provider_independent_model(invoke, store, value):
     with pytest.raises(SystemExit) as error:
         invoke("create", "demo", "--model", value)
     assert error.value.code == 2 and not store.path.exists()
@@ -420,7 +420,7 @@ def test_provider_failure_is_durable_and_new_input_can_continue(invoke, store, p
     invoke("create", "demo", "--model", MODEL)
     provider[1].append(ValueError("Protocol error"))
     code, _, error = invoke("send", "demo", "fail", "--input-id", "failed-message")
-    assert code == 1 and "Protocol error" in error
+    assert code == 1 and "Internal service failure" in error
     before = restored(store).history
     assert invoke("resume", "demo")[0] == 1
     assert restored(store).history == before and len(provider[0]) == 1
@@ -436,7 +436,7 @@ def test_optional_sdk_is_not_needed_for_create_inspect_or_idle_resume(invoke, mo
     assert invoke("history", "demo")[0] == 0
     assert invoke("resume", "demo")[0] == 0
     code, _, error = invoke("login")
-    assert code == 1 and "dura-agent[copilot]" in error
+    assert code == 1 and "duraagent[copilot]" in error
 
 
 @pytest.mark.parametrize("saved", [True, False])
@@ -468,12 +468,17 @@ def test_module_entrypoint_restores_completed_history_in_a_new_process(invoke, s
     provider[1].append({"content": "persisted"})
     invoke("send", "demo", "message")
     before = restored(store).history
-    environment = {**os.environ, "PYTHONPATH": str(Path(__file__).parents[1] / "src")}
+    environment = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(
+            (str(Path(__file__).parents[1] / "src"), str(Path(__file__).parent))
+        ),
+    }
     command = [
         sys.executable,
         "-c",
         "import runpy, sys; sys.modules['litellm'] = None; "
-        "runpy.run_module('dura_agent', run_name='__main__')",
+        "runpy.run_module('_service_harness', run_name='__main__')",
         "--store",
         str(store.path.parent),
         "resume",

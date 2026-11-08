@@ -1,25 +1,28 @@
-"""Host multiple live Runtimes for an in-process interactive console."""
+"""One process hosting a Service and a console communicating over real HTTP."""
 
 import argparse
 import asyncio
+import secrets
 import sqlite3
 import sys
-from collections.abc import Mapping
-from contextlib import aclosing
+from collections.abc import AsyncIterator, Mapping
+from contextlib import aclosing, asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from dura_agent.application import RunLeaseLostError, create_runtime
-from dura_agent.infrastructure.copilot import CopilotProvider
-from dura_agent.infrastructure.sqlite import SqliteStore
-from dura_agent.interfaces import RuntimeProtocol
-from dura_agent.interfaces.runtime import RuntimeEndpoint
-from dura_agent_client import console
+from aiohttp import web
+
+from duraagent.clients import console
+from duraagent.clients.transport import HttpConnection
+from duraagent.harness.application import RunLeaseLostError, Runtime, create_runtime
+from duraagent.service.infrastructure.llm.providers.copilot import CopilotProvider
+from duraagent.service.infrastructure.storage.sqlite import SqliteStore
+from duraagent.service.server import create_app
 from examples.copilot import approved_arithmetic
 
 
-async def create_endpoints(locations: Mapping[str, Path]) -> dict[str, RuntimeProtocol]:
-    connections: dict[str, RuntimeProtocol] = {}
+async def create_runtimes(locations: Mapping[str, Path]) -> dict[str, Runtime]:
+    runtimes: dict[str, Runtime] = {}
     for name, location in locations.items():
         store = SqliteStore(location=location, now=lambda: datetime.now(UTC))
         runtime = create_runtime(
@@ -29,13 +32,29 @@ async def create_endpoints(locations: Mapping[str, Path]) -> dict[str, RuntimePr
             extensions=(approved_arithmetic(),),
         )
         await runtime.initialize()
-        connections[name] = RuntimeEndpoint(runtime)
-    return connections
+        runtimes[name] = runtime
+    return runtimes
+
+
+@asynccontextmanager
+async def connect(locations: Mapping[str, Path]) -> AsyncIterator[dict[str, HttpConnection]]:
+    runtimes = await create_runtimes(locations)
+    token = secrets.token_urlsafe(32)
+    runner = web.AppRunner(create_app(runtimes, token=token), handler_cancellation=False)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        url = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        yield {name: HttpConnection(url, runtime=name, token=token) for name in runtimes}
+    finally:
+        await runner.cleanup()
 
 
 async def run(locations: Mapping[str, Path]) -> None:
-    connections = await create_endpoints(locations)
-    async with aclosing(console.terminal_commands()) as commands:
+    async with (
+        connect(locations) as connections,
+        aclosing(console.terminal_commands()) as commands,
+    ):
         await console.run(connections, commands)
 
 

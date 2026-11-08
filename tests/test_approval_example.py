@@ -8,8 +8,15 @@ from pathlib import Path
 
 import pytest
 
-from dura_agent.domain import Answer, Question, Session, ToolAssignment, ToolCallRequest, ToolResult
-from dura_agent.infrastructure.sqlite import SqliteStore
+from duraagent.harness.domain import (
+    Answer,
+    Question,
+    Session,
+    ToolAssignment,
+    ToolCallRequest,
+    ToolResult,
+)
+from duraagent.service.infrastructure.storage.sqlite import SqliteStore
 
 ROOT = Path(__file__).parents[1]
 FACTORY = "examples.copilot:approved_arithmetic"

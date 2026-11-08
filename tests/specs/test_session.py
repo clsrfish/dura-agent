@@ -2,9 +2,9 @@ from contextlib import suppress
 
 import pytest
 
-from dura_agent.application import prepare_model_input
-from dura_agent.codec import decode_fact, encode_fact
-from dura_agent.domain import (
+from duraagent.harness.application import prepare_model_input
+from duraagent.harness.codec import decode_fact, encode_fact
+from duraagent.harness.domain import (
     ContributedFact,
     ModelCallRequest,
     ModelResult,
@@ -16,7 +16,7 @@ from dura_agent.domain import (
     ToolResult,
     UserInput,
 )
-from dura_agent.extensions import SessionBinding, ToolDefinition
+from duraagent.harness.extensions import SessionBinding, ToolDefinition
 
 
 @pytest.mark.spec("SES-001")

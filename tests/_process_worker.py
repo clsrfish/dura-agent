@@ -8,10 +8,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from dura_agent.application import ModelResponse, create_runtime
-from dura_agent.domain import ModelResult, ToolProposal, ToolResult
-from dura_agent.extensions import BoundTool, Extension, ToolDefinition
-from dura_agent.testing import create_store
+from duraagent.harness.application import ModelResponse, create_runtime
+from duraagent.harness.domain import ModelResult, ToolProposal, ToolResult
+from duraagent.harness.extensions import BoundTool, Extension, ToolDefinition
+from duraagent.service.testing import create_store
 
 
 @dataclass(frozen=True)

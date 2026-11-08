@@ -1,6 +1,6 @@
 # GitHub Copilot through LiteLLM
 
-`dura_agent.infrastructure.copilot.CopilotProvider` implements the existing application
+`duraagent.service.infrastructure.llm.providers.copilot.CopilotProvider` implements the SDK application
 Provider port using one non-streaming `litellm.acompletion` invocation. It does
 not execute tools, own a conversation, or replace Runtime's persistence and
 recovery. LiteLLM remains an optional infrastructure dependency, outside the domain.
@@ -8,7 +8,7 @@ recovery. LiteLLM remains an optional infrastructure dependency, outside the dom
 For the installed application commands, see the [CLI guide](cli.md).
 The standalone example below demonstrates one explicitly composed arithmetic tool.
 For tool approval across separate CLI processes, use the
-[runnable approval composition](cli.md#runnable-approval-example), which reuses
+[Service approval composition](cli.md#start-the-service), which reuses
 the same arithmetic tool and adds an application-level Policy.
 
 ## Installation and authentication
@@ -32,7 +32,7 @@ configuration. Login in the Copilot desktop app or CLI is not assumed to be a
 LiteLLM login.
 
 Without uv, install this checkout with `pip install '.[copilot]'`.
-The development dependency group also includes the SDK so normal offline
+The development dependency group also includes LiteLLM so normal offline
 acceptance covers the optional adapter. LiteLLM's `mcp` extra is required by its
 tool-definition handling imports; no MCP server, proxy, or agent loop is started.
 HTTPX SOCKS support is included for environments configured with a SOCKS proxy.
@@ -82,17 +82,17 @@ answer. Uncertain outcomes require inspection and the application's explicit
 - Returned tools are validated proposals only. Malformed JSON, duplicate keys,
   unavailable tools and schema violations raise errors before any tool executes.
 - The adapter preserves original finish reasons through LiteLLM's per-request
-  response callback: the SDK otherwise normalizes some unknown reasons to
+  response callback: LiteLLM otherwise normalizes some unknown reasons to
   `stop`. Truncated or unknown well-formed reports remain non-definitive and
   Runtime records an unresolved outcome. Malformed reports are protocol errors.
 - LiteLLM is configured to preserve Copilot system messages rather than downgrade
-  them to assistant messages. This is a process-wide Copilot-specific SDK flag.
+  them to assistant messages. This is a process-wide Copilot-specific LiteLLM flag.
 - Provider instances in one event loop share a Copilot request gate: one active
   completion and at least one second between completion and the next request.
   A rate-limit response's `Retry-After` extends this shared cooldown without
   retrying the failed completion.
   The default 30-second timeout includes queueing. Separate processes or event
-  loops need external coordination if they share an account. SDK authentication
+  loops need external coordination if they share an account. LiteLLM authentication
   exchanges have their own behavior and are not an application retry loop.
 - Automatic completion retries, fallbacks and caching are disabled. HTTP,
   authentication and timeout errors propagate. Streaming, Responses-only models,
@@ -102,9 +102,9 @@ The current Runtime records a raised model-execution error as a failed Call.
 After correcting authentication or a transport problem, submit a new message
 with a new input identity; resuming does not reopen a Final result.
 
-The SDK version range is deliberately narrow; upgrades must pass the real-SDK
+The LiteLLM version range is deliberately narrow; upgrades must pass the real-LiteLLM
 HTTP-boundary tests, especially original-response capture and system-role
-preservation. Offline tests replace HTTP and authentication, not the SDK's
+preservation. Offline tests replace HTTP and authentication, not LiteLLM's
 request/response conversion. They do not prove a particular account or model is
 authorized.
 

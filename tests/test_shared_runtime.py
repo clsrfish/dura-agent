@@ -6,13 +6,19 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from dura_agent.application import ModelResponse, create_runtime
-from dura_agent.domain import ModelSettings, SessionChoices, ToolProposal, ToolResult, UserInput
-from dura_agent.infrastructure.sqlite import SqliteStore
-from dura_agent.interfaces import RequestError
-from dura_agent.interfaces.runtime import RuntimeEndpoint
-from dura_agent.testing import MockModelProvider
-from dura_agent_client import cli
+from duraagent.clients import cli
+from duraagent.harness.application import ModelResponse, create_runtime
+from duraagent.harness.domain import (
+    ModelSettings,
+    SessionChoices,
+    ToolProposal,
+    ToolResult,
+    UserInput,
+)
+from duraagent.harness.testing import MockModelProvider
+from duraagent.service.infrastructure.storage.sqlite import SqliteStore
+from duraagent.service.protocol import RequestError
+from duraagent.service.runtime import RuntimeEndpoint
 from examples import copilot
 
 

@@ -1,0 +1,53 @@
+@startuml architecture
+title SDK / Service / Clients ownership
+top to bottom direction
+skinparam componentStyle rectangle
+' @boundary architecture
+
+component "Client\nduraagent.clients.*" as Client
+package "Service\nduraagent.service" as Service {
+  interface "Client protocol" as Protocol
+  component "Infrastructure adapter" as Adapter
+}
+package "SDK\nduraagent.harness" as SDK {
+  component Runtime
+  interface "Infrastructure port" as Port
+}
+
+' @contract sdk ARC-001
+Runtime --> Port : invokes abstract contracts
+note bottom of SDK
+  Complete agent engine: domain, execution,
+  Policy, extensions, persistence and recovery semantics.
+  Extension mechanism: duraagent.harness.extensions.*
+  No concrete database/provider, transport or client.
+end note
+' @endcontract
+
+' @contract service ARC-002
+Service ..> SDK : hosts / invokes SDK instances
+Adapter ..> Port : implements SDK contracts
+note top of Service
+  Owns RESTful + WebSocket contracts and host lifecycle.
+  Composes concrete adapters outside SDK.
+  Does not reimplement the agent engine.
+end note
+' @endcontract
+
+' @contract clients ARC-003
+' @role Client connection
+Client --> Protocol : RESTful + WebSocket\nClient connection
+note top of Client
+  CLI / web / desktop / other clients.
+  No direct SDK or Service-internal dependency.
+  Multiple Clients may share hosted Runtime instances.
+  One Client may target multiple instances via Service routing.
+end note
+note bottom of Protocol
+  Connection != domain Session.
+  Transport response != Call Final result.
+  Wire schemas and delivery/reconnection rules
+  have separate socket-level protocol acceptance.
+end note
+' @endcontract
+@enduml

@@ -2,15 +2,17 @@ from dataclasses import dataclass
 
 import pytest
 
-from dura_agent.application import (
+from duraagent.harness.application import (
+    AnswerRejectedError,
     ChildCallRequest,
     Continue,
     ModelResponse,
     Reject,
+    SessionAlreadyExistsError,
     Wait,
     create_runtime_for_profile,
 )
-from dura_agent.domain import (
+from duraagent.harness.domain import (
     ContributedFact,
     ModelCallRequest,
     ModelResult,
@@ -21,7 +23,7 @@ from dura_agent.domain import (
     SessionChoices,
     UserInput,
 )
-from dura_agent.extensions import (
+from duraagent.harness.extensions import (
     BoundTool,
     CallContributions,
     Extension,
@@ -29,7 +31,7 @@ from dura_agent.extensions import (
     ExtensionSpec,
     ToolDefinition,
 )
-from dura_agent.testing import MockModelProvider
+from duraagent.harness.testing import MockModelProvider
 
 
 class InterceptorStub:
@@ -100,7 +102,8 @@ async def test_rejection_commits_facts_and_abandons_children_without_model_execu
     assert session.active_call is None
 
 
-@pytest.mark.spec("POL-001", "POL-002", "SES-004", "DEP-003")
+@pytest.mark.spec("POL-001", "POL-002", "SES-004", "DEP-003", "ARC-001")
+@pytest.mark.architecture("Runtime")
 @pytest.mark.terms("Answer", "Policy")
 @pytest.mark.diagram(
     "domain:policy",
@@ -243,6 +246,111 @@ async def test_restore_keeps_creation_settings_and_rejects_changed_execution_bin
     )
     with pytest.raises(ValueError):
         await incompatible.restore(session_id="session")
+
+
+@pytest.mark.spec("RUN-008")
+@pytest.mark.diagram("execution-recovery:creation")
+async def test_storage_creation_reports_one_winner_without_replacing_initial_choices(
+    make_store, make_session
+):
+    """Given one identity, when distinct creations compete for it, then only the first persists."""
+    first = make_session(metadata={"title": "Original"}).history[0]
+    second = make_session(metadata={"title": "Changed"}).history[0]
+    store = make_store()
+    await store.initialize()
+    assert await store.create_session(fact=first) is True
+    resumed = make_store()
+    assert await resumed.create_session(fact=second) is False
+    assert tuple(entry.fact for entry in await resumed.read_history(session_id="session")) == (
+        first,
+    )
+
+
+@pytest.mark.spec("RUN-008", "PRO-002")
+@pytest.mark.diagram("execution-recovery:creation")
+async def test_strict_creation_rejects_existence_before_execution_binding_mismatch(make_runtime):
+    """Given a stored Session, when a differently bound creator requests it, then reject reuse."""
+    original, _ = await make_runtime(MockModelProvider([]))
+    created = await original.create_session(session_id="session", metadata={"title": "Original"})
+    other, _ = await make_runtime(
+        MockModelProvider([]),
+        config=SessionChoices(system_prompt="Changed"),
+        extensions=(policy_extension(InterceptorStub(lambda context: Continue())),),
+    )
+    with pytest.raises(SessionAlreadyExistsError):
+        await other.create_session(
+            session_id="session", metadata={"title": "Changed"}, exist_ok=False
+        )
+    assert (await original.inspect(session_id="session")).history == created.history
+    assert (
+        await original.create_session(session_id="session", metadata={"title": "Ignored"})
+    ).history == created.history
+
+
+@pytest.mark.spec("RUN-009")
+@pytest.mark.diagram("execution-recovery:inspection")
+async def test_inspection_observes_pending_or_committed_input_without_executing(make_runtime):
+    """Given queued input and an owner, when an incompatible reader inspects, then only read."""
+    provider = MockModelProvider([response()])
+    writer, store = await make_runtime(provider)
+    await writer.submit_message(session_id="session", content="Work", fact_id="input")
+    reader, _ = await make_runtime(
+        MockModelProvider([]),
+        extensions=(policy_extension(InterceptorStub(lambda context: Continue())),),
+    )
+    before = await store.read_snapshot(session_id="session")
+    assert await store.acquire_run(session_id="session", owner="held", lease_seconds=60)
+    try:
+        session, pending = await reader.inspect_state(session_id="session")
+        assert session.history == tuple(entry.fact for entry in before.history)
+        assert pending == before.pending_inputs
+        assert [fact.fact_id for fact in pending] == ["input"]
+        assert "input" not in {fact.fact_id for fact in session.history}
+        assert provider.requests == []
+        assert await store.read_snapshot(session_id="session") == before
+        assert not await store.acquire_run(session_id="session", owner="other", lease_seconds=60)
+    finally:
+        await store.release_run(session_id="session", owner="held")
+    await writer.run(session_id="session")
+    completed, pending = await reader.inspect_state(session_id="session")
+    assert pending == ()
+    assert "input" in {fact.fact_id for fact in completed.history}
+    assert completed.history[-1].content == "done"
+    assert len(provider.requests) == 1
+
+
+@pytest.mark.spec("RUN-001", "DEP-003")
+@pytest.mark.diagram("execution-recovery:admission")
+async def test_conflicting_answer_is_rejected_against_an_already_pending_answer(make_runtime):
+    """Given a queued Answer, when another arrives before execution, then admission rejects it."""
+
+    def decide(context):
+        if any(fact.name == "approved" for fact in context.facts):
+            return Continue()
+        question = context.question("approval", None, answer_kind="approved", answer_version=1)
+        return Wait(facts=(question,), dependencies=(question.fact_id,))
+
+    extension = policy_extension(InterceptorStub(decide, phases=("before",)))
+    provider = MockModelProvider([response()])
+    runtime, store = await make_runtime(provider, extensions=(extension,))
+    await runtime.submit_message(session_id="session", content="Work")
+    await runtime.run(session_id="session")
+    question = (await runtime.restore(session_id="session")).required_questions[0]
+    first = question.answer("approved", True)
+    second = question.answer("approved", False)
+    await runtime.submit_event(first)
+    resumed, _ = await make_runtime(provider, extensions=(extension,))
+    with pytest.raises(AnswerRejectedError):
+        await resumed.submit_event(second)
+    await resumed.submit_event(first)
+    assert [fact.fact_id for fact in await store.pending_inputs(session_id="session")] == [
+        first.fact_id
+    ]
+    await resumed.run(session_id="session")
+    finished = await resumed.restore(session_id="session")
+    assert first.fact_id in {fact.fact_id for fact in finished.history}
+    assert second.fact_id not in {fact.fact_id for fact in finished.history}
+    assert finished.history[-1].content == "done" and len(provider.requests) == 1
 
 
 @pytest.mark.spec("PRO-001", "PRO-002")

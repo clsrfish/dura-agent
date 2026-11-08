@@ -1,7 +1,7 @@
 import pytest
 
-from dura_agent.codec import decode_fact, encode_fact
-from dura_agent.domain import (
+from duraagent.harness.codec import decode_fact, encode_fact
+from duraagent.harness.domain import (
     ContributedFact,
     ModelCallRequest,
     ModelResult,

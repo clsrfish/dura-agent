@@ -10,13 +10,13 @@ from unittest.mock import Mock
 
 import pytest
 
-from dura_agent.application import ModelResponse, create_runtime
-from dura_agent.domain import ToolProposal
-from dura_agent.infrastructure.sqlite import SqliteStore
-from dura_agent.interfaces import RequestError, RuntimeProtocol
-from dura_agent.interfaces.runtime import RuntimeEndpoint
-from dura_agent.testing import MockModelProvider
-from dura_agent_client import cli
+from duraagent.clients import cli
+from duraagent.harness.application import ModelResponse, create_runtime
+from duraagent.harness.domain import ToolProposal
+from duraagent.harness.testing import MockModelProvider
+from duraagent.service.infrastructure.storage.sqlite import SqliteStore
+from duraagent.service.protocol import RequestError, RuntimeProtocol
+from duraagent.service.runtime import RuntimeEndpoint
 from examples import copilot
 
 
@@ -137,12 +137,13 @@ def test_client_imports_without_core_implementations():
     script = """
 import sys
 for module in (
-    'dura_agent.application', 'dura_agent.domain', 'dura_agent.infrastructure',
-    'dura_agent.extensions', 'dura_agent.codec', 'dura_agent.testing',
-    'dura_agent.interfaces.runtime', 'dura_agent.bootstrap', 'litellm',
+    'duraagent.harness',
+    'duraagent.harness.application', 'duraagent.harness.domain', 'duraagent.service.infrastructure',
+    'duraagent.harness.extensions', 'duraagent.harness.codec', 'duraagent.harness.testing',
+    'duraagent.service.runtime', 'duraagent.harness.bootstrap', 'litellm',
 ):
     sys.modules[module] = None
-from dura_agent_client import cli, console
+from duraagent.clients import cli, console
 assert cli.parser().parse_args(['status', 'session']).command == 'status'
 assert callable(console.run)
 """

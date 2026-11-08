@@ -1,18 +1,30 @@
 @startuml execution_recovery
-title Durable execution, commitment and recovery
+title SDK durable execution, commitment and recovery (not a network protocol)
 autonumber
-actor Application
+actor "SDK caller\nService or embedding application" as Application
 participant Runtime
-database "RuntimeStore\nhistory / inbox / lease" as Store
+participant "Storage port\nhistory / inbox / lease" as Store <<port>>
 participant "Before policy" as Before
 participant "Provider / tool consumer" as Executor
-database "Tool execution ledger" as Ledger
+participant "Tool execution ledger" as Ledger <<port>>
 participant "After policy" as After
 participant "Post-commit observer" as Observer
 
+' @contract creation RUN-008
+Application -> Runtime : create Session (strict or idempotent)
+Runtime -> Store : atomically create if absent
+Store --> Runtime : created / already exists
+Runtime --> Application : new Session / existing Session / strict rejection
+' @endcontract
+' @contract inspection RUN-009
+Application -> Runtime : inspect state
+Runtime -> Store : read one snapshot: history + pending inputs
+Store --> Runtime : consistent read-only snapshot
+Runtime --> Application : reconstructed Session + pending inputs
+' @endcontract
 ' @contract admission RUN-001
 Application -> Runtime : submit input
-Runtime -> Store : accept and deduplicate input
+Runtime -> Store : atomically validate against history + pending inputs;\naccept and deduplicate, or reject conflicting Answer
 ' @endcontract
 ' @contract lease RUN-005
 Application -> Runtime : run Session

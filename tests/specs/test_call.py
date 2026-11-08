@@ -3,7 +3,7 @@ from urllib import request as urllib_request
 
 import pytest
 
-from dura_agent.domain import (
+from duraagent.harness.domain import (
     Call,
     ModelCallRequest,
     ModelResult,

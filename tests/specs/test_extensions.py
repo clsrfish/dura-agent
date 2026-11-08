@@ -2,9 +2,9 @@ from dataclasses import dataclass
 
 import pytest
 
-from dura_agent.application import Continue, ModelResponse, create_runtime_for_profile
-from dura_agent.domain import ModelResult, Profile, ToolAssignment, ToolProposal
-from dura_agent.extensions import (
+from duraagent.harness.application import Continue, ModelResponse, create_runtime_for_profile
+from duraagent.harness.domain import ModelResult, Profile, ToolAssignment, ToolProposal
+from duraagent.harness.extensions import (
     BoundTool,
     CallContributions,
     Extension,
@@ -12,7 +12,7 @@ from dura_agent.extensions import (
     ExtensionSpec,
     ToolDefinition,
 )
-from dura_agent.testing import MockModelProvider
+from duraagent.harness.testing import MockModelProvider
 
 
 @dataclass(frozen=True)
