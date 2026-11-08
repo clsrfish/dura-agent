@@ -34,16 +34,20 @@ from dura_agent.extensions._registry import typed_value
 from ._contracts import (
     Admission,
     CallContext,
+    ConfirmationRejectedError,
     Continue,
     Decision,
     HistoryEntry,
     ModelResponse,
     Provider,
+    QuestionNotOpenError,
     ReceiptPendingError,
     Reject,
     Report,
     RunContext,
     RunLeaseLostError,
+    SessionBindingError,
+    SessionNotFoundError,
     StagedResult,
     Wait,
 )
@@ -148,13 +152,15 @@ class Runtime:
     async def inspect(self, *, session_id: str) -> Session:
         history = await self.store.read_history(session_id=session_id)
         if not history:
-            raise LookupError(f"Unknown Session: {session_id}")
+            raise SessionNotFoundError(f"Unknown Session: {session_id}")
         return Session.replay(entry.fact for entry in history)
 
     async def restore(self, *, session_id: str) -> Session:
         session = await self.inspect(session_id=session_id)
         if not session.binding.matches(self.composition.binding):
-            raise ValueError("Current execution capabilities do not match the Session binding")
+            raise SessionBindingError(
+                "Current execution capabilities do not match the Session binding"
+            )
         return session
 
     async def submit_message(
@@ -184,7 +190,7 @@ class Runtime:
             (item for item in session.open_questions if item.fact_id == question_id), None
         )
         if question is None:
-            raise ValueError(f"Question is not open: {question_id}")
+            raise QuestionNotOpenError(f"Question is not open: {question_id}")
         return await self.submit_event(question.answer(question.answer_kind, value))
 
     async def submit_tool_result(
@@ -723,13 +729,17 @@ class Runtime:
                 if isinstance(report, ModelResponse) and report.definitive:
                     known = report.content if report.outcome == "succeeded" else report.error
                     if outcome != report.outcome or not json_equal(result, known):
-                        raise ValueError("Confirmation contradicts the staged model response")
+                        raise ConfirmationRejectedError(
+                            "Confirmation contradicts the staged model response"
+                        )
                 if (
                     isinstance(report, ToolReceipt)
                     and report.outcome != "unknown"
                     and (outcome != report.outcome or not json_equal(result, report.result))
                 ):
-                    raise ValueError("Confirmation contradicts the accepted Tool receipt")
+                    raise ConfirmationRejectedError(
+                        "Confirmation contradicts the accepted Tool receipt"
+                    )
             execution = await self.tool_executions.read_tool_call(
                 session_id=session_id, call_id=call_id
             )
@@ -739,15 +749,17 @@ class Runtime:
                 and (execution.outcome != "unknown")
                 and (outcome != execution.outcome or not json_equal(result, execution.result))
             ):
-                raise ValueError("Confirmation contradicts the recorded tool effect")
-            confirmed = session.confirm(
-                OutcomeConfirmation(
-                    session_id=session_id,
-                    call_id=call_id,
-                    outcome=outcome,
-                    result=result,
-                )
+                raise ConfirmationRejectedError("Confirmation contradicts the recorded tool effect")
+            confirmation = OutcomeConfirmation(
+                session_id=session_id,
+                call_id=call_id,
+                outcome=outcome,
+                result=result,
             )
+            try:
+                confirmed = session.confirm(confirmation)
+            except ValueError as error:
+                raise ConfirmationRejectedError(str(error)) from error
             await self._commit(
                 session,
                 (confirmed.history[-1],),

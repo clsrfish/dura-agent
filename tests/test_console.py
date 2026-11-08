@@ -13,7 +13,7 @@ import pytest
 from dura_agent.application import ModelResponse
 from dura_agent.domain import ToolProposal
 from dura_agent.infrastructure.sqlite import SqliteStore
-from dura_agent.interfaces import RuntimeProtocol
+from dura_agent.interfaces import RequestError, RuntimeProtocol
 from dura_agent.testing import MockModelProvider
 from dura_agent_client import console
 from examples import copilot, shared_runtime
@@ -60,7 +60,7 @@ async def test_console_selects_an_endpoint_on_every_command(capsys):
 )
 async def test_command_errors_are_visible_and_do_not_disconnect_client(line, message, capsys):
     endpoint = Mock(spec_set=RuntimeProtocol)
-    endpoint.resume.side_effect = LookupError("Unknown Session")
+    endpoint.resume.side_effect = RequestError(code="session_not_found", message="Unknown Session")
     endpoint.status.return_value = {"state": "idle"}
     await console.run({"left": endpoint}, commands(line, "left status same"))
     output = capsys.readouterr()

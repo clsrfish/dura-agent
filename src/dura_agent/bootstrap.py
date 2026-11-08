@@ -14,6 +14,7 @@ from dura_agent.application import RunLeaseLostError, create_runtime
 from dura_agent.extensions import Extension
 from dura_agent.infrastructure.copilot import CopilotProvider
 from dura_agent.infrastructure.sqlite import SqliteStore
+from dura_agent.interfaces import RequestError
 from dura_agent.interfaces.runtime import RuntimeEndpoint
 from dura_agent_client import cli
 
@@ -87,6 +88,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"error: {message}", file=sys.stderr)
         return 1
-    except (ValueError, LookupError, OSError, sqlite3.Error, RunLeaseLostError) as error:
+    except (
+        RequestError,
+        ValueError,
+        LookupError,
+        OSError,
+        sqlite3.Error,
+        RunLeaseLostError,
+    ) as error:
         print(f"error: {str(error) or type(error).__name__}", file=sys.stderr)
         return 1

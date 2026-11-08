@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 
-from dura_agent.interfaces import Json, RuntimeProtocol
+from dura_agent.interfaces import Json, RequestError, RuntimeProtocol
 
 
 def _json_value(text: str) -> Json:
@@ -72,7 +72,10 @@ def _print(value: object) -> None:
 async def execute(args: argparse.Namespace, connection: RuntimeProtocol) -> int:
     """Use a selected protocol endpoint; no core ownership or permanent binding."""
     if args.command == "login":
-        raise ValueError("Login belongs to host setup, before starting the shared Runtime")
+        raise RequestError(
+            code="invalid_request",
+            message="Login belongs to host setup, before starting the shared Runtime",
+        )
     if args.command == "history":
         _print(await connection.history(session_id=args.session))
         return 0
@@ -101,7 +104,9 @@ async def execute(args: argparse.Namespace, connection: RuntimeProtocol) -> int:
             session_id=args.session, call_id=args.call_id, outcome=args.outcome, result=args.result
         )
     else:
-        raise ValueError(f"Unsupported client command: {args.command}")
+        raise RequestError(
+            code="invalid_request", message=f"Unsupported client command: {args.command}"
+        )
     _print(report)
     if report["state"] == "failed":
         return 1

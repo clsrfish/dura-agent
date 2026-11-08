@@ -8,7 +8,7 @@ import stat
 import sys
 from collections.abc import AsyncGenerator, AsyncIterable, Mapping
 
-from dura_agent.interfaces import RuntimeProtocol
+from dura_agent.interfaces import RequestError, RuntimeProtocol
 
 from . import cli
 
@@ -68,10 +68,14 @@ async def run(connections: Mapping[str, RuntimeProtocol], commands: AsyncIterabl
             name, *arguments = words
             if name not in connections:
                 raise ValueError(f"Unknown Runtime endpoint: {name!r}; use runtimes")
-            try:
-                args = parser.parse_args(arguments)
-            except SystemExit:
-                continue
+        except ValueError as error:
+            print(f"error: {error}", file=sys.stderr)
+            continue
+        try:
+            args = parser.parse_args(arguments)
+        except SystemExit:
+            continue
+        try:
             await cli.execute(args, connections[name])
-        except (ValueError, LookupError) as error:
+        except RequestError as error:
             print(f"error: {error}", file=sys.stderr)

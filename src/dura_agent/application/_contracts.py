@@ -184,6 +184,22 @@ class ToolExecution:
     received_at: datetime | None = None
 
 
+class SessionNotFoundError(LookupError):
+    """The requested Session has no accepted history."""
+
+
+class SessionBindingError(ValueError):
+    """The host capabilities cannot execute the stored Session binding."""
+
+
+class QuestionNotOpenError(ValueError):
+    """The requested Question is not open in this Session."""
+
+
+class ConfirmationRejectedError(ValueError):
+    """The proposed confirmation conflicts with state or known evidence."""
+
+
 class RunLeaseLostError(RuntimeError):
     """Protected work no longer belongs to this execution attempt."""
 

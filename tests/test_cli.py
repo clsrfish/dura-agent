@@ -219,7 +219,7 @@ def test_inspection_does_not_load_capabilities_but_execution_requires_binding(
     for command in ("status", "history"):
         assert invoke("--extension", "missing_module:factory", command, "demo")[0] == 0
     code, _, error = invoke("send", "demo", "should not enter the inbox")
-    assert code == 1 and "binding" in error
+    assert code == 1 and "[binding_mismatch]" in error
     assert restored(store).history == before and not provider[0]
     assert asyncio.run(store.pending_inputs(session_id="demo")) == ()
 
@@ -235,7 +235,7 @@ def test_unknown_model_outcome_requires_explicit_text_confirmation(invoke, store
     assert invoke("resume", "demo")[0] == 3 and len(requests) == 1
     before = restored(store).history
     code, _, error = invoke("confirm", "demo", call_id, "--outcome", "succeeded", "--result", "5")
-    assert code == 1 and "requires text" in error
+    assert code == 1 and "[confirmation_rejected]" in error and "requires text" in error
     assert restored(store).history == before
     code, report, _ = invoke(
         "confirm", "demo", call_id, "--outcome", "succeeded", "--result", '"known answer"'
@@ -270,7 +270,7 @@ def test_confirmation_cannot_contradict_known_staged_result(
     code, _, error = invoke(
         *flags, "confirm", "demo", call_id, "--outcome", "succeeded", "--result", '"invented"'
     )
-    assert code == 1 and "contradicts" in error
+    assert code == 1 and "[confirmation_rejected]" in error and "contradicts" in error
     assert (
         invoke(
             *flags,

@@ -9,6 +9,7 @@ import pytest
 from dura_agent.application import ModelResponse, create_runtime
 from dura_agent.domain import ModelSettings, SessionChoices, ToolProposal, ToolResult, UserInput
 from dura_agent.infrastructure.sqlite import SqliteStore
+from dura_agent.interfaces import RequestError
 from dura_agent.interfaces.runtime import RuntimeEndpoint
 from dura_agent.testing import MockModelProvider
 from dura_agent_client import cli
@@ -288,11 +289,12 @@ async def test_question_routing_uses_target_runtime_not_session_id_alone(tmp_pat
         runtimes[name], providers[name] = runtime, provider
 
     before = (await runtimes["right"].inspect(session_id="same-session")).history
-    with pytest.raises(ValueError, match="Question is not open"):
+    with pytest.raises(RequestError, match="Question is not open") as error:
         await cli.execute(
             cli.parser().parse_args(["answer", "same-session", questions["left"], "true"]),
             connections["right"],
         )
+    assert error.value.code == "question_not_open"
     assert (await runtimes["right"].inspect(session_id="same-session")).history == before
     assert await runtimes["right"].store.pending_inputs(session_id="same-session") == ()
 

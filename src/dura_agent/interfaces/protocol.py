@@ -5,6 +5,32 @@ from typing import Literal, NotRequired, Protocol, TypedDict
 type Json = bool | int | float | str | list[Json] | dict[str, Json] | None
 type SessionState = Literal["idle", "pending", "waiting", "unresolved", "failed"]
 type Outcome = Literal["succeeded", "failed"]
+type RequestErrorCode = Literal[
+    "invalid_request",
+    "session_not_found",
+    "session_exists",
+    "binding_mismatch",
+    "question_not_open",
+    "confirmation_rejected",
+    "execution_conflict",
+]
+
+
+class RequestErrorView(TypedDict):
+    code: RequestErrorCode
+    message: str
+
+
+class RequestError(RuntimeError):
+    """An expected request rejection, not an execution result or an internal fault."""
+
+    def __init__(self, *, code: RequestErrorCode, message: str) -> None:
+        self.code: RequestErrorCode = code
+        self.message = message
+        super().__init__(f"[{code}] {message}")
+
+    def as_dict(self) -> RequestErrorView:
+        return {"code": self.code, "message": self.message}
 
 
 class ModelView(TypedDict):
@@ -72,7 +98,7 @@ class HistoryItem(TypedDict):
 
 
 class RuntimeProtocol(Protocol):
-    """One selected Runtime endpoint; callers may use multiple endpoints."""
+    """One selected endpoint. Expected rejections raise RequestError; faults propagate."""
 
     async def create(
         self,

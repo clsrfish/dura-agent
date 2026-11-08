@@ -60,6 +60,39 @@ also advance execution; `resume` advances without submitting another input.
 execution operations still require matching capabilities. Invalid or unknown
 requests raise errors rather than yielding successful views.
 
+### Request errors
+
+Expected protocol rejections raise `dura_agent.interfaces.RequestError`. Clients
+use its stable `code`, not exception-message matching or application exception
+types. `message` describes the rejection; `as_dict()` returns a detached
+JSON-compatible `{"code": ..., "message": ...}` value.
+
+| Code | Meaning |
+| --- | --- |
+| `invalid_request` | An input value violates the request's required shape or value constraints |
+| `session_not_found` | The selected endpoint has no accepted history for that Session |
+| `session_exists` | Creation found an existing Session; it does not replace its choices |
+| `binding_mismatch` | Current host capabilities cannot execute the stored Session binding |
+| `question_not_open` | The Question is not open in the selected Session |
+| `confirmation_rejected` | Confirmation violates the Call's state, known evidence or confirmation rules |
+| `execution_conflict` | Protected work lost its lease, or confirmation cannot acquire ownership |
+
+Error codes do not promise that an operation made no durable progress. An input
+may already be admitted when subsequent execution loses ownership. Inspect the
+selected Session before deciding how to continue; reuse a stable input ID when
+retrying the same message. Clients do not automatically retry on these codes.
+
+A competing `send` or `resume` still returns the current view when another run
+owns the lease; unfinished work remains `pending`, not a fabricated failure.
+A final failed Model result remains a normal `SessionView` with state `failed`.
+Neither is an exception-based request rejection.
+
+Only explicit application rejections and validation of incoming request values
+are translated. Corrupt stored state, unexpected implementation/storage errors
+and cancellation propagate to the host unchanged. Exception causes retain the
+original diagnostic context. Authentication and composition failures occur
+before the protocol endpoint and are host errors, not protocol request errors.
+
 The `dura-agent` command below uses `bootstrap.py` as a small standalone console
 host. `--store`, `--extension` and login are host setup, not client-owned core
 configuration. Each standalone invocation starts its own process and exits:
@@ -97,8 +130,9 @@ left history demo
 quit
 ```
 
-`help` lists console usage and Session commands. Errors in individual commands
-are printed to stderr without disconnecting the console; `quit` or end-of-input
+`help` lists console usage and Session commands. Parsing errors and expected
+request rejections are printed to stderr without disconnecting the console;
+unexpected endpoint failures propagate to the host. `quit` or end-of-input
 ends that client. This example host chooses to exit when its console ends, and
 accepted state remains in each store. Restarting it does not automatically
 advance stored work: use `status`, then `resume` or an explicit answer/confirmation.

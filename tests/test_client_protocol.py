@@ -13,7 +13,7 @@ import pytest
 from dura_agent.application import ModelResponse, create_runtime
 from dura_agent.domain import ToolProposal
 from dura_agent.infrastructure.sqlite import SqliteStore
-from dura_agent.interfaces import RuntimeProtocol
+from dura_agent.interfaces import RequestError, RuntimeProtocol
 from dura_agent.interfaces.runtime import RuntimeEndpoint
 from dura_agent.testing import MockModelProvider
 from dura_agent_client import cli
@@ -127,7 +127,7 @@ async def test_protocol_errors_are_not_replaced_by_success_output(capsys):
 @pytest.mark.parametrize("command", ["login", "unsupported"])
 async def test_non_protocol_commands_cannot_trigger_execution(command, capsys):
     connection = Mock(spec_set=RuntimeProtocol)
-    with pytest.raises(ValueError):
+    with pytest.raises(RequestError):
         await cli.execute(argparse.Namespace(command=command), connection)
     assert connection.mock_calls == []
     assert capsys.readouterr().out == ""
@@ -178,8 +178,9 @@ async def test_runtime_endpoint_returns_detached_json_data(tmp_path):
     )
     await runtime.initialize()
     connection: RuntimeProtocol = RuntimeEndpoint(runtime)
-    with pytest.raises(LookupError):
+    with pytest.raises(RequestError) as error:
         await connection.send(session_id="missing", content="Do not implicitly create")
+    assert error.value.code == "session_not_found"
     assert await store.read_history(session_id="missing") == ()
     created = await connection.create(session_id="session", model="github_copilot/model")
     assert json.loads(json.dumps(created, allow_nan=False)) == created

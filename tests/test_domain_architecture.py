@@ -91,6 +91,9 @@ def test_clients_only_import_the_public_interaction_protocol_from_the_core():
                         "HistoryItem",
                         "Json",
                         "Outcome",
+                        "RequestError",
+                        "RequestErrorCode",
+                        "RequestErrorView",
                     }
             elif isinstance(node, ast.Import):
                 assert not any(
