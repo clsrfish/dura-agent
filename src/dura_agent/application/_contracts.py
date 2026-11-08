@@ -188,6 +188,10 @@ class SessionNotFoundError(LookupError):
     """The requested Session has no accepted history."""
 
 
+class SessionAlreadyExistsError(ValueError):
+    """Strict creation found an existing Session instead of creating a new one."""
+
+
 class SessionBindingError(ValueError):
     """The host capabilities cannot execute the stored Session binding."""
 

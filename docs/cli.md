@@ -71,7 +71,7 @@ JSON-compatible `{"code": ..., "message": ...}` value.
 | --- | --- |
 | `invalid_request` | An input value violates the request's required shape or value constraints |
 | `session_not_found` | The selected endpoint has no accepted history for that Session |
-| `session_exists` | Creation found an existing Session; it does not replace its choices |
+| `session_exists` | Atomic creation found an existing Session; it does not replace its choices |
 | `binding_mismatch` | Current host capabilities cannot execute the stored Session binding |
 | `question_not_open` | The Question is not open in the selected Session |
 | `answer_rejected` | Atomic admission rejected the Answer against accepted history and earlier queued inputs |
@@ -190,7 +190,11 @@ uv run dura-agent --store /path/to/store status demo
 Create a Session explicitly before sending messages. Model choices, the optional
 `--reasoning-effort`, system prompt and capability binding are fixed at creation;
 subsequent commands use the stored choices. Creating an existing Session is an
-error, not a way to reconfigure it. A stable `--input-id` deduplicates message
+error, not a way to reconfigure it. Concurrent protocol creations of the same
+Session in the same store have exactly one winner; losers receive `session_exists`,
+including when their host capabilities differ. Separate stores keep independent
+Session namespaces. This decision comes from the creation transaction, not a
+client-side existence check. A stable `--input-id` deduplicates message
 submission; the first admitted content for that identity remains authoritative.
 Use a new identity for a genuinely new message.
 

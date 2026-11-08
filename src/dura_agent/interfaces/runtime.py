@@ -14,6 +14,7 @@ from dura_agent.application import (
     ConfirmationRejectedError,
     QuestionNotOpenError,
     RunLeaseLostError,
+    SessionAlreadyExistsError,
     SessionBindingError,
     SessionNotFoundError,
 )
@@ -43,6 +44,8 @@ def _operation[**P, R](
             return await method(*args, **kwargs)
         except SessionNotFoundError as error:
             raise RequestError(code="session_not_found", message=str(error)) from error
+        except SessionAlreadyExistsError as error:
+            raise RequestError(code="session_exists", message=str(error)) from error
         except SessionBindingError as error:
             raise RequestError(code="binding_mismatch", message=str(error)) from error
         except QuestionNotOpenError as error:
@@ -93,14 +96,10 @@ class RuntimeEndpoint:
                 model=ModelSettings(name=model, reasoning_effort=reasoning_effort),
                 system_prompt=system_prompt,
             )
-        if await self._runtime.store.read_history(session_id=session_id):
-            raise RequestError(
-                code="session_exists",
-                message=f"Session already exists: {session_id}; use send or resume",
-            )
         session = await self._runtime.create_session(
             session_id=session_id,
             config=choices,
+            exist_ok=False,
         )
         return await self._snapshot(session)
 

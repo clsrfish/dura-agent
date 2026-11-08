@@ -46,6 +46,7 @@ from ._contracts import (
     Report,
     RunContext,
     RunLeaseLostError,
+    SessionAlreadyExistsError,
     SessionBindingError,
     SessionNotFoundError,
     StagedResult,
@@ -138,8 +139,9 @@ class Runtime:
         session_id: str,
         metadata: dict[str, Json] | None = None,
         config: SessionChoices | None = None,
+        exist_ok: bool = True,
     ) -> Session:
-        await self.store.create_session(
+        created = await self.store.create_session(
             fact=SessionCreated(
                 session_id=session_id,
                 config=self.defaults if config is None else self._validated_config(config),
@@ -147,6 +149,10 @@ class Runtime:
                 metadata={} if metadata is None else metadata,
             )
         )
+        if type(created) is not bool:
+            raise TypeError("Session creation must report whether it created the Session")
+        if not created and not exist_ok:
+            raise SessionAlreadyExistsError(f"Session already exists: {session_id}")
         return await self.restore(session_id=session_id)
 
     async def inspect(self, *, session_id: str) -> Session:

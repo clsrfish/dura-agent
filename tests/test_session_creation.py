@@ -1,0 +1,195 @@
+import asyncio
+from datetime import UTC, datetime
+from threading import Barrier
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from dura_agent.application import SessionAlreadyExistsError, create_runtime
+from dura_agent.domain import ModelSettings, SessionChoices, SessionCreated
+from dura_agent.infrastructure.sqlite import SqliteStore
+from dura_agent.interfaces import RequestError
+from dura_agent.interfaces.runtime import RuntimeEndpoint
+from dura_agent.testing import MockModelProvider
+from examples import copilot
+
+
+@pytest.mark.parametrize("shared_runtime", [True, False])
+@pytest.mark.parametrize("same_choices", [True, False])
+async def test_concurrent_client_creation_has_one_winner(
+    tmp_path, monkeypatch, shared_runtime, same_choices
+):
+    store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
+    runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        provider=MockModelProvider([]),
+    )
+    await runtime.initialize()
+    if shared_runtime:
+        peer = runtime
+    else:
+        peer_store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
+        peer = create_runtime(
+            store=peer_store,
+            tool_executions=peer_store,
+            provider=MockModelProvider([]),
+            extensions=(copilot.arithmetic(),),
+        )
+        await peer.initialize()
+    runtimes = [runtime, peer]
+    endpoints = [RuntimeEndpoint(item) for item in runtimes]
+    barrier = asyncio.Barrier(2)
+    create = SqliteStore.create_session
+
+    async def synchronized_create(self, *, fact):
+        await asyncio.wait_for(barrier.wait(), timeout=5)
+        return await create(self, fact=fact)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SqliteStore, "create_session", synchronized_create)
+        results = await asyncio.gather(
+            *(
+                endpoint.create(
+                    session_id="same",
+                    model=f"github_copilot/model-{0 if same_choices else index}",
+                    system_prompt=f"instructions-{0 if same_choices else index}",
+                )
+                for index, endpoint in enumerate(endpoints)
+            ),
+            return_exceptions=True,
+        )
+    succeeded = [result for result in results if isinstance(result, dict)]
+    rejected = [result for result in results if isinstance(result, RequestError)]
+    assert len(succeeded) == len(rejected) == 1, results
+    assert rejected[0].code == "session_exists"
+    assert isinstance(rejected[0].__cause__, SessionAlreadyExistsError)
+    winner = results.index(succeeded[0])
+    choice = 0 if same_choices else winner
+    assert succeeded[0]["choices"]["model"]["name"] == f"github_copilot/model-{choice}"
+    assert succeeded[0]["choices"]["system_prompt"] == f"instructions-{choice}"
+    history = await store.read_history(session_id="same")
+    assert len(history) == 1 and isinstance(history[0].fact, SessionCreated)
+    restored = await runtimes[winner].restore(session_id="same")
+    assert restored.binding == runtimes[winner].composition.binding
+    assert restored.config.model.name == f"github_copilot/model-{choice}"
+    for endpoint in endpoints:
+        assert (await endpoint.status(session_id="same"))["choices"] == succeeded[0]["choices"]
+    assert await store.pending_inputs(session_id="same") == ()
+    assert all(not runtime.provider.requests for runtime in runtimes)
+
+
+async def test_storage_creation_reports_one_winner_across_independent_transactions(tmp_path):
+    store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
+    await store.initialize()
+    facts = [
+        SessionCreated(
+            session_id="same",
+            config=SessionChoices(model=ModelSettings(name=f"model-{index}")),
+            metadata={"writer": index},
+        )
+        for index in range(2)
+    ]
+    gate = Barrier(2, timeout=5)
+
+    def create(fact):
+        independent = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
+        gate.wait()
+        return asyncio.run(independent.create_session(fact=fact))
+
+    results = await asyncio.gather(*(asyncio.to_thread(create, fact) for fact in facts))
+    assert all(type(result) is bool for result in results)
+    assert sorted(results) == [False, True]
+    winner = results.index(True)
+    history = await store.read_history(session_id="same")
+    assert len(history) == 1 and history[0].fact == facts[winner]
+    assert await store.create_session(fact=facts[1 - winner]) is False
+    assert await store.read_history(session_id="same") == history
+
+
+async def test_strict_creation_does_not_change_default_idempotence_or_existing_leases(tmp_path):
+    store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
+    runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        provider=MockModelProvider([]),
+    )
+    await runtime.initialize()
+    original = await runtime.create_session(
+        session_id="session",
+        metadata={"title": "Original"},
+        config=SessionChoices(model=ModelSettings(name="original")),
+        exist_ok=False,
+    )
+    assert await store.acquire_run(session_id="session", owner="held", lease_seconds=60)
+    try:
+        repeated = await runtime.create_session(
+            session_id="session",
+            metadata={"title": "Replacement"},
+            config=SessionChoices(model=ModelSettings(name="replacement")),
+        )
+        assert repeated.history == original.history
+        with pytest.raises(SessionAlreadyExistsError):
+            await runtime.create_session(
+                session_id="session",
+                metadata={"title": "Replacement"},
+                exist_ok=False,
+            )
+        assert not await store.acquire_run(
+            session_id="session",
+            owner="other",
+            lease_seconds=60,
+        )
+        assert (await runtime.inspect(session_id="session")).history == original.history
+    finally:
+        await store.release_run(session_id="session", owner="held")
+
+
+async def test_failed_creation_rolls_back_before_a_successful_retry(tmp_path):
+    clock = Mock(return_value=datetime.now(UTC), side_effect=OSError("Clock unavailable"))
+    store = SqliteStore(location=tmp_path, now=clock)
+    await store.initialize()
+    fact = SessionCreated(session_id="session")
+    with pytest.raises(OSError, match="Clock unavailable"):
+        await store.create_session(fact=fact)
+    assert await store.read_history(session_id="session") == ()
+    clock.side_effect = None
+    assert await store.create_session(fact=fact) is True
+    history = await store.read_history(session_id="session")
+    assert len(history) == 1 and history[0].fact == fact
+    clock.side_effect = AssertionError("Duplicate creation must not record a new timestamp")
+    assert await store.create_session(fact=SessionCreated(session_id="session")) is False
+    assert await store.read_history(session_id="session") == history
+
+
+@pytest.mark.parametrize("invalid_result", [None, 0, "created"])
+async def test_invalid_store_result_is_not_misreported_as_a_creation_conflict(
+    tmp_path, monkeypatch, invalid_result
+):
+    store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
+    runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        provider=MockModelProvider([]),
+    )
+    create = AsyncMock(return_value=invalid_result)
+    monkeypatch.setattr(store, "create_session", create)
+    with pytest.raises(TypeError, match="must report whether it created"):
+        await RuntimeEndpoint(runtime).create(session_id="session", model="github_copilot/model")
+    create.assert_awaited_once()
+
+
+@pytest.mark.parametrize("failure", [OSError("Storage unavailable"), ValueError("Invalid history")])
+async def test_creation_faults_are_not_misreported_as_an_existing_session(
+    tmp_path, monkeypatch, failure
+):
+    store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
+    runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        provider=MockModelProvider([]),
+    )
+    monkeypatch.setattr(store, "create_session", AsyncMock(side_effect=failure))
+    with pytest.raises(type(failure)) as caught:
+        await RuntimeEndpoint(runtime).create(session_id="session", model="github_copilot/model")
+    assert caught.value is failure

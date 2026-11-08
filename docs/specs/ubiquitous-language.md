@@ -590,6 +590,12 @@ authority (`acquire_run`, `release_run`) and the effect ledger
 returns both the report and its acknowledgement handle; `pending_result` reads
 only the report. These operations correspond to the
 execution/recovery diagram; they do not prescribe tables or backend classes.
+Storage `create_session` atomically persists the creation Fact and returns `True`,
+or returns `False` without changing an existing Session. Application
+`Runtime.create_session` remains idempotent by default; `exist_ok=False` requests
+strict creation and raises `SessionAlreadyExistsError` when the transaction did
+not create the Session. Client protocol creation uses this strict mode so a
+concurrent loser cannot report success with another request's choices or binding.
 `append` accepts an expected history position, proposed Facts and an optional
 `consume_result` handle in one atomic operation. `stage_result(response=...)`
 returns that opaque `result_id`; it is not the final Fact's identity.

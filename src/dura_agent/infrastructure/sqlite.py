@@ -179,18 +179,19 @@ class SqliteStore:
                 (instant + lease_seconds, session_id),
             )
 
-    async def create_session(self, *, fact: SessionCreated) -> None:
+    async def create_session(self, *, fact: SessionCreated) -> bool:
         session = Session.replay((fact,))
         with self._transaction() as connection:
             if connection.execute(
                 "SELECT 1 FROM sessions WHERE session_id=?", (session.session_id,)
             ).fetchone():
-                return
+                return False
             connection.execute("INSERT INTO sessions(session_id) VALUES (?)", (session.session_id,))
             connection.execute(
                 "INSERT INTO history VALUES (?, 0, ?, ?, ?)",
                 (session.session_id, fact.fact_id, encode_fact(fact), self.now().isoformat()),
             )
+        return True
 
     async def read_history(self, *, session_id: str) -> tuple[HistoryEntry, ...]:
         with closing(self._connect()) as connection:
