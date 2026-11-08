@@ -19,7 +19,13 @@ class RuntimeStore(Protocol):
 
     async def read_history(self, *, session_id: str) -> tuple[HistoryEntry, ...]: ...
 
-    async def enqueue(self, *, session_id: str, item: Fact | ToolReceipt) -> Admission: ...
+    async def enqueue(self, *, session_id: str, item: Fact | ToolReceipt) -> Admission:
+        """Admit input atomically against history and earlier queued inputs.
+
+        State-incompatible Answers raise AnswerRejectedError without changing the inbox.
+        Existing input identities return their original admission.
+        """
+        ...
 
     async def pending_inputs(self, *, session_id: str) -> tuple[Fact, ...]: ...
 

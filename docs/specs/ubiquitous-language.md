@@ -307,6 +307,12 @@ Accepted user input MUST survive a new Runtime instance. Retrying the same input
 identity MUST be idempotent and preserve the first accepted payload. Accepted
 input and replies MUST NOT be confused with committed Call completion.
 
+Admission validates a new Answer against both accepted history and earlier
+unconsumed inputs in one transaction. Competing new Answers to one Question
+cannot both enter the queue, even when their values match. A rejection leaves
+accepted history and queued input unchanged. Retrying an existing input identity
+still returns its original admission, rather than proposing a new Answer.
+
 ### RUN-002 — Atomic final commitment
 
 Execution output MUST be staged before post-execution interception. Final

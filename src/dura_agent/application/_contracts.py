@@ -196,6 +196,10 @@ class QuestionNotOpenError(ValueError):
     """The requested Question is not open in this Session."""
 
 
+class AnswerRejectedError(ValueError):
+    """An Answer cannot be admitted against accepted state and earlier queued inputs."""
+
+
 class ConfirmationRejectedError(ValueError):
     """The proposed confirmation conflicts with state or known evidence."""
 

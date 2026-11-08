@@ -10,6 +10,7 @@ from types import CoroutineType
 from typing import Any
 
 from dura_agent.application import (
+    AnswerRejectedError,
     ConfirmationRejectedError,
     QuestionNotOpenError,
     RunLeaseLostError,
@@ -46,6 +47,8 @@ def _operation[**P, R](
             raise RequestError(code="binding_mismatch", message=str(error)) from error
         except QuestionNotOpenError as error:
             raise RequestError(code="question_not_open", message=str(error)) from error
+        except AnswerRejectedError as error:
+            raise RequestError(code="answer_rejected", message=str(error)) from error
         except ConfirmationRejectedError as error:
             raise RequestError(code="confirmation_rejected", message=str(error)) from error
         except RunLeaseLostError as error:

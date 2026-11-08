@@ -74,6 +74,7 @@ JSON-compatible `{"code": ..., "message": ...}` value.
 | `session_exists` | Creation found an existing Session; it does not replace its choices |
 | `binding_mismatch` | Current host capabilities cannot execute the stored Session binding |
 | `question_not_open` | The Question is not open in the selected Session |
+| `answer_rejected` | Atomic admission rejected the Answer against accepted history and earlier queued inputs |
 | `confirmation_rejected` | Confirmation violates the Call's state, known evidence or confirmation rules |
 | `execution_conflict` | Protected work lost its lease, or confirmation cannot acquire ownership |
 
@@ -86,6 +87,14 @@ A competing `send` or `resume` still returns the current view when another run
 owns the lease; unfinished work remains `pending`, not a fabricated failure.
 A final failed Model result remains a normal `SessionView` with state `failed`.
 Neither is an exception-based request rejection.
+
+Answer admission also checks pending inputs inside the storage transaction.
+When clients answer the same Question concurrently, at most one new Answer
+enters the queue; the other receives `answer_rejected`, even if both values are
+equal. A Question that is open but not required as a Dependency cannot be
+answered either. Inspect state after a rejection rather than resubmitting
+automatically. If the Question is already closed when the request starts,
+`question_not_open` is returned before admission.
 
 Only explicit application rejections and validation of incoming request values
 are translated. Corrupt stored state, unexpected implementation/storage errors

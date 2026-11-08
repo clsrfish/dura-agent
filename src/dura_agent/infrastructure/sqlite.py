@@ -10,6 +10,7 @@ from pathlib import Path
 
 from dura_agent.application._contracts import (
     Admission,
+    AnswerRejectedError,
     HistoryEntry,
     ModelResponse,
     ReceiptPendingError,
@@ -257,7 +258,13 @@ class SqliteStore:
             if existing is not None:
                 return Admission(created=False, item=decode_fact(existing["data"]))
             session = self._session(connection, session_id)
-            session.accept(*self._pending_inputs(connection, session_id), item)
+            session = session.accept(*self._pending_inputs(connection, session_id))
+            try:
+                session.accept(item)
+            except ValueError as error:
+                if isinstance(item, Answer):
+                    raise AnswerRejectedError(str(error)) from error
+                raise
             self._insert_input(connection, session_id, "fact", item.fact_id, encode_fact(item))
             return Admission(created=True, item=item)
 

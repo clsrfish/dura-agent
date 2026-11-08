@@ -11,6 +11,7 @@ type RequestErrorCode = Literal[
     "session_exists",
     "binding_mismatch",
     "question_not_open",
+    "answer_rejected",
     "confirmation_rejected",
     "execution_conflict",
 ]
