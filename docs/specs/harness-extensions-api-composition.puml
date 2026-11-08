@@ -1,23 +1,26 @@
 @startuml harness_extensions_api_composition
 ' @boundary extension
 title Extension assembly - validate, compose and bind before execution
+!pragma useVerticalIf on
+skinparam shadowing false
 
+partition "Resolve and bind" {
 ' @contract resolve EXT-001
 start
-:Read selected identities, versions and configuration;
-if (Selections and typed configuration valid?) then (no)
+:Read selected identities,\nversions and configuration;
+if (Selections and typed\nconfiguration valid?) then (no)
   :Reject assembly before any execution;
   stop
 endif
-:Resolve registered factories and validate returned bundles;
-' @endcontract
+:Resolve registered factories\nand validate returned bundles;
+' @contract-end
 ' @contract validate EXT-002
-if (Contributions supported and identities unambiguous?) then (no)
+if (Contributions supported\nand identities unambiguous?) then (no)
   :Reject assembly before any execution;
   stop
 endif
-:Collect tools and ordered model, tool, run and event contributions;
-' @endcontract
+:Collect tools and ordered model, tool,\nrun and event contributions;
+' @contract-end
 ' @contract bind EXT-003
 :Record execution-affecting requirements;
 if (Restoring an existing Session?) then (yes)
@@ -26,45 +29,50 @@ if (Restoring an existing Session?) then (yes)
     stop
   endif
 endif
-' @endcontract
+' @contract-end
+}
+partition "Compose execution" {
 ' @contract execute EXT-004 EXT-005
 :Enter run wrappers in order;
-if (Fresh execution or pre-assignment prerequisite continuation?) then (yes)
+if (Fresh execution or pre-assignment\nprerequisite continuation?) then (yes)
 :Run before interceptors in order;
 if (Policy permits execution?) then (yes)
-  :Enter model or local tool wrappers in order;
+  :Enter model or local tool wrappers\nin order;
   :Obtain an execution result candidate;
-  :Unwind invocation wrappers in reverse order;
+  :Unwind invocation wrappers\nin reverse order;
 else (wait or reject)
-  :Accept the Policy decision under domain rules without executing the Call;
+  :Accept the Policy decision under domain rules\nwithout executing the Call;
 endif
 else (assigned or report received)
-  :Resume guarded consumer continuation or reuse the received report;
+  :Resume guarded consumer continuation\nor reuse the received report;
 endif
-' @endcontract
+' @contract-end
+}
+partition "Finalize and observe" {
 ' @contract result RUN-002 RUN-004 EXT-004
 if (Definitive report available?) then (yes)
-  :Stage the report before after interception;
+  :Stage the report\nbefore after interception;
   :Run after interceptors in order;
 elseif (Uncertain or truncated report?) then (yes)
-  :Record Unresolved outcome without after interception;
+  :Record Unresolved outcome\nwithout after interception;
 else (waiting or rejected)
-  :Retain the accepted wait or rejection without after interception;
+  :Retain the accepted wait or rejection\nwithout after interception;
 endif
-' @endcontract
+' @contract-end
 ' @contract commit EXT-004 EXT-006
-:Runtime validates and commits eligible Events;
-:Publish detached observations after commitment;
-' @endcontract
+:Runtime validates and commits\neligible Events;
+:Publish detached observations\nafter commitment;
+' @contract-end
 ' @contract return EXT-005
 :Unwind run wrappers in reverse order;
 stop
-' @endcontract
+' @contract-end
+}
 
-note right
+legend bottom
   Observation is best-effort and is not replayed.
   Local tool wrappers surround consumption after assignment.
   Waiting and recovery belong to the domain and Runtime,
   not to a stored wrapper continuation.
-end note
+endlegend
 @enduml

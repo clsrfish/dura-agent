@@ -1,131 +1,139 @@
 @startuml harness_call_progress
 title Core process - advancing one Call
+!pragma useVerticalIf on
+skinparam shadowing false
 
+partition "Inspect accepted state" {
 ' @contract select CAL-001
 start
-:Select a Call with an accepted Call request;
+:Select a Call with an\naccepted Call request;
 if (Already has a Final result?) then (yes)
   :Leave the Final result unchanged;
   stop
 endif
-' @endcontract
+' @contract-end
 ' @contract confirmation RUN-004
 if (Unresolved outcome?) then (yes)
-  if (Authorized Outcome confirmation available?) then (yes)
-    if (Consistent with definitive known evidence?) then (yes)
+  if (Authorized Outcome\nconfirmation available?) then (yes)
+    if (Consistent with definitive\nknown evidence?) then (yes)
       :Accept the confirmed Final result;
     else (no)
-      :Reject the confirmation without changing the Call;
+      :Reject the confirmation\nwithout changing the Call;
     endif
   else (no)
     :Keep the outcome unresolved;
   endif
   stop
 endif
-' @endcontract
+' @contract-end
 ' @contract prerequisites DEP-003
 if (Any incomplete Dependencies?) then (yes)
   :Keep Waiting for prerequisites;
   stop
 endif
-' @endcontract
+' @contract-end
+}
+partition "Reuse evidence or execute" {
 ' @contract received RUN-002 RUN-003
-if (Previously validated execution report available?) then (yes)
-  :Reuse it without repeating execution or before Policy;
+if (Previously validated\nexecution report available?) then (yes)
+  :Reuse it without repeating\nexecution or before Policy;
 else (no)
-' @endcontract
+' @contract-end
 ' @contract policy POL-001 MOD-002
 if (No Tool assignment yet?) then (yes)
-:Assess Policy against the fixed requested work;
+:Assess Policy against\nthe fixed requested work;
 if (Policy rejects work?) then (yes)
-' @endcontract
+' @contract-end
 ' @contract reject POL-001 DEP-006
-  :Accept contributed Events and failed Final result together;
-  :Fail queued children without executing them;
+  :Accept contributed Events\nand failed Final result together;
+  :Fail queued children\nwithout executing them;
   stop
-' @endcontract
+' @contract-end
 ' @contract wait POL-001
 elseif (Policy requires prerequisites?) then (yes)
-  :Accept proposed Events, Questions, Child Calls and wait together;
-  :Allow required child work or collect Answers;
+  :Accept proposed Events, Questions,\nChild Calls and wait together;
+  :Allow required child work\nor collect Answers;
   stop
 endif
-' @endcontract
+' @contract-end
 endif
 ' @contract children POL-001 DEP-003
 if (Unfinished Child Calls?) then (yes)
-  :Wait for the children and continue their work first;
+  :Wait for the children\nand continue their work first;
   stop
 endif
-' @endcontract
+' @contract-end
 ' @contract model MOD-001
 if (Model Call?) then (yes)
-  :Obtain a model response using only the selected input;
-' @endcontract
+  :Obtain a model response\nusing only the selected input;
+' @contract-end
 ' @contract failure RUN-006
-  if (Execution failed definitively without a response?) then (yes)
-    :Accept a failed Final result and expose the failure;
+  if (Execution failed definitively\nwithout a response?) then (yes)
+    :Accept a failed Final result\nand expose the failure;
     stop
   endif
-' @endcontract
+' @contract-end
 ' @contract assignment CAL-003
 else (Tool Call)
   if (No Tool assignment yet?) then (yes)
-    :Accept the Tool assignment before delivering work;
+    :Accept the Tool assignment\nbefore delivering work;
   endif
-' @endcontract
+' @contract-end
 ' @contract expiry RUN-007
-  if (Deadline reached without a timely accepted receipt?) then (yes)
+  if (Deadline reached without\na timely accepted receipt?) then (yes)
     :Accept a failed Final result;
     stop
   endif
-' @endcontract
+' @contract-end
 ' @contract consumer-wait CAL-003 DEP-003
-  :Deliver unconsumed work or resume an explicitly waiting consumer;
-  if (Consumer proposes child work and prerequisites?) then (yes)
-    :Accept child requests and prerequisite wait together;
-    :Retain the assignment for explicit consumer continuation;
+  :Deliver unconsumed work or resume\nan explicitly waiting consumer;
+  if (Consumer proposes child work\nand prerequisites?) then (yes)
+    :Accept child requests\nand prerequisite wait together;
+    :Retain the assignment for\nexplicit consumer continuation;
     stop
   endif
-' @endcontract
+' @contract-end
 ' @contract pending CAL-003
   if (No Tool receipt yet?) then (yes)
     :Keep the existing assignment pending;
     stop
   endif
-' @endcontract
+' @contract-end
 ' @contract receipt CAL-003 RUN-007
   if (Tool receipt is invalid?) then (yes)
-    :Reject the receipt and keep the assignment available;
+    :Reject the receipt\nand keep the assignment available;
     stop
   endif
 endif
 endif
-' @endcontract
+' @contract-end
+}
+partition "Finalize the report" {
 ' @contract uncertain RUN-004
 if (Outcome cannot be determined safely?) then (yes)
-  :Require Outcome confirmation without repeating work;
+  :Require Outcome confirmation\nwithout repeating work;
   stop
 endif
-' @endcontract
+' @contract-end
 ' @contract after POL-002 RUN-004
-:Allow Policy to contribute Events without changing the result;
+:Allow Policy to contribute Events\nwithout changing the result;
 if (Cannot safely complete that assessment?) then (yes)
-  :Preserve the received result and require Outcome confirmation;
+  :Preserve the received result\nand require Outcome confirmation;
   stop
 endif
-' @endcontract
+' @contract-end
 ' @contract final POL-002 RUN-002 DEP-003
-:Accept contributed Events and the Final result together;
-:Return the result to the owning parent or Session;
+:Accept contributed Events\nand the Final result together;
+:Return the result\nto the owning parent or Session;
 stop
-' @endcontract
+' @contract-end
+}
 
-note right
+legend bottom
   A successful model response may contain Tool proposals.
   They establish new work only through accepted Call requests.
   A failed Call still completes a Dependency.
   Recovery classifies known evidence before entry.
   An uncertain effect never returns to delivery.
-end note
+endlegend
 @enduml

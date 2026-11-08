@@ -1,6 +1,8 @@
 @startuml harness_domain_model
-!pragma layout smetana
 skinparam classAttributeIconSize 0
+skinparam shadowing false
+skinparam nodesep 30
+skinparam ranksep 35
 title Core domain - classes, responsibilities and constraints
 top to bottom direction
 
@@ -82,57 +84,57 @@ class "Outcome confirmation" as OutcomeConfirmation <<value object>> {
 
 ' @contract profile PRO-001 PRO-002
 Profile .down.> Session : supplies initial choices
-' @endcontract
+' @contract-end
 ' @contract events EVT-001 SES-001 SES-002
 Session "1" *-- "1..*" Event : accepted record
-CallRequestEvent --|> Event
-ToolAssignmentEvent --|> Event
-FinalResultEvent --|> Event
-Question --|> Event
-Answer --|> Event
-' @endcontract
+CallRequestEvent -up-|> Event
+ToolAssignmentEvent -up-|> Event
+FinalResultEvent -up-|> Event
+Question -up-|> Event
+Answer -up-|> Event
+' @contract-end
 ' @contract calls CAL-001
 Session "1" *-- "0..*" Call : owns requested work
-ModelCall --|> Call
-ToolCall --|> Call
-' @endcontract
+ModelCall -up-|> Call
+ToolCall -up-|> Call
+' @contract-end
 ' @contract request CAL-001 CAL-002
 Call "1" --> "1" CallRequestEvent : fixed intent
-' @endcontract
+' @contract-end
 ' @contract children DEP-002 DEP-003
 ' @role Child Call
 Call "0..*" --> "0..1" Call : children / parent
-' @endcontract
+' @contract-end
 ' @contract proposal CAL-002 CAL-004
 FinalResultEvent "1" *-- "0..*" ToolProposal : successful Model Call only
-ToolProposal .down.> CallRequestEvent : may be accepted as tool work
-' @endcontract
+ToolProposal .down.> CallRequestEvent : may be accepted\nas tool work
+' @contract-end
 ' @contract assignment CAL-002 CAL-003
 ToolCall "1" --> "0..1" ToolAssignmentEvent : delivered work
 ToolReceipt "0..*" --> "1" ToolAssignmentEvent : reported candidates
-' @endcontract
+' @contract-end
 ' @contract final CAL-001 CAL-004
 Call "1" --> "0..1" FinalResultEvent : settled outcome
-' @endcontract
+' @contract-end
 ' @contract prerequisites DEP-001 DEP-003 DEP-004
 Call "1" *-- "0..*" Dependency : prerequisites
 Dependency ..> Event : ordinary Event accepted
 Dependency ..> Call : Final result accepted
 Dependency ..> Question : matching Answer accepted
-' @endcontract
+' @contract-end
 ' @contract questions DEP-005 POL-001
 Question "0..*" --> "1" Call : asks on behalf of
 Answer "0..1" --> "1" Question : answers exactly once
 Policy ..> Question : may ask
-' @endcontract
+' @contract-end
 ' @contract policy POL-001 POL-002
 Policy ..> Call : governs progress
 Policy ..> Event : may contribute
-' @endcontract
+' @contract-end
 ' @contract confirmation RUN-004
-OutcomeConfirmation --> "1" Call : only with an Unresolved outcome
-OutcomeConfirmation ..> FinalResultEvent : establishes without repeating work
-' @endcontract
+OutcomeConfirmation --> "1" Call : only with an\nUnresolved outcome
+OutcomeConfirmation ..> FinalResultEvent : establishes without\nrepeating work
+' @contract-end
 
 note left of Session
   The only aggregate root and atomic transition boundary.

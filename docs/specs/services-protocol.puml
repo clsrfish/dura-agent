@@ -1,6 +1,9 @@
 @startuml services_protocol
 title Service v1: REST commands and live Event synchronization
 autonumber
+skinparam shadowing false
+skinparam sequenceMessageAlign left
+hide footbox
 ' @boundary architecture
 ' @role Client
 ' @role Service
@@ -9,34 +12,37 @@ actor Client
 participant Service
 participant Runtime
 
+== Authentication and routing ==
 ' @contract authentication SVC-005
-Client -> Service : HTTP Bearer token / first WebSocket authentication frame
+Client -> Service : HTTP Bearer token /\nfirst WebSocket authentication frame
 Service -> Service : validate authority and browser origin\nbefore looking up target data
-' @endcontract
+' @contract-end
 
 ' @contract routing SVC-002
-Client -> Service : select Service URL, Runtime name and Session identity
+Client -> Service : select Service URL, Runtime name\nand Session identity
 Service -> Service : resolve a host-owned initialized Runtime\nshared across clients
-' @endcontract
+' @contract-end
 
+== REST commands and queries ==
 ' @contract rest SVC-001
 Client -> Service : REST resource operation + finite JSON body
 Service -> Service : validate declared request shape
 Service -> Runtime : delegate Harness operation
 Runtime --> Service : detached state/history or explicit rejection
 Service --> Client : 201 / 200 data or 400 / 404 / 409 error\ntransport success != Call success
-' @endcontract
+' @contract-end
 
+== Subscribe, catch up, then apply live Events ==
 ' @contract stream SVC-003
 Client -> Service : subscribe / reconnect without a history cursor
 Service -> Runtime : read current committed history tail
 Runtime --> Service : current position N
 Service --> Client : initial checkpoint N; subscription is ready
-Client -> Service : REST history query while live Events are buffered
+Client -> Service : REST history query\nwhile live Events are buffered
 Service -> Runtime : read accepted durable history
 Runtime --> Service : committed Events with positions
 Service --> Client : history query response
-Service --> Client : ordered new Event frames after N + checkpoints
+Service --> Client : ordered new Event frames\nafter N + checkpoints
 Client -> Client : rebuild local state; deduplicate overlap\napply each new Event in order
 note over Service, Runtime
   No historical Event push, including on reconnect.
@@ -44,14 +50,15 @@ note over Service, Runtime
   No tool execution during observation or history reads.
   Observation does not use best-effort callbacks.
 end note
-' @endcontract
+' @contract-end
 
+== Disconnect and inspect durable outcome ==
 ' @contract failure SVC-004
 Client -> Service : disconnect during admitted execution
 Service -> Runtime : retain host-owned execution
-Runtime --> Service : finish or record interrupted/uncertain state under Harness rules
+Runtime --> Service : finish or record interrupted/uncertain state\nunder Harness rules
 Service -> Service : log unexpected errors; never fabricate success
-Client -> Service : inspect durable outcome after an ambiguous response
+Client -> Service : inspect durable outcome\nafter an ambiguous response
 Service --> Client : state, or generic internal_error for handler failure
-' @endcontract
+' @contract-end
 @enduml

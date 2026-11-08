@@ -1,7 +1,7 @@
 @startuml harness_domain_question_lifecycle
-!pragma layout smetana
 title Question lifecycle - an Answer is not permission or a Call result
 hide empty description
+skinparam shadowing false
 
 state "Question\nunanswered" as Open
 state "Question\nanswered" as Answered
@@ -9,22 +9,22 @@ state "Question\nclosed with its Call" as Closed
 
 ' @contract ask DEP-005 POL-001
 [*] --> Open : Question accepted\nwaiting requires an explicit Dependency
-' @endcontract
+' @contract-end
 ' @contract invalid DEP-005
 Open --> Open : reject mismatched or unrequested Answer\nno new Event
-' @endcontract
+' @contract-end
 ' @contract answer DEP-005 POL-001
 Open --> Answered : matching Answer accepted for an active Dependency\neven if permission is denied
-' @endcontract
+' @contract-end
 ' @contract close DEP-005 CAL-001
 Open --> Closed : owning Call has a Final result\nno answer required to an optional Question
-' @endcontract
+' @contract-end
 ' @contract final DEP-005 CAL-001
 Answered --> Answered : reject duplicate Answer\nno new Event
 Closed --> Closed : reject late Answer\nno new Event
 Answered --> [*]
 Closed --> [*]
-' @endcontract
+' @contract-end
 
 note right of Answered
   If required, an Answer completes that Dependency.

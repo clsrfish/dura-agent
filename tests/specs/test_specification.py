@@ -54,6 +54,19 @@ def diagram_boundary(text):
     return boundary
 
 
+def assert_preview_boundaries(text):
+    lines = text.splitlines()
+    # VS Code's PlantUML extension scans raw lines, including comment text.
+    markers = [
+        (index, match.group().lower())
+        for index, line in enumerate(lines)
+        for match in re.finditer(r"@(?:start|end)\w+", line, re.IGNORECASE)
+    ]
+    assert markers == [(0, "@startuml"), (len(lines) - 1, "@enduml")], (
+        f"Preview boundary collision: {markers}"
+    )
+
+
 def diagram_regions(name, text, requirements, terms):
     regions = {}
     active = None
@@ -68,7 +81,7 @@ def diagram_regions(name, text, requirements, terms):
             assert ids and set(ids) <= requirements, f"Undefined diagram requirement: {active}"
             regions[active] = set(ids)
             claims = 0
-        elif line == "' @endcontract":
+        elif line == "' @contract-end":
             assert active is not None and claims, f"{name}: empty or unmatched contract region"
             active = None
         elif (
@@ -279,6 +292,27 @@ def test_vocabulary_and_diagrams_have_requirement_aligned_behavioral_evidence():
 
 
 @pytest.mark.spec("GOV-001")
+def test_diagram_annotations_preserve_the_complete_editor_preview():
+    """Given diagram annotations, when an editor locates the diagram, then no content is cut off."""
+    files = sorted(SPEC.parent.glob("*.puml"))
+    assert files
+    for path in files:
+        assert_preview_boundaries(path.read_text())
+
+
+@pytest.mark.spec("GOV-001")
+@pytest.mark.parametrize(
+    "annotation",
+    ["' @endcontract", "' @ENDCONTRACT", "' @startcontract", "' prefix @StartContract"],
+)
+def test_preview_boundary_collisions_in_comments_are_rejected(annotation):
+    """Given a boundary-like comment, when checked, then reject it before preview truncation."""
+    source = f"@startuml example\nSession --> Call\n{annotation}\nCall --> Event\n@enduml\n"
+    with pytest.raises(AssertionError, match="Preview boundary collision"):
+        assert_preview_boundaries(source)
+
+
+@pytest.mark.spec("GOV-001")
 def test_nested_scenarios_with_matching_filenames_keep_distinct_evidence(tmp_path):
     """Given nested suites with matching names, when discovering contracts, then neither is lost."""
     for directory, requirement in (("harness", "ARC-001"), ("integration", "ARC-002")):
@@ -307,11 +341,11 @@ def test_nested_scenarios_with_matching_filenames_keep_distinct_evidence(tmp_pat
         ("class Agent", "undefined vocabulary term"),
         ("Session --> Call", "unlinked diagram behavior"),
         ("' @contract ownership MISSING-001", "Undefined diagram requirement"),
-        ("' @contract ownership CAL-001\n' @endcontract", "empty or unmatched"),
+        ("' @contract ownership CAL-001\n' @contract-end", "empty or unmatched"),
         ("' @contract ownership CAL-001\nSession --> Call", "unclosed"),
         (
-            "' @contract ownership CAL-001\nSession --> Call\n' @endcontract\n"
-            "' @contract ownership CAL-001\nSession --> Call\n' @endcontract",
+            "' @contract ownership CAL-001\nSession --> Call\n' @contract-end\n"
+            "' @contract ownership CAL-001\nSession --> Call\n' @contract-end",
             "Duplicate diagram region",
         ),
     ],

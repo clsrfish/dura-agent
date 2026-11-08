@@ -1,53 +1,59 @@
 @startuml harness_session_progress
 title Core process - continuing a Session across model, tool and child work
+!pragma useVerticalIf on
+skinparam shadowing false
 
 ' @contract session SES-001
 start
-:Use this Session's initial choices and accepted Events;
-' @endcontract
+:Use this Session's initial choices\nand accepted Events;
+' @contract-end
 ' @contract select CAL-001 DEP-003
 while (Current interaction still needs work?) is (yes)
+  partition "Select work" {
   if (Unfinished Calls exist?) then (yes)
-    :Select the owning continuation or its eligible Child Call;
-' @endcontract
+    :Select the owning continuation\nor its eligible Child Call;
+' @contract-end
 ' @contract proposals CAL-002
-  elseif (Root Model Call has unrequested Tool proposals?) then (yes)
-    :Accept the next proposed Tool Call request with its original input;
-' @endcontract
+  elseif (Root Model Call has\nunrequested Tool proposals?) then (yes)
+    :Accept the next proposed Tool Call request\nwith its original input;
+' @contract-end
 ' @contract conversation MOD-001
-  else (conversation needs a response)
-    :Accept a Model Call request using the selected conversation;
+  else (conversation\nneeds a response)
+    :Accept a Model Call request\nusing the selected conversation;
   endif
-' @endcontract
+  }
+' @contract-end
 ' @contract progress CAL-001 DEP-003
-  :Advance the selected Call using the Call progress process;
+  partition "Advance work and route the result" {
+  :Advance the selected Call\nusing the Call progress process;
   if (Required child work became eligible?) then (yes)
-    :Continue with that child before executing its parent;
+    :Continue with that child\nbefore executing its parent;
   elseif (Call has a Final result?) then (yes)
-' @endcontract
+' @contract-end
 ' @contract return DEP-003 MOD-001
     if (Child Call?) then (yes)
-      :Return the result only to its immediate parent;
+      :Return the result only\nto its immediate parent;
     else (root work)
-      :Make the result available to the Session conversation;
+      :Make the result available\nto the Session conversation;
     endif
-' @endcontract
+' @contract-end
 ' @contract suspend DEP-003 RUN-004
   else (cannot proceed now)
-    :Retain unfinished work for Answers, Tool receipts or Outcome confirmation;
+    :Retain unfinished work for Answers,\nTool receipts or Outcome confirmation;
     stop
   endif
+  }
 endwhile (no)
-' @endcontract
+' @contract-end
 ' @contract continuing SES-001
-:Await further input without closing the Session;
+:Await further input\nwithout closing the Session;
 stop
-' @endcontract
+' @contract-end
 
-note right
+legend bottom
   Root model results may suggest Tool proposals.
   Reject a new root Model Call until all proposed tools finish.
   A child result is not a root conversation response.
   Completing one interaction does not finish the Session.
-end note
+endlegend
 @enduml

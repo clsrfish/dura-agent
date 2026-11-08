@@ -1,86 +1,99 @@
 @startuml harness_domain_call_lifecycle
-!pragma layout smetana
 title Call lifecycle - meaning derived from accepted Events
 hide empty description
+skinparam shadowing false
+top to bottom direction
+skinparam nodesep 50
+skinparam ranksep 55
+skinparam linetype polyline
 
+state Admission <<choice>>
 state "Call\nready to progress" as Ready
-state "Waiting for prerequisites" as Waiting
-state "Tool assignment\nreceipt pending" as Dispatched
+state "Waiting for prerequisites\nno Tool assignment" as Waiting
+state "Tool assignment\nno Final result yet" as Dispatched
+state "Waiting for prerequisites\nTool assignment retained" as ConsumerWaiting
 state "Unresolved outcome" as Unresolved
 state "Final result\nsucceeded" as Succeeded
 state "Final result\nfailed" as Failed
-state Resume <<choice>>
 
 ' @contract request CAL-001
-[*] --> Ready : Call request accepted\nno incomplete prerequisites
-' @endcontract
+[*] --> Admission : Call request accepted
+Admission -down-> Ready : [prerequisites complete]
+' @contract-end
 ' @contract dependent-request DEP-004
-[*] --> Waiting : Child Call requested\nwith incomplete prerequisites
-' @endcontract
+Admission -[norank]-> Waiting : [Child Call;\nprerequisites pending]
+' @contract-end
 ' @contract wait DEP-003
-Ready --> Waiting : required work or Question remains unanswered
-Waiting --> Waiting : only some prerequisites complete
-Waiting --> Resume : all required results and Answers accepted
-Resume --> Ready : no Tool assignment
-' @endcontract
+Ready --> Waiting : wait for prerequisites
+Waiting --> Waiting : some complete
+Waiting -[norank]-> Ready : prerequisites complete
+' @contract-end
 ' @contract consumer-wait DEP-003 CAL-003
-Dispatched --> Waiting : accept consumer's Child Calls and wait together
-Resume --> Dispatched : resume consumer with same assignment and child results\nno repeated before Policy
-' @endcontract
+Dispatched --> ConsumerWaiting : consumer child wait
+ConsumerWaiting --> ConsumerWaiting : some complete
+ConsumerWaiting -[norank]-> Dispatched : resume consumer
+Waiting -[hidden]down-> ConsumerWaiting
+' @contract-end
 ' @contract assign CAL-002 CAL-003
-Ready --> Dispatched : Tool assignment accepted\nsame input, no unfinished children
-' @endcontract
+Ready -down-> Dispatched : assign Tool Call
+' @contract-end
 ' @contract model-success CAL-001 DEP-003
-Ready --> Succeeded : Model Call Final result accepted\nno unfinished children
-' @endcontract
+Ready -[norank]-> Succeeded : accept Model success
+' @contract-end
 ' @contract rejection POL-001 DEP-006
-Ready --> Failed : Policy rejection\nor queued child abandoned by failed parent
-' @endcontract
+Ready -[norank]-> Failed : reject / abandon
+' @contract-end
 ' @contract execution-failure CAL-003 RUN-006
-Ready --> Failed : definitive execution failure
-' @endcontract
+Ready -[norank]-> Failed : execution failure
+' @contract-end
 ' @contract tool-success CAL-003 CAL-004
-Dispatched --> Succeeded : valid successful Tool receipt accepted as Final result
-' @endcontract
+Dispatched -[norank]-> Succeeded : accept Tool success
+' @contract-end
 ' @contract tool-failure CAL-004 RUN-007
-Dispatched --> Failed : definitive failure or response deadline exceeded
-' @endcontract
+Dispatched -[norank]-> Failed : failure / timeout
+' @contract-end
 ' @contract uncertain RUN-004
-Ready --> Unresolved : output cannot be safely finalized
-Dispatched --> Unresolved : uncertain effect or finalization failure
-' @endcontract
+Ready --> Unresolved : finalization uncertainty
+Dispatched -down-> Unresolved : effect / finalization\nuncertainty
+' @contract-end
 ' @contract confirmation RUN-004
-Unresolved --> Succeeded : successful Outcome confirmation\nconsistent with known evidence
-Unresolved --> Failed : failed Outcome confirmation\nconsistent with known evidence
-' @endcontract
+Unresolved --> Succeeded : confirm success
+Unresolved --> Failed : confirm failure
+' @contract-end
 ' @contract abandonment DEP-006
-Waiting --> Failed : queued child abandoned by failed parent
-' @endcontract
+Waiting -[norank]-> Failed : queued abandonment
+' @contract-end
 ' @contract final CAL-001 CAL-004
 Succeeded --> [*]
 Failed --> [*]
-' @endcontract
+Succeeded -[hidden]right-> Failed
+' @contract-end
 
-note right of Waiting
-  Failure also completes a Dependency.
-  An Answer need not grant permission.
-  Continuing still respects Policy.
-end note
-note left of Ready
-  A ready child is selected only when required
-  by its owning continuation, including an
-  earlier-sibling prerequisite.
+legend bottom
+  **Scheduling**
+  A ready child is selected only when required by its owning continuation,
+  including an earlier-sibling prerequisite.
   Queued abandonment follows parent failure.
-end note
-note right of Unresolved
-  No automatic re-execution.
-  Explicitly recorded, not a self-dependency.
-  An unassigned Tool Call cannot be
-  confirmed successful.
-  Uncertainty is not a Final result.
-end note
-note bottom of Dispatched
+  **Prerequisites**
+  Failure also completes a Dependency. An Answer need not grant permission.
+  Wait while required work or a Question remains unanswered.
+  Resume only after all required results and Answers are accepted, respecting Policy.
+  The two waiting boxes distinguish whether a Tool assignment is retained.
+  A consumer's Child Calls and prerequisite wait are accepted together.
+  Consumer resumption keeps that assignment and does not repeat before Policy.
+  **Assignment**
+  Assignment keeps the requested input and requires no unfinished children.
   Assignment is not proof of an effect.
   A Tool receipt is not yet a Final result.
-end note
+  **Final results**
+  Model success requires no unfinished children.
+  Tool success requires a valid successful receipt accepted as a Final result.
+  Failure follows Policy rejection, queued abandonment, definitive execution failure
+  or a Tool response deadline exceeded.
+  **Uncertainty**
+  No automatic re-execution. Explicitly recorded, not a self-dependency.
+  An unassigned Tool Call cannot be confirmed successful.
+  Outcome confirmation must be consistent with definitive known evidence.
+  Uncertainty is not a Final result.
+endlegend
 @enduml

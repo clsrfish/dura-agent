@@ -1056,10 +1056,14 @@ role annotations use `' @role Term`. Do not invent a class for a state or role.
 
 Each diagram relationship, lifecycle transition and execution/recovery branch
 MUST belong to a named contract region. PlantUML comments delimit a region with
-`' @contract name REQUIREMENT-ID ...` and `' @endcontract`. Scenarios link to it
+`' @contract name REQUIREMENT-ID ...` and `' @contract-end`. Scenarios link to it
 with `@pytest.mark.diagram("filename:name")`, without the `.puml` suffix.
 References MUST resolve in both directions and cover the region's requirements.
 These annotations do not generate diagrams, prose or behavioral assertions.
+Comment annotations MUST NOT match an editor's diagram start/end patterns.
+The VS Code PlantUML extension scans raw lines, including comments, for
+`@start` or `@end` followed by a word. Only the real diagram delimiters may match;
+the contract terminator uses the `@contract-end` spelling to preserve the full preview.
 Extension diagrams declare `' @boundary extension` and use the separate
 Harness extension interface vocabulary. Their interfaces use `mechanism` scenario
 markers; they MUST NOT be added to the domain `terms` vocabulary merely to pass
@@ -1136,10 +1140,23 @@ implementation regression. Implementation refactoring alone does not justify
 changing a requirement. New concepts require a definition, ownership, lifecycle
 and acceptance scenarios before they become part of this baseline.
 
-PlantUML sources are self-contained and render locally; no server or remote
-includes are required:
+PlantUML sources are self-contained. Component, class and state diagrams use
+Graphviz rather than forcing Smetana; activity and sequence diagrams use
+PlantUML's own layout engines. The local `tools/plantuml.py` client supplies PlantUML and
+Graphviz; no public rendering server or remote includes are required. The executable
+script uses `uv` to manage its Click dependency independently of the workspace.
+Rendering reuses the local server. Syntax checks use the full one-shot CLI:
 
 ```bash
-plantuml -checkonly docs/specs/*.puml
-plantuml -tsvg docs/specs/*.puml
+tools/plantuml.py cli -- -checkonly docs/specs/*.puml
+tools/plantuml.py render --format svg -o rendered 'docs/specs/*.puml'
 ```
+
+Use `tools/plantuml.py --help` or `tools/plantuml.py render --help` for options.
+
+The render command writes SVG files under `docs/specs/rendered/`; these are local
+previews, not specification sources. The architecture overview separates Python
+namespaces from independently installed distributions: in particular, the
+Service-owned public protocol is a separate wheel, not part of the host wheel.
+Its ownership layers read from top to bottom: Clients, Service, then Harness.
+Hidden layout links constrain placement only; they do not declare dependencies.
