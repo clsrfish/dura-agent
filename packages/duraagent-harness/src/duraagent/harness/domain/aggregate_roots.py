@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from copy import deepcopy
+from dataclasses import fields, replace
 
-from ._validation import Json, json_equal, revalidated
+from ._validation import Json, json_equal, nonblank, revalidated
 from .entities import Call
 from .events import (
     CallEvent,
@@ -25,7 +26,7 @@ from .events import (
     TurnLimitReachedEvent,
     UserInputEvent,
 )
-from .value_objects import SessionBinding, SessionChoices, ToolProposal, ToolReceipt
+from .value_objects import CallOrigin, SessionBinding, SessionChoices, ToolProposal, ToolReceipt
 
 _RECORDS = (
     SessionCreatedEvent,
@@ -54,6 +55,10 @@ class Session:
             self._apply(revalidated(candidate))
         if not self._history:
             raise ValueError("A Session requires its creation Event")
+        for call in self.calls.values():
+            recipient = call.recipient
+            if not call.finished and recipient is not None and self.call(recipient[0]).finished:
+                raise ValueError("Source failure must settle queued derived work in the same batch")
 
     @classmethod
     def replay(cls, history: Iterable[Event]) -> Session:
@@ -88,7 +93,83 @@ class Session:
 
     @property
     def calls(self) -> dict[str, Call]:
-        return {identity: Call._owned(self, identity) for identity in self._requests}
+        return {identity: self.call(identity) for identity in self._requests}
+
+    def call(self, call_id: str) -> Call:
+        return Call(self, call_id)
+
+    def _call_records(self, call_id: str) -> tuple[CallRequestEvent, tuple[CallEvent, ...]]:
+        request = self._requests.get(call_id)
+        if request is None:
+            raise ValueError(f"No accepted Call: {call_id}")
+        return deepcopy(request), deepcopy(
+            tuple(
+                event
+                for event in self._history
+                if isinstance(event, CallEvent) and event.call_id == call_id
+            )
+        )
+
+    def derived_calls(self, call_id: str) -> tuple[Call, ...]:
+        self.call(call_id)
+        return tuple(
+            self.call(request.call_id)
+            for request in self._requests.values()
+            if request.origin is not None and request.origin.call_id == call_id
+        )
+
+    def call_recipient(self, call_id: str) -> tuple[str, str, str] | None:
+        request = self._requests.get(call_id)
+        if request is None:
+            raise ValueError(f"No accepted Call: {call_id}")
+        origin = request.origin
+        if origin is None:
+            return None
+        if origin.status == "completed":
+            return self.call_recipient(origin.call_id)
+        return origin.call_id, origin.status, origin.point
+
+    def received_calls(self, call_id: str, point: str | None = None) -> tuple[Call, ...]:
+        status = self.call(call_id).status
+        return tuple(
+            self.call(identity)
+            for identity in self._requests
+            if (recipient := self.call_recipient(identity)) is not None
+            and recipient[:2] == (call_id, status)
+            and (point is None or recipient[2] == point)
+        )
+
+    def call_waiting(self, call_id: str) -> bool:
+        if self.call(call_id).finished:
+            return False
+        return any(
+            not call.finished or self._unaccepted_proposals(call)
+            for call in self.received_calls(call_id)
+        )
+
+    def derive_call(
+        self, call_id: str, request: CallRequestEvent, *, point: str, key: str
+    ) -> CallRequestEvent:
+        source = self.call(call_id)
+        nonblank(key, "derivation key")
+        nonblank(point, "processing point")
+        if request.session_id != self.session_id or request.origin is not None:
+            raise ValueError("Derived work must be an unbound proposal in this Session")
+        origin = CallOrigin(call_id=call_id, status=source.status, point=point, key=key)
+        for call in self.derived_calls(call_id):
+            if call.request.origin == origin:
+                ignored = {"event_id", "call_id", "origin", "causation_id", "correlation_id"}
+                original = call.request
+                if type(original) is not type(request) or any(
+                    not json_equal(getattr(original, field.name), getattr(request, field.name))
+                    for field in fields(request)
+                    if field.name not in ignored
+                ):
+                    raise ValueError("Derivation position already contains different work")
+                return original
+        proposed = replace(request, origin=origin, correlation_id=source.request.correlation_id)
+        self._check_origin(proposed)
+        return proposed
 
     @property
     def contributed_events(self) -> list[ContributedEvent]:
@@ -110,7 +191,7 @@ class Session:
     def _complete(self, identity: str) -> bool:
         event = self._events.get(identity)
         return (
-            Call._owned(self, event.call_id).finished
+            self.call(event.call_id).finished
             if isinstance(event, CallRequestEvent)
             else event is not None
         )
@@ -225,6 +306,10 @@ class Session:
                     if call.finished or event.hook != f"{call.request.kind}_call":
                         raise ValueError("Contribution has no open owning Call at its hook")
                 else:
+                    if call.waiting:
+                        if not isinstance(event, FinalResultEvent) or event.outcome != "failed":
+                            raise ValueError("Derived work has not completed")
+                        self._check_abandonable(call.request.call_id)
                     abandoned = False
                     recipient = call.recipient
                     if recipient is not None:
@@ -248,6 +333,17 @@ class Session:
         if isinstance(event, CallRequestEvent):
             self._requests[event.call_id] = event
         self._history += (event,)
+
+    def _check_abandonable(self, call_id: str) -> None:
+        pending = [call_id]
+        while pending:
+            for call in self.received_calls(pending.pop()):
+                if self._unaccepted_proposals(call):
+                    raise ValueError("Source failure cannot discard unaccepted Tool proposals")
+                if not call.finished:
+                    if call.start is not None:
+                        raise ValueError("Source failure must wait for started derived work")
+                    pending.append(call.request.call_id)
 
     def _check_request(self, request: CallRequestEvent) -> None:
         if request.call_id in self._requests:

@@ -458,7 +458,8 @@ class SessionExecution:
             if assignment is None or report.assignment_id != assignment.event_id:
                 raise ValueError("Execution report belongs to another assignment")
 
-    def _failures(self, session: Session, call_id: str, reason: str) -> tuple[Event, ...]:
+    @staticmethod
+    def _failures(session: Session, call_id: str, reason: str) -> tuple[Event, ...]:
         events: list[Event] = []
 
         def close(call: Call, cause: str | None = None) -> None:
@@ -484,13 +485,8 @@ class SessionExecution:
             else:
                 raise ValueError("Unknown Call family")
             events.append(result)
-            for child in call.derived:
-                if (
-                    not child.finished
-                    and child.start is None
-                    and child.request.origin is not None
-                    and child.request.origin.status != "completed"
-                ):
+            for child in session.received_calls(request.call_id):
+                if not child.finished and child.start is None:
                     close(child, result.event_id)
 
         close(session.calls[call_id])

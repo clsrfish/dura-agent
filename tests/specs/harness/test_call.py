@@ -26,9 +26,12 @@ from duraagent.harness.domain import (
 def test_call_requires_a_committed_request_and_only_one_root_can_be_active(make_session):
     """Given an unfinished root, when another root is proposed, then it cannot become active."""
     request = ModelCallRequestEvent(session_id="session")
+    empty = make_session()
     with pytest.raises(ValueError):
-        Call(request, ())
-    session = make_session(request)
+        empty.call(request.call_id)
+    session = empty.accept(request)
+    assert empty.calls == {}
+    assert isinstance(session.call(request.call_id), Call)
     with pytest.raises(ValueError):
         session.accept(ModelCallRequestEvent(session_id="session"))
     assert session.active_call.request == request

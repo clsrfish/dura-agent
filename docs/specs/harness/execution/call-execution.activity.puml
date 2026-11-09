@@ -28,7 +28,8 @@ else (no)
 ' @contract-end
 ' @contract reject POL-001 DEP-006
     if (decision = reject?) then (yes)
-      :""CallExecution.commit(session, failures_and_contributions)"";\nfail the source and abandoned undispatched ""Call.derived"";
+      :Prepare source failure and causal failures of queued work\nusing ""Session.received_calls(call_id)"" recursively;
+      :""CallExecution.commit(session, failures_and_contributions)"";\n""Session.accept(events)"" enforces the complete failure transition;
       stop
     endif
 ' @contract-end

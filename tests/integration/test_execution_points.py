@@ -5,14 +5,23 @@ import pytest
 
 from duraagent.harness.domain import (
     ModelCallRequestEvent,
+    ModelResultEvent,
     ResumeRequestedEvent,
+    Session,
     SessionChoices,
+    SessionCreatedEvent,
     ToolProposal,
 )
-from duraagent.harness.extensions.api import CallContributions, Extension
+from duraagent.harness.extensions.api import (
+    CallContributions,
+    Extension,
+    InterceptorBinding,
+    SessionBinding,
+)
 from duraagent.harness.extensions.arithmetic import arithmetic
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import Await, ModelResponse, create_runtime
+from duraagent.harness.runtime._execution import SessionExecution
 from duraagent.harness.testing import MockModelProvider
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 
@@ -170,3 +179,59 @@ async def test_approval_works_with_an_explicit_inquiry_capability_selection(tmp_
         getattr(event, "call_id", None) != inquiry.request.call_id
         for event in provider.requests[-1].events
     )
+
+
+def test_failure_plan_follows_recipients_through_completed_producers():
+    root = ModelCallRequestEvent(session_id="session")
+    session = Session.replay(
+        (
+            SessionCreatedEvent(
+                session_id="session",
+                binding=SessionBinding(
+                    interceptors=tuple(
+                        InterceptorBinding(
+                            hook=f"{kind}_call", id="policy", version="1", phases=("before",)
+                        )
+                        for kind in ("model", "tool")
+                    )
+                ),
+            ),
+            root,
+        )
+    )
+    local = session.call(root.call_id).derive(
+        ModelCallRequestEvent(session_id="session", prompt="Inspect"),
+        point="policy",
+        key="local",
+    )
+    local_result = ModelResultEvent(
+        session_id="session",
+        call_id=local.call_id,
+        content="",
+        tool_calls=(ToolProposal(proposal_id="read", name="read", arguments={}),),
+    )
+    session = session.accept(local, local_result)
+    tool = session.next_request()
+    session = session.accept(tool)
+    nested = session.call(tool.call_id).derive(
+        ModelCallRequestEvent(session_id="session", prompt="Check"),
+        point="policy",
+        key="nested",
+    )
+    session = session.accept(nested)
+    failures = SessionExecution._failures(session, root.call_id, "Rejected")
+    assert tuple(event.call_id for event in failures) == (
+        root.call_id,
+        tool.call_id,
+        nested.call_id,
+    )
+    assert failures[1].causation_id == failures[0].event_id
+    assert failures[2].causation_id == failures[1].event_id
+    history = session.history
+    with pytest.raises(ValueError, match="same batch"):
+        session.accept(*failures[:-1])
+    assert session.history == history
+    finished = session.accept(*failures)
+    assert all(call.finished for call in finished.calls.values())
+    assert finished.call(local.call_id).result == local_result
+    assert finished.call(tool.call_id).result.model_call_id == local.call_id

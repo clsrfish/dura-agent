@@ -16,6 +16,12 @@ class Session <<aggregate root>> {
   calls: Call[*] {owned, ordered}
   active_call: Call?
   replay(history: Event[*]): Session
+  call(call_id): Call
+  derived_calls(call_id): Call[*]
+  call_recipient(call_id): recipient?
+  received_calls(call_id, point?): Call[*]
+  call_waiting(call_id): boolean
+  derive_call(call_id, request: Call request, point, key): Call request
   accept(events: Event[*]): Session
   accept_receipt(receipt: Tool receipt): Session
   next_request(): Call request?
@@ -119,6 +125,9 @@ Policy ..> Event : descriptive contributions
 
 legend bottom
   All Calls belong to Session; derivation is not nested ownership.
+  Session reconstructs the aggregate and creates Call views from accepted facts.
+  Call never constructs or replays Session; own-state rules stay on Call.
+  Session owns relationship queries, derivation admission and cross-Call failure constraints.
   Session.accept and Session.replay return new aggregate snapshots, not storage writes.
   Call.status, waiting and recipient are queries over accepted facts, not writable fields.
   A null recipient means the Session conversation; received(point) returns Call views.

@@ -1,0 +1,262 @@
+"""Aggregate-owned relationships and failure of a source with outstanding work."""
+
+from dataclasses import replace
+
+import pytest
+
+from duraagent.harness.domain import (
+    Call,
+    CallStartedEvent,
+    ModelCallRequestEvent,
+    ModelResultEvent,
+    Session,
+    ToolAssignmentEvent,
+    ToolCallRequestEvent,
+    ToolProposal,
+    ToolResultEvent,
+    UserInputEvent,
+)
+from duraagent.harness.extensions.api import InterceptorBinding, SessionBinding
+from duraagent.harness.runtime import AssignmentTerms
+
+
+def start(request):
+    if isinstance(request, ModelCallRequestEvent):
+        return CallStartedEvent(session_id=request.session_id, call_id=request.call_id)
+    return ToolAssignmentEvent(
+        session_id=request.session_id,
+        call_id=request.call_id,
+        tool_name=request.name,
+        terms=AssignmentTerms(arguments=request.arguments),
+    )
+
+
+def result(request, *, outcome="failed", cause=None, delivery=None, at=None):
+    if isinstance(request, ModelCallRequestEvent):
+        return ModelResultEvent(
+            session_id=request.session_id,
+            call_id=request.call_id,
+            outcome=outcome,
+            causation_id=cause,
+            content="done" if outcome == "succeeded" else None,
+            error="failed" if outcome == "failed" else None,
+        )
+    return ToolResultEvent(
+        session_id=request.session_id,
+        call_id=request.call_id,
+        outcome=outcome,
+        causation_id=cause,
+        model_call_id=request.model_call_id,
+        proposal_id=request.proposal_id,
+        result="done" if outcome == "succeeded" else "failed",
+        assignment_id=delivery.event_id if delivery is not None else None,
+        received_at=at,
+    )
+
+
+@pytest.fixture
+def source_session(make_session, finish_model):
+    def create(kind, point):
+        binding = SessionBinding(
+            interceptors=tuple(
+                InterceptorBinding(
+                    hook=f"{family}_call", id="policy", version="1", phases=("before",)
+                )
+                for family in ("model", "tool")
+            )
+        )
+        source = ModelCallRequestEvent(session_id="session")
+        session = make_session(source, binding=binding)
+        if kind == "tool":
+            session = session.accept(
+                finish_model(
+                    source,
+                    tool_calls=(ToolProposal(proposal_id="read", name="read", arguments={}),),
+                )
+            )
+            source = session.next_request()
+            session = session.accept(source)
+        if point == "execution":
+            session = session.accept(start(source))
+        return session, source
+
+    return create
+
+
+@pytest.mark.spec("CAL-001", "SES-004", "DEP-002", "DEP-003")
+@pytest.mark.terms("Session", "Call", "Derivation")
+@pytest.mark.diagram(
+    "harness/domain/model.class:calls", "harness/domain/derivation.sequence:ownership"
+)
+def test_call_views_use_existing_session_facts_without_reconstructing_the_owner(
+    policy_session, monkeypatch
+):
+    """Given an accepted aggregate, when obtaining Call views, then never reconstruct its owner."""
+    session, source = policy_session
+    proposal = ModelCallRequestEvent(session_id="session", prompt="Inspect")
+    derived = session.call(source.call_id).derive(proposal, point="policy", key="work")
+    session = session.accept(derived)
+    history = session.history
+
+    def reconstruct(*args, **kwargs):
+        raise AssertionError("A Call view must not reconstruct its Session")
+
+    monkeypatch.setattr(Session, "__init__", reconstruct)
+    monkeypatch.setattr(Session, "replay", reconstruct)
+    call = session.call(source.call_id)
+    assert Call(session, source.call_id) == call
+    assert call.waiting and call.derived == call.received("policy")
+    assert call.derived[0].request == derived
+    assert call.derived[0].recipient == (source.call_id, "before", "policy")
+    assert call.derive(proposal, point="policy", key="work") == derived
+    assert session.calls[source.call_id] == call
+    assert session.history == history
+    with pytest.raises(ValueError):
+        session.call("unaccepted")
+
+
+@pytest.mark.spec("SES-002", "SES-004", "CAL-005", "DEP-003", "DEP-006")
+@pytest.mark.diagram(
+    "harness/domain/call.state:source-failure",
+    "harness/domain/derivation.sequence:failure",
+)
+@pytest.mark.parametrize("source_kind", ["model", "tool"])
+@pytest.mark.parametrize("derived_kind", ["model", "tool"])
+@pytest.mark.parametrize("point", ["policy", "execution"])
+@pytest.mark.parametrize("outcome", ["succeeded", "failed"])
+def test_source_failure_cannot_strand_started_derived_work(
+    source_session, receipt_time, source_kind, derived_kind, point, outcome
+):
+    """Given started derived work, when its source fails early, then reject until work settles."""
+    session, source = source_session(source_kind, point)
+    proposal = (
+        ModelCallRequestEvent(session_id="session", prompt="Inspect")
+        if derived_kind == "model"
+        else ToolCallRequestEvent(session_id="session", name="read", arguments={})
+    )
+    derived = session.call(source.call_id).derive(proposal, point=point, key="work")
+    delivery = start(derived)
+    session = session.accept(derived, delivery)
+    failure = result(source)
+    completion = result(derived, outcome=outcome, delivery=delivery, at=receipt_time)
+    history = session.history
+    prefix = UserInputEvent(session_id="session", content="Must not commit")
+    for batch in (
+        (failure,),
+        (prefix, failure),
+        (failure, result(derived, cause=failure.event_id)),
+        (failure, completion),
+    ):
+        with pytest.raises(ValueError, match="started derived work"):
+            session.accept(*batch)
+        with pytest.raises(ValueError, match="started derived work"):
+            Session.replay((*history, *batch))
+        assert session.history == history
+        assert session.call(source.call_id).result is None
+        assert session.call(derived.call_id).execution_id == delivery.execution_id
+    settled = session.accept(completion)
+    finished = session.accept(completion, failure)
+    assert finished.history == settled.accept(failure).history
+    assert finished.call(source.call_id).outcome == "failed"
+    assert finished.call(derived.call_id).outcome == outcome
+    assert finished.call(derived.call_id).execution_id == delivery.execution_id
+    assert Session.replay(finished.history).calls == finished.calls
+
+
+@pytest.mark.spec("SES-002", "DEP-003", "DEP-006")
+@pytest.mark.diagram("harness/domain/call.state:source-failure")
+@pytest.mark.parametrize("source_kind", ["model", "tool"])
+@pytest.mark.parametrize("point", ["policy", "execution"])
+def test_source_failure_checks_started_work_beyond_a_queued_intermediate_call(
+    source_session, source_kind, point
+):
+    """Given an undispatched intermediate with active work, when its source fails, then reject."""
+    session, source = source_session(source_kind, point)
+    intermediate = session.call(source.call_id).derive(
+        ModelCallRequestEvent(session_id="session", prompt="Inspect"),
+        point=point,
+        key="intermediate",
+    )
+    session = session.accept(intermediate)
+    leaf = session.call(intermediate.call_id).derive(
+        ModelCallRequestEvent(session_id="session", prompt="Read"),
+        point="policy",
+        key="leaf",
+    )
+    session = session.accept(leaf)
+    failure = result(source)
+    history = session.history
+    with pytest.raises(ValueError, match="same batch"):
+        session.accept(failure, result(intermediate, cause=failure.event_id))
+    assert session.history == history
+    session = session.accept(start(leaf))
+    history = session.history
+    with pytest.raises(ValueError, match="started derived work"):
+        session.accept(failure, result(intermediate, cause=failure.event_id))
+    assert session.history == history
+    settled = session.accept(result(leaf, outcome="succeeded"))
+    finished = settled.accept(failure, result(intermediate, cause=failure.event_id))
+    assert finished.call(leaf.call_id).outcome == "succeeded"
+    assert finished.call(intermediate.call_id).outcome == "failed"
+    assert finished.call(source.call_id).outcome == "failed"
+
+
+@pytest.mark.spec("SES-002", "DEP-002", "DEP-003", "DEP-006", "CAL-005")
+@pytest.mark.diagram(
+    "harness/domain/call.state:source-failure",
+    "harness/domain/derivation.sequence:failure",
+)
+@pytest.mark.parametrize("point", ["policy", "execution"])
+def test_source_failure_respects_forwarded_proposals_and_their_execution(
+    source_session, finish_model, receipt_time, point
+):
+    """Given local model proposals, when the recipient fails, then preserve all outstanding work."""
+    session, source = source_session("model", point)
+    local = session.call(source.call_id).derive(
+        ModelCallRequestEvent(session_id="session", prompt="Inspect"), point=point, key="local"
+    )
+    local_result = finish_model(
+        local,
+        tool_calls=tuple(
+            ToolProposal(proposal_id=key, name="read", arguments={"key": key}) for key in ("a", "b")
+        ),
+    )
+    session = session.accept(local, local_result)
+    failure = result(source)
+    tools = []
+    for proposal in local_result.tool_calls:
+        history = session.history
+        with pytest.raises(ValueError, match="unaccepted Tool proposals"):
+            session.accept(failure)
+        assert session.history == history and session.call(local.call_id).result == local_result
+        tool = session.call(local.call_id).derive(
+            ToolCallRequestEvent(
+                session_id="session",
+                name=proposal.name,
+                arguments=proposal.arguments,
+                model_call_id=local.call_id,
+                proposal_id=proposal.proposal_id,
+            ),
+            point="result",
+            key=proposal.proposal_id,
+        )
+        session = session.accept(tool)
+        tools.append(tool)
+    delivery = start(tools[0])
+    session = session.accept(delivery)
+    with pytest.raises(ValueError, match="started derived work"):
+        session.accept(failure)
+    session = session.accept(
+        result(tools[0], outcome="succeeded", delivery=delivery, at=receipt_time)
+    )
+    assert {call.request.call_id for call in session.received_calls(source.call_id)} == {
+        local.call_id,
+        *(tool.call_id for tool in tools),
+    }
+    finished = session.accept(failure, result(tools[1], cause=failure.event_id))
+    assert all(call.finished for call in finished.calls.values())
+    assert finished.call(local.call_id).result == local_result
+    assert finished.call(tools[0].call_id).outcome == "succeeded"
+    assert finished.call(tools[1].call_id).outcome == "failed"
+    with pytest.raises(ValueError):
+        finished.accept(replace(local_result, event_id="replacement"))

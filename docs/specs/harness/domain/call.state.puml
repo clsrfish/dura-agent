@@ -17,7 +17,7 @@ state "Call status\ncompleted" as Completed
 Before --> Executing : accept model start\nor Tool assignment
 ' @contract-end
 ' @contract rejection POL-001 CAL-005
-Before --> Completed : reject with failed Final result
+Before --> Completed : reject with failed Final result\n[Session admits the whole transition]
 ' @contract-end
 ' @contract final CAL-001 CAL-004 CAL-005
 Before --> Completed : accept Model Final result
@@ -29,6 +29,10 @@ Completed --> [*]
 Before --> Before : derive / settle\nlocal work
 Executing --> Executing : derive / settle\nlocal work
 ' @contract-end
+' @contract source-failure DEP-006 SES-002
+Before --> Before : reject premature or incomplete\nsource-failure batch
+Executing --> Executing : reject premature or incomplete\nsource-failure batch
+' @contract-end
 ' @contract result-derivation DEP-002 DEP-004
 Completed --> Completed : result derivation\nstay completed
 ' @contract-end
@@ -39,6 +43,11 @@ legend bottom
   No separate Call waiting status or wait/resume Event is written.
   Completion removes blocking; the receiving point still interprets the result.
   Failure also completes a derived Call.
+  **Source failure**
+  Started addressed work, including through queued intermediaries, must settle first.
+  Accepted local Model Tool proposals must be materialized before abandonment.
+  Fail only undispatched work, with causal results in the same atomic batch.
+  These guards belong to Session; rejection appends no Event.
   **Resumption**
   Before: reassess the ordered chain with local results.
   Executing: retain execution identity; do not repeat before Policy.

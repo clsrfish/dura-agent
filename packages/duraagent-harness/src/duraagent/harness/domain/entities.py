@@ -3,49 +3,40 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from ._validation import json_equal, matches_schema, nonblank
+from ._validation import json_equal, matches_schema
 from .events import (
     CallEvent,
     CallRequestEvent,
     CallStartedEvent,
-    Event,
     ModelCallRequestEvent,
     ModelResultEvent,
     ToolAssignmentEvent,
     ToolCallRequestEvent,
     ToolResultEvent,
 )
-from .value_objects import CallOrigin
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
-
     from .aggregate_roots import Session
 
 
 @dataclass(frozen=True, init=False, eq=False)
 class Call:
     _session: Session
-    _call_id: str
+    _request: CallRequestEvent
+    _events: tuple[CallEvent, ...]
 
-    def __init__(self, request: CallRequestEvent, history: Iterable[Event]):
-        from .aggregate_roots import Session
-
-        session = Session.replay(history)
-        if session._requests.get(request.call_id) != request:
-            raise ValueError("A Call requires its accepted request")
+    def __init__(self, session: Session, call_id: str):
+        request, events = session._call_records(call_id)
         object.__setattr__(self, "_session", session)
-        object.__setattr__(self, "_call_id", request.call_id)
+        object.__setattr__(self, "_request", request)
+        object.__setattr__(self, "_events", events)
 
-    @classmethod
-    def _owned(cls, session: Session, call_id: str) -> Call:
-        call = object.__new__(cls)
-        object.__setattr__(call, "_session", session)
-        object.__setattr__(call, "_call_id", call_id)
-        return call
+    @property
+    def _call_id(self) -> str:
+        return self._request.call_id
 
     def __eq__(self, other: object) -> bool:
         return (
@@ -57,32 +48,15 @@ class Call:
 
     @property
     def request(self) -> CallRequestEvent:
-        return deepcopy(self._session._requests[self._call_id])
+        return deepcopy(self._request)
 
     @property
     def derived(self) -> tuple[Call, ...]:
-        return tuple(
-            Call._owned(self._session, request.call_id)
-            for request in self._session._requests.values()
-            if request.origin is not None and request.origin.call_id == self._call_id
-        )
+        return self._session.derived_calls(self._call_id)
 
     @property
     def recipient(self) -> tuple[str, str, str] | None:
-        origin = self.request.origin
-        if origin is None:
-            return None
-        if origin.status == "completed":
-            return Call._owned(self._session, origin.call_id).recipient
-        return origin.call_id, origin.status, origin.point
-
-    @property
-    def _events(self) -> tuple[CallEvent, ...]:
-        return tuple(
-            event
-            for event in self._session._history
-            if isinstance(event, CallEvent) and event.call_id == self._call_id
-        )
+        return self._session.call_recipient(self._call_id)
 
     @property
     def result(self) -> ModelResultEvent | ToolResultEvent | None:
@@ -136,21 +110,10 @@ class Call:
 
     @property
     def waiting(self) -> bool:
-        if self.finished:
-            return False
-        return any(
-            call.recipient is not None
-            and call.recipient[:2] == (self._call_id, self.status)
-            and (not call.finished or self._session._unaccepted_proposals(call))
-            for call in self._session.calls.values()
-        )
+        return self._session.call_waiting(self._call_id)
 
     def received(self, point: str) -> tuple[Call, ...]:
-        return tuple(
-            call
-            for call in self._session.calls.values()
-            if call.recipient == (self._call_id, self.status, point)
-        )
+        return self._session.received_calls(self._call_id, point)
 
     @property
     def assignment(self) -> ToolAssignmentEvent | None:
@@ -162,29 +125,7 @@ class Call:
         return self.assignment if not self.finished and not self.waiting else None
 
     def derive(self, request: CallRequestEvent, *, point: str, key: str) -> CallRequestEvent:
-        nonblank(key, "derivation key")
-        nonblank(point, "processing point")
-        if request.session_id != self.request.session_id or request.origin is not None:
-            raise ValueError("Derived work must be an unbound proposal in this Session")
-        origin = CallOrigin(call_id=self._call_id, status=self.status, point=point, key=key)
-        for call in self.derived:
-            if call.request.origin == origin:
-                ignored = {"event_id", "call_id", "origin", "causation_id", "correlation_id"}
-                original = call.request
-                if type(original) is not type(request) or any(
-                    not json_equal(getattr(original, field.name), getattr(request, field.name))
-                    for field in fields(request)
-                    if field.name not in ignored
-                ):
-                    raise ValueError("Derivation position already contains different work")
-                return original
-        proposed = replace(
-            request,
-            origin=origin,
-            correlation_id=self.request.correlation_id,
-        )
-        self._session._check_origin(proposed)
-        return proposed
+        return self._session.derive_call(self._call_id, request, point=point, key=key)
 
     def _check_transition(self, event: CallEvent, *, abandoned: bool = False) -> None:
         request = self.request
@@ -192,11 +133,6 @@ class Call:
             raise ValueError("Call record belongs to a different Call")
         if self.finished:
             raise ValueError("A Final result cannot be replaced or reopened")
-        failure = (
-            isinstance(event, ModelResultEvent | ToolResultEvent) and event.outcome == "failed"
-        )
-        if self.waiting and not failure:
-            raise ValueError("Derived work has not completed")
         if isinstance(event, CallStartedEvent):
             if not isinstance(request, ModelCallRequestEvent) or self.start is not None:
                 raise ValueError("Only an unstarted Model Call can start")

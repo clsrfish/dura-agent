@@ -290,7 +290,7 @@ do not belong in this vocabulary.
 | Term | Definition and boundary | Required by |
 | --- | --- | --- |
 | Profile | Reusable instructions and choices of model and available tools. It describes how a Session should work; it is not an ongoing interaction. | PRO-001, PRO-002 |
-| Session | One continuing interaction, with its own agreed instructions, Events and Calls. Later input or changes to a Profile do not replace its initial choices. | SES-001, PRO-002 |
+| Session | The aggregate owning one continuing interaction, its agreed instructions, Events and Calls. It reconstructs accepted facts and supplies owned Call views. Later input or Profile changes do not replace its initial choices. | SES-001, PRO-002, CAL-001 |
 | Event | An immutable, identified record of input or a proposed/accepted domain fact. Durable input admission is distinct from acceptance into Session history. | EVT-001, SES-002 |
 | Input event | An Event carrying user input, an execution report or an external-system notification into the durable inbox; receipt does not itself complete a Call. | EVT-003, RUN-001 |
 | Call | One requested unit of work, belonging to a Session, with fixed intent and at most one Final result. | CAL-001, CAL-002 |
@@ -351,8 +351,8 @@ direct Python inheritance layout:
 
 | Module under `duraagent.harness.domain` | Classification and responsibility |
 | --- | --- |
-| `aggregate_roots` | `Session`: validates and reconstructs the complete aggregate |
-| `entities` | `Call`: an owned entity view, never an independently persisted aggregate |
+| `aggregate_roots` | `Session`: creates owned Call views, reconstructs the aggregate, and validates cross-Call relationships and transitions |
+| `entities` | `Call`: an owned view of accepted request/progress facts with local state rules; delegates relationship queries and derivation proposals to its Session |
 | `value_objects` | Profile, choices, binding values, assignment terms, Tool proposals, Tool receipts and derivation coordinates |
 | `events` | Immutable input and domain progress Events; validated domain transitions enter Session history |
 | `repositories` | `SessionRepository` contract and `HistoryEntry` read envelope; no concrete persistence or execution coordination |
@@ -429,6 +429,10 @@ replace its creation configuration.
 Applying a batch MUST either produce a fully valid next Session or reject the
 batch. The original Session MUST remain unchanged in both cases. Replay MUST
 reject the same invalid event sequence as incremental application.
+Session MUST enforce cross-Call consistency, not only the validity of individual
+Call transitions. A source failure and the required causal failures of queued
+work form one atomic transition; an incomplete prefix of that batch is not an
+accepted aggregate snapshot.
 
 ### SES-003 — Isolated observations
 
@@ -471,6 +475,10 @@ Session, operation and model/tool family. A Session MUST NOT start another root
 while one is unfinished. A Call with a Final result MUST NOT accept another
 status transition or be reopened. A completed result may cause new Calls without
 reopening its source.
+Session owns aggregate reconstruction and supplies Call views from its accepted
+facts. Creating or querying a Call MUST NOT construct or replay a Session.
+A Call may read its own accepted facts and query its owning Session, but MUST NOT
+maintain a second aggregate or independently decide cross-Call consistency.
 
 ### CAL-002 — Stable requested input
 
@@ -592,10 +600,28 @@ No QuestionEvent, AnswerEvent or question-specific dependency is required.
 
 ### DEP-006 — Failure and unconsumed derived work
 
-Failure of a source may abandon its queued, undispatched blocking derivations
-with explicit failed results caused by that source failure. It MUST NOT fabricate
-success or roll back an already delivered effect. Completed-result work MUST NOT
-be abandoned merely because its source is completed. Finality remains irreversible.
+Failure is not cancellation of outstanding execution. Session MUST reject source
+failure while any unfinished work addressed to it, including work reached through
+queued intermediaries, has an accepted model start or Tool assignment. Such work
+must finish under its existing execution identity before the source may fail.
+No synthetic failure may stand in for an already delivered effect.
+
+An accepted local Model result's unmaterialized Tool proposals also prevent source
+failure. Materialize those proposals before deciding which registered Calls can
+be abandoned; source failure MUST NOT silently discard accepted proposed work.
+
+Once all remaining blocking work is queued and undispatched, source failure MAY
+abandon it with explicit failed results. Each abandoned Call's failure MUST name
+its receiving source's failed result as its cause. The source failure and all
+required causal closures MUST be accepted atomically; omission of any unfinished
+addressed work rejects the whole batch.
+
+These relationships follow immutable result recipients, recursively, not a
+parent/child ownership tree. A result-derived Tool may therefore be abandoned
+because its receiving source fails, even though its producing Model already
+completed. It MUST NOT be abandoned merely because that producing Model is
+completed. Completed results remain unchanged and no delivered effect is rolled
+back. All Calls remain owned by Session.
 
 ## Model input and policy requirements
 
@@ -1066,6 +1092,10 @@ the originating suggestion. Records may allocate omitted fresh identities;
 tests do not prescribe UUIDs, hashing or an ID storage format.
 
 `Session.replay(history)` and `Session.accept(*events)` validate accepted facts.
+`Session.call(call_id)` obtains an owned view of an accepted Call or rejects an
+unknown identity; `Session.calls` provides the collection. Neither query replays
+the aggregate. Call construction takes its existing Session and an accepted
+identity, never a separate history.
 `next_request()` proposes work without accepting it. `Call.request`, `result`,
 `status`, `waiting`, `derived`, `assignment` and `pending_assignment` are detached
 observations. `status` is `before`, `executing` or `completed`; `waiting` is a
@@ -1073,11 +1103,20 @@ boolean derived from unfinished work, not an accepted wait Event. `derived`
 contains Calls directly sourced at this Call, including completed-result work.
 `tool_proposals()` returns suggestions.
 
+Session owns the relationship queries `derived_calls(call_id)`,
+`call_recipient(call_id)`, `received_calls(call_id, point=None)` and
+`call_waiting(call_id)`. Omitting `point` selects all recipients at the Call's
+current status. Call's corresponding observations delegate to these queries.
+Own request/progress facts remain distinct from aggregate-wide relationships.
+
 `Call.derive(request, point=..., key=...)` preserves proposed identity and input,
 attaches `CallOrigin(call_id, status, point, key)` as the request's `origin`, and
 resolves an occupied position to its original request when work is equal.
 Conflicting work raises `ValueError`. It does not accept a request, mutate the
-Session or start execution. Acceptance independently revalidates the origin.
+Session or start execution. It delegates to
+`Session.derive_call(call_id, request, point=..., key=...)`, which owns stable
+position lookup and source/binding validation. Acceptance independently revalidates
+the origin against the new aggregate state.
 Before points are bound interceptor IDs; `execution` denotes the bound executor;
 `result` denotes accepted model output and uses a proposal ID as key. Execution
 wrappers needing separate local results use their bound point identities.
@@ -1538,6 +1577,14 @@ The domain gate precedes changes to orchestration or infrastructure:
 ```bash
 uv run pytest tests/specs/test_architecture.py tests/specs/harness
 ```
+
+`tests/specs/harness/test_state_sequences.py` enumerates before/execution derivation
+positions, all success/failure combinations and every causally valid leaf-completion order
+for a bounded nested-derivation graph. Each accepted prefix and its serialized
+replay are checked against explicit expected Call states, blockers and recipients,
+not just against one another. Invalid transitions are also tried after a valid
+batch prefix to establish atomic rejection. These pure cases run unchanged in the
+isolated Harness wheel gate; they require no provider, storage or extra test library.
 
 For the Harness's installed-artifact gate alone:
 

@@ -369,7 +369,7 @@ def test_completed_status_requires_a_final_result(make_session, finish_model):
         session.accept(finish_model(request))
 
 
-@pytest.mark.spec("DEP-006", "POL-001")
+@pytest.mark.spec("DEP-006", "POL-001", "SES-002", "SES-004")
 @pytest.mark.diagram("harness/execution/call-execution.activity:reject")
 def test_source_failure_abandons_only_undelivered_blocking_work(policy_session, finish_model):
     """Given queued blocking work, when its source fails, then only caused failure can settle it."""
@@ -379,6 +379,12 @@ def test_source_failure_abandons_only_undelivered_blocking_work(policy_session, 
     )
     session = session.accept(request)
     source_failure = finish_model(source, outcome="failed", content="Rejected")
+    history = session.history
+    with pytest.raises(ValueError, match="same batch"):
+        session.accept(source_failure)
+    with pytest.raises(ValueError, match="same batch"):
+        Session.replay((*history, source_failure))
+    assert session.history == history
     with pytest.raises(ValueError):
         session.accept(source_failure, finish_model(request))
     with pytest.raises(ValueError):

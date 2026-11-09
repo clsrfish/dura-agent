@@ -10,8 +10,16 @@ box "Call views owned by the same Session"
   participant "Model Call\nderived M" as Model
 end box
 
+' @contract ownership CAL-001 SES-004
+Caller -> Session : ""Session.replay(history)""
+Session --> Caller : accepted aggregate snapshot
+Caller -> Session : ""Session.call(source_call_id)""
+Session --> Caller : owned source Call view; no aggregate reconstruction
+' @contract-end
 ' @contract proposal DEP-001 DEP-002
 Caller -> Source : ""Call.derive(model_request, P, K)""
+Source -> Session : ""Session.derive_call(source_call_id, model_request, P, K)""
+Session --> Source : validated proposal at stable source/status/point/key
 Source --> Caller : request M : Call request\n""Call request.origin"" = (S, status, P, K)
 note over Session, Source
   Derivation constructs a proposal, not accepted work.
@@ -38,6 +46,8 @@ end note
 Caller -> Session : ""Session.accept(tool_final)"" before delivery;\n""Final result.outcome"" = failed
 Session --> Caller : new Session; S has ""Call.waiting"" = false;\nM keeps ""Call.status"" = completed
 Caller -> Source : ""Call.received(P)""
+Source -> Session : ""Session.received_calls(source_call_id, P)""
+Session --> Source : owned Call views addressed to this processing point
 Source --> Caller : M and T : Call[*], each with ""Call.result"";\n""Call.recipient"" = (S, status, P)
 note over Session, Source
   These results do not start a conversation continuation.
@@ -46,7 +56,23 @@ end note
 ' @contract-end
 ' @contract reuse DEP-002
 Caller -> Source : ""Call.derive(model_request, P, K)""
+Source -> Session : ""Session.derive_call(source_call_id, model_request, P, K)""
+Session --> Source : original accepted request at the same position
 Source --> Caller : original ""Call.request"" M, not a new identity
+' @contract-end
+
+' @contract failure DEP-006 SES-002
+== Alternative source-failure scenarios (independent snapshots) ==
+alt Started addressed work, including through queued intermediaries
+  Caller -> Session : ""Session.accept(source_failure)""
+  Session --> Caller : reject whole batch; ""Session.history"" unchanged
+else Unmaterialized local Model Tool proposals
+  Caller -> Session : ""Session.accept(source_failure)""
+  Session --> Caller : reject; first materialize ""Final result.tool_calls""
+else Only registered, undispatched work remains
+  Caller -> Session : ""Session.accept(source_failure, caused_failures)""
+  Session --> Caller : complete source and queued recipients atomically;\nomitted or wrongly caused closures reject the whole batch
+end
 ' @contract-end
 
 legend bottom
