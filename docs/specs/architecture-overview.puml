@@ -23,6 +23,7 @@ package "Harness\nduraagent.harness" as Harness <<duraagent-harness>> {
   component "Infrastructure port\nRuntimeStore" as Store <<port>>
   component "Session repository\ndomain.SessionRepository" as Repository <<domain contract>>
 }
+component "Builtin extension\ninquiry / tool approval" as Builtin <<duraagent-harness-extensions-builtin>>
 
 ' @contract harness ARC-001 ARC-004
 Runtime --> Port : invokes
@@ -65,6 +66,10 @@ note right of Protocol
   Connection != Session; response != Final result.
   Wire behavior has separate protocol acceptance.
 end note
+' @contract-end
+
+' @contract builtin ARC-005
+Builtin .up.> Runtime : uses public derivation\nand execution contracts
 ' @contract-end
 
 legend bottom

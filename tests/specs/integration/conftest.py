@@ -1,9 +1,30 @@
 """SQLite and network fixtures for cross-package integration acceptance."""
 
 from contextlib import AsyncExitStack
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 import pytest
+
+
+@pytest.fixture
+def external_tool():
+    from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
+
+    @dataclass(frozen=True)
+    class NoArguments:
+        pass
+
+    return Extension(
+        id="external",
+        version="1",
+        tools=(
+            BoundTool(
+                definition=ToolDefinition(name="external"),
+                arguments_type=NoArguments,
+            ),
+        ),
+    )
 
 
 @pytest.fixture

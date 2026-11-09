@@ -47,7 +47,7 @@ class PipelineWrapper <<callable>> {
 }
 class CallContext {
   fixed request and prepared model input
-  existing assignment and completed children
+  existing execution identity and point-local derived results
   no Session mutation or lease capability
 }
 class RunContext {
@@ -95,8 +95,8 @@ end note
 note bottom of PipelineWrapper
   A wrapper is not an interceptor, durable wait,
   scheduler or exactly-once effect guarantee.
-  A consumer may propose a domain child wait;
-  Runtime records it and re-enters with its results.
+  A consumer may derive ordinary Calls;
+  requests imply blocking and results enable re-entry.
   Observers cannot undo committed Events.
 end note
 @enduml

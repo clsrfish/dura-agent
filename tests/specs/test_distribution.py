@@ -26,6 +26,10 @@ MEMBERS = {
         "duraagent/harness/extensions/arithmetic",
         {"duraagent-harness"},
     ),
+    "duraagent-harness-extensions-builtin": (
+        "duraagent/harness/extensions/builtin",
+        {"duraagent-harness"},
+    ),
 }
 
 
@@ -57,7 +61,6 @@ def wheels(tmp_path_factory):
             metadata = next(name for name in wheel.namelist() if name.endswith("/METADATA"))
             name = BytesParser().parsebytes(wheel.read(metadata))["Name"]
         result[name] = path
-    assert set(result) == set(MEMBERS)
     constraints = run(
         "uv",
         "export",
@@ -83,6 +86,7 @@ def environment(tmp_path):
 
 
 def install(environment, wheels, name, *test_dependencies):
+    assert name in wheels, f"Required distribution has not been built: {name}"
     run(
         "uv",
         "pip",
@@ -134,6 +138,7 @@ def test_workspace_is_virtual_and_resolves_independent_distribution_members():
 )
 def test_wheels_own_disjoint_files_and_declare_independent_dependencies(wheels):
     """Given wheels, when inspecting payloads, then files and dependencies have distinct owners."""
+    assert set(wheels) == set(MEMBERS)
     owners = {}
     shared = {
         "duraagent",
@@ -292,9 +297,9 @@ import duraagent
 import duraagent.harness
 import duraagent.harness.extensions
 from duraagent.harness.extensions.api import Extension
-from duraagent.harness.extensions.arithmetic import AddArguments, approved_arithmetic
+from duraagent.harness.extensions.arithmetic import AddArguments, arithmetic
 from duraagent.harness.runtime import Runtime
-extension = approved_arithmetic()
+extension = arithmetic()
 assert isinstance(extension, Extension)
 assert asyncio.run(extension.tools[0].handler(AddArguments(2, 3))) == 5
 assert duraagent.__file__ is None
@@ -328,5 +333,41 @@ except PackageNotFoundError:
 else:
     raise AssertionError("Extension distribution was not removed")
 assert distribution("duraagent-harness")
+""",
+    )
+
+
+@pytest.mark.spec("ARC-004", "ARC-005")
+def test_builtin_installs_without_service_and_can_be_removed_independently(wheels, environment):
+    """Given the builtin wheel, when installed and removed, then Harness stays independent."""
+    install(environment, wheels, "duraagent-harness-extensions-builtin")
+    inspect(
+        environment,
+        """
+from importlib.util import find_spec
+from duraagent.harness.extensions.builtin import builtin
+extension = builtin()
+assert any(tool.definition.name == "inquire" for tool in extension.tools)
+assert find_spec("duraagent.services") is None
+assert find_spec("duraagent.clients") is None
+""",
+    )
+    run(
+        "uv",
+        "pip",
+        "uninstall",
+        "--python",
+        str(environment),
+        "duraagent-harness-extensions-builtin",
+        cwd=environment.parent,
+    )
+    inspect(
+        environment,
+        """
+from importlib.util import find_spec
+from duraagent.harness.runtime import Runtime
+from duraagent.harness.extensions.api import ExtensionRegistry
+assert callable(ExtensionRegistry)
+assert find_spec("duraagent.harness.extensions.builtin") is None
 """,
     )

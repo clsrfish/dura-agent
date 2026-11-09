@@ -10,7 +10,6 @@ import pytest
 
 from duraagent.harness.domain import (
     Event,
-    OutcomeConfirmation,
     SessionRepository,
     ToolProposal,
     ToolReceipt,
@@ -148,11 +147,62 @@ def test_domain_event_types_use_the_event_suffix():
 
 
 @pytest.mark.spec("EVT-001")
-@pytest.mark.parametrize("value_type", [ToolProposal, ToolReceipt, OutcomeConfirmation])
-def test_reports_proposals_and_confirmation_values_are_not_events(value_type):
+@pytest.mark.parametrize("value_type", [ToolProposal, ToolReceipt])
+def test_reports_and_proposals_are_not_events(value_type):
     """Given a proposed value, when inspecting its type, then it is not an Event."""
     assert not issubclass(value_type, Event)
     assert not value_type.__name__.endswith("Event")
+
+
+@pytest.mark.spec("ARC-005", "RUN-004")
+def test_core_does_not_own_inquiry_or_interruption_domain_records():
+    """Given core types, when inspected, then inquiry and interruption add no domain records."""
+    forbidden = {
+        "QuestionEvent",
+        "AnswerEvent",
+        "PrerequisitesRequiredEvent",
+        "OutcomeUnresolvedEvent",
+        "OutcomeConfirmation",
+    }
+    definitions = {
+        node.name
+        for path in (PACKAGES / "duraagent-harness/src/duraagent/harness/domain").rglob("*.py")
+        for node in ast.walk(ast.parse(path.read_text()))
+        if isinstance(node, ast.ClassDef)
+    }
+    assert not definitions & forbidden, (
+        f"Superseded core contracts remain: {sorted(definitions & forbidden)}"
+    )
+
+
+@pytest.mark.spec("ARC-005")
+@pytest.mark.architecture("Builtin extension")
+@pytest.mark.diagram("architecture-overview:builtin")
+def test_builtin_depends_only_on_public_harness_and_has_no_reverse_import():
+    """Given builtin, when inspecting imports, then it is independent of the host and clients."""
+    root = (
+        PACKAGES / "duraagent-harness-extensions-builtin/src/duraagent/harness/extensions/builtin"
+    )
+    files = list(root.rglob("*.py"))
+    assert files, "The agreed builtin distribution has not been implemented"
+    allowed = {
+        "duraagent.harness.domain",
+        "duraagent.harness.runtime",
+        "duraagent.harness.extensions.api",
+    }
+    for path in files:
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("duraagent."):
+                assert node.module in allowed or node.level, (
+                    f"Builtin must use public Harness contracts: {node.module}"
+                )
+            elif isinstance(node, ast.Import):
+                assert not any(name.name.startswith("duraagent.") for name in node.names), (
+                    "Builtin imports must explicitly select a public Harness contract"
+                )
+    core = PACKAGES / "duraagent-harness/src/duraagent/harness"
+    for path in core.rglob("*.py"):
+        assert "duraagent.harness.extensions.builtin" not in path.read_text()
 
 
 @pytest.mark.spec("ARC-001")

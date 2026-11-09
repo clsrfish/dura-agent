@@ -1,139 +1,92 @@
 @startuml harness_call_progress
-title Core process - advancing one Call
+title Advancing one Call - position-local derivation and durable execution
 !pragma useVerticalIf on
 skinparam shadowing false
 
-partition "Inspect accepted state" {
 ' @contract select CAL-001
 start
-:Select a Call with an\naccepted Call request;
-if (Already has a Final result?) then (yes)
-  :Leave the Final result unchanged;
+:Select an accepted Call;
+if (Already completed?) then (yes)
+  :Leave its Final result unchanged;
   stop
 endif
 ' @contract-end
-' @contract confirmation RUN-004
-if (Unresolved outcome?) then (yes)
-  if (Authorized Outcome\nconfirmation available?) then (yes)
-    if (Consistent with definitive\nknown evidence?) then (yes)
-      :Accept the confirmed Final result;
-    else (no)
-      :Reject the confirmation\nwithout changing the Call;
-    endif
-  else (no)
-    :Keep the outcome unresolved;
-  endif
+' @contract blocking DEP-003
+if (Unfinished blocking derivations?) then (yes)
+  :Advance eligible derived work;\nkeep source status unchanged;
   stop
 endif
 ' @contract-end
-' @contract prerequisites DEP-003
-if (Any incomplete Dependencies?) then (yes)
-  :Keep Waiting for prerequisites;
-  stop
-endif
-' @contract-end
-}
-partition "Reuse evidence or execute" {
 ' @contract received RUN-002 RUN-003
-if (Previously validated\nexecution report available?) then (yes)
-  :Reuse it without repeating\nexecution or before Policy;
+if (Durable execution report available?) then (yes)
+  :Reuse report without repeating execution;
 else (no)
 ' @contract-end
 ' @contract policy POL-001 MOD-002
-if (No Tool assignment yet?) then (yes)
-:Assess Policy against\nthe fixed requested work;
-if (Policy rejects work?) then (yes)
+  if (Status is before?) then (yes)
+    :Reassess ordered before chain\nagainst fixed input and point-local results;
 ' @contract-end
 ' @contract reject POL-001 DEP-006
-  :Accept contributed Events\nand failed Final result together;
-  :Fail queued children\nwithout executing them;
-  stop
+    if (Rejected?) then (yes)
+      :Accept failed result and contributions;\nsettle abandoned undispatched work;
+      stop
+    endif
 ' @contract-end
-' @contract wait POL-001
-elseif (Policy requires prerequisites?) then (yes)
-  :Accept proposed Events, Questions,\nChild Calls and wait together;
-  :Allow required child work\nor collect Answers;
-  stop
-endif
-' @contract-end
-endif
-' @contract children POL-001 DEP-003
-if (Unfinished Child Calls?) then (yes)
-  :Wait for the children\nand continue their work first;
-  stop
-endif
+' @contract derive POL-001 DEP-003
+    if (Processing needs derived work?) then (yes)
+      :Accept requests with immutable origins;\nblocking follows from requests alone;
+      stop
+    endif
+  endif
 ' @contract-end
 ' @contract model MOD-001
-if (Model Call?) then (yes)
-  :Obtain a model response\nusing only the selected input;
+  if (Model Call?) then (yes)
+    :Use fixed selected model input;
 ' @contract-end
-' @contract failure RUN-006
-  if (Execution failed definitively\nwithout a response?) then (yes)
-    :Accept a failed Final result\nand expose the failure;
-    stop
-  endif
+' @contract start CAL-005
+    :Accept model start if not already executing;
 ' @contract-end
 ' @contract assignment CAL-003
-else (Tool Call)
-  if (No Tool assignment yet?) then (yes)
-    :Accept the Tool assignment\nbefore delivering work;
+  else (Tool Call)
+    :Accept assignment if not already executing;\nretain existing assignment on re-entry;
   endif
 ' @contract-end
-' @contract expiry RUN-007
-  if (Deadline reached without\na timely accepted receipt?) then (yes)
-    :Accept a failed Final result;
+' @contract consumer-wait DEP-003 EXT-005
+  :Invoke or resume the bound executor\nthrough durable execution;
+  if (Executor requests derived work?) then (yes)
+    :Accept execution-point requests;\nretain execution identity, no before re-entry;
     stop
   endif
 ' @contract-end
-' @contract consumer-wait CAL-003 DEP-003
-  :Deliver unconsumed work or resume\nan explicitly waiting consumer;
-  if (Consumer proposes child work\nand prerequisites?) then (yes)
-    :Accept child requests\nand prerequisite wait together;
-    :Retain the assignment for\nexplicit consumer continuation;
-    stop
-  endif
-' @contract-end
-' @contract pending CAL-003
-  if (No Tool receipt yet?) then (yes)
-    :Keep the existing assignment pending;
+' @contract pending CAL-003 RUN-004
+  if (No report available?) then (yes)
+    :Retain unfinished work;\nrecovery belongs to the durable layer;
     stop
   endif
 ' @contract-end
 ' @contract receipt CAL-003 RUN-007
   if (Tool receipt is invalid?) then (yes)
-    :Reject the receipt\nand keep the assignment available;
+    :Reject without consuming the assignment;
+    stop
+  endif
+' @contract-end
+' @contract failure RUN-006
+  if (Definitive execution failure?) then (yes)
+    :Accept failed Final result and expose failure;
     stop
   endif
 endif
-endif
 ' @contract-end
-}
-partition "Finalize the report" {
-' @contract uncertain RUN-004
-if (Outcome cannot be determined safely?) then (yes)
-  :Require Outcome confirmation\nwithout repeating work;
-  stop
-endif
-' @contract-end
-' @contract after POL-002 RUN-004
-:Allow Policy to contribute Events\nwithout changing the result;
-if (Cannot safely complete that assessment?) then (yes)
-  :Preserve the received result\nand require Outcome confirmation;
+' @contract after POL-002 RUN-002
+:Stage definitive report;\nallow descriptive after contributions only;
+if (After processing or commitment fails?) then (yes)
+  :Preserve report and expose error;\ndurable recovery must not repeat effect;
   stop
 endif
 ' @contract-end
 ' @contract final POL-002 RUN-002 DEP-003
-:Accept contributed Events\nand the Final result together;
-:Return the result\nto the owning parent or Session;
+:Accept Final result and contributions\nwith report acknowledgement;
+:Route result to its derivation recipient\nor the Session conversation;
 stop
 ' @contract-end
-}
-
-legend bottom
-  A successful model response may contain Tool proposals.
-  They establish new work only through accepted Call requests.
-  A failed Call still completes a Dependency.
-  Recovery classifies known evidence before entry.
-  An uncertain effect never returns to delivery.
-endlegend
 @enduml

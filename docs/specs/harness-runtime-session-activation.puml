@@ -1,0 +1,86 @@
+@startuml harness_runtime_session_activation
+title Event-driven Session activation - durable ingress, automatic progress, idle reclamation
+autonumber
+hide footbox
+skinparam shadowing false
+' @role Input event
+actor "User / executor / external system" as Source
+participant "Runtime ingress" as Ingress
+participant "Durable inbox / history / readiness" as Store
+participant "Activation loop" as Loop
+participant "Session execution instance" as Instance
+
+== Every input is an event ==
+' @contract admission EVT-003 RUN-001
+Source -> Ingress : Input event with stable event_id\nprompt / resume / report / external notification
+Ingress -> Store : validate and atomically admit event + readiness
+Store --> Ingress : durable admission (not Call completion)
+Ingress --> Source : admission identity
+' @contract-end
+' @contract activation RUN-011
+Ingress -> Loop : best-effort activation hint
+Loop -> Store : discover durable readiness and turn boundary\nalso on startup and after a lost hint
+Loop -> Store : acquire fenced ownership; coalesce duplicate activation
+Loop -> Instance : restore accepted state and pending work
+' @contract-end
+
+== Drain and advance ==
+' @contract processing EVT-003 RUN-002 RUN-011
+loop While eligible work remains within this turn
+  Instance -> Store : read inbox and execution evidence
+  Instance -> Instance : validate input; advance eligible work
+  Instance -> Store : atomic domain facts + input acknowledgement\npreserve readiness for newer arrivals
+end
+' @contract-end
+' @contract limit RUN-006 RUN-011
+alt Processing-turn bound reached
+  Instance -> Store : commit one TurnLimitReachedEvent + exhausted boundary\nretain any newer unconsumed input
+  Store --> Ingress : user-visible notification, not activation input
+  Ingress --> Source : turn limit reached; resume or send a new prompt
+  Instance -> Loop : enter idle; do not schedule another turn
+else No eligible work
+' @contract-end
+' @contract idle RUN-012
+  Instance -> Loop : become idle
+end
+note over Loop, Instance
+  Exhausting a turn or waiting for external results is idle, not completed.
+  Keep the instance for the configured retention interval.
+  Inspection neither activates nor changes domain history.
+end note
+alt Event arrives before retention expires
+  Source -> Ingress : new prompt / explicit resume / other new Input event
+  Ingress -> Store : admit event + readiness
+  Loop -> Instance : reuse retained instance; begin eligible turn
+else Idle retention expires
+  Loop -> Store : check newer arrivals under the activation fence
+  Loop -> Instance : reclaim process-local instance only
+end
+' @contract-end
+' @contract reclaim-race RUN-011 RUN-012
+Store --> Loop : newer readiness survives the retiring owner
+note over Store, Instance
+  An arrival racing with idle/reclamation must be drained
+  by the current owner or leave readiness for a new owner.
+  History, inbox, turn boundary and execution IDs survive eviction.
+end note
+' @contract-end
+
+== Process restart ==
+' @contract restart RUN-006 RUN-011 RUN-012
+Loop -> Store : rediscover inbox, interrupted work and turn budget
+alt Exhausted turn with no new eligible input
+  Loop -> Loop : remain idle; old work and notification do not wake
+else New input or interrupted eligible turn
+  Loop -> Instance : restore and advance; restart does not reset budget
+end
+' @contract-end
+
+legend bottom
+  Domain history is event-sourced; input admission is not domain completion.
+  Reliable activation is not a best-effort event observer.
+  At most one effective advancing owner per Session.
+  Active / idle / absent describe runtime residency, not Session status.
+  Limit notifications inform the user; they never self-activate a new turn.
+endlegend
+@enduml

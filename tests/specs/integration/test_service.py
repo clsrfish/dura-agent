@@ -10,8 +10,9 @@ from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
 
 from duraagent.clients.cli.transport import HttpConnection, ServiceError
-from duraagent.harness.extensions.api import CallContributions, Extension
-from duraagent.harness.runtime import Continue, ModelResponse, Reject, Wait
+from duraagent.harness.codec import encode_event
+from duraagent.harness.domain import ToolProposal
+from duraagent.harness.runtime import ModelResponse
 from duraagent.harness.testing import MockModelProvider
 from duraagent.services.protocol import RequestError
 
@@ -24,6 +25,127 @@ def client(url, runtime="main"):
 
 def response(text="done"):
     return ModelResponse(session_id="template", call_id="template", content=text)
+
+
+@pytest.mark.spec("RUN-006", "RUN-011", "SVC-001", "SVC-003")
+@pytest.mark.diagram("services-protocol:resume", "services-protocol:stream")
+@pytest.mark.parametrize("request_kind", ["client", "identified"])
+async def test_continuation_admits_resume_and_streams_one_new_limit_notification(
+    make_runtime, serve, external_tool, request_kind
+):
+    """Given a capped Session, when explicitly resumed over HTTP, then stream one bounded turn."""
+    from duraagent.harness.domain import ResumeRequestedEvent, SessionChoices, TurnLimitReachedEvent
+
+    provider = MockModelProvider(
+        [
+            ModelResponse(
+                session_id="template",
+                call_id="template",
+                content="",
+                tool_calls=(ToolProposal(proposal_id="external", name="external", arguments={}),),
+            )
+        ]
+    )
+    runtime, _ = await make_runtime(
+        provider, extensions=(external_tool,), config=SessionChoices(max_operations_per_run=1)
+    )
+    await runtime.submit_message(session_id="session", content="Work")
+    await runtime.run(session_id="session")
+    stopped = await runtime.restore(session_id="session")
+    assert sum(isinstance(event, TurnLimitReachedEvent) for event in stopped.history) == 1
+    connection = client(await serve({"main": runtime}))
+    before = await connection.history(session_id="session")
+    async with connection.events(session_id="session") as stream:
+        if request_kind == "client":
+            await connection.resume(session_id="session")
+        else:
+            async with (
+                ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as http,
+                http.post(
+                    connection.session_url("session") + "/continuations",
+                    json={"input_id": "resume"},
+                ) as accepted,
+            ):
+                assert accepted.status == 200
+        async with asyncio.timeout(10):
+            while True:
+                session = await runtime.restore(session_id="session")
+                notices = [
+                    event for event in session.history if isinstance(event, TurnLimitReachedEvent)
+                ]
+                if len(notices) == 2:
+                    break
+                await asyncio.sleep(0.01)
+        expected = await connection.history(session_id="session")
+        pushed = [await asyncio.wait_for(anext(stream), timeout=5) for _ in expected[len(before) :]]
+        assert pushed == expected[len(before) :]
+    resumes = [event for event in session.history if isinstance(event, ResumeRequestedEvent)]
+    assert len(resumes) == 1 and resumes[0].event_id
+    assert len({notice.turn_id for notice in notices}) == 2
+    assert all(notice.operations == notice.limit == 1 for notice in notices)
+    assert sum(item["event"]["record"]["type"] == "UserInputEvent" for item in expected) == 1
+    assert any(call.pending_assignment is not None for call in session.calls.values())
+    if request_kind == "identified":
+        assert resumes[0].event_id == "resume"
+        async with (
+            ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as http,
+            http.post(
+                connection.session_url("session") + "/continuations",
+                json={"input_id": "resume"},
+            ) as retried,
+        ):
+            assert retried.status == 200
+        await runtime.run(session_id="session")
+        assert await connection.history(session_id="session") == expected
+    assert len(provider.requests) == 1
+
+
+@pytest.mark.spec("RUN-011", "RUN-012", "SVC-002")
+@pytest.mark.diagram("services-protocol:activation")
+async def test_service_startup_advances_durable_input_without_a_client_command(make_runtime, serve):
+    """Given an inbox left by a prior process, when Service starts, then Runtime resumes it."""
+    provider = MockModelProvider([response()])
+    previous, _ = await make_runtime(provider)
+    await previous.submit_message(session_id="session", content="Work")
+    runtime, _ = await make_runtime(provider)
+    await serve({"main": runtime})
+    async with asyncio.timeout(10):
+        while True:
+            session = await runtime.restore(session_id="session")
+            if session.calls and all(call.finished for call in session.calls.values()):
+                break
+            await asyncio.sleep(0.01)
+    assert session.history[-1].content == "done"
+    assert len(provider.requests) == 1
+
+
+@pytest.mark.spec("EVT-003", "SVC-001", "RUN-011")
+@pytest.mark.diagram("services-protocol:rest")
+async def test_external_event_endpoint_uses_automatic_harness_ingress(make_runtime, serve):
+    """Given an authorized external notification, when posted, then admit and process its event."""
+    from duraagent.harness.domain import ExternalInputEvent
+
+    runtime, _ = await make_runtime(MockModelProvider([]))
+    await runtime.create_session(session_id="session")
+    url = await serve({"main": runtime})
+    event = ExternalInputEvent(
+        session_id="session",
+        event_id="external",
+        source="builder",
+        name="build.finished",
+        value={"ok": True},
+    )
+    async with (
+        ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as http,
+        http.post(
+            url + "/v1/runtimes/main/sessions/session/events",
+            json={"event": json.loads(encode_event(event))},
+        ) as admitted,
+    ):
+        assert admitted.status == 200
+    async with asyncio.timeout(10):
+        while event not in (await runtime.restore(session_id="session")).history:
+            await asyncio.sleep(0.01)
 
 
 @pytest.mark.spec("SVC-001", "RUN-008", "RUN-001")
@@ -58,6 +180,7 @@ async def test_rest_resources_preserve_harness_creation_admission_and_final_resu
         "SessionCreatedEvent",
         "UserInputEvent",
         "ModelCallRequestEvent",
+        "CallStartedEvent",
         "ModelResultEvent",
     ]
     assert all(item["event"]["version"] == 1 for item in history)
@@ -71,76 +194,52 @@ async def test_rest_resources_preserve_harness_creation_admission_and_final_resu
     assert len(provider.requests) == 1
 
 
-@pytest.mark.spec("SVC-001", "POL-001")
+@pytest.mark.spec("SVC-001", "RUN-007")
 @pytest.mark.diagram("services-protocol:rest")
-@pytest.mark.parametrize("approved", [True, False])
-async def test_network_answers_are_interpreted_by_harness_policy(make_runtime, serve, approved):
-    """Given a QuestionEvent, when answered over REST, then Harness Policy decides execution."""
-
-    class Approval:
-        id = "approval"
-        version = "1"
-        phases = ("before",)
-
-        @property
-        def binding(self):
-            return {}
-
-        async def intercept(self, context):
-            answer = next((event for event in context.events if event.name == "approved"), None)
-            if answer is not None:
-                return Continue() if answer.value else Reject(reason="Denied")
-            question = context.question(
-                "permission", None, answer_kind="approved", answer_version=1
-            )
-            return Wait(events=(question,), dependencies=(question.event_id,))
-
-    extension = Extension(
-        id="approval", version="1", model_call=CallContributions(interceptors=(Approval(),))
-    )
-    provider = MockModelProvider([response()])
-    runtime, _ = await make_runtime(provider, extensions=(extension,))
-    connection = client(await serve({"main": runtime}))
-    await connection.create(session_id="session", model="test")
-    waiting = await connection.send(session_id="session", content="work")
-    assert waiting["state"] == "waiting" and provider.requests == []
-    question_id = waiting["questions"][0]["question_id"]
-    finished = await connection.answer(
-        session_id="session", question_id=question_id, value=approved
-    )
-    assert finished["state"] == ("idle" if approved else "failed")
-    assert len(provider.requests) == int(approved)
-    with pytest.raises(RequestError) as rejected:
-        await connection.answer(session_id="session", question_id=question_id, value=approved)
-    assert rejected.value.code == "question_not_open"
-
-
-@pytest.mark.spec("SVC-001", "RUN-004")
-@pytest.mark.diagram("services-protocol:rest")
-async def test_network_confirmation_preserves_harness_outcome_rules(make_runtime, serve):
-    """Given uncertain output, when confirmed over REST, then validate without reexecution."""
+async def test_external_tool_receipt_endpoint_preserves_assignment_identity(
+    make_runtime, serve, external_tool
+):
+    """Given external work, when posting receipts, then only a matching assignment completes."""
     provider = MockModelProvider(
         [
             ModelResponse(
-                session_id="template", call_id="template", content="partial", stop_reason="length"
-            )
+                session_id="template",
+                call_id="template",
+                content="",
+                tool_calls=(ToolProposal(proposal_id="external", name="external", arguments={}),),
+            ),
+            response(),
         ]
     )
-    runtime, _ = await make_runtime(provider)
-    connection = client(await serve({"main": runtime}))
-    await connection.create(session_id="session", model="test")
-    pending = await connection.send(session_id="session", content="work")
-    assert pending["state"] == "unresolved"
-    call_id = pending["active_calls"][0]["call_id"]
-    with pytest.raises(RequestError) as rejected:
-        await connection.confirm(
-            session_id="session", call_id=call_id, outcome="succeeded", result=1
-        )
-    assert rejected.value.code == "confirmation_rejected"
-    final = await connection.confirm(
-        session_id="session", call_id=call_id, outcome="succeeded", result="known"
-    )
-    assert final["latest_model_result"]["content"] == "known" and len(provider.requests) == 1
+    runtime, _ = await make_runtime(provider, extensions=(external_tool,))
+    await runtime.submit_message(session_id="session", content="Work")
+    await runtime.run(session_id="session")
+    pending = (await runtime.restore(session_id="session")).active_call
+    url = await serve({"main": runtime})
+    route = f"{url}/v1/runtimes/main/sessions/session/calls/{pending.request.call_id}/receipts"
+    async with ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as http:
+        async with http.post(
+            route,
+            json={
+                "assignment_id": "wrong",
+                "outcome": "succeeded",
+                "result": "answer",
+            },
+        ) as rejected:
+            assert rejected.status in {400, 409}
+        assert (await runtime.restore(session_id="session")).active_call.result is None
+        async with http.post(
+            route,
+            json={
+                "assignment_id": pending.assignment.event_id,
+                "outcome": "succeeded",
+                "result": "answer",
+            },
+        ) as accepted:
+            assert accepted.status == 200
+    finished = await runtime.restore(session_id="session")
+    assert finished.calls[pending.request.call_id].result.result == "answer"
+    assert len(provider.requests) == 2
 
 
 @pytest.mark.spec("SVC-001")

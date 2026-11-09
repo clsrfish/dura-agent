@@ -23,7 +23,6 @@ def test_event_roundtrip_preserves_owner_identity_and_distinct_causal_roles():
         content="work",
         causation_id="cause",
         correlation_id="interaction",
-        dependencies=("prerequisite",),
     )
     restored = decode_event(encode_event(event))
     assert isinstance(restored, Event)
@@ -31,20 +30,36 @@ def test_event_roundtrip_preserves_owner_identity_and_distinct_causal_roles():
     assert encoded["version"] == 1
     assert encoded["record"]["type"] == "UserInputEvent"
     assert encoded["record"]["fields"]["event_id"] == "message"
-    assert set(encoded["record"]["fields"]) == {
+    assert {
         "session_id",
         "event_id",
         "causation_id",
         "correlation_id",
-        "dependencies",
         "content",
-    }
+    } <= set(encoded["record"]["fields"])
     assert restored == event
-    assert (restored.causation_id, restored.correlation_id, restored.dependencies) == (
+    assert (restored.causation_id, restored.correlation_id) == (
         "cause",
         "interaction",
-        ("prerequisite",),
     )
+
+
+@pytest.mark.spec("EVT-001", "DEP-002", "SES-004")
+def test_derived_request_codec_preserves_immutable_processing_coordinates(policy_session):
+    """Given derived work, when encoded and replayed, then retain its exact source coordinates."""
+    from duraagent.harness.domain import Session
+
+    session, source = policy_session
+    request = session.calls[source.call_id].derive(
+        ModelCallRequestEvent(session_id="session", prompt="Inspect"),
+        point="policy",
+        key="inspect",
+    )
+    restored = decode_event(encode_event(request))
+    assert restored == request and restored.origin == request.origin
+    replayed = Session.replay(session.accept(restored).history)
+    assert replayed.calls[source.call_id].waiting
+    assert replayed.calls[request.call_id].request.origin == request.origin
 
 
 @pytest.mark.spec("EVT-001")

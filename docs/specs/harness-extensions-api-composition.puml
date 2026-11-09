@@ -34,13 +34,13 @@ endif
 partition "Compose execution" {
 ' @contract execute EXT-004 EXT-005
 :Enter run wrappers in order;
-if (Fresh execution or pre-assignment\nprerequisite continuation?) then (yes)
+if (Call status is before?) then (yes)
 :Run before interceptors in order;
 if (Policy permits execution?) then (yes)
   :Enter model or local tool wrappers\nin order;
   :Obtain an execution result candidate;
   :Unwind invocation wrappers\nin reverse order;
-else (wait or reject)
+else (derive or reject)
   :Accept the Policy decision under domain rules\nwithout executing the Call;
 endif
 else (assigned or report received)
@@ -53,10 +53,8 @@ partition "Finalize and observe" {
 if (Definitive report available?) then (yes)
   :Stage the report\nbefore after interception;
   :Run after interceptors in order;
-elseif (Uncertain or truncated report?) then (yes)
-  :Record Unresolved outcome\nwithout after interception;
-else (waiting or rejected)
-  :Retain the accepted wait or rejection\nwithout after interception;
+else (no definitive report)
+  :Retain requests, results and execution evidence;\nlet durable execution recover unfinished work;
 endif
 ' @contract-end
 ' @contract commit EXT-004 EXT-006
@@ -72,7 +70,7 @@ stop
 legend bottom
   Observation is best-effort and is not replayed.
   Local tool wrappers surround consumption after assignment.
-  Waiting and recovery belong to the domain and Runtime,
-  not to a stored wrapper continuation.
+  Blocking follows from derived requests, not a separate wait record.
+  Recovery belongs to durable execution, not a stored wrapper continuation.
 endlegend
 @enduml

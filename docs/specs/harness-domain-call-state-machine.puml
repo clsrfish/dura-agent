@@ -1,98 +1,51 @@
 @startuml harness_domain_call_state_machine
-title Call state machine - meaning derived from accepted Events
+title Call state machine - status from accepted facts; blocking from derivations
+left to right direction
 hide empty description
 skinparam shadowing false
-left to right direction
-skinparam nodesep 25
-skinparam ranksep 25
+skinparam nodesep 40
+skinparam ranksep 45
 
-state Admission <<choice>>
-state "Call\nready to progress" as Ready
-state "Waiting for prerequisites\nno Tool assignment" as Waiting
-state "Tool assignment\nno Final result yet" as Dispatched
-state "Waiting for prerequisites\nTool assignment retained" as ConsumerWaiting
-state "Unresolved outcome" as Unresolved
-state "Final result\nsucceeded" as Succeeded
-state "Final result\nfailed" as Failed
+state "Call status\nbefore" as Before
+state "Call status\nexecuting" as Executing
+state "Call status\ncompleted" as Completed
 
-' @contract request CAL-001
-[*] --> Admission : Call request accepted
-Admission --> Ready : [prerequisites complete]
+' @contract request CAL-001 CAL-005
+[*] --> Before : accept fixed request
 ' @contract-end
-' @contract dependent-request DEP-004
-Admission --> Waiting : [Child Call;\nprerequisites pending]
+' @contract start CAL-003 CAL-005
+Before --> Executing : accept model start\nor Tool assignment
 ' @contract-end
-' @contract wait DEP-003
-Ready -up-> Waiting : wait for prerequisites
-Waiting --> Waiting : some complete
-Waiting -[norank]-> Ready : prerequisites complete
+' @contract rejection POL-001 CAL-005
+Before --> Completed : reject with failed Final result
 ' @contract-end
-' @contract consumer-wait DEP-003 CAL-003
-Dispatched -up-> ConsumerWaiting : consumer child wait
-ConsumerWaiting --> ConsumerWaiting : some complete
-ConsumerWaiting -[norank]-> Dispatched : resume consumer
-Waiting -[hidden]down-> ConsumerWaiting
+' @contract final CAL-001 CAL-004 CAL-005
+Before --> Completed : accept Model Final result
+Executing --> Completed : accept Final result
+Completed --> [*]
 ' @contract-end
-' @contract assign CAL-002 CAL-003
-Ready --> Dispatched : assign Tool Call
+' @contract blocking DEP-003
+' @role Waiting for derived calls
+Before --> Before : derive / settle\nlocal work
+Executing --> Executing : derive / settle\nlocal work
 ' @contract-end
-' @contract model-success CAL-001 DEP-003
-Ready --> Succeeded : accept Model success
-' @contract-end
-' @contract rejection POL-001 DEP-006
-Ready --> Failed : reject / abandon
-' @contract-end
-' @contract execution-failure CAL-003 RUN-006
-Ready --> Failed : execution failure
-' @contract-end
-' @contract tool-success CAL-003 CAL-004
-Dispatched --> Succeeded : accept Tool success
-' @contract-end
-' @contract tool-failure CAL-004 RUN-007
-Dispatched --> Failed : failure / timeout
-' @contract-end
-' @contract uncertain RUN-004
-Ready --> Unresolved : finalization uncertainty
-Dispatched --> Unresolved : effect / finalization\nuncertainty
-' @contract-end
-' @contract confirmation RUN-004
-Unresolved --> Succeeded : confirm success
-Unresolved --> Failed : confirm failure
-' @contract-end
-' @contract abandonment DEP-006
-Waiting --> Failed : queued abandonment
-' @contract-end
-' @contract final CAL-001 CAL-004
-Succeeded --> [*]
-Failed --> [*]
-Succeeded -[hidden]right-> Failed
+' @contract result-derivation DEP-002 DEP-004
+Completed --> Completed : result derivation\nstay completed
 ' @contract-end
 
 legend bottom
-  **Scheduling**
-  A ready child is selected only when required by its owning continuation,
-  including an earlier-sibling prerequisite.
-  Queued abandonment follows parent failure.
-  **Prerequisites**
-  Failure also completes a Dependency. An Answer need not grant permission.
-  Wait while required work or a Question remains unanswered.
-  Resume only after all required results and Answers are accepted, respecting Policy.
-  The two waiting boxes distinguish whether a Tool assignment is retained.
-  A consumer's Child Calls and prerequisite wait are accepted together.
-  Consumer resumption keeps that assignment and does not repeat before Policy.
-  **Assignment**
-  Assignment keeps the requested input and requires no unfinished children.
-  Assignment is not proof of an effect.
-  A Tool receipt is not yet a Final result.
-  **Final results**
-  Model success requires no unfinished children.
-  Tool success requires a valid successful receipt accepted as a Final result.
-  Failure follows Policy rejection, queued abandonment, definitive execution failure
-  or a Tool response deadline exceeded.
-  **Uncertainty**
-  No automatic re-execution. Explicitly recorded, not a self-dependency.
-  An unassigned Tool Call cannot be confirmed successful.
-  Outcome confirmation must be consistent with definitive known evidence.
-  Uncertainty is not a Final result.
+  **Waiting for derived calls**
+  Outstanding work addressed to before/executing points blocks advancement.
+  No separate Call waiting status or wait/resume Event is written.
+  Completion permits reprocessing; it does not imply approval or success.
+  Failure also completes a derived Call.
+  **Resumption**
+  Before: reassess the ordered chain with local results.
+  Executing: retain execution identity; do not repeat before Policy.
+  Completed: result-derived work never reopens its source.
+  Result-derived work inherits the source result's recipient.
+  Every completed Call has a Final result; no resultless completion.
+  Final result: success with value, or failure with reason.
+  Durable execution handles interruption without a domain interruption state.
 endlegend
 @enduml

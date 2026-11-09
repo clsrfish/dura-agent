@@ -1,187 +1,112 @@
 @startuml harness_domain_model
+title Core domain - Session ownership, Call status and derivation
+top to bottom direction
 skinparam classAttributeIconSize 0
 skinparam shadowing false
-skinparam nodesep 30
-skinparam ranksep 35
-title Core domain - classes, responsibilities and constraints
-top to bottom direction
+skinparam nodesep 40
+skinparam ranksep 45
 
 class Profile <<value object>> {
-  instructions
-  model and tool choices
+  instructions and choices
 }
 class Session <<aggregate root>> {
-  initial choices
-  accepted record
-  accept Events together or reject all
-  enforce ownership and ordering
+  initial choices and accepted history
+  validate requests and transitions
 }
-class Event <<domain event>> {
-  owning Session
-  statement and immediate cause
-  creation, input, contributions or progress record
+class Event <<event record>> {
+  owning Session and identity
+  input or proposed / accepted fact
 }
 abstract class Call <<entity>> {
   fixed request
-  parent and prerequisites
-  progress derived from accepted Events
+  status derived from accepted facts
+  waiting derived from unfinished work
   at most one Final result
 }
 class "Model Call" as ModelCall <<entity>> {
-  selected conversation or explicit child task
-  response may suggest tools
+  one logical model evaluation
 }
 class "Tool Call" as ToolCall <<entity>> {
-  requested tool and input
-  assignment before successful completion
+  fixed tool and arguments
 }
-class "Call request\nCallRequestEvent" as CallRequestEvent <<domain event>> {
+class "Call request" as Request <<domain event>> {
   Session-unique Call identity
-  requested work
-  fixed input
-  originating Model Call and proposal for tool work
+  optional immutable derivation
 }
-class "Tool proposal" as ToolProposal <<value object>> {
-  identity within one Model Call response
-  suggested tool
-  suggested input
+class Derivation <<value object>> {
+  source Call and source status
+  bound processing point
+  stable local key
 }
-class "Tool assignment\nToolAssignmentEvent" as ToolAssignmentEvent <<domain event>> {
-  assigned work
-  executor input
-  expected response and deadline
+class "Tool proposal" as Proposal <<value object>> {
+  response-scoped identity and input
 }
-class "Tool receipt" as ToolReceipt <<value object>> {
-  reported outcome and response
-  may be uncertain or invalid
+class "Tool assignment" as Assignment <<domain event>> {
+  input and response terms
+  stable execution identifier
 }
-class "Final result\nFinalResultEvent" as FinalResultEvent <<domain event>> {
-  success or failure
-  response or failure reason
-  cannot be replaced
+class "Tool receipt" as Receipt <<value object>> {
+  assignment identity and report
 }
-class Dependency <<relationship>> {
-  one prerequisite
-  required completion
-}
-class "Question\nQuestionEvent" as Question <<domain event>> {
-  requested information or permission
-  expected kind of Answer
-  disposition derived from accepted Events
-}
-class "Answer\nAnswerEvent" as Answer <<domain event>> {
-  answered Question
-  supplied information or decision
+class "Final result" as Result <<domain event>> {
+  success with value or failure with reason
+  immutable once accepted
 }
 class Policy <<rule>> {
-  permit, require prerequisites or reject
-  contribute Events after execution
-}
-class "Outcome confirmation" as OutcomeConfirmation <<value object>> {
-  proposed final outcome and response
-  must respect definitive known evidence
+  before: permit, derive work or reject
+  after: descriptive contributions only
 }
 
 ' @contract profile PRO-001 PRO-002
-Profile .down.> Session : supplies initial choices
+Profile ..> Session : supplies initial choices
 ' @contract-end
 ' @contract events EVT-001 SES-001 SES-002
 Session "1" *-- "1..*" Event : accepted record
-CallRequestEvent --|> Event
-ToolAssignmentEvent --|> Event
-FinalResultEvent --|> Event
-Question --|> Event
-Answer --|> Event
+Request --|> Event
+Assignment --|> Event
+Result --|> Event
 ' @contract-end
 ' @contract calls CAL-001
-Session "1" *-- "0..*" Call : owns requested work
+Session "1" *-- "0..*" Call : owns all Calls
 ModelCall -up-|> Call
 ToolCall -up-|> Call
 ' @contract-end
 ' @contract request CAL-001 CAL-002
-Call "1" --> "1" CallRequestEvent : fixed intent
+Call "1" --> "1" Request : fixed intent
 ' @contract-end
-' @contract children DEP-002 DEP-003
-' @role Child Call
-Call "0..*" --> "0..1" Call : children / parent
+' @contract derivation DEP-001 DEP-002
+Request "1" *-- "0..1" Derivation
+Derivation --> "1" Call : source, not owner
 ' @contract-end
 ' @contract proposal CAL-002 CAL-004
-FinalResultEvent "1" *-- "0..*" ToolProposal : successful Model Call only
-ToolProposal .down.> CallRequestEvent : may be accepted\nas tool work
+Result "1" *-- "0..*" Proposal : successful Model output
+Proposal ..> Request : result-point derivation
 ' @contract-end
 ' @contract assignment CAL-002 CAL-003
-ToolCall "1" --> "0..1" ToolAssignmentEvent : delivered work
-ToolReceipt "0..*" --> "1" ToolAssignmentEvent : reported candidates
+ToolCall "1" --> "0..1" Assignment
+Receipt "0..*" --> "1" Assignment : reported candidates
 ' @contract-end
 ' @contract final CAL-001 CAL-004
-Call "1" --> "0..1" FinalResultEvent : settled outcome
+Call "1" --> "0..1" Result : completed iff accepted
 ' @contract-end
-' @contract prerequisites DEP-001 DEP-003 DEP-004
-Call "1" *-- "0..*" Dependency : prerequisites
-Dependency ..> Event : ordinary Event accepted
-Dependency ..> Call : Final result accepted
-Dependency ..> Question : matching Answer accepted
-' @contract-end
-' @contract questions DEP-005 POL-001
-Question "0..*" --> "1" Call : asks on behalf of
-Answer "0..1" --> "1" Question : answers exactly once
-Policy ..> Question : may ask
+' @contract blocking DEP-003
+Derivation ..> Result : unfinished before/executing work\nblocks source advancement
 ' @contract-end
 ' @contract policy POL-001 POL-002
-Policy ..> Call : governs progress
-Policy ..> Event : may contribute
+Policy ..> Call : reassess local results
+Policy ..> Event : descriptive contributions
 ' @contract-end
-' @contract confirmation RUN-004
-OutcomeConfirmation --> "1" Call : only with an\nUnresolved outcome
-OutcomeConfirmation ..> FinalResultEvent : establishes without\nrepeating work
-' @contract-end
-
-note left of Session
-  The only aggregate root and atomic transition boundary.
-  Calls are entities inside this aggregate.
-  They have no independent repository.
-  Initial choices belong to this Session.
-  Later Profile changes do not replace them.
-  Changed defaults alone do not prevent restoration.
-  All related Events and Calls have the same owner.
-end note
-note bottom of Dependency
-  Exactly one prerequisite, not all three kinds.
-  It must already be known in the same Session.
-  Child and parent dependencies obey ownership
-  and ordering rules; they cannot form a cycle.
-  Completion need not mean success or permission.
-end note
-note right of Call
-  Exactly one work kind: Model Call or Tool Call.
-  Child Call is a parent/child role,
-  not a third subtype alongside Model Call and Tool Call.
-  Each child returns to its immediate parent.
-  Waiting for prerequisites and Unresolved outcome
-  are derived states, not additional objects.
-  An unresolved-outcome record is not a self-dependency.
-end note
-note bottom of ToolProposal
-  The origin is (Model Call, proposal identity).
-  Different responses may reuse a proposal identity.
-  Acceptance establishes at most one Call per origin.
-  Call identity is not the proposal's identity scope.
-end note
-note bottom of ToolReceipt
-  A report is a value object, not an Event or Final result.
-  Rejected reports do not consume the assignment.
-end note
-note bottom of OutcomeConfirmation
-  Must be explicitly authorized.
-  Cannot replace a definitive received result
-  or an existing Final result.
-end note
 
 legend bottom
-  Aggregate root: owns atomic changes and aggregate identity.
-  Entity: has work identity and a lifecycle within its Session.
-  Value object: describes configuration, a proposal, report or decision.
-  Domain event: immutable record; acceptance adds it to Session history.
-  A record's identity does not make it an independently mutable entity.
+  All Calls belong to Session; derivation is not nested ownership.
+  Model and Tool Calls can each derive Model or Tool Calls.
+  A source/position/key resolves one logical request across re-entry.
+  Before/executing results return to their bound processing point.
+  Completed-result work returns to the source result's recipient.
+  No separate Call wait/resume record or core Question/Answer type is needed.
+  Inquiry and approval are ordinary builtin extension capabilities.
+  Durable recovery does not introduce another domain state.
+  All external inputs and execution reports arrive as identified Input events.
+  Inbox admission is distinct from acceptance into domain history.
 endlegend
 @enduml

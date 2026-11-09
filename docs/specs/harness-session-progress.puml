@@ -1,59 +1,70 @@
 @startuml harness_session_progress
-title Core process - continuing a Session across model, tool and child work
+title Continuing a Session - derived work and model-result tools
 !pragma useVerticalIf on
 skinparam shadowing false
 
 ' @contract session SES-001
 start
-:Use this Session's initial choices\nand accepted Events;
+:Use Session choices and accepted history;
+' @contract-end
+' @contract turn RUN-006
+:Restore runtime turn budget;
+if (Turn exhausted and no new input?) then (yes)
+  :Remain idle without reopening or failing Calls;
+  stop
+endif
+' @contract-end
+' @contract proposals CAL-002 DEP-002
+while (Interaction needs more work?) is (yes)
+  if (Completed model has\nunaccepted Tool proposals?) then (yes)
+    :Accept Tool requests with result origins;\nsource model stays completed;
 ' @contract-end
 ' @contract select CAL-001 DEP-003
-while (Current interaction still needs work?) is (yes)
-  partition "Select work" {
-  if (Unfinished Calls exist?) then (yes)
-    :Select the owning continuation\nor its eligible Child Call;
+  elseif (Eligible unfinished Call exists?) then (yes)
+    :Select Call without outstanding work\naddressed to its processing points;
 ' @contract-end
-' @contract proposals CAL-002
-  elseif (Root Model Call has\nunrequested Tool proposals?) then (yes)
-    :Accept the next proposed Tool Call request\nwith its original input;
-' @contract-end
-' @contract conversation MOD-001
-  else (conversation\nneeds a response)
-    :Accept a Model Call request\nusing the selected conversation;
-  endif
-  }
-' @contract-end
-' @contract progress CAL-001 DEP-003
-  partition "Advance work and route the result" {
-  :Advance the selected Call\nusing the Call progress process;
-  if (Required child work became eligible?) then (yes)
-    :Continue with that child\nbefore executing its parent;
-  elseif (Call has a Final result?) then (yes)
-' @contract-end
-' @contract return DEP-003 MOD-001
-    if (Child Call?) then (yes)
-      :Return the result only\nto its immediate parent;
-    else (root work)
-      :Make the result available\nto the Session conversation;
-    endif
+' @contract conversation MOD-001 MOD-002
+  elseif (Conversation needs a response\nand tool results are complete?) then (yes)
+    :Accept next Model Call with fixed input;
 ' @contract-end
 ' @contract suspend DEP-003 RUN-004
-  else (cannot proceed now)
-    :Retain unfinished work for Answers,\nTool receipts or Outcome confirmation;
+  else (no eligible work)
+    :Retain requests and results;\nwait for receipts or durable recovery;
     stop
   endif
-  }
+' @contract-end
+' @contract progress CAL-001 DEP-003
+  :Advance selected Call;\nnew derived requests imply blocking;
+' @contract-end
+' @contract return DEP-003 MOD-001
+  if (New Final result?) then (yes)
+    :Resolve recipient through origin;\nresult-origin work inherits source recipient;
+    if (Recipient is a processing point?) then (yes)
+      :Expose result only to that point;\nadvance its proposals before re-entry;
+    else (conversation recipient)
+      :Expose result to conversation progression;
+    endif
+  endif
+' @contract-end
+' @contract limit RUN-006
+  :Account for the advancement in this turn;
+  if (Turn limit reached?) then (yes)
+    :Commit user-facing limit notification;\nenter idle and preserve remaining work;
+    stop
+  endif
 endwhile (no)
 ' @contract-end
 ' @contract continuing SES-001
-:Await further input\nwithout closing the Session;
+:Await further input without closing Session;
 stop
 ' @contract-end
 
 legend bottom
-  Root model results may suggest Tool proposals.
-  Reject a new root Model Call until all proposed tools finish.
-  A child result is not a root conversation response.
-  Completing one interaction does not finish the Session.
+  One Model Call produces one logical output.
+  Its result may derive multiple Tool Calls without reopening it.
+  Tool results feed a subsequent Model Call, not a mutable earlier input.
+  Approval inquiry results remain local to the approval processing point.
+  A new Input event, including explicit resume, permits another bounded turn.
+  The limit notification and old unfinished work do not self-resume.
 endlegend
 @enduml

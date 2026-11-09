@@ -20,7 +20,7 @@ Service -> Service : validate authority and browser origin\nbefore looking up ta
 
 ' @contract routing SVC-002
 Client -> Service : select Service URL, Runtime name\nand Session identity
-Service -> Service : resolve a host-owned initialized Runtime\nshared across clients
+Service -> Service : resolve a host-owned started Runtime\nshared across clients
 ' @contract-end
 
 == REST commands and queries ==
@@ -30,6 +30,24 @@ Service -> Service : validate declared request shape
 Service -> Runtime : delegate Harness operation
 Runtime --> Service : detached state/history or explicit rejection
 Service --> Client : 201 / 200 data or 400 / 404 / 409 error\ntransport success != Call success
+' @contract-end
+' @contract resume SVC-001 RUN-006 RUN-011
+Client -> Service : POST continuations {optional input_id}\nexplicit resume without a new prompt
+Service -> Runtime : admit ResumeRequestedEvent through durable ingress
+Runtime --> Service : admission / detached state
+note over Service, Runtime
+  Resume or another new Input event permits a new bounded turn.
+  Limit notifications inform clients but never self-resume.
+  Repeated input_id does not grant another turn.
+end note
+' @contract-end
+' @contract activation RUN-011 RUN-012
+Service -> Runtime : start on host startup / close on host shutdown
+note over Service, Runtime
+  Host startup starts automatic activation and restart recovery.
+  Commands admit events; the request task does not own execution.
+  Host shutdown stops local workers without deleting durable work.
+end note
 ' @contract-end
 
 == Subscribe, catch up, then apply live Events ==
@@ -56,7 +74,7 @@ end note
 ' @contract failure SVC-004
 Client -> Service : disconnect during admitted execution
 Service -> Runtime : retain host-owned execution
-Runtime --> Service : finish or record interrupted/uncertain state\nunder Harness rules
+Runtime --> Service : completed result or unfinished work\nwith execution-layer recovery information
 Service -> Service : log unexpected errors; never fabricate success
 Client -> Service : inspect durable outcome\nafter an ambiguous response
 Service --> Client : state, or generic internal_error for handler failure

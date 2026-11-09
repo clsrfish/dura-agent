@@ -294,7 +294,7 @@ def test_session_completes_proposed_tools_before_model_continuation_and_accepts_
         results.append(result)
         session = session.accept(result)
     continuation = session.next_request()
-    assert continuation.kind == "model" and continuation.parent_request_id is None
+    assert continuation.kind == "model" and continuation.origin is None
     session = session.accept(continuation)
     prepared = prepare_model_input(continuation, session, ())
     assert prepared.events == (message, response, *results)

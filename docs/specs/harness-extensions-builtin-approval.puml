@@ -1,0 +1,51 @@
+@startuml harness_extensions_builtin_approval
+' @boundary extension
+' @role Inquiry tool
+' @role Tool approval
+title Builtin inquiry and approval - ordinary derived Tool Calls
+autonumber
+hide footbox
+skinparam shadowing false
+participant "CallContext\noriginal tool T" as Context
+participant "Tool approval\nbuiltin before interceptor" as Approval
+participant "Inquiry tool\nordinary tool Q" as Inquiry
+actor "Host / user" as Human
+
+' @contract approval EXT-007
+Context -> Approval : assess fixed tool and arguments\nwith local derived results
+alt No approval needed
+  Approval --> Context : Continue
+else Approval required and no result yet
+  Approval --> Context : Await inquiry request\nsource T / before / approval / stable key
+' @contract-end
+' @contract derive DEP-003 EXT-007
+  Context -> Inquiry : accepted ordinary Tool request\nthen assignment
+  note over Context
+    The request itself blocks T.
+    No second wait record.
+    Original tool T is not assigned yet.
+  end note
+' @contract-end
+' @contract inquiry DEP-005 EXT-007
+  Inquiry -> Human : display prompt using host executor
+  Human --> Inquiry : typed answer
+  Inquiry --> Context : ordinary Tool receipt\nvalidate then accept Final result
+' @contract-end
+' @contract resume POL-001 EXT-007
+  Context -> Approval : re-enter before chain\nsame inquiry identity and local result
+  alt Answer allows execution
+    Approval --> Context : Continue through remaining Policy
+  else Answer denies or inquiry failed
+    Approval --> Context : Reject original tool T
+  end
+end
+' @contract-end
+
+legend bottom
+  Implemented by duraagent-harness-extensions-builtin, not Harness core.
+  Inquiry success means information was obtained, not permission granted.
+  The extension prevents recursive approval of its own inquiry.
+  The same tool proposed by a model returns to the conversation recipient.
+  Core never branches on the tool name or parses approval payloads.
+endlegend
+@enduml
