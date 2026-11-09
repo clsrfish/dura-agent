@@ -48,10 +48,137 @@ def diagram_boundary(text):
     declarations = re.findall(r"^' @boundary (.+)$", text, re.MULTILINE)
     assert len(declarations) <= 1, "Duplicate diagram boundary"
     boundary = declarations[0] if declarations else "domain"
-    assert boundary in {"domain", "extension", "architecture"}, (
+    assert boundary in {"domain", "execution", "extension", "architecture", "builtin"}, (
         f"Unknown diagram boundary: {boundary}"
     )
     return boundary
+
+
+def diagrams(root):
+    return {
+        path.relative_to(root).with_suffix("").as_posix(): path
+        for path in sorted(root.rglob("*.puml"))
+    }
+
+
+def assert_diagram_scope(name, text):
+    owner, separator, filename = name.rpartition("/")
+    assert separator and owner, f"Diagram needs an owning directory: {name}"
+    assert filename.rsplit(".", 1)[-1] in {
+        "class",
+        "state",
+        "activity",
+        "sequence",
+        "component",
+    }, f"Diagram needs an explicit type suffix: {name}"
+    if name.startswith("harness/"):
+        assert owner in {
+            "harness/domain",
+            "harness/execution",
+            "harness/runtime",
+            "harness/extensions",
+        }, f"Unknown Harness responsibility: {owner}"
+    if owner == "harness/runtime":
+        assert filename.rsplit(".", 1)[0] not in {
+            "session-execution",
+            "call-execution",
+            "execution-recovery",
+        }, "Session execution belongs in harness/execution, not runtime coordination"
+    if name.startswith(("harness/", "architecture/layers.")):
+        concrete = re.search(
+            r"\b(inquire|inquiry|approval|builtin|sqlite|copilot|arithmetic)\b",
+            text,
+            re.IGNORECASE,
+        )
+        assert concrete is None, f"Concrete capability in core diagram: {name}: {concrete}"
+    if name.startswith("harness/extensions/"):
+        assert diagram_boundary(text) == "extension", "Core extension boundary is required"
+    if name.startswith("extensions/builtin/"):
+        assert diagram_boundary(text) == "builtin", "Concrete builtin boundary is required"
+
+
+def assert_requirement_ownership(name, regions):
+    families = {requirement.split("-", 1)[0] for ids in regions.values() for requirement in ids}
+    if name.startswith("harness/domain/"):
+        assert families <= {"SES", "CAL", "DEP", "EVT", "MOD", "POL", "PRO"}, (
+            "Domain diagrams must describe pure domain behavior"
+        )
+    if name.startswith("harness/runtime/"):
+        assert not families & {"CAL", "DEP", "MOD", "POL"}, (
+            "Runtime coordination must delegate Session and Call semantics"
+        )
+
+
+def assert_diagram_type(name, text):
+    kind = name.rsplit(".", 1)[-1]
+    patterns = {
+        "class": r"^\s*(?:abstract )?class\s",
+        "activity": r"^\s*start\s*$",
+        "sequence": r"^\s*(?:actor|participant)\s",
+    }
+    if kind in patterns:
+        present = {
+            shape for shape, pattern in patterns.items() if re.search(pattern, text, re.MULTILINE)
+        }
+        assert present == {kind}, f"Diagram notation must match its type suffix: {name}: {present}"
+
+
+def model_members(sources):
+    model = {}
+    for name, text in sources.items():
+        if not name.endswith(".class"):
+            continue
+        current = None
+        for line in text.splitlines():
+            declaration = re.match(
+                r'\s*(?:abstract )?class\s+(?:"([^"]+)"|(\w+))[^{}]*\{\s*$',
+                line,
+            )
+            if declaration:
+                current = declaration[1] or declaration[2]
+                assert current not in model, f"Duplicate model class: {current}"
+                model[current] = (name, {})
+            elif line.strip() == "}":
+                current = None
+            elif current is not None:
+                member = re.match(r"\s*(?:\{field\}\s*)?[+#~-]?(\w+)(\([^)]*\))?\s*:", line)
+                if member:
+                    declarations = model[current][1]
+                    assert member[1] not in declarations, (
+                        f"Duplicate model member: {current}.{member[1]}"
+                    )
+                    declarations[member[1]] = member[2] is not None
+    return model
+
+
+def assert_model_references(name, text, model):
+    active = None
+    linked = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("' @contract "):
+            active = stripped.removeprefix("' @contract ").split()[0]
+            linked = False
+        elif stripped == "' @contract-end":
+            if name.endswith(".activity"):
+                assert linked, f"Activity region lacks a visible model member: {name}:{active}"
+            active = None
+        if stripped.startswith("'"):
+            continue
+        for reference in re.finditer(r'""([^".\n]+)\.(\w+)(\([^"\n]*\))?""', line):
+            owner, member, invocation = reference.groups()
+            assert owner in model, f"Undefined model class: {owner}"
+            declaration, members = model[owner]
+            assert member in members, f"Undefined model member: {owner}.{member}"
+            assert members[member] == (invocation is not None), (
+                f"Attribute/operation mismatch: {owner}.{member}"
+            )
+            if name.startswith("harness/domain/"):
+                assert declaration.startswith("harness/domain/"), (
+                    f"Domain behavior references a non-domain member: {owner}.{member}"
+                )
+            if active is not None:
+                linked = True
 
 
 def assert_preview_boundaries(text):
@@ -121,7 +248,7 @@ def scenarios(root=SCENARIOS):
             ):
                 cases[f"{path.relative_to(root).as_posix()}::{node.name}"] = {
                     name: markers(node, name)
-                    for name in ("spec", "terms", "mechanism", "architecture", "diagram")
+                    for name in ("spec", "terms", "mechanism", "architecture", "builtin", "diagram")
                 }
     return cases
 
@@ -261,20 +388,34 @@ def test_vocabulary_and_diagrams_have_requirement_aligned_behavioral_evidence():
     text = SPEC.read_text()
     requirements = set(re.findall(r"^### ([A-Z]+-\d{3})\b", text, re.MULTILINE))
     terms = vocabulary(text, requirements)
-    mechanisms = vocabulary(text, requirements, heading="Extension mechanism")
+    extensions = vocabulary(text, requirements, heading="Extension mechanism")
+    execution = vocabulary(text, requirements, heading="Execution mechanism")
     architecture = vocabulary(text, requirements, heading="Architecture vocabulary")
-    files = sorted(SPEC.parent.glob("*.puml"))
-    links = set(re.findall(r"\]\(([^()/]+\.puml)\)", text))
-    assert {path.name for path in files} == links, "Document and diagram inventory disagree"
+    builtin = vocabulary(text, requirements, heading="Builtin extension vocabulary")
+    files = diagrams(SPEC.parent)
+    links = set(re.findall(r"\]\(([^()]+\.puml)\)", text))
+    assert {name + ".puml" for name in files} == links, "Document and diagram inventory disagree"
     regions = {}
-    vocabularies = {"domain": terms, "extension": mechanisms, "architecture": architecture}
+    vocabularies = {
+        "domain": terms,
+        "extension": extensions,
+        "execution": execution,
+        "architecture": architecture,
+        "builtin": builtin,
+    }
     names = [name for definitions in vocabularies.values() for name in definitions]
     assert len(names) == len(set(names)), "Vocabulary boundaries must stay distinct"
     modeled = {boundary: set() for boundary in vocabularies}
-    for path in files:
-        source = path.read_text()
+    sources = {name: path.read_text() for name, path in files.items()}
+    model = model_members(sources)
+    for name, source in sources.items():
+        assert_diagram_scope(name, source)
+        assert_diagram_type(name, source)
+        assert_model_references(name, source, model)
         boundary = diagram_boundary(source)
-        regions.update(diagram_regions(path.stem, source, requirements, vocabularies[boundary]))
+        contracts = diagram_regions(name, source, requirements, vocabularies[boundary])
+        assert_requirement_ownership(name, contracts)
+        regions.update(contracts)
         modeled[boundary].update(diagram_concepts(source))
     declarations = public_contracts(text, regions)
     for path in sorted(SCENARIOS.rglob("*.py")):
@@ -286,18 +427,215 @@ def test_vocabulary_and_diagrams_have_requirement_aligned_behavioral_evidence():
         assert not missing, f"Unmodeled {boundary} terms: {missing}"
     cases = scenarios()
     assert_evidence(terms, cases, "terms")
-    assert_evidence(mechanisms, cases, "mechanism")
+    assert_evidence(extensions | execution, cases, "mechanism")
     assert_evidence(architecture, cases, "architecture")
+    assert_evidence(builtin, cases, "builtin")
     assert_evidence(regions, cases, "diagram")
 
 
 @pytest.mark.spec("GOV-001")
 def test_diagram_annotations_preserve_the_complete_editor_preview():
     """Given diagram annotations, when an editor locates the diagram, then no content is cut off."""
-    files = sorted(SPEC.parent.glob("*.puml"))
+    files = diagrams(SPEC.parent)
     assert files
-    for path in files:
+    identities = []
+    for path in files.values():
         assert_preview_boundaries(path.read_text())
+        identities.append(path.read_text().splitlines()[0])
+    assert len(identities) == len(set(identities)), "Diagram output identities must be unique"
+
+
+@pytest.mark.spec("GOV-001")
+def test_nested_diagrams_with_matching_basenames_keep_distinct_anchors(tmp_path):
+    """Given matching diagram basenames, when discovered recursively, then retain both owners."""
+    source = (
+        "@startuml example\n"
+        "' @contract relationship SES-001\n"
+        "Session --> Call\n"
+        "' @contract-end\n"
+        "@enduml\n"
+    )
+    for owner in ("harness/domain", "harness/extensions"):
+        path = tmp_path / owner / "model.class.puml"
+        path.parent.mkdir(parents=True)
+        path.write_text(source)
+    files = diagrams(tmp_path)
+    assert set(files) == {
+        "harness/domain/model.class",
+        "harness/extensions/model.class",
+    }
+    regions = {}
+    for name, path in files.items():
+        regions.update(diagram_regions(name, path.read_text(), {"SES-001"}, {"Session", "Call"}))
+    assert set(regions) == {
+        "harness/domain/model.class:relationship",
+        "harness/extensions/model.class:relationship",
+    }
+
+
+@pytest.mark.spec("GOV-001")
+@pytest.mark.parametrize(
+    "concrete", ["Inquiry tool", "Tool approval", "SQLite", "Copilot", "builtin"]
+)
+def test_core_diagrams_cannot_embed_concrete_capabilities(concrete):
+    """Given an implementation detail in a core view, when validating scope, then reject it."""
+    with pytest.raises(AssertionError, match="Concrete capability"):
+        assert_diagram_scope("harness/execution/call-execution.activity", f":Use {concrete};")
+
+
+@pytest.mark.spec("GOV-001")
+@pytest.mark.parametrize("name", ["harness-call-progress", "harness/runtime/call-progress"])
+def test_diagram_names_require_ownership_and_type(name):
+    """Given an ambiguous diagram name, when validating its path, then require owner and type."""
+    with pytest.raises(AssertionError, match="Diagram needs"):
+        assert_diagram_scope(name, "")
+
+
+@pytest.mark.spec("GOV-001")
+@pytest.mark.parametrize(
+    "name",
+    [
+        "harness/runtime/session-execution.activity",
+        "harness/runtime/call-execution.activity",
+        "harness/runtime/execution-recovery.sequence",
+        "harness/runtime/execution-recovery.activity",
+        "harness/misc/session.activity",
+    ],
+)
+def test_harness_views_have_explicit_responsibility_owners(name):
+    """Given execution under runtime or an unknown owner, when checking scope, then reject it."""
+    with pytest.raises(AssertionError, match=r"execution belongs|Unknown Harness responsibility"):
+        assert_diagram_scope(name, "")
+
+
+@pytest.mark.spec("GOV-001")
+@pytest.mark.parametrize(
+    ("name", "requirement"),
+    [
+        ("harness/domain/session-progress.activity", "RUN-006"),
+        ("harness/domain/session-progress.activity", "EXT-004"),
+        ("harness/runtime/session-activation.sequence", "CAL-001"),
+        ("harness/runtime/session-activation.sequence", "DEP-003"),
+        ("harness/runtime/session-activation.sequence", "MOD-002"),
+        ("harness/runtime/session-activation.sequence", "POL-001"),
+    ],
+)
+def test_diagram_requirements_preserve_domain_and_coordination_boundaries(name, requirement):
+    """Given a misplaced responsibility, when tracing its requirements, then reject the diagram."""
+    with pytest.raises(AssertionError, match=r"pure domain behavior|must delegate"):
+        assert_requirement_ownership(name, {"region": {requirement}})
+
+
+@pytest.mark.spec("GOV-001")
+@pytest.mark.parametrize("kind", ["class", "activity", "sequence"])
+@pytest.mark.parametrize(
+    ("notation", "source"),
+    [
+        ("class", "class Session"),
+        ("activity", "start\n:Choose next work;\nstop"),
+        ("sequence", "participant Session\nparticipant Caller\nCaller -> Session : accept"),
+    ],
+)
+def test_diagram_type_suffix_matches_its_notation(kind, notation, source):
+    """Given a typed diagram name, when its notation differs, then reject the mislabeled view."""
+    if kind == notation:
+        assert_diagram_type(f"harness/domain/example.{kind}", source)
+    else:
+        with pytest.raises(AssertionError, match="notation must match"):
+            assert_diagram_type(f"harness/domain/example.{kind}", source)
+
+
+@pytest.mark.spec("GOV-001")
+@pytest.mark.parametrize(
+    ("reference", "error"),
+    [
+        ("Call.request", None),
+        ("Call.recipient", None),
+        ("Session.next_request()", None),
+        ("Call.received(point)", None),
+        ("Tool assignment.terms", None),
+        ("Executor.run()", "Undefined model class"),
+        ("Call.blocked", "Undefined model member"),
+        ("Call.request()", "Attribute/operation mismatch"),
+        ("Session.next_request", "Attribute/operation mismatch"),
+    ],
+)
+def test_behavioral_views_reuse_declared_model_members(reference, error):
+    """Given structural members, when behavior references drift, then reject the mismatched view."""
+    model = model_members(
+        {
+            "harness/domain/model.class": (
+                "class Session {\nnext_request(): Call request?\n}\n"
+                "abstract class Call {\nrequest: Call request\n"
+                "{field} recipient: (Call, status, point)?\nreceived(point): Call[*]\n}\n"
+                'class "Tool assignment" as Assignment {\nterms: response terms\n}\n'
+            )
+        }
+    )
+    for kind in ("activity", "sequence"):
+        source = f'\' @contract select CAL-001\n:Use ""{reference}"";\n\' @contract-end\n'
+        if error is None:
+            assert_model_references(f"harness/domain/example.{kind}", source, model)
+        else:
+            with pytest.raises(AssertionError, match=error):
+                assert_model_references(f"harness/domain/example.{kind}", source, model)
+
+
+@pytest.mark.spec("GOV-001")
+@pytest.mark.parametrize(
+    "body",
+    [":Select eligible work;", '\' ""Call.request""\n:Select eligible work;'],
+)
+def test_activity_regions_need_visible_model_references(body):
+    """Given prose or comment-only links, when checked, then reject missing visible members."""
+    model = model_members({"harness/domain/model.class": "class Call {\nrequest: Call request\n}"})
+    source = f"' @contract select CAL-001\n{body}\n' @contract-end\n"
+    with pytest.raises(AssertionError, match="lacks a visible model member"):
+        assert_model_references("harness/domain/example.activity", source, model)
+
+
+@pytest.mark.spec("GOV-001")
+@pytest.mark.parametrize(
+    ("source", "error"),
+    [
+        ("class Call {\n}\nclass Call {\n}", "Duplicate model class"),
+        ("class Call {\nrequest: Event\nrequest(): Event\n}", "Duplicate model member"),
+    ],
+)
+def test_model_members_have_one_structural_definition(source, error):
+    """Given duplicate structural definitions, when views are linked, then reject ambiguity."""
+    with pytest.raises(AssertionError, match=error):
+        model_members({"harness/domain/model.class": source})
+
+
+@pytest.mark.spec("GOV-001")
+def test_execution_members_cannot_leak_into_domain_behavior():
+    """Given an execution port, when used as a domain action, then reject the ownership leak."""
+    model = model_members(
+        {"harness/execution/contracts.class": "class RuntimeStore {\nappend(events): void\n}"}
+    )
+    source = '\' @contract select CAL-001\n:""RuntimeStore.append(events)"";\n\' @contract-end\n'
+    with pytest.raises(AssertionError, match="non-domain member"):
+        assert_model_references("harness/domain/example.activity", source, model)
+    with pytest.raises(AssertionError, match="undefined vocabulary term"):
+        diagram_regions("domain", "class TurnState", {"RUN-006"}, {"Session", "Call"})
+
+
+@pytest.mark.spec("GOV-001")
+def test_builtin_capabilities_are_not_core_extension_interfaces():
+    """Given a builtin capability in a core contract view, when cross-checked, then reject it."""
+    with pytest.raises(AssertionError, match="undefined vocabulary term"):
+        diagram_regions(
+            "harness/extensions/contracts.class",
+            'class "Inquiry tool"',
+            {"EXT-004"},
+            {"Interceptor", "CallContext"},
+        )
+    with pytest.raises(AssertionError, match="builtin boundary"):
+        assert_diagram_scope(
+            "extensions/builtin/tool-approval.sequence",
+            "' @boundary extension",
+        )
 
 
 @pytest.mark.spec("GOV-001")
@@ -357,7 +695,7 @@ def test_diagram_drift_is_rejected(text, message):
 
 
 @pytest.mark.spec("GOV-001")
-@pytest.mark.parametrize("marker", ["terms", "mechanism", "architecture", "diagram"])
+@pytest.mark.parametrize("marker", ["terms", "mechanism", "architecture", "builtin", "diagram"])
 @pytest.mark.parametrize("fault", ["missing-case", "unknown-name", "unrelated-rule"])
 def test_traceability_drift_is_rejected(marker, fault):
     """Given broken scenario evidence, when vocabulary or diagram links are checked, then reject."""
@@ -446,7 +784,8 @@ def test_test_code_cannot_silently_define_the_production_model(source):
     """Given an undeclared API or implementation dependency, when linked, then reject it."""
     with pytest.raises(AssertionError):
         assert_public_imports(
-            ast.parse(source), {"duraagent.harness.domain.Session": "harness-domain-model:events"}
+            ast.parse(source),
+            {"duraagent.harness.domain.Session": "harness/domain/model.class:events"},
         )
 
 
@@ -454,7 +793,7 @@ def test_test_code_cannot_silently_define_the_production_model(source):
 @pytest.mark.parametrize(
     "row",
     [
-        "| duraagent.harness.domain.Session | | harness-domain-model:events |",
+        "| duraagent.harness.domain.Session | | harness/domain/model.class:events |",
         "| duraagent.harness.domain.Session | Own accepted Events | missing:anchor |",
     ],
 )
@@ -462,5 +801,6 @@ def test_public_contracts_need_a_role_and_real_model_anchor(row):
     """Given an unjustified declaration, when inspected, then reject the public contract."""
     with pytest.raises(AssertionError, match="Unmodeled public contract"):
         public_contracts(
-            "## Public behavior contracts\n" + row, {"harness-domain-model:events": {"SES-001"}}
+            "## Public behavior contracts\n" + row,
+            {"harness/domain/model.class:events": {"SES-001"}},
         )

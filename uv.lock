@@ -10,8 +10,10 @@ resolution-markers = [
 [manifest]
 members = [
     "duraagent-clients-cli",
+    "duraagent-clients-web",
     "duraagent-harness",
     "duraagent-harness-extensions-arithmetic",
+    "duraagent-harness-extensions-builtin",
     "duraagent-services",
     "duraagent-services-protocol",
     "duraagent-workspace",
@@ -556,6 +558,11 @@ requires-dist = [
 ]
 
 [[package]]
+name = "duraagent-clients-web"
+version = "0.1.0"
+source = { editable = "packages/duraagent-clients-web" }
+
+[[package]]
 name = "duraagent-harness"
 version = "0.1.0"
 source = { editable = "packages/duraagent-harness" }
@@ -574,6 +581,17 @@ requires-dist = [
 name = "duraagent-harness-extensions-arithmetic"
 version = "0.1.0"
 source = { editable = "packages/duraagent-harness-extensions-arithmetic" }
+dependencies = [
+    { name = "duraagent-harness" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "duraagent-harness", editable = "packages/duraagent-harness" }]
+
+[[package]]
+name = "duraagent-harness-extensions-builtin"
+version = "0.1.0"
+source = { editable = "packages/duraagent-harness-extensions-builtin" }
 dependencies = [
     { name = "duraagent-harness" },
 ]
@@ -622,8 +640,10 @@ source = { virtual = "." }
 [package.dev-dependencies]
 dev = [
     { name = "duraagent-clients-cli" },
+    { name = "duraagent-clients-web" },
     { name = "duraagent-harness" },
     { name = "duraagent-harness-extensions-arithmetic" },
+    { name = "duraagent-harness-extensions-builtin" },
     { name = "duraagent-services", extra = ["copilot"] },
     { name = "duraagent-services-protocol" },
     { name = "hatchling" },
@@ -638,8 +658,10 @@ dev = [
 [package.metadata.requires-dev]
 dev = [
     { name = "duraagent-clients-cli", editable = "packages/duraagent-clients-cli" },
+    { name = "duraagent-clients-web", editable = "packages/duraagent-clients-web" },
     { name = "duraagent-harness", editable = "packages/duraagent-harness" },
     { name = "duraagent-harness-extensions-arithmetic", editable = "packages/duraagent-harness-extensions-arithmetic" },
+    { name = "duraagent-harness-extensions-builtin", editable = "packages/duraagent-harness-extensions-builtin" },
     { name = "duraagent-services", extras = ["copilot"], editable = "packages/duraagent-services" },
     { name = "duraagent-services-protocol", editable = "packages/duraagent-services-protocol" },
     { name = "hatchling", specifier = ">=1.27" },

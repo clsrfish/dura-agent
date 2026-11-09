@@ -1,0 +1,42 @@
+@startuml architecture_packages_component
+title Current package composition - independently installable distributions
+left to right direction
+skinparam componentStyle rectangle
+skinparam shadowing false
+skinparam nodesep 40
+skinparam ranksep 45
+' @boundary architecture
+
+component "Harness\nduraagent.harness" as Harness <<duraagent-harness>>
+component "Client protocol\nduraagent.services.protocol" as Protocol <<duraagent-services-protocol>>
+package "Service\nduraagent.services" as Service <<duraagent-services>> {
+  component "Service\napplication / interfaces / bootstrap" as Host
+  component "Infrastructure adapter\nstorage.sqlite / llm.providers.copilot" as Adapter
+}
+component "Client\nduraagent.clients.cli" as CLI <<duraagent-clients-cli>>
+component "Client\nduraagent.clients.web (shell)" as Web <<duraagent-clients-web>>
+component "Concrete extension\narithmetic" as Arithmetic <<duraagent-harness-extensions-arithmetic>>
+component "Builtin extension\ninquiry / tool approval" as Builtin <<duraagent-harness-extensions-builtin>>
+
+' @contract dependencies ARC-004
+Host --> Harness : versioned dependency
+Host --> Protocol : versioned dependency
+CLI --> Protocol : versioned dependency
+Arithmetic --> Harness : public extension contracts
+Adapter --> Harness : implements ports
+' @contract-end
+' @contract builtin ARC-005
+Builtin --> Harness : public derivation and execution contracts\nno reverse dependency
+' @contract-end
+
+note bottom of Web
+  Empty shell with no dependencies or entry point.
+  Future interaction uses the Service protocol.
+end note
+legend bottom
+  Stereotypes identify the seven published distributions; the uv root is development-only.
+  Shared namespace parents use PEP 420; distributions own disjoint files.
+  Harness and protocol do not install the host, clients or concrete extensions.
+  SQLite and Copilot are current adapter choices, not core architecture requirements.
+endlegend
+@enduml

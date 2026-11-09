@@ -165,13 +165,13 @@ class HttpConnection:
             ),
         )
 
-    async def resume(self, *, session_id: str) -> SessionView:
+    async def resume(self, *, session_id: str, input_id: str | None = None) -> SessionView:
         return cast(
             SessionView,
             await self._request(
                 "POST",
                 self.session_url(session_id) + "/continuations",
-                body={},
+                body={} if input_id is None else {"input_id": input_id},
             ),
         )
 
@@ -188,29 +188,30 @@ class HttpConnection:
             ),
         )
 
-    async def answer(self, *, session_id: str, question_id: str, value: Json) -> SessionView:
+    async def submit_event(self, *, session_id: str, event: dict[str, Json]) -> SessionView:
         return cast(
             SessionView,
             await self._request(
                 "POST",
-                self.session_url(session_id) + f"/questions/{_segment(question_id)}/answers",
-                body={"value": value},
+                self.session_url(session_id) + "/events",
+                body={"event": event},
             ),
         )
 
-    async def confirm(
+    async def submit_tool_result(
         self,
         *,
         session_id: str,
         call_id: str,
-        outcome: Outcome,
+        assignment_id: str,
         result: Json,
+        outcome: Outcome = "succeeded",
     ) -> SessionView:
         return cast(
             SessionView,
             await self._request(
                 "POST",
-                self.session_url(session_id) + f"/calls/{_segment(call_id)}/confirmations",
-                body={"outcome": outcome, "result": result},
+                self.session_url(session_id) + f"/calls/{_segment(call_id)}/receipts",
+                body={"assignment_id": assignment_id, "outcome": outcome, "result": result},
             ),
         )

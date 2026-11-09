@@ -3,14 +3,15 @@ import json
 import sqlite3
 from copy import deepcopy
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 import duraagent.harness.extensions.arithmetic as arithmetic_extension
-from duraagent.harness.domain import ToolProposal
+from duraagent.harness.codec import encode_event
+from duraagent.harness.domain import ToolProposal, UserInputEvent
+from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import (
-    ConfirmationRejectedError,
     ModelResponse,
     RunLeaseLostError,
     SessionNotFoundError,
@@ -31,7 +32,9 @@ async def core(tmp_path):
         provider=MockModelProvider([]),
     )
     await runtime.initialize()
-    return RuntimeEndpoint(runtime), runtime, store
+    await runtime.start()
+    yield RuntimeEndpoint(runtime), runtime, store
+    await runtime.close()
 
 
 @pytest.mark.parametrize(
@@ -41,8 +44,7 @@ async def core(tmp_path):
         ("resume", {}),
         ("status", {}),
         ("history", {}),
-        ("answer", {"question_id": "question", "value": True}),
-        ("confirm", {"call_id": "call", "outcome": "succeeded", "result": "known"}),
+        ("submit_tool_result", {"call_id": "call", "assignment_id": "assignment", "result": {}}),
     ],
 )
 async def test_missing_session_has_one_protocol_code_on_every_operation(core, method, arguments):
@@ -67,11 +69,18 @@ async def test_missing_session_has_one_protocol_code_on_every_operation(core, me
         ("create", {"model": "github_copilot/model", "system_prompt": 7}),
         ("send", {"content": 7}),
         ("send", {"content": "work", "input_id": ""}),
-        ("answer", {"question_id": "", "value": True}),
-        ("answer", {"question_id": "question", "value": float("nan")}),
-        ("confirm", {"call_id": "", "outcome": "succeeded", "result": "known"}),
-        ("confirm", {"call_id": "call", "outcome": "unknown", "result": "known"}),
-        ("confirm", {"call_id": "call", "outcome": "succeeded", "result": float("inf")}),
+        ("resume", {"input_id": ""}),
+        ("submit_event", {"event": {}}),
+        ("submit_tool_result", {"call_id": "", "assignment_id": "assignment", "result": "known"}),
+        ("submit_tool_result", {"call_id": "call", "assignment_id": "", "result": "known"}),
+        (
+            "submit_tool_result",
+            {
+                "call_id": "call",
+                "assignment_id": "assignment",
+                "result": float("inf"),
+            },
+        ),
     ],
 )
 async def test_invalid_request_values_are_rejected_before_storage(
@@ -121,19 +130,69 @@ async def test_binding_mismatch_does_not_prevent_inspection_or_admit_input(core)
     with pytest.raises(RequestError) as caught:
         await differently_bound.send(session_id="session", content="Do not admit")
     assert caught.value.code == "binding_mismatch"
+    with pytest.raises(RequestError) as generic:
+        await differently_bound.submit_event(
+            session_id="session",
+            event=json.loads(encode_event(UserInputEvent(session_id="session", content="Work"))),
+        )
+    assert generic.value.code == "binding_mismatch"
     assert await store.pending_inputs(session_id="session") == ()
 
 
-async def test_closed_or_foreign_question_has_an_explicit_code(core):
+@pytest.mark.parametrize("operation", ["send", "submit_event", "submit_tool_result"])
+async def test_ingress_does_not_reclassify_corrupt_stored_state(core, monkeypatch, operation):
+    endpoint, _, store = core
+    await endpoint.create(session_id="session", model="model")
+    failure = ValueError("Invalid persisted aggregate")
+    monkeypatch.setattr(store, "_session", Mock(side_effect=failure))
+    arguments = {
+        "send": {"content": "Work"},
+        "submit_event": {
+            "event": json.loads(encode_event(UserInputEvent(session_id="session", content="Work"))),
+        },
+        "submit_tool_result": {
+            "call_id": "call",
+            "assignment_id": "assignment",
+            "result": {"answer": True},
+        },
+    }[operation]
+    with pytest.raises(ValueError) as caught:
+        await getattr(endpoint, operation)(session_id="session", **arguments)
+    assert caught.value is failure
+    assert await store.pending_inputs(session_id="session") == ()
+
+
+async def test_invalid_prior_queued_input_is_not_reclassified_as_new_input_rejection(
+    core, monkeypatch
+):
+    endpoint, _, store = core
+    await endpoint.create(session_id="session", model="model")
+    before = await store.read_history(session_id="session")
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            store,
+            "_pending_inputs",
+            lambda connection, session_id: (UserInputEvent(session_id="foreign", content="Wrong"),),
+        )
+        with pytest.raises(ValueError) as caught:
+            await endpoint.send(session_id="session", content="Work")
+        assert type(caught.value) is ValueError
+    assert await store.read_history(session_id="session") == before
+    assert await store.pending_inputs(session_id="session") == ()
+
+
+async def test_unknown_assignment_has_an_explicit_code(core):
     endpoint, _, store = core
     await endpoint.create(session_id="session", model="github_copilot/model")
     with pytest.raises(RequestError) as caught:
-        await endpoint.answer(session_id="session", question_id="not-open", value=True)
-    assert caught.value.code == "question_not_open"
+        await endpoint.submit_tool_result(
+            session_id="session", call_id="call", assignment_id="not-open", result={"answer": True}
+        )
+    assert caught.value.code == "invalid_request"
     assert await store.pending_inputs(session_id="session") == ()
 
 
-async def test_confirmation_rejection_preserves_state_and_allows_correct_confirmation(core):
+async def test_nondefinitive_model_report_cannot_be_exposed_as_a_final_result(core):
     endpoint, runtime, store = core
     runtime.provider = MockModelProvider(
         [
@@ -146,47 +205,25 @@ async def test_confirmation_rejection_preserves_state_and_allows_correct_confirm
         ]
     )
     await endpoint.create(session_id="session", model="github_copilot/model")
-    report = await endpoint.send(session_id="session", content="work")
-    assert report["state"] == "unresolved"
-    call_id = report["active_calls"][0]["call_id"]
-    before = await store.read_history(session_id="session")
-    with pytest.raises(RequestError) as caught:
-        await endpoint.confirm(
-            session_id="session",
-            call_id=call_id,
-            outcome="succeeded",
-            result=5,
-        )
-    assert caught.value.code == "confirmation_rejected"
-    assert isinstance(caught.value.__cause__, ConfirmationRejectedError)
-    assert await store.read_history(session_id="session") == before
-    confirmed = await endpoint.confirm(
-        session_id="session",
-        call_id=call_id,
-        outcome="succeeded",
-        result="known answer",
-    )
-    assert confirmed["state"] == "idle"
-    assert confirmed["latest_model_result"]["content"] == "known answer"
+    with pytest.raises(ValueError, match="not definitive"):
+        await endpoint.send(session_id="session", content="work")
+    report = await endpoint.status(session_id="session")
+    assert report["state"] == "failed"
+    assert report["active_calls"] == []
+    assert report["latest_model_result"]["content"] is None
+    assert "not definitive" in report["latest_model_result"]["error"]
+    assert await store.pending_inputs(session_id="session") == ()
     assert len(runtime.provider.requests) == 1
 
 
-async def test_busy_run_stays_pending_but_confirmation_reports_execution_conflict(core):
+async def test_busy_run_stays_pending_and_keeps_both_inputs(core):
     endpoint, runtime, store = core
     await endpoint.create(session_id="session", model="github_copilot/model")
     await runtime.submit_message(session_id="session", content="work", event_id="input")
     assert await store.acquire_run(session_id="session", owner="other", lease_seconds=60)
     try:
         assert (await endpoint.resume(session_id="session"))["state"] == "pending"
-        with pytest.raises(RequestError) as caught:
-            await endpoint.confirm(
-                session_id="session",
-                call_id="call",
-                outcome="succeeded",
-                result="known",
-            )
-        assert caught.value.code == "execution_conflict"
-        assert isinstance(caught.value.__cause__, RunLeaseLostError)
+        assert len(await runtime.store.pending_inputs(session_id="session")) == 2
     finally:
         await store.release_run(session_id="session", owner="other")
 
@@ -194,7 +231,8 @@ async def test_busy_run_stays_pending_but_confirmation_reports_execution_conflic
 async def test_run_lease_loss_is_reported_without_retrying(core, monkeypatch):
     endpoint, runtime, _ = core
     execute = AsyncMock(side_effect=RunLeaseLostError("Lease expired"))
-    monkeypatch.setattr(runtime, "run", execute)
+    await endpoint.create(session_id="session", model="model")
+    monkeypatch.setattr(runtime, "wait_idle", execute)
     with pytest.raises(RequestError) as caught:
         await endpoint.resume(session_id="session")
     assert caught.value.code == "execution_conflict"
@@ -263,9 +301,10 @@ async def test_runtime_endpoint_returns_detached_json_data(tmp_path):
         store=store,
         tool_executions=store,
         provider=provider,
-        extensions=(arithmetic_extension.approved_arithmetic(),),
+        extensions=(arithmetic_extension.arithmetic(), builtin(require_approval=("add",))),
     )
     await runtime.initialize()
+    await runtime.start()
     connection: RuntimeProtocol = RuntimeEndpoint(runtime)
     with pytest.raises(RequestError) as error:
         await connection.send(session_id="missing", content="Do not implicitly create")
@@ -277,8 +316,9 @@ async def test_runtime_endpoint_returns_detached_json_data(tmp_path):
     assert waiting["state"] == "waiting"
     assert json.loads(json.dumps(waiting, allow_nan=False)) == waiting
     original = deepcopy(waiting)
-    waiting["questions"][0]["value"]["arguments"]["left"] = 999
-    waiting["active_calls"][0]["dependencies"].clear()
+    inquiry = next(call for call in waiting["active_calls"] if call["assignment"] is not None)
+    inquiry["assignment"].clear()
+    inquiry["request"].clear()
     waiting["choices"]["model"]["name"] = "changed"
     refreshed = await connection.status(session_id="session")
     original.pop("admission")
@@ -288,3 +328,4 @@ async def test_runtime_endpoint_returns_detached_json_data(tmp_path):
     history[0]["event"].clear()
     assert (await connection.history(session_id="session"))[0]["event"]
     assert len(provider.requests) == 1
+    await runtime.close()

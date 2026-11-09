@@ -56,7 +56,7 @@ class ModelInput:
         if len(sessions) > 1 or pending:
             raise ValueError("Conversation has mixed owners or missing tool results")
         if self.prompt is not None and self.events:
-            raise ValueError("Child input must not inherit conversation")
+            raise ValueError("Processing-local input must not inherit conversation")
         object.__setattr__(self, "events", events)
         object.__setattr__(self, "tools", tuple(revalidated(tool) for tool in self.tools))
         object.__setattr__(self, "model", revalidated(self.model))
@@ -75,21 +75,21 @@ def prepare_model_input(
             raise ValueError("The Session's selected tools are not available")
         tools = tuple(catalog[name] for name in choices)
     events = []
-    if request.parent_request_id is not None:
+    if call.recipient is not None:
         if not request.prompt or not request.prompt.strip():
-            raise ValueError("A child model requires an explicit prompt")
+            raise ValueError("A processing-local model requires an explicit prompt")
     else:
         for event in session.history:
             if event.event_id == request.event_id:
                 break
             if isinstance(event, UserInputEvent) or (
                 isinstance(event, ModelResultEvent | ToolResultEvent)
-                and session.calls[event.call_id].parent is None
+                and session.calls[event.call_id].recipient is None
             ):
                 events.append(event)
     return ModelInput(
         events=tuple(events),
-        prompt=request.prompt if request.parent_request_id is not None else None,
+        prompt=request.prompt if call.recipient is not None else None,
         system_prompt=session.config.system_prompt,
         model=session.config.model,
         tools=tools,

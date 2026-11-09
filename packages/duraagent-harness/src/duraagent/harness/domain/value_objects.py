@@ -5,8 +5,27 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from ._validation import Json, aware_time, finite_json, json_equal, nonblank, valid_schema
+
+if TYPE_CHECKING:
+    from .events import ModelResultEvent
+
+
+@dataclass(frozen=True, kw_only=True)
+class CallOrigin:
+    call_id: str
+    status: str
+    point: str
+    key: str
+
+    def __post_init__(self):
+        nonblank(self.call_id, "source Call")
+        nonblank(self.point, "processing point")
+        nonblank(self.key, "derivation key")
+        if self.status not in {"before", "executing", "completed"}:
+            raise ValueError("Invalid source Call status")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -204,16 +223,41 @@ class ToolReceipt:
 
 
 @dataclass(frozen=True, kw_only=True)
-class OutcomeConfirmation:
+class ModelResponse:
     session_id: str
     call_id: str
-    outcome: str
-    result: Json
+    content: str | None = None
+    outcome: str = "succeeded"
+    error: str | None = None
+    tool_calls: tuple[ToolProposal, ...] = ()
+    stop_reason: str | None = None
 
     def __post_init__(self):
-        nonblank(self.session_id, "Session identity")
-        nonblank(self.call_id, "Call identity")
-        if self.outcome not in {"succeeded", "failed"}:
-            raise ValueError("Confirmation must establish a definitive outcome")
-        finite_json(self.result)
-        object.__setattr__(self, "result", deepcopy(self.result))
+        self._validated_output()
+        object.__setattr__(self, "tool_calls", deepcopy(tuple(self.tool_calls)))
+
+    @property
+    def definitive(self) -> bool:
+        return self.outcome == "failed" or self.stop_reason in {
+            None,
+            "stop",
+            "end_turn",
+            "tool_calls",
+        }
+
+    def final_result(self) -> ModelResultEvent:
+        if not self.definitive:
+            raise ValueError("An incomplete model report is not a Final result")
+        return self._validated_output()
+
+    def _validated_output(self) -> ModelResultEvent:
+        from .events import ModelResultEvent
+
+        return ModelResultEvent(
+            session_id=self.session_id,
+            call_id=self.call_id,
+            outcome=self.outcome,
+            content=self.content,
+            error=self.error,
+            tool_calls=self.tool_calls,
+        )

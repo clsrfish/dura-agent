@@ -14,7 +14,8 @@ from aiohttp import web
 
 from duraagent.clients.cli import console
 from duraagent.clients.cli.transport import HttpConnection
-from duraagent.harness.extensions.arithmetic import approved_arithmetic
+from duraagent.harness.extensions.arithmetic import arithmetic
+from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import RunLeaseLostError, Runtime, create_runtime
 from duraagent.services.infrastructure.llm.providers.copilot import CopilotProvider
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
@@ -29,7 +30,7 @@ async def create_runtimes(locations: Mapping[str, Path]) -> dict[str, Runtime]:
             store=store,
             tool_executions=store,
             provider=CopilotProvider(),
-            extensions=(approved_arithmetic(),),
+            extensions=(arithmetic(), builtin(require_approval=("add",))),
         )
         await runtime.initialize()
         runtimes[name] = runtime

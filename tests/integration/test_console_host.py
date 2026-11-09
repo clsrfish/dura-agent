@@ -178,18 +178,21 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
     )
     assert left["state"] == right["state"] == "waiting"
     assert effects == []
+    left_inquiry = next(call for call in left["active_calls"] if call["assignment"] is not None)
+    right_inquiry = next(call for call in right["active_calls"] if call["assignment"] is not None)
     executing = asyncio.create_task(
-        connections["left"].answer(
+        connections["left"].submit_tool_result(
             session_id="same",
-            question_id=left["questions"][0]["question_id"],
-            value=True,
+            call_id=left_inquiry["call_id"],
+            assignment_id=left_inquiry["assignment"]["record"]["fields"]["event_id"],
+            result={"answer": True},
         )
     )
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
-        await console.run(connections, commands("left resume same", "right status same", "quit"))
+        await console.run(connections, commands("left status same", "right status same", "quit"))
         output = capsys.readouterr().out
-        assert '"state": "pending"' in output and '"state": "waiting"' in output
+        assert output.count('"state": "waiting"') == 2
         assert not executing.done()
     finally:
         release.set()
@@ -198,7 +201,9 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
     await console.run(
         connections,
         commands(
-            f"right answer same {right['questions'][0]['question_id']} false",
+            f"right receipt same {right_inquiry['call_id']} "
+            f"{right_inquiry['assignment']['record']['fields']['event_id']} "
+            """'{"answer":false}'""",
             "quit",
         ),
     )

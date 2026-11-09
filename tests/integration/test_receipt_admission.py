@@ -1,0 +1,183 @@
+import asyncio
+from dataclasses import replace
+from datetime import UTC, datetime
+from threading import Barrier
+
+import pytest
+
+import duraagent.harness.extensions.arithmetic as arithmetic_extension
+from duraagent.clients.cli import console
+from duraagent.harness.domain import ToolProposal, ToolReceipt, ToolReportedEvent
+from duraagent.harness.extensions.builtin import builtin
+from duraagent.harness.runtime import ModelResponse, create_runtime
+from duraagent.harness.runtime._contracts import Admission
+from duraagent.harness.testing import MockModelProvider
+from duraagent.services.application.runtime import RuntimeEndpoint
+from duraagent.services.infrastructure.storage.sqlite import SqliteStore
+from duraagent.services.protocol import RequestError
+
+
+@pytest.fixture
+async def waiting(tmp_path, monkeypatch):
+    effects = []
+    add = arithmetic_extension.add
+
+    async def counted_add(arguments):
+        effects.append((arguments.left, arguments.right))
+        return await add(arguments)
+
+    monkeypatch.setattr(arithmetic_extension, "add", counted_add)
+    store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
+    provider = MockModelProvider(
+        [
+            ModelResponse(
+                session_id="template",
+                call_id="template",
+                content="",
+                tool_calls=(
+                    ToolProposal(proposal_id="one", name="add", arguments={"left": 2, "right": 3}),
+                ),
+            ),
+            ModelResponse(session_id="template", call_id="template", content="finished"),
+        ]
+    )
+    runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        provider=provider,
+        extensions=(arithmetic_extension.arithmetic(), builtin(require_approval=("add",))),
+    )
+    await runtime.initialize()
+    await runtime.start()
+    endpoint = RuntimeEndpoint(runtime)
+    try:
+        await endpoint.create(session_id="session", model="github_copilot/model")
+        assert (await endpoint.send(session_id="session", content="Add 2 and 3"))[
+            "state"
+        ] == "waiting"
+        session = await runtime.inspect(session_id="session")
+        inquiry = next(
+            call for call in session.calls.values() if call.pending_assignment is not None
+        )
+    finally:
+        await runtime.close()
+    yield runtime, store, provider, effects, inquiry
+    await runtime.close()
+
+
+def report(inquiry, value):
+    return ToolReportedEvent(
+        session_id="session",
+        report=ToolReceipt(
+            session_id="session",
+            call_id=inquiry.request.call_id,
+            assignment_id=inquiry.assignment.event_id,
+            result={"answer": value},
+        ),
+    )
+
+
+@pytest.mark.parametrize("values", [(True, True), (False, False), (True, False)])
+async def test_concurrent_receipts_deduplicate_equal_results_and_reject_conflicts(waiting, values):
+    runtime, store, provider, effects, inquiry = waiting
+    gate = Barrier(2, timeout=5)
+
+    def submit(value):
+        independent = SqliteStore(location=store.path.parent, now=lambda: datetime.now(UTC))
+        gate.wait()
+        return asyncio.run(independent.enqueue(session_id="session", item=report(inquiry, value)))
+
+    outcomes = await asyncio.gather(
+        *(asyncio.to_thread(submit, value) for value in values),
+        return_exceptions=True,
+    )
+    admissions = [item for item in outcomes if isinstance(item, Admission)]
+    conflicts = [item for item in outcomes if isinstance(item, ValueError)]
+    assert sum(item.created for item in admissions) == 1
+    assert len(conflicts) == int(values[0] != values[1]), outcomes
+    winner = next(item.item for item in admissions if item.created)
+    assert await store.pending_inputs(session_id="session") == (winner,)
+    assert effects == []
+    await runtime.start()
+    await runtime.activate(session_id="session")
+    await runtime.wait_idle(session_id="session")
+    assert effects == ([(2, 3)] if winner.report.result["answer"] else [])
+    assert len(provider.requests) == 2
+    assert await store.pending_inputs(session_id="session") == ()
+    assert await store.enqueue(session_id="session", item=winner) == Admission(
+        created=False,
+        item=winner,
+    )
+    with pytest.raises(ValueError, match="Conflicting"):
+        await store.enqueue(
+            session_id="session",
+            item=replace(
+                winner,
+                report=replace(
+                    winner.report,
+                    result={"answer": not winner.report.result["answer"]},
+                ),
+            ),
+        )
+    assert len(provider.requests) == 2
+
+
+async def test_console_remains_connected_after_receipt_conflict(waiting, capsys):
+    runtime, store, provider, effects, inquiry = waiting
+    prefix = f"shared receipt session {inquiry.request.call_id} {inquiry.assignment.event_id}"
+
+    async def commands():
+        yield prefix + """ '{"answer":true}'"""
+        yield prefix + """ '{"answer":false}'"""
+        yield "shared status session"
+        yield "quit"
+
+    await console.run({"shared": RuntimeEndpoint(runtime)}, commands())
+    output = capsys.readouterr()
+    assert "[invalid_request]" in output.err
+    assert output.out.count('"state": "waiting"') == 2
+    pending = await store.pending_inputs(session_id="session")
+    assert len(pending) == 1 and pending[0].report.result == {"answer": True}
+    assert effects == []
+    await runtime.start()
+    await runtime.activate(session_id="session")
+    await runtime.wait_idle(session_id="session")
+    assert effects == [(2, 3)] and len(provider.requests) == 2
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"call_id": "wrong-call"},
+        {"assignment_id": "wrong-assignment"},
+        {"result": {}},
+        {"result": {"answer": True, "extra": 1}},
+        {"outcome": "unknown"},
+    ],
+)
+async def test_invalid_receipt_is_rejected_without_changing_history_or_queue(waiting, changes):
+    runtime, store, _, effects, inquiry = waiting
+    before = await store.read_history(session_id="session")
+    incoming = report(inquiry, True)
+    incoming = replace(incoming, report=replace(incoming.report, **changes))
+    with pytest.raises((ValueError, KeyError)):
+        await runtime.submit_event(incoming)
+    assert await store.read_history(session_id="session") == before
+    assert await store.pending_inputs(session_id="session") == ()
+    assert effects == []
+
+
+async def test_receipt_for_another_session_is_not_admitted(waiting):
+    runtime, store, _, _, inquiry = waiting
+    endpoint = RuntimeEndpoint(runtime)
+    await endpoint.create(session_id="other", model="github_copilot/model")
+    with pytest.raises(RequestError) as caught:
+        await endpoint.submit_tool_result(
+            session_id="other",
+            call_id=inquiry.request.call_id,
+            assignment_id=inquiry.assignment.event_id,
+            result={"answer": True},
+        )
+    assert caught.value.code == "invalid_request"
+    assert await store.pending_inputs(session_id="other") == ()
+    assert await store.pending_inputs(session_id="session") == ()

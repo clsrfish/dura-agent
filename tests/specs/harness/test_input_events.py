@@ -51,7 +51,7 @@ def make_input_event():
 
 @pytest.mark.spec("EVT-001", "EVT-003")
 @pytest.mark.terms("Event", "Input event")
-@pytest.mark.diagram("harness-runtime-session-activation:admission")
+@pytest.mark.diagram("harness/runtime/session-activation.sequence:admission")
 @pytest.mark.parametrize("kind", ["user", "resume", "model", "tool", "external"])
 def test_all_inputs_are_identified_serializable_events(make_input_event, kind):
     """Given any input kind, when serialized, then preserve its event identity and payload."""
@@ -113,7 +113,7 @@ def test_external_input_requires_named_source_and_persistable_payload(fault):
 
 
 @pytest.mark.spec("RUN-010", "CAL-005", "SES-004")
-@pytest.mark.diagram("harness-runtime-execution-recovery:delivery")
+@pytest.mark.diagram("harness/execution/call-execution.activity:delivery")
 def test_execution_identity_is_durable_and_distinct_from_processing_attempts(
     make_session, tool_session
 ):

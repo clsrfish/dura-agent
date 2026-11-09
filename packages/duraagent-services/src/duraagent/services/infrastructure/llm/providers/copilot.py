@@ -206,6 +206,7 @@ class CopilotProvider:
             not isinstance(context.request, ModelCallRequestEvent)
             or context.model_input is None
             or context.request.session_id != context.session_id
+            or not context.execution_id
         ):
             raise ValueError("Copilot requires a model Call with prepared input")
         value = revalidated(context.model_input)
@@ -269,6 +270,7 @@ class CopilotProvider:
                         caching=False,
                         drop_params=False,
                         logger_fn=capture,
+                        extra_headers={"Idempotency-Key": context.execution_id},
                     )
                 except RateLimitError as error:
                     delay = _retry_delay(

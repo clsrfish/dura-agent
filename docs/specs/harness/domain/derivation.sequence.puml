@@ -1,0 +1,59 @@
+@startuml harness_domain_derivation_sequence
+title Domain collaboration - derive work, accept facts and return local results
+autonumber
+hide footbox
+skinparam shadowing false
+actor "Domain caller" as Caller
+participant Session
+box "Call views owned by the same Session"
+  participant "Call\nsource S" as Source
+  participant "Model Call\nderived M" as Model
+end box
+
+' @contract proposal DEP-001 DEP-002
+Caller -> Source : ""Call.derive(model_request, P, K)""
+Source --> Caller : request M : Call request\n""Call request.origin"" = (S, status, P, K)
+note over Session, Source
+  Derivation constructs a proposal, not accepted work.
+  S is provenance, not M's aggregate owner.
+end note
+' @contract-end
+' @contract acceptance DEP-003
+Caller -> Session : ""Session.accept(request_M)""
+Session --> Caller : new Session; S has ""Call.waiting"" = true\nand unchanged ""Call.status""
+' @contract-end
+' @contract result DEP-002 DEP-003
+Caller -> Session : ""Session.accept(model_final)"", with ""Final result.tool_calls""
+Session --> Caller : M has ""Call.status"" = completed;\nS still has ""Call.waiting"" = true
+Caller -> Model : ""Call.derive(tool_request, result, proposal_id)""
+Model --> Caller : request T : Call request;\nT inherits M's ""Call.recipient""
+Caller -> Session : ""Session.accept(request_T)""
+Session --> Caller : new ""Session.calls"" includes T;\nM stays completed, S stays waiting
+note over Caller, Session
+  Call state rules govern accepted starts, assignments and results.
+  Executor invocation and persistence are deliberately outside this domain view.
+end note
+' @contract-end
+' @contract return DEP-003 MOD-001
+Caller -> Session : ""Session.accept(tool_final)"" before delivery;\n""Final result.outcome"" = failed
+Session --> Caller : new Session; S has ""Call.waiting"" = false;\nM keeps ""Call.status"" = completed
+Caller -> Source : ""Call.received(P)""
+Source --> Caller : M and T : Call[*], each with ""Call.result"";\n""Call.recipient"" = (S, status, P)
+note over Session, Source
+  These results do not start a conversation continuation.
+  The receiving point interprets them before S advances.
+end note
+' @contract-end
+' @contract reuse DEP-002
+Caller -> Source : ""Call.derive(model_request, P, K)""
+Source --> Caller : original ""Call.request"" M, not a new identity
+' @contract-end
+
+legend bottom
+  Each response describes the newly accepted aggregate or a view derived from it.
+  Call lifelines denote logical identities across aggregate snapshots.
+  Member definitions: domain/model.class; source and Model participants are Call views.
+  Call views have no independent mutable state, inbox or repository.
+  This is a generic derivation scenario, not the complete next-work decision tree.
+endlegend
+@enduml

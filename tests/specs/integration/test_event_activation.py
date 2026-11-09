@@ -72,10 +72,10 @@ async def start_runtime():
 @pytest.mark.spec("EVT-003", "RUN-001", "RUN-011")
 @pytest.mark.terms("Input event")
 @pytest.mark.diagram(
-    "harness-runtime-session-activation:admission",
-    "harness-runtime-session-activation:activation",
-    "harness-runtime-session-activation:processing",
-    "harness-runtime-execution-recovery:admission",
+    "harness/runtime/session-activation.sequence:admission",
+    "harness/runtime/session-activation.sequence:activation",
+    "harness/runtime/session-activation.sequence:processing",
+    "harness/execution/session-execution.activity:inputs",
 )
 async def test_event_admission_automatically_progresses_within_turn_budget(
     make_runtime, start_runtime
@@ -103,12 +103,13 @@ async def test_event_admission_automatically_progresses_within_turn_budget(
 
 
 @pytest.mark.spec("RUN-006", "RUN-011", "RUN-012", "EVT-003")
+@pytest.mark.mechanism("SessionExecution", "RuntimeStore", "TurnState")
 @pytest.mark.diagram(
-    "harness-runtime-session-activation:limit",
-    "harness-runtime-session-activation:restart",
-    "harness-runtime-execution-recovery:turn-boundary",
-    "harness-session-progress:turn",
-    "harness-session-progress:limit",
+    "harness/execution/contracts.class:turn",
+    "harness/runtime/session-activation.sequence:limit",
+    "harness/runtime/session-activation.sequence:restart",
+    "harness/execution/session-execution.activity:turn",
+    "harness/execution/session-execution.activity:limit",
 )
 @pytest.mark.parametrize("input_kind", ["resume", "prompt", "external"])
 @pytest.mark.parametrize("residency", ["resident", "reclaimed", "restarted"])
@@ -191,7 +192,7 @@ async def test_exhausted_turn_requires_new_input_not_a_notification_or_activatio
 
 
 @pytest.mark.spec("RUN-006", "RUN-011", "SES-004")
-@pytest.mark.diagram("harness-runtime-session-activation:limit")
+@pytest.mark.diagram("harness/runtime/session-activation.sequence:limit")
 @pytest.mark.parametrize("interruption", ["before", "after"])
 async def test_limit_commit_interruption_cannot_duplicate_notice_or_reset_budget(
     make_runtime, make_store, store_proxy, start_runtime, external_tool, interruption
@@ -251,8 +252,8 @@ async def test_limit_commit_interruption_cannot_duplicate_notice_or_reset_budget
 
 @pytest.mark.spec("RUN-001", "RUN-011", "RUN-012", "SES-004")
 @pytest.mark.diagram(
-    "harness-runtime-session-activation:restart",
-    "harness-runtime-execution-recovery:replay",
+    "harness/runtime/session-activation.sequence:restart",
+    "harness/execution/execution-recovery.activity:replay",
 )
 @pytest.mark.parametrize("restart", [False, True])
 async def test_lost_admission_ack_cannot_lose_automatic_activation(
@@ -287,8 +288,8 @@ async def test_lost_admission_ack_cannot_lose_automatic_activation(
 
 @pytest.mark.spec("RUN-002", "RUN-006", "RUN-011", "EVT-003")
 @pytest.mark.diagram(
-    "harness-runtime-session-activation:processing",
-    "harness-runtime-session-activation:limit",
+    "harness/runtime/session-activation.sequence:processing",
+    "harness/runtime/session-activation.sequence:limit",
 )
 @pytest.mark.parametrize("arrival", ["before", "after"])
 async def test_arrival_racing_with_turn_limit_preserves_next_turn_eligibility(
@@ -344,7 +345,7 @@ async def test_arrival_racing_with_turn_limit_preserves_next_turn_eligibility(
 
 
 @pytest.mark.spec("RUN-005", "RUN-011")
-@pytest.mark.diagram("harness-runtime-execution-recovery:lease")
+@pytest.mark.diagram("harness/runtime/session-activation.sequence:lease")
 async def test_duplicate_activation_across_runtimes_has_one_effective_owner(
     make_runtime, start_runtime
 ):
@@ -381,8 +382,9 @@ async def test_duplicate_activation_across_runtimes_has_one_effective_owner(
 
 @pytest.mark.spec("RUN-011", "RUN-012")
 @pytest.mark.diagram(
-    "harness-runtime-session-activation:idle",
-    "harness-runtime-session-activation:reclaim-race",
+    "harness/runtime/session-activation.sequence:idle",
+    "harness/runtime/session-activation.sequence:idle-retention",
+    "harness/runtime/session-activation.sequence:reclaim-race",
 )
 @pytest.mark.parametrize("race_expiry", [False, True])
 async def test_idle_instance_is_reused_or_restored_without_losing_arriving_input(
@@ -423,7 +425,7 @@ async def test_idle_instance_is_reused_or_restored_without_losing_arriving_input
 
 
 @pytest.mark.spec("EVT-003", "RUN-006", "RUN-007", "RUN-011", "RUN-012")
-@pytest.mark.diagram("harness-runtime-session-activation:idle")
+@pytest.mark.diagram("harness/runtime/session-activation.sequence:idle")
 async def test_tool_report_event_reactivates_evicted_external_wait(
     make_runtime, start_runtime, storage_clock, external_tool
 ):
@@ -512,7 +514,11 @@ async def test_external_notification_uses_inbox_without_becoming_a_user_message(
 
 
 @pytest.mark.spec("RUN-003", "RUN-006", "RUN-011")
-@pytest.mark.diagram("harness-runtime-session-activation:activation")
+@pytest.mark.diagram(
+    "harness/runtime/session-activation.sequence:activation",
+    "harness/execution/session-execution.activity:progress",
+    "harness/execution/session-execution.activity:selection",
+)
 async def test_startup_recovers_remaining_turn_budget_even_when_inbox_is_empty(
     make_runtime, make_store, store_proxy, start_runtime, external_tool
 ):
@@ -594,8 +600,8 @@ async def test_event_ingress_cannot_inject_a_final_result(make_runtime, external
 
 @pytest.mark.spec("EVT-003", "RUN-002", "RUN-003", "RUN-011")
 @pytest.mark.diagram(
-    "harness-runtime-execution-recovery:model",
-    "harness-runtime-session-activation:processing",
+    "harness/execution/call-execution.activity:report",
+    "harness/runtime/session-activation.sequence:processing",
 )
 async def test_model_output_is_a_durable_input_event_until_atomic_final_commit(
     make_runtime, make_store, store_proxy, start_runtime

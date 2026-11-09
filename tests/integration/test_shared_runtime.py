@@ -15,6 +15,7 @@ from duraagent.harness.domain import (
     ToolResultEvent,
     UserInputEvent,
 )
+from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import ModelResponse, create_runtime
 from duraagent.harness.testing import MockModelProvider
 from duraagent.services.application.runtime import RuntimeEndpoint
@@ -22,7 +23,22 @@ from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from duraagent.services.protocol import RequestError
 
 
-async def test_cli_and_python_api_share_one_core_and_one_execution(tmp_path, monkeypatch, capsys):
+@pytest.fixture
+async def host():
+    runtimes = []
+
+    async def start(runtime):
+        runtimes.append(runtime)
+        await runtime.start()
+
+    yield start
+    for runtime in runtimes:
+        await runtime.close()
+
+
+async def test_cli_and_python_api_share_one_core_and_one_execution(
+    tmp_path, monkeypatch, capsys, host
+):
     entered, release = asyncio.Event(), asyncio.Event()
     effects = []
     add = arithmetic_extension.add
@@ -54,9 +70,10 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(tmp_path, mon
         store=store,
         tool_executions=store,
         provider=provider,
-        extensions=(arithmetic_extension.approved_arithmetic(),),
+        extensions=(arithmetic_extension.arithmetic(), builtin(require_approval=("add",))),
     )
     await runtime.initialize()
+    await host(runtime)
     connection = RuntimeEndpoint(runtime)
     assert (
         await cli.execute(
@@ -74,19 +91,25 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(tmp_path, mon
         == 3
     )
     report = json.loads(capsys.readouterr().out)
-    question_id = report["questions"][0]["question_id"]
-    assert (await runtime.inspect(session_id="shared")).required_questions[
-        0
-    ].event_id == question_id
+    inquiry = next(call for call in report["active_calls"] if call["assignment"] is not None)
+    assignment_id = inquiry["assignment"]["record"]["fields"]["event_id"]
+    assert (await runtime.inspect(session_id="shared")).calls[
+        inquiry["call_id"]
+    ].assignment.event_id == assignment_id
     assert effects == []
 
     api_run = asyncio.create_task(
-        connection.answer(session_id="shared", question_id=question_id, value=True)
+        connection.submit_tool_result(
+            session_id="shared",
+            call_id=inquiry["call_id"],
+            assignment_id=assignment_id,
+            result={"answer": True},
+        )
     )
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
-        assert await cli.execute(cli.parser().parse_args(["resume", "shared"]), connection) == 3
-        assert json.loads(capsys.readouterr().out)["state"] == "pending"
+        assert await cli.execute(cli.parser().parse_args(["status", "shared"]), connection) == 0
+        assert json.loads(capsys.readouterr().out)["state"] == "waiting"
     finally:
         release.set()
         await asyncio.wait_for(api_run, timeout=5)
@@ -95,13 +118,15 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(tmp_path, mon
     before = (await runtime.restore(session_id="shared")).history
     assert await cli.execute(cli.parser().parse_args(["resume", "shared"]), connection) == 0
     assert json.loads(capsys.readouterr().out)["latest_model_result"]["content"] == "5"
-    assert (await runtime.inspect(session_id="shared")).history == before
-    assert len([event for event in before if isinstance(event, ToolResultEvent)]) == 1
+    assert (await runtime.inspect(session_id="shared")).history[:-1] == before
+    assert len([event for event in before if isinstance(event, ToolResultEvent)]) == 2
     initialize.assert_awaited_once()
     assert runtime.provider is provider and runtime.store is store
 
 
-async def test_clients_can_choose_session_models_without_mutating_shared_defaults(tmp_path, capsys):
+async def test_clients_can_choose_session_models_without_mutating_shared_defaults(
+    tmp_path, capsys, host
+):
     store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
     provider = MockModelProvider(
         [
@@ -111,6 +136,7 @@ async def test_clients_can_choose_session_models_without_mutating_shared_default
     )
     runtime = create_runtime(store=store, tool_executions=store, provider=provider)
     await runtime.initialize()
+    await host(runtime)
     connection = RuntimeEndpoint(runtime)
     await cli.execute(
         cli.parser().parse_args(
@@ -157,7 +183,7 @@ async def test_shared_runtime_inspection_does_not_require_execution_binding(tmp_
         store=store,
         tool_executions=store,
         provider=MockModelProvider([]),
-        extensions=(arithmetic_extension.approved_arithmetic(),),
+        extensions=(arithmetic_extension.arithmetic(), builtin(require_approval=("add",))),
     )
     await writer.initialize()
     await writer.create_session(session_id="bound")
@@ -168,7 +194,7 @@ async def test_shared_runtime_inspection_does_not_require_execution_binding(tmp_
 
 
 async def test_cli_and_python_clients_target_multiple_runtimes_with_the_same_session_id(
-    tmp_path, capsys
+    tmp_path, capsys, host
 ):
     runtimes, providers, connections = {}, {}, {}
     for name in ("left", "right"):
@@ -181,6 +207,7 @@ async def test_cli_and_python_clients_target_multiple_runtimes_with_the_same_ses
         )
         runtime = create_runtime(store=store, tool_executions=store, provider=provider)
         await runtime.initialize()
+        await host(runtime)
         runtimes[name], providers[name] = runtime, provider
         connections[name] = RuntimeEndpoint(runtime)
         assert (
@@ -249,11 +276,11 @@ async def test_cli_and_python_clients_target_multiple_runtimes_with_the_same_ses
         assert (
             json.loads(capsys.readouterr().out)["latest_model_result"]["content"] == f"CLI {name}"
         )
-        assert (await runtime.inspect(session_id="same-session")).history == histories[name]
+        assert (await runtime.inspect(session_id="same-session")).history[:-1] == histories[name]
         assert len(providers[name].requests) == 2
 
 
-async def test_question_routing_uses_target_runtime_not_session_id_alone(tmp_path, capsys):
+async def test_inquiry_routing_uses_target_runtime_not_session_id_alone(tmp_path, capsys, host):
     runtimes, providers, questions, connections = {}, {}, {}, {}
     for name in ("left", "right"):
         store = SqliteStore(location=tmp_path / name, now=lambda: datetime.now(UTC))
@@ -280,12 +307,13 @@ async def test_question_routing_uses_target_runtime_not_session_id_alone(tmp_pat
             store=store,
             tool_executions=store,
             provider=provider,
-            extensions=(arithmetic_extension.approved_arithmetic(),),
+            extensions=(arithmetic_extension.arithmetic(), builtin(require_approval=("add",))),
             default_session_config=SessionChoices(
                 model=ModelSettings(name=f"github_copilot/{name}")
             ),
         )
         await runtime.initialize()
+        await host(runtime)
         await runtime.create_session(session_id="same-session")
         connections[name] = RuntimeEndpoint(runtime)
         assert (
@@ -295,37 +323,57 @@ async def test_question_routing_uses_target_runtime_not_session_id_alone(tmp_pat
             )
             == 3
         )
-        questions[name] = json.loads(capsys.readouterr().out)["questions"][0]["question_id"]
+        report = json.loads(capsys.readouterr().out)
+        questions[name] = next(
+            call for call in report["active_calls"] if call["assignment"] is not None
+        )
         runtimes[name], providers[name] = runtime, provider
 
     before = (await runtimes["right"].inspect(session_id="same-session")).history
-    with pytest.raises(RequestError, match="QuestionEvent is not open") as error:
+
+    def receipt_arguments(name):
+        inquiry = questions[name]
+        return [
+            "receipt",
+            "same-session",
+            inquiry["call_id"],
+            inquiry["assignment"]["record"]["fields"]["event_id"],
+            '{"answer":true}',
+        ]
+
+    with pytest.raises(RequestError) as error:
         await cli.execute(
-            cli.parser().parse_args(["answer", "same-session", questions["left"], "true"]),
+            cli.parser().parse_args(receipt_arguments("left")),
             connections["right"],
         )
-    assert error.value.code == "question_not_open"
+    assert error.value.code == "invalid_request"
     assert (await runtimes["right"].inspect(session_id="same-session")).history == before
     assert await runtimes["right"].store.pending_inputs(session_id="same-session") == ()
 
     assert (
         await cli.execute(
-            cli.parser().parse_args(["answer", "same-session", questions["left"], "true"]),
+            cli.parser().parse_args(receipt_arguments("left")),
             connections["left"],
         )
         == 0
     )
     capsys.readouterr()
     right = await runtimes["right"].inspect(session_id="same-session")
-    assert right.required_questions[0].event_id == questions["right"]
+    assert right.calls[questions["right"]["call_id"]].pending_assignment is not None
     assert len(providers["right"].requests) == 1
-    await connections["right"].answer(
+    await connections["right"].submit_tool_result(
         session_id="same-session",
-        question_id=questions["right"],
-        value=False,
+        call_id=questions["right"]["call_id"],
+        assignment_id=questions["right"]["assignment"]["record"]["fields"]["event_id"],
+        result={"answer": False},
     )
     for name, outcome in (("left", "succeeded"), ("right", "failed")):
         session = await runtimes[name].inspect(session_id="same-session")
-        result = next(event for event in session.history if isinstance(event, ToolResultEvent))
+        result = next(
+            event
+            for event in session.history
+            if isinstance(event, ToolResultEvent)
+            and session.calls[event.call_id].request.name == "add"
+        )
         assert result.outcome == outcome
-        assert not session.open_questions and len(providers[name].requests) == 2
+        assert session.active_call is None and len(providers[name].requests) == 2

@@ -45,24 +45,21 @@ def parser() -> argparse.ArgumentParser:
     send.add_argument("--input-id", help="Stable identity for idempotent submission")
     for name, help_text in (
         ("resume", "Continue existing work without submitting a new message"),
-        ("status", "Inspect choices, pending work, questions and unresolved outcomes"),
+        ("status", "Inspect choices and pending Calls, including inquiry assignments"),
         ("history", "Read accepted Event history"),
     ):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("session")
-    answer = commands.add_parser(
-        "answer", help="AnswerEvent an open QuestionEvent and continue execution"
+        if name == "resume":
+            command.add_argument("--input-id", help="Stable identity for idempotent resume")
+    receipt = commands.add_parser("receipt", help="Submit a result for an external Tool assignment")
+    receipt.add_argument("session")
+    receipt.add_argument("call_id")
+    receipt.add_argument("assignment_id")
+    receipt.add_argument(
+        "result", type=_json_value, help='Tool result as JSON; inquiry uses {"answer": ...}'
     )
-    answer.add_argument("session")
-    answer.add_argument("question_id")
-    answer.add_argument("value", type=_json_value, help="AnswerEvent value as JSON")
-    confirm = commands.add_parser(
-        "confirm", help="Explicitly resolve an uncertain outcome and continue execution"
-    )
-    confirm.add_argument("session")
-    confirm.add_argument("call_id")
-    confirm.add_argument("--outcome", required=True, choices=("succeeded", "failed"))
-    confirm.add_argument("--result", required=True, type=_json_value, help="Known result as JSON")
+    receipt.add_argument("--outcome", default="succeeded", choices=("succeeded", "failed"))
     return parser
 
 
@@ -90,14 +87,14 @@ async def execute(args: argparse.Namespace, connection: RuntimeProtocol) -> int:
             session_id=args.session, content=args.message, input_id=args.input_id
         )
     elif args.command == "resume":
-        report = await connection.resume(session_id=args.session)
-    elif args.command == "answer":
-        report = await connection.answer(
-            session_id=args.session, question_id=args.question_id, value=args.value
-        )
-    elif args.command == "confirm":
-        report = await connection.confirm(
-            session_id=args.session, call_id=args.call_id, outcome=args.outcome, result=args.result
+        report = await connection.resume(session_id=args.session, input_id=args.input_id)
+    elif args.command == "receipt":
+        report = await connection.submit_tool_result(
+            session_id=args.session,
+            call_id=args.call_id,
+            assignment_id=args.assignment_id,
+            outcome=args.outcome,
+            result=args.result,
         )
     else:
         raise RequestError(

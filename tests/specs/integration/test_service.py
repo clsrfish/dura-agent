@@ -28,7 +28,10 @@ def response(text="done"):
 
 
 @pytest.mark.spec("RUN-006", "RUN-011", "SVC-001", "SVC-003")
-@pytest.mark.diagram("services-protocol:resume", "services-protocol:stream")
+@pytest.mark.diagram(
+    "services/protocol/session-interaction.sequence:resume",
+    "services/protocol/session-interaction.sequence:stream",
+)
 @pytest.mark.parametrize("request_kind", ["client", "identified"])
 async def test_continuation_admits_resume_and_streams_one_new_limit_notification(
     make_runtime, serve, external_tool, request_kind
@@ -101,7 +104,7 @@ async def test_continuation_admits_resume_and_streams_one_new_limit_notification
 
 
 @pytest.mark.spec("RUN-011", "RUN-012", "SVC-002")
-@pytest.mark.diagram("services-protocol:activation")
+@pytest.mark.diagram("services/protocol/session-interaction.sequence:activation")
 async def test_service_startup_advances_durable_input_without_a_client_command(make_runtime, serve):
     """Given an inbox left by a prior process, when Service starts, then Runtime resumes it."""
     provider = MockModelProvider([response()])
@@ -120,7 +123,7 @@ async def test_service_startup_advances_durable_input_without_a_client_command(m
 
 
 @pytest.mark.spec("EVT-003", "SVC-001", "RUN-011")
-@pytest.mark.diagram("services-protocol:rest")
+@pytest.mark.diagram("services/protocol/session-interaction.sequence:rest")
 async def test_external_event_endpoint_uses_automatic_harness_ingress(make_runtime, serve):
     """Given an authorized external notification, when posted, then admit and process its event."""
     from duraagent.harness.domain import ExternalInputEvent
@@ -149,7 +152,7 @@ async def test_external_event_endpoint_uses_automatic_harness_ingress(make_runti
 
 
 @pytest.mark.spec("SVC-001", "RUN-008", "RUN-001")
-@pytest.mark.diagram("services-protocol:rest")
+@pytest.mark.diagram("services/protocol/session-interaction.sequence:rest")
 @pytest.mark.parametrize(
     ("runtime_id", "session_id"),
     [
@@ -195,7 +198,7 @@ async def test_rest_resources_preserve_harness_creation_admission_and_final_resu
 
 
 @pytest.mark.spec("SVC-001", "RUN-007")
-@pytest.mark.diagram("services-protocol:rest")
+@pytest.mark.diagram("services/protocol/session-interaction.sequence:rest")
 async def test_external_tool_receipt_endpoint_preserves_assignment_identity(
     make_runtime, serve, external_tool
 ):
@@ -243,7 +246,7 @@ async def test_external_tool_receipt_endpoint_preserves_assignment_identity(
 
 
 @pytest.mark.spec("SVC-001")
-@pytest.mark.diagram("services-protocol:rest")
+@pytest.mark.diagram("services/protocol/session-interaction.sequence:rest")
 @pytest.mark.parametrize(
     "body",
     [
@@ -276,7 +279,7 @@ async def test_invalid_wire_requests_do_not_admit_input(make_runtime, serve, bod
 
 
 @pytest.mark.spec("SVC-002", "ARC-003")
-@pytest.mark.diagram("services-protocol:routing")
+@pytest.mark.diagram("services/protocol/session-interaction.sequence:routing")
 async def test_clients_share_instances_and_select_other_runtimes_and_services(
     make_runtime, make_store, serve
 ):
@@ -305,7 +308,7 @@ async def test_clients_share_instances_and_select_other_runtimes_and_services(
 
 
 @pytest.mark.spec("SVC-002", "SVC-003")
-@pytest.mark.diagram("services-protocol:stream")
+@pytest.mark.diagram("services/protocol/session-interaction.sequence:stream")
 async def test_live_subscribers_share_new_events_without_replaying_history(make_runtime, serve):
     """Given two subscribed clients, when either submits work, then both receive every new Event."""
     provider = MockModelProvider([response("old"), response("shared"), response("remaining")])
@@ -328,7 +331,7 @@ async def test_live_subscribers_share_new_events_without_replaying_history(make_
 
 
 @pytest.mark.spec("SVC-003")
-@pytest.mark.diagram("services-protocol:stream")
+@pytest.mark.diagram("services/protocol/session-interaction.sequence:stream")
 async def test_reconnecting_client_pulls_missed_history_and_applies_only_new_pushes(
     make_runtime, serve
 ):
@@ -353,7 +356,7 @@ async def test_reconnecting_client_pulls_missed_history_and_applies_only_new_pus
 
 
 @pytest.mark.spec("SVC-003")
-@pytest.mark.diagram("services-protocol:stream")
+@pytest.mark.diagram("services/protocol/session-interaction.sequence:stream")
 async def test_client_deduplicates_history_and_live_overlap_without_losing_events(
     make_runtime, serve
 ):
@@ -379,7 +382,7 @@ async def test_client_deduplicates_history_and_live_overlap_without_losing_event
 
 
 @pytest.mark.spec("SVC-003", "RUN-009")
-@pytest.mark.diagram("services-protocol:stream")
+@pytest.mark.diagram("services/protocol/session-interaction.sequence:stream")
 async def test_subscription_never_publishes_pending_input_as_accepted_history(make_runtime, serve):
     """Given a lease-blocked input, when observing progress, then stream only committed Events."""
     provider = MockModelProvider([response()])
@@ -410,7 +413,7 @@ async def test_subscription_never_publishes_pending_input_as_accepted_history(ma
 
 
 @pytest.mark.spec("SVC-003")
-@pytest.mark.diagram("services-protocol:stream")
+@pytest.mark.diagram("services/protocol/session-interaction.sequence:stream")
 @pytest.mark.parametrize("query", ["after=-1", "after=0", "after=100", "unexpected=value"])
 async def test_live_subscription_rejects_query_parameters(make_runtime, serve, query):
     """Given subscription query parameters, when connecting, then reject rather than replay."""
@@ -427,7 +430,10 @@ async def test_live_subscription_rejects_query_parameters(make_runtime, serve, q
 
 
 @pytest.mark.spec("SVC-004", "SVC-002")
-@pytest.mark.diagram("services-protocol:failure", "services-protocol:routing")
+@pytest.mark.diagram(
+    "services/protocol/session-interaction.sequence:failure",
+    "services/protocol/session-interaction.sequence:routing",
+)
 async def test_disconnect_does_not_cancel_shared_harness_execution(make_runtime, serve):
     """Given a running Call, when its HTTP client disconnects, then shared execution continues."""
     entered, release = asyncio.Event(), asyncio.Event()
@@ -470,7 +476,7 @@ async def test_disconnect_does_not_cancel_shared_harness_execution(make_runtime,
 
 
 @pytest.mark.spec("SVC-004")
-@pytest.mark.diagram("services-protocol:failure")
+@pytest.mark.diagram("services/protocol/session-interaction.sequence:failure")
 async def test_internal_failure_is_logged_and_is_not_a_successful_response(
     make_runtime, serve, caplog
 ):
@@ -485,7 +491,7 @@ async def test_internal_failure_is_logged_and_is_not_a_successful_response(
 
 
 @pytest.mark.spec("SVC-005")
-@pytest.mark.diagram("services-protocol:authentication")
+@pytest.mark.diagram("services/protocol/session-interaction.sequence:authentication")
 @pytest.mark.parametrize(
     "headers",
     [
@@ -504,7 +510,7 @@ async def test_http_requires_explicit_same_origin_authority(make_runtime, serve,
 
 
 @pytest.mark.spec("SVC-005")
-@pytest.mark.diagram("services-protocol:authentication")
+@pytest.mark.diagram("services/protocol/session-interaction.sequence:authentication")
 async def test_websocket_authenticates_before_disclosing_runtime_or_session_existence(
     make_runtime, serve
 ):
@@ -522,7 +528,7 @@ async def test_websocket_authenticates_before_disclosing_runtime_or_session_exis
 
 
 @pytest.mark.spec("SVC-005")
-@pytest.mark.diagram("services-protocol:authentication")
+@pytest.mark.diagram("services/protocol/session-interaction.sequence:authentication")
 async def test_websocket_redirect_cannot_forward_host_authority():
     """Given a redirected handshake, when connecting, then no credentials reach another endpoint."""
     received = []
@@ -553,7 +559,7 @@ async def test_websocket_redirect_cannot_forward_host_authority():
 
 
 @pytest.mark.spec("SVC-001", "ARC-003")
-@pytest.mark.diagram("services-protocol:rest")
+@pytest.mark.diagram("services/protocol/session-interaction.sequence:rest")
 async def test_real_cli_process_uses_service_without_loading_harness(make_runtime, serve):
     """Given a running Service, when a new CLI process inspects, then it uses only the wire."""
     runtime, _ = await make_runtime(MockModelProvider([]))

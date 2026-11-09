@@ -1,0 +1,86 @@
+@startuml harness_execution_contracts_class
+' @boundary execution
+title Execution contracts - responsibilities, durable evidence and ports
+top to bottom direction
+skinparam classAttributeIconSize 0
+skinparam shadowing false
+skinparam nodesep 35
+skinparam ranksep 40
+
+class SessionExecution <<responsibility>> {
+  run(session_id): void
+  runnable(call: Call): boolean
+}
+class CallExecution <<responsibility>> {
+  advance(session: Session, call: Call): boolean
+  recover(session: Session, call: Call): re-entry point
+  invoke(context: CallContext): Report | derived Call requests
+  finalize(session: Session, call: Call, staged: StagedResult): void
+  commit(session: Session, events: Event[*], consume_result?): Session
+}
+class RuntimeStore <<port>> {
+  read_history(session_id): ordered Event records
+  pending_inputs(session_id): Input event[*]
+  read_response(assignment_id): Tool receipt?
+  begin_turn(session_id): TurnState
+  read_turn(session_id): TurnState?
+  begin_operation(call_id): void
+  finish_operation(call_id): void
+  mark_idle(session_id): void
+  stage_result(response: Report): StagedResult
+  staged_result(call_id): StagedResult?
+  append(events: Event[*], consume_result?): void
+}
+class TurnState <<durable value>> {
+  turn_id: identity
+  operations: charged attempt count
+  inflight_call_id: Call identity?
+  exhausted: boolean
+}
+class StagedResult <<durable value>> {
+  result_id: input acknowledgement handle
+  response: Report
+}
+class Report <<value union>> {
+  model response or Tool receipt
+  not an accepted Final result
+}
+class ToolExecutions <<port>> {
+  read_tool_call(call_id): ToolExecution?
+  claim_tool_call(request: Call request): ToolExecution
+  complete_tool_call(request: Call request, outcome, result): ToolExecution
+}
+class ToolExecution <<durable evidence>> {
+  state: claimed | completed
+  outcome: reported outcome?
+  result: reported value
+  received_at: authoritative receipt time?
+}
+
+' @contract turn RUN-006
+SessionExecution --> RuntimeStore : reserves and settles attempts
+RuntimeStore --> TurnState : preserves boundary across restart
+SessionExecution --> CallExecution : advance selected Call
+' @contract-end
+' @contract commit RUN-002
+CallExecution --> RuntimeStore : stages and atomically commits
+RuntimeStore --> StagedResult : retains until acknowledged
+StagedResult "1" *-- "1" Report : response
+' @contract-end
+' @contract recovery RUN-003
+CallExecution --> ToolExecutions : reads execution evidence
+ToolExecutions --> ToolExecution : claims and records effects
+' @contract-end
+
+legend bottom
+  SessionExecution and CallExecution name responsibilities, not new public Python classes.
+  Runtime delegates each leased turn to internal SessionExecution.
+  Its Call-level methods implement the CallExecution responsibility; no separate public class is required.
+  Runtime supplies restoration, ports, composition and execution authority.
+  Operations show significant inputs; Session identity, fence and history checks still apply.
+  Session, Call and Event are defined in domain/model.class.
+  CallContext, Composition and Interceptor are defined in extensions/contracts.class.
+  TurnState, StagedResult and ToolExecution are execution metadata, not domain Events.
+  A Report may establish a Final result only through domain validation and atomic commitment.
+endlegend
+@enduml

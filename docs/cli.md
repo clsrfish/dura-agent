@@ -7,17 +7,28 @@ Within the Service, `application` owns Harness-delegating use cases, `interfaces
 owns REST/WebSocket transport, and `infrastructure` contains concrete adapters.
 The shared client contract lives in `duraagent.services.protocol`.
 The standalone Harness engine is `duraagent.harness.runtime`.
+Its public `Runtime` owns the environment, Session access, activation and execution
+authority. It delegates each leased turn to an internal `SessionExecution`, which
+handles single-Session progression, Call execution, result commitment and recovery.
+That component is not a second public engine or a client-facing API.
 `duraagent.clients.cli` contains the network CLI, console and Python connection.
 They ship as independent distributions in a uv workspace. The Harness is
 `duraagent-harness`, the host is `duraagent-services`, the client is
 `duraagent-clients-cli`, and both host and client depend on the lightweight
 `duraagent-services-protocol`. Installing the CLI does not install the Harness or host.
 The arithmetic extension ships separately as `duraagent-harness-extensions-arithmetic`.
+Inquiry and opt-in tool approval ship as `duraagent-harness-extensions-builtin`.
+`duraagent-clients-web` is an independently installable, dependency-free shell:
+it has no framework, entry point or protocol implementation yet. Future Web
+interaction uses `duraagent.services.protocol`, not Harness or Service internals.
 The shell commands are `dura-agent` and `dura-agent-service`.
 
 The [normative specification](specs/ubiquitous-language.md#service-protocol) defines
-the wire contract. The [architecture diagram](specs/architecture-overview.puml) shows
-ownership, and [the protocol diagram](specs/services-protocol.puml) shows interaction.
+the wire contract. The [logical architecture](specs/architecture/layers.component.puml)
+shows ownership, [package composition](specs/architecture/packages.component.puml)
+shows distribution dependencies, and
+[Service interaction](specs/services/protocol/session-interaction.sequence.puml)
+shows the client protocol.
 
 ## Workspace and independent packages
 
@@ -31,9 +42,11 @@ and version, and a `src/duraagent/...` import tree:
 | `duraagent-services-protocol` | `duraagent.services.protocol` |
 | `duraagent-services` | `duraagent.services` application, interfaces and infrastructure |
 | `duraagent-clients-cli` | `duraagent.clients.cli` |
+| `duraagent-clients-web` | `duraagent.clients.web` (empty shell) |
 | `duraagent-harness-extensions-arithmetic` | `duraagent.harness.extensions.arithmetic` |
+| `duraagent-harness-extensions-builtin` | `duraagent.harness.extensions.builtin` |
 
-`uv sync --locked` installs the development group and all five members as editable
+`uv sync --locked` installs the development group and all seven members as editable
 packages. Workspace source mappings resolve local development dependencies; the
 published wheels declare ordinary version constraints, not local paths.
 
@@ -57,8 +70,11 @@ The Harness's extension API is `duraagent.harness.extensions.api`; execution cal
 types such as `CallContext` and `Decision` are exported by `duraagent.harness.runtime`.
 Concrete extensions import these public APIs, depend on the Harness distribution,
 and expose factories selected by the host. The arithmetic package provides
-`arithmetic` and `approved_arithmetic`; its recorded extension versions remain
-separate from its distribution version.
+`arithmetic()`. Compose it with `builtin(require_approval=("add",))` to require
+approval; `builtin()` alone provides inquiry without an approval rule.
+If Session tool choices are explicit, include `inquire` as well as approved
+tools so the approval mechanism has its required capability.
+Recorded extension versions remain separate from distribution versions.
 
 Package acceptance in `tests/specs/test_distribution.py` builds the wheels and
 installs them into isolated environments. It runs the same `tests/specs/harness/`
@@ -94,7 +110,8 @@ export DURA_AGENT_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsaf
 uv run dura-agent-service \
   --runtime main=.local/main \
   --runtime research=.local/research \
-  --extension duraagent.harness.extensions.arithmetic:approved_arithmetic \
+  --extension duraagent.harness.extensions.arithmetic:arithmetic \
+  --extension duraagent.harness.extensions.builtin:builtin \
   serve
 ```
 
@@ -103,7 +120,9 @@ Without `--runtime`, it mounts `main` at `~/.local/share/dura-agent`.
 Runtime names must be unique. Each path selects a real SQLite store; deliberately
 using the same path also shares that store's Sessions and execution authority.
 Host extensions are trusted `MODULE:FACTORY` functions returning Harness Extensions.
-The host initializes Runtime instances once, before accepting requests.
+The host initializes and starts Runtime instances once, before accepting requests.
+It automatically activates eligible persisted work on startup and after Event
+admission, retaining idle instances temporarily before reclaiming them.
 
 `python -m duraagent.services` provides the same host commands.
 The Service is a local, single-authority baseline. The token grants access to all
@@ -117,7 +136,7 @@ With the same token configured in the Client environment:
 
 ```bash
 uv run dura-agent create demo --model 'github_copilot/<your-chat-model>' \
-  --system-prompt 'AnswerEvent briefly.'
+  --system-prompt 'Answer briefly.'
 uv run dura-agent send demo 'What is 2 + 3?' --input-id first-message
 uv run dura-agent status demo
 uv run dura-agent history demo
@@ -147,8 +166,9 @@ automatically retries mutations after an ambiguous response.
 
 ## Inspection, waiting and recovery
 
-`status` reports choices, pending inputs, unfinished Calls, Questions, unresolved
-outcomes and the latest root Model result. Accepted history and pending inputs
+`status` reports choices, pending inputs, unfinished Calls with status, waiting
+state, execution identity, request and assignment, and the latest conversation
+Model result. Accepted history and pending inputs
 come from one coherent storage snapshot. The snapshot can become stale while
 travelling over the network, but cannot mix different commit points.
 Inspection does not execute work or acquire its lease, and does not require the
@@ -161,23 +181,29 @@ stores are not automatically migrated.
 
 `history` returns accepted Events with zero-based positions, recorded times and
 versioned record envelopes. A latest result may precede pending work.
-`resume` advances existing work without submitting a new message. It preserves
-durable results and effect evidence, does not reopen final failures, and does not
-automatically confirm uncertainty. After a definitive failure, a new input can
-start new work.
+`resume` submits a `ResumeRequestedEvent` without adding a prompt; `--input-id`
+deduplicates that resume input. A bounded turn ends with `TurnLimitReachedEvent`
+and becomes idle. Only a fresh input (resume, prompt, receipt or external Event)
+can start another turn; restarts, duplicate input and wake-up hints cannot bypass
+the bound. Recovery reuses durable reports or retries the same execution identity,
+without reopening completed Calls or asking for manual outcome confirmation.
+External systems are expected to honor that idempotency identity. The Copilot
+adapter forwards it as `Idempotency-Key`; this does not prove provider-side
+deduplication. After a definitive failure, a new prompt can start new work.
 
 ```bash
-uv run dura-agent answer demo QUESTION_ID true
-uv run dura-agent confirm demo CALL_ID --outcome succeeded --result '"Known answer"'
+uv run dura-agent receipt demo CALL_ID ASSIGNMENT_ID '{"answer":true}'
 ```
 
-Answer/confirmation values must be finite JSON. Answers use the Question's
-expected kind/version and are interpreted by Harness Policy, not by the CLI.
-Concurrent new Answers cannot both enter the queue, even with equal values.
-Confirmation cannot replace known definitive evidence or reopen a finished Call.
+Use the inquiry Call and assignment identities exposed by `status`.
+Receipts must be finite JSON matching the assignment schema. Inquiry is an
+ordinary external Tool Call; its successful result is `{"answer": ...}`.
+The builtin approval interceptor accepts only a boolean answer. Equivalent
+receipt retries reuse the first admission; conflicting results are rejected.
+Generic external input uses the protocol's `submit_event` operation.
 
 Commands print JSON on stdout and errors on stderr. Mutation exit codes:
-`0` idle, `3` pending/waiting/unresolved, `1` failed execution or request/transport
+`0` idle, `3` pending/waiting, `1` failed execution or request/transport
 error. Successful inspection returns `0` regardless of reported execution state;
 argument errors return `2`, and Ctrl-C returns `130`.
 
@@ -221,15 +247,16 @@ No automatic reconnect or exactly-once delivery is promised.
 
 Expected rejections raise Service `RequestError` with a stable `code`.
 Invalid requests are HTTP 400; absent Runtime/Session 404; creation, binding,
-Question, Answer, confirmation and execution conflicts 409; missing authority 401.
+and execution conflicts 409; missing authority 401.
 Internal faults are logged by the host and surfaced as HTTP 500, not converted
 into successful Session data. A lost response may follow durable admission or
 an effect: inspect before retrying.
 
 The standalone host closes subscriptions on shutdown and drains HTTP handlers
 for up to 30 seconds. Interruption after that uses Harness recovery rules. Restarting
-the Service does not automatically execute persisted work; inspect, then resume
-or answer/confirm explicitly.
+the Service automatically activates eligible persisted work and recovers
+interrupted execution. It does not resume a turn that already stopped at its
+operation limit without a fresh input.
 
 ## Shared-process console example
 
@@ -248,7 +275,7 @@ left create demo --model github_copilot/<your-chat-model>
 right create demo --model github_copilot/<your-chat-model>
 left send demo "Use add to calculate 2 + 3" --input-id first
 right status demo
-left answer demo <question-id> true
+left receipt demo <inquiry-call-id> <assignment-id> '{"answer":true}'
 left history demo
 quit
 ```

@@ -1,0 +1,49 @@
+@startuml harness_execution_recovery_activity
+title CallExecution.recover() - select a safe re-entry point from evidence
+!pragma useVerticalIf on
+skinparam shadowing false
+
+' @contract replay SES-004
+start
+:Enter ""CallExecution.recover(session, call)"" under supplied authority;\n""Session.replay(history)"" from ""RuntimeStore.read_history(session_id)"";
+' @contract-end
+' @contract completed RUN-003
+if (""Call.result"" exists?) then (yes)
+  :Preserve ""Call.status"" = completed;\ndo not repeat its work;
+' @contract-end
+' @contract staged-result RUN-002 RUN-003
+elseif (""RuntimeStore.staged_result(call_id)"" exists?) then (yes)
+  :Reuse ""StagedResult.response"" and ""StagedResult.result_id"";\nre-enter ""CallExecution.finalize(session, call, staged)"";
+' @contract-end
+' @contract ledger-result RUN-003
+elseif (""ToolExecutions.read_tool_call(call_id)""\nhas ""ToolExecution.state"" = completed?) then (yes)
+  :Reuse ""ToolExecution.result"", ""ToolExecution.outcome""\nand ""ToolExecution.received_at"";\nre-enter ""RuntimeStore.stage_result(report)"" then finalization;
+' @contract-end
+' @contract derived-continuation DEP-003 RUN-003
+elseif (""Call.waiting""?) then (yes)
+  :Use ""Session.next_request()"";\nadvance derived work before source re-entry;
+' @contract-end
+' @contract external-pending RUN-003 RUN-007
+elseif (""Call.assignment"" exists and ""BoundTool.handler"" is absent?) then (yes)
+  :Retain ""Call.assignment"";\nread ""RuntimeStore.read_response(assignment_id)""\nor handle the deadline in ""Tool assignment.terms"";
+' @contract-end
+' @contract recovery RUN-004 RUN-010
+elseif (""Call.status"" = executing?) then (yes)
+  :Restore ""CallContext.request"", ""CallContext.model_input"",\n""CallContext.execution_id"" and ""CallContext.derived"" from ""Call.received(point)"";
+  :Re-enter ""CallExecution.invoke(context)"" with the same ""Call.execution_id"";\ndo not repeat ""Policy.before(call, received)"";
+' @contract-end
+' @contract unassigned RUN-003 POL-001
+else (work not started)
+  :Re-enter ""Interceptor.intercept(context)"" with ""CallContext.phase"" = before\nand local results from ""Call.received(point)"";
+endif
+stop
+' @contract-end
+
+legend bottom
+  This is a decision tree, not a timeline of participants calling one another.
+  Member definitions: execution/contracts.class, domain/model.class and extensions/contracts.class.
+  Runtime supplies authority; Session execution preserves the turn reservation.
+  External retries rely on the executor's idempotency contract.
+  Report staging, after interception and atomic commitment have a separate sequence view.
+endlegend
+@enduml

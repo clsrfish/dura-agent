@@ -100,7 +100,6 @@ def snapshot():
         "state": "idle",
         "pending_inputs": [],
         "active_calls": [],
-        "questions": [],
         "latest_model_result": None,
     }
 
@@ -123,20 +122,21 @@ def snapshot():
             "send",
             {"session_id": "session", "content": "message", "input_id": "input"},
         ),
-        (["resume", "session"], "resume", {"session_id": "session"}),
+        (["resume", "session"], "resume", {"session_id": "session", "input_id": None}),
         (["status", "session"], "status", {"session_id": "session"}),
         (["history", "session"], "history", {"session_id": "session"}),
         (
-            ["answer", "session", "question", "true"],
-            "answer",
-            {"session_id": "session", "question_id": "question", "value": True},
+            ["resume", "session", "--input-id", "resume-1"],
+            "resume",
+            {"session_id": "session", "input_id": "resume-1"},
         ),
         (
-            ["confirm", "session", "call", "--outcome", "succeeded", "--result", '{"total":5}'],
-            "confirm",
+            ["receipt", "session", "call", "assignment", '{"total":5}'],
+            "submit_tool_result",
             {
                 "session_id": "session",
                 "call_id": "call",
+                "assignment_id": "assignment",
                 "outcome": "succeeded",
                 "result": {"total": 5},
             },
@@ -155,7 +155,7 @@ async def test_cli_uses_only_protocol_operations(arguments, method, parameters, 
 
 @pytest.mark.parametrize(
     ("state", "code"),
-    [("idle", 0), ("failed", 1), ("pending", 3), ("waiting", 3), ("unresolved", 3)],
+    [("idle", 0), ("failed", 1), ("pending", 3), ("waiting", 3)],
 )
 async def test_client_maps_protocol_state_without_inspecting_runtime(state, code, snapshot, capsys):
     connection = Mock(spec_set=RuntimeProtocol)

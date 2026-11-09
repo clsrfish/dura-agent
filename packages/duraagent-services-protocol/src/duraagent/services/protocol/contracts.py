@@ -3,7 +3,7 @@
 from typing import Literal, NotRequired, TypedDict
 
 type Json = bool | int | float | str | list[Json] | dict[str, Json] | None
-type SessionState = Literal["idle", "pending", "waiting", "unresolved", "failed"]
+type SessionState = Literal["idle", "pending", "waiting", "failed"]
 type Outcome = Literal["succeeded", "failed"]
 type RequestErrorCode = Literal[
     "unauthorized",
@@ -12,9 +12,6 @@ type RequestErrorCode = Literal[
     "session_not_found",
     "session_exists",
     "binding_mismatch",
-    "question_not_open",
-    "answer_rejected",
-    "confirmation_rejected",
     "execution_conflict",
 ]
 
@@ -57,18 +54,11 @@ class PendingInputView(TypedDict):
 class ActiveCallView(TypedDict):
     call_id: str
     kind: str
-    dependencies: list[str]
+    status: str
+    waiting: bool
+    execution_id: str | None
+    request: dict[str, Json]
     assignment: dict[str, Json] | None
-    unresolved: dict[str, Json] | None
-
-
-class QuestionView(TypedDict):
-    question_id: str
-    call_id: str
-    value: Json
-    answer_kind: str
-    answer_version: int
-    required: bool
 
 
 class ModelResultView(TypedDict):
@@ -89,7 +79,6 @@ class SessionView(TypedDict):
     state: SessionState
     pending_inputs: list[PendingInputView]
     active_calls: list[ActiveCallView]
-    questions: list[QuestionView]
     latest_model_result: ModelResultView | None
     admission: NotRequired[AdmissionView]
 

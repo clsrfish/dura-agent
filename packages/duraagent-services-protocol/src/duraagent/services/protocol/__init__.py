@@ -13,7 +13,6 @@ from .contracts import (
     ModelView,
     Outcome,
     PendingInputView,
-    QuestionView,
     RequestError,
     RequestErrorCode,
     RequestErrorView,
@@ -36,7 +35,6 @@ __all__ = [
     "ModelView",
     "Outcome",
     "PendingInputView",
-    "QuestionView",
     "RequestError",
     "RequestErrorCode",
     "RequestErrorView",
@@ -67,27 +65,22 @@ class RuntimeProtocol(Protocol):
         input_id: str | None = None,
     ) -> SessionView: ...
 
-    async def resume(self, *, session_id: str) -> SessionView: ...
+    async def resume(self, *, session_id: str, input_id: str | None = None) -> SessionView: ...
 
     async def status(self, *, session_id: str) -> SessionView: ...
 
     async def history(self, *, session_id: str) -> list[HistoryItem]: ...
 
-    async def answer(
-        self,
-        *,
-        session_id: str,
-        question_id: str,
-        value: Json,
-    ) -> SessionView: ...
+    async def submit_event(self, *, session_id: str, event: dict[str, Json]) -> SessionView: ...
 
-    async def confirm(
+    async def submit_tool_result(
         self,
         *,
         session_id: str,
         call_id: str,
-        outcome: Outcome,
+        assignment_id: str,
         result: Json,
+        outcome: Outcome = "succeeded",
     ) -> SessionView: ...
 
 
@@ -98,9 +91,6 @@ ERROR_STATUS: dict[RequestErrorCode, int] = {
     "session_not_found": 404,
     "session_exists": 409,
     "binding_mismatch": 409,
-    "question_not_open": 409,
-    "answer_rejected": 409,
-    "confirmation_rejected": 409,
     "execution_conflict": 409,
 }
 
@@ -141,9 +131,16 @@ REQUEST_SCHEMAS = {
         ["session_id", "model"],
     ),
     "send": object_schema({"content": TEXT, "input_id": NULLABLE_TEXT}, ["content"]),
-    "resume": object_schema({}),
-    "answer": object_schema({"value": {}}),
-    "confirm": object_schema({"outcome": {"enum": ["succeeded", "failed"]}, "result": {}}),
+    "resume": object_schema({"input_id": NULLABLE_TEXT}, []),
+    "submit_event": object_schema({"event": {"type": "object"}}),
+    "submit_tool_result": object_schema(
+        {
+            "assignment_id": TEXT,
+            "outcome": {"enum": ["succeeded", "failed"]},
+            "result": {},
+        },
+        ["assignment_id", "result"],
+    ),
 }
 HISTORY_ITEM_SCHEMA = object_schema(
     {"index": {"type": "integer", "minimum": 0}, "recorded_at": TEXT, "event": {"type": "object"}}
@@ -166,7 +163,7 @@ SESSION_SCHEMA = object_schema(
                 "tools": {"type": ["array", "null"], "items": TEXT},
             }
         ),
-        "state": {"enum": ["idle", "pending", "waiting", "unresolved", "failed"]},
+        "state": {"enum": ["idle", "pending", "waiting", "failed"]},
         "pending_inputs": {
             "type": "array",
             "items": object_schema({"event_id": TEXT, "type": TEXT}),
@@ -177,22 +174,11 @@ SESSION_SCHEMA = object_schema(
                 {
                     "call_id": TEXT,
                     "kind": TEXT,
-                    "dependencies": {"type": "array", "items": TEXT},
+                    "status": {"enum": ["before", "executing", "completed"]},
+                    "waiting": {"type": "boolean"},
+                    "execution_id": NULLABLE_TEXT,
+                    "request": {"type": "object"},
                     "assignment": {"type": ["object", "null"]},
-                    "unresolved": {"type": ["object", "null"]},
-                }
-            ),
-        },
-        "questions": {
-            "type": "array",
-            "items": object_schema(
-                {
-                    "question_id": TEXT,
-                    "call_id": TEXT,
-                    "value": {},
-                    "answer_kind": TEXT,
-                    "answer_version": {"type": "integer"},
-                    "required": {"type": "boolean"},
                 }
             ),
         },
@@ -217,7 +203,6 @@ SESSION_SCHEMA = object_schema(
         "state",
         "pending_inputs",
         "active_calls",
-        "questions",
         "latest_model_result",
     ],
 )

@@ -11,10 +11,12 @@ from uuid import uuid4
 from ._validation import Json, aware_time, finite_json, nonblank
 from .value_objects import (
     AssignmentTerms,
-    OutcomeConfirmation,
+    CallOrigin,
+    ModelResponse,
     SessionBinding,
     SessionChoices,
     ToolProposal,
+    ToolReceipt,
 )
 
 
@@ -87,24 +89,15 @@ class CallEvent(Event):
 @dataclass(frozen=True, kw_only=True)
 class CallRequestEvent(CallEvent):
     call_id: str = field(default_factory=new_id)
-    parent_request_id: str | None = None
-    child_key: str | None = None
-    origin_id: str | None = None
+    origin: CallOrigin | None = None
     kind: ClassVar[str]
 
     def __post_init__(self):
         super().__post_init__()
-        if (self.parent_request_id is None) != (self.child_key is None):
-            raise ValueError("A child needs both a parent and a call-site key")
-        if self.parent_request_id is not None:
-            nonblank(self.parent_request_id, "parent request")
-            nonblank(self.child_key, "child key")
-            if self.parent_request_id == self.event_id:
-                raise ValueError("A Call cannot own itself")
-        if self.origin_id is not None:
-            nonblank(self.origin_id, "creator")
-            if self.parent_request_id is None:
-                raise ValueError("A child creator requires a parent")
+        if self.origin is not None and (
+            not isinstance(self.origin, CallOrigin) or self.origin.call_id == self.call_id
+        ):
+            raise ValueError("Derivation requires a distinct source Call")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -143,13 +136,15 @@ class ToolCallRequestEvent(CallRequestEvent):
 @dataclass(frozen=True, kw_only=True)
 class ToolAssignmentEvent(CallEvent):
     tool_name: str
-    tool_version: str
+    tool_version: str = "1"
     terms: AssignmentTerms
+    execution_id: str = field(default_factory=new_id)
 
     def __post_init__(self):
         super().__post_init__()
         nonblank(self.tool_name, "tool name")
         nonblank(self.tool_version, "tool version")
+        nonblank(self.execution_id, "execution identity")
         if not isinstance(self.terms, AssignmentTerms):
             raise ValueError("Assignment requires response terms")
 
@@ -157,14 +152,11 @@ class ToolAssignmentEvent(CallEvent):
 @dataclass(frozen=True, kw_only=True)
 class FinalResultEvent(CallEvent):
     outcome: str = "succeeded"
-    confirmation: OutcomeConfirmation | None = None
 
     def __post_init__(self):
         super().__post_init__()
         if self.outcome not in {"succeeded", "failed"}:
             raise ValueError("A Final result must be definitive")
-        if self.confirmation is not None and not isinstance(self.confirmation, OutcomeConfirmation):
-            raise ValueError("Invalid confirmation basis")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -231,67 +223,74 @@ class ContributedEvent(CallEvent):
 
 
 @dataclass(frozen=True, kw_only=True)
-class QuestionEvent(ContributedEvent):
-    answer_kind: str
-    answer_version: int
+class CallStartedEvent(CallEvent):
+    execution_id: str = field(default_factory=new_id)
 
     def __post_init__(self):
         super().__post_init__()
-        nonblank(self.answer_kind, "expected answer kind")
-        if type(self.answer_version) is not int or self.answer_version <= 0:
-            raise ValueError("Invalid expected answer version")
-
-    def answer(self, kind: str, value: Json) -> AnswerEvent:
-        return AnswerEvent(
-            session_id=self.session_id,
-            call_id=self.call_id,
-            origin_id=self.origin_id,
-            origin_version=self.origin_version,
-            hook=self.hook,
-            phase=self.phase,
-            name=kind,
-            data_version=self.answer_version,
-            value=value,
-            question_id=self.event_id,
-            causation_id=self.event_id,
-            correlation_id=self.correlation_id,
-        )
+        nonblank(self.execution_id, "execution identity")
 
 
 @dataclass(frozen=True, kw_only=True)
-class AnswerEvent(ContributedEvent):
-    question_id: str
-
-    def __post_init__(self):
-        super().__post_init__()
-        nonblank(self.question_id, "answered QuestionEvent")
+class ResumeRequestedEvent(Event):
+    pass
 
 
 @dataclass(frozen=True, kw_only=True)
-class PrerequisitesRequiredEvent(CallEvent):
-    origin_id: str | None = None
+class TurnLimitReachedEvent(Event):
+    turn_id: str
+    limit: int
+    operations: int
 
     def __post_init__(self):
         super().__post_init__()
-        if not self.dependencies:
-            raise ValueError("Waiting requires genuine prerequisites")
-        if self.origin_id is not None:
-            nonblank(self.origin_id, "wait creator")
+        nonblank(self.turn_id, "turn identity")
+        if type(self.limit) is not int or self.limit <= 0:
+            raise ValueError("Turn limit must be positive")
+        if type(self.operations) is not int or self.operations != self.limit:
+            raise ValueError("A turn limit notification requires exactly its charged bound")
 
 
 @dataclass(frozen=True, kw_only=True)
-class OutcomeUnresolvedEvent(CallEvent):
-    reason: str
-    evidence: ModelResultEvent | ToolResultEvent | None = None
+class ExternalInputEvent(Event):
+    source: str
+    name: str
+    value: Json
 
     def __post_init__(self):
         super().__post_init__()
-        nonblank(self.reason, "unresolved outcome reason")
-        if self.dependencies:
-            raise ValueError("Unresolved outcomes are not prerequisite waits")
-        if self.evidence is not None and (
-            not isinstance(self.evidence, ModelResultEvent | ToolResultEvent)
-            or self.evidence.session_id != self.session_id
-            or self.evidence.call_id != self.call_id
-        ):
-            raise ValueError("Unresolved evidence must belong to this Call")
+        nonblank(self.source, "external source")
+        nonblank(self.name, "external event name")
+        finite_json(self.value)
+        object.__setattr__(self, "value", deepcopy(self.value))
+
+
+@dataclass(frozen=True, kw_only=True)
+class ModelReportedEvent(Event):
+    report: ModelResponse
+
+    def __post_init__(self):
+        super().__post_init__()
+        if not isinstance(self.report, ModelResponse) or self.report.session_id != self.session_id:
+            raise ValueError("Model report belongs to another Session")
+        object.__setattr__(self, "report", deepcopy(self.report))
+
+
+@dataclass(frozen=True, kw_only=True)
+class ToolReportedEvent(Event):
+    report: ToolReceipt
+
+    def __post_init__(self):
+        super().__post_init__()
+        if not isinstance(self.report, ToolReceipt) or self.report.session_id != self.session_id:
+            raise ValueError("Tool report belongs to another Session")
+        object.__setattr__(self, "report", deepcopy(self.report))
+
+
+type InputEvent = (
+    UserInputEvent
+    | ResumeRequestedEvent
+    | ExternalInputEvent
+    | ModelReportedEvent
+    | ToolReportedEvent
+)

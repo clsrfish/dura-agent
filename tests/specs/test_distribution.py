@@ -22,6 +22,7 @@ MEMBERS = {
         {"duraagent-harness", "duraagent-services-protocol"},
     ),
     "duraagent-clients-cli": ("duraagent/clients/cli", {"duraagent-services-protocol"}),
+    "duraagent-clients-web": ("duraagent/clients/web", set()),
     "duraagent-harness-extensions-arithmetic": (
         "duraagent/harness/extensions/arithmetic",
         {"duraagent-harness"},
@@ -108,7 +109,7 @@ def inspect(environment, source):
 
 
 @pytest.mark.spec("ARC-004")
-@pytest.mark.diagram("architecture-overview:harness")
+@pytest.mark.diagram("architecture/packages.component:dependencies")
 def test_workspace_is_virtual_and_resolves_independent_distribution_members():
     """Given the uv workspace, when resolving members, then each has independent metadata."""
     manifest = tomllib.loads((ROOT / "pyproject.toml").read_text())
@@ -131,11 +132,7 @@ def test_workspace_is_virtual_and_resolves_independent_distribution_members():
 
 @pytest.mark.spec("ARC-001", "ARC-002", "ARC-003", "ARC-004")
 @pytest.mark.architecture("Harness", "Service", "Client protocol", "Client")
-@pytest.mark.diagram(
-    "architecture-overview:harness",
-    "architecture-overview:service",
-    "architecture-overview:clients",
-)
+@pytest.mark.diagram("architecture/packages.component:dependencies")
 def test_wheels_own_disjoint_files_and_declare_independent_dependencies(wheels):
     """Given wheels, when inspecting payloads, then files and dependencies have distinct owners."""
     assert set(wheels) == set(MEMBERS)
@@ -180,7 +177,7 @@ def test_wheels_own_disjoint_files_and_declare_independent_dependencies(wheels):
 
 @pytest.mark.spec("ARC-001", "ARC-004")
 @pytest.mark.architecture("Harness")
-@pytest.mark.diagram("architecture-overview:harness")
+@pytest.mark.diagram("architecture/packages.component:dependencies")
 def test_harness_wheel_passes_its_pure_contracts_without_service_or_clients(
     wheels, environment, tmp_path
 ):
@@ -236,7 +233,7 @@ assert find_spec("litellm") is None
 
 @pytest.mark.spec("ARC-002", "ARC-003", "ARC-004")
 @pytest.mark.architecture("Service", "Client protocol", "Client")
-@pytest.mark.diagram("architecture-overview:service", "architecture-overview:clients")
+@pytest.mark.diagram("architecture/packages.component:dependencies")
 def test_protocol_and_cli_install_without_harness_or_server(wheels, environment):
     """Given protocol and CLI wheels, when installing them, then no Harness or host is needed."""
     install(environment, wheels, "duraagent-services-protocol")
@@ -281,8 +278,8 @@ assert find_spec("duraagent.harness.extensions.arithmetic") is None
 
 
 @pytest.mark.spec("ARC-001", "ARC-004")
-@pytest.mark.architecture("Harness")
-@pytest.mark.diagram("architecture-overview:harness")
+@pytest.mark.architecture("Harness", "Concrete extension")
+@pytest.mark.diagram("architecture/packages.component:dependencies")
 def test_extension_installs_against_harness_only_and_uninstalls_without_removing_harness(
     wheels, environment
 ):

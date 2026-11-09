@@ -1,4 +1,4 @@
-@startuml harness_domain_model
+@startuml harness_domain_model_class
 title Core domain - Session ownership, Call status and derivation
 top to bottom direction
 skinparam classAttributeIconSize 0
@@ -7,21 +7,34 @@ skinparam nodesep 40
 skinparam ranksep 45
 
 class Profile <<value object>> {
-  instructions and choices
+  choices: initial instructions and capabilities
 }
 class Session <<aggregate root>> {
-  initial choices and accepted history
-  validate requests and transitions
+  config: fixed initial choices
+  binding: SessionBinding
+  history: Event[*] {ordered}
+  calls: Call[*] {owned, ordered}
+  active_call: Call?
+  replay(history: Event[*]): Session
+  accept(events: Event[*]): Session
+  accept_receipt(receipt: Tool receipt): Session
+  next_request(): Call request?
 }
 class Event <<event record>> {
-  owning Session and identity
-  input or proposed / accepted fact
+  session_id: identity
+  event_id: identity
 }
 abstract class Call <<entity>> {
-  fixed request
-  status derived from accepted facts
-  waiting derived from unfinished work
-  at most one Final result
+  request: Call request {fixed}
+  status: before | executing | completed {derived}
+  waiting: boolean {derived}
+  {field} recipient: (source Call, status, point)? {derived}
+  result: Final result?
+  derived: Call[*]
+  execution_id: identity?
+  assignment: Tool assignment?
+  derive(request: Call request, point, key): Call request
+  received(point): Call[*]
 }
 class "Model Call" as ModelCall <<entity>> {
   one logical model evaluation
@@ -30,31 +43,38 @@ class "Tool Call" as ToolCall <<entity>> {
   fixed tool and arguments
 }
 class "Call request" as Request <<domain event>> {
-  Session-unique Call identity
-  optional immutable derivation
+  call_id: Session-unique identity
+  kind: model | tool
+  origin: Derivation? {immutable}
 }
 class Derivation <<value object>> {
-  source Call and source status
-  bound processing point
-  stable local key
+  call_id: source Call identity
+  status: source Call status
+  point: bound processing point
+  key: stable local identity
 }
 class "Tool proposal" as Proposal <<value object>> {
-  response-scoped identity and input
+  proposal_id: response-scoped identity
+  name: tool identity
+  arguments: fixed input
 }
 class "Tool assignment" as Assignment <<domain event>> {
-  input and response terms
-  stable execution identifier
+  execution_id: stable identity
+  terms: input / response schema / deadline
 }
 class "Tool receipt" as Receipt <<value object>> {
-  assignment identity and report
+  assignment_id: identity
+  outcome: reported outcome
+  result: reported value
+  received_at: authoritative receipt time
 }
 class "Final result" as Result <<domain event>> {
-  success with value or failure with reason
-  immutable once accepted
+  outcome: succeeded | failed {immutable once accepted}
+  tool_calls: Tool proposal[*] {successful Model only}
 }
 class Policy <<rule>> {
-  before: permit, derive work or reject
-  after: descriptive contributions only
+  before(call: Call, received: Call[*]): permit | derive | reject
+  after(report): descriptive Event[*]
 }
 
 ' @contract profile PRO-001 PRO-002
@@ -99,14 +119,13 @@ Policy ..> Event : descriptive contributions
 
 legend bottom
   All Calls belong to Session; derivation is not nested ownership.
+  Session.accept and Session.replay return new aggregate snapshots, not storage writes.
+  Call.status, waiting and recipient are queries over accepted facts, not writable fields.
+  A null recipient means the Session conversation; received(point) returns Call views.
+  Session.next_request selects or proposes a Call request; it does not accept or execute it.
   Model and Tool Calls can each derive Model or Tool Calls.
   A source/position/key resolves one logical request across re-entry.
-  Before/executing results return to their bound processing point.
-  Completed-result work returns to the source result's recipient.
-  No separate Call wait/resume record or core Question/Answer type is needed.
-  Inquiry and approval are ordinary builtin extension capabilities.
-  Durable recovery does not introduce another domain state.
-  All external inputs and execution reports arrive as identified Input events.
-  Inbox admission is distinct from acceptance into domain history.
+  Members are specification names shared with the activity and sequence views.
+  Types and signatures express the contract, not a required Python class hierarchy.
 endlegend
 @enduml

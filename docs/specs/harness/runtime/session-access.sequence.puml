@@ -1,0 +1,28 @@
+@startuml harness_runtime_session_access_sequence
+title Runtime Session access - creation and read-only inspection
+autonumber
+hide footbox
+skinparam shadowing false
+actor "Harness caller" as Caller
+participant Runtime
+participant "Storage port" as Store
+
+' @contract creation RUN-008
+Caller -> Runtime : create Session with choices and binding
+Runtime -> Store : atomically create if absent
+Store --> Runtime : created / already exists
+Runtime --> Caller : created or restored Session;\nstrict creation rejects an existing identity
+' @contract-end
+' @contract inspection RUN-009
+Caller -> Runtime : inspect state
+Runtime -> Store : read one snapshot of history + pending inputs
+Store --> Runtime : detached coherent snapshot
+Runtime --> Caller : replayed Session and pending input
+' @contract-end
+
+legend bottom
+  These access operations do not start an execution turn.
+  Inspection neither acquires execution authority nor requires a matching binding.
+  Input admission and wake-up belong to Session activation.
+endlegend
+@enduml

@@ -1,5 +1,5 @@
-@startuml harness_runtime_session_activation
-title Event-driven Session activation - durable ingress, automatic progress, idle reclamation
+@startuml harness_runtime_session_activation_sequence
+title Runtime Session coordination - admission, activation and residency
 autonumber
 hide footbox
 skinparam shadowing false
@@ -8,7 +8,7 @@ actor "User / executor / external system" as Source
 participant "Runtime ingress" as Ingress
 participant "Durable inbox / history / readiness" as Store
 participant "Activation loop" as Loop
-participant "Session execution instance" as Instance
+participant "SessionExecution\nlogical Session residency" as Instance
 
 == Every input is an event ==
 ' @contract admission EVT-003 RUN-001
@@ -20,29 +20,37 @@ Ingress --> Source : admission identity
 ' @contract activation RUN-011
 Ingress -> Loop : best-effort activation hint
 Loop -> Store : discover durable readiness and turn boundary\nalso on startup and after a lost hint
+' @contract-end
+' @contract lease RUN-005 RUN-011
 Loop -> Store : acquire fenced ownership; coalesce duplicate activation
-Loop -> Instance : restore accepted state and pending work
+Loop -> Instance : supply bound environment and execution authority
 ' @contract-end
 
-== Drain and advance ==
-' @contract processing EVT-003 RUN-002 RUN-011
-loop While eligible work remains within this turn
-  Instance -> Store : read inbox and execution evidence
-  Instance -> Instance : validate input; advance eligible work
-  Instance -> Store : atomic domain facts + input acknowledgement\npreserve readiness for newer arrivals
-end
+== Delegate Session execution ==
+' @contract processing RUN-011
+Loop -> Instance : ""SessionExecution.run(session_id)""
+Instance --> Loop : outcome or surfaced error;\nexecution owns reports and atomic commitment
 ' @contract-end
 ' @contract limit RUN-006 RUN-011
 alt Processing-turn bound reached
-  Instance -> Store : commit one TurnLimitReachedEvent + exhausted boundary\nretain any newer unconsumed input
-  Store --> Ingress : user-visible notification, not activation input
+  Loop --> Ingress : expose committed TurnLimitReachedEvent
   Ingress --> Source : turn limit reached; resume or send a new prompt
-  Instance -> Loop : enter idle; do not schedule another turn
+  Loop -> Loop : do not self-schedule another turn
 else No eligible work
 ' @contract-end
 ' @contract idle RUN-012
   Instance -> Loop : become idle
 end
+' @contract-end
+' @contract release RUN-005
+Loop -> Store : release execution authority
+' @contract-end
+note over Loop, Instance
+  The same coordination applies independently to each Session.
+  Runtime supplies ports and composed capabilities to Session execution.
+  It does not choose domain work or interpret execution results.
+end note
+' @contract idle-retention RUN-012
 note over Loop, Instance
   Exhausting a turn or waiting for external results is idle, not completed.
   Keep the instance for the configured retention interval.
@@ -51,7 +59,7 @@ end note
 alt Event arrives before retention expires
   Source -> Ingress : new prompt / explicit resume / other new Input event
   Ingress -> Store : admit event + readiness
-  Loop -> Instance : reuse retained instance; begin eligible turn
+  Loop -> Instance : reuse residency; ""SessionExecution.run(session_id)""
 else Idle retention expires
   Loop -> Store : check newer arrivals under the activation fence
   Loop -> Instance : reclaim process-local instance only
@@ -72,7 +80,7 @@ Loop -> Store : rediscover inbox, interrupted work and turn budget
 alt Exhausted turn with no new eligible input
   Loop -> Loop : remain idle; old work and notification do not wake
 else New input or interrupted eligible turn
-  Loop -> Instance : restore and advance; restart does not reset budget
+  Loop -> Instance : ""SessionExecution.run(session_id)"";\nrestart does not reset budget
 end
 ' @contract-end
 
@@ -81,6 +89,7 @@ legend bottom
   Reliable activation is not a best-effort event observer.
   At most one effective advancing owner per Session.
   Active / idle / absent describe runtime residency, not Session status.
+  Residency retains a logical activation identity, not the per-run execution object.
   Limit notifications inform the user; they never self-activate a new turn.
 endlegend
 @enduml

@@ -29,7 +29,7 @@ def test_session_cannot_exist_without_its_creation_event(history):
 
 @pytest.mark.spec("SES-001")
 @pytest.mark.terms("Session")
-@pytest.mark.diagram("harness-domain-model:events")
+@pytest.mark.diagram("harness/domain/model.class:events")
 def test_creation_owns_configuration_and_cannot_be_replaced(make_session):
     """Given a Session, when more input arrives, then its creation choices stay fixed."""
     config = SessionChoices(max_operations_per_run=7, system_prompt="Original")
@@ -50,7 +50,7 @@ def test_creation_owns_configuration_and_cannot_be_replaced(make_session):
 
 @pytest.mark.spec("EVT-001", "SES-002")
 @pytest.mark.terms("Event")
-@pytest.mark.diagram("harness-domain-model:events")
+@pytest.mark.diagram("harness/domain/model.class:events")
 @pytest.mark.parametrize("fault", ["foreign-owner", "duplicate-identity", "future-dependency"])
 def test_invalid_batch_cannot_partially_advance_a_session(make_session, fault):
     """Given a valid prefix, when a later batch member is invalid, then all is rejected."""
@@ -224,7 +224,9 @@ def test_every_serialized_conversation_prefix_replays_to_the_same_domain_state(
         assert restored.config == incremental.config
         assert restored.binding == incremental.binding
         assert restored.calls == incremental.calls
-        assert restored.open_questions == incremental.open_questions
+        assert {key: call.status for key, call in restored.calls.items()} == {
+            key: call.status for key, call in incremental.calls.items()
+        }
         assert restored.tool_proposals() == incremental.tool_proposals()
         assert restored.waiting_calls == incremental.waiting_calls
         assert restored.active_call == incremental.active_call
@@ -252,11 +254,12 @@ def test_every_serialized_conversation_prefix_replays_to_the_same_domain_state(
 @pytest.mark.spec("SES-001", "CAL-001", "CAL-002", "MOD-001")
 @pytest.mark.terms("Session", "Tool proposal", "Call request", "Model Call")
 @pytest.mark.diagram(
-    "harness-session-progress:session",
-    "harness-session-progress:proposals",
-    "harness-session-progress:conversation",
-    "harness-session-progress:return",
-    "harness-session-progress:continuing",
+    "harness/domain/session-progress.activity:session",
+    "harness/domain/session-progress.activity:proposals",
+    "harness/domain/session-progress.activity:conversation",
+    "harness/domain/session-progress.activity:input",
+    "harness/domain/session-progress.activity:return",
+    "harness/domain/session-progress.activity:continuing",
 )
 def test_session_completes_proposed_tools_before_model_continuation_and_accepts_further_input(
     make_session, finish_model
@@ -308,9 +311,9 @@ def test_session_completes_proposed_tools_before_model_continuation_and_accepts_
 @pytest.mark.spec("CAL-001", "CAL-002", "MOD-002")
 @pytest.mark.terms("Tool proposal", "Call request")
 @pytest.mark.diagram(
-    "harness-domain-model:proposal",
-    "harness-domain-model:request",
-    "harness-session-progress:proposals",
+    "harness/domain/model.class:proposal",
+    "harness/domain/model.class:request",
+    "harness/domain/session-progress.activity:proposals",
 )
 def test_proposal_identity_is_scoped_to_its_model_response(make_session, finish_model, altered):
     """Given reused proposal IDs, when responses differ, then their Calls stay distinct."""
@@ -351,7 +354,7 @@ def test_proposal_identity_is_scoped_to_its_model_response(make_session, finish_
 
 
 @pytest.mark.spec("CAL-002", "MOD-002")
-@pytest.mark.diagram("harness-session-progress:proposals")
+@pytest.mark.diagram("harness/domain/session-progress.activity:proposals")
 def test_root_model_request_cannot_skip_unaccepted_tool_proposals(tool_session):
     """Given outstanding proposals, when starting another model Call, then reject lost tool work."""
     requested, _, _ = tool_session

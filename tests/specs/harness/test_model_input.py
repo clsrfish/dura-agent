@@ -16,7 +16,7 @@ from duraagent.harness.runtime import ModelInput, prepare_model_input
 
 @pytest.mark.spec("MOD-001", "DEP-002", "DEP-003")
 @pytest.mark.terms("Model Call", "Derivation")
-@pytest.mark.diagram("harness-call-progress:model")
+@pytest.mark.diagram("harness/execution/call-execution.activity:delivery")
 def test_conversation_input_excludes_processing_local_output(make_session, finish_model):
     """Given local and extension results, when conversation input is prepared, then exclude them."""
     settings = ModelSettings(name="model", reasoning_effort="high", context_window_tokens=4096)
@@ -139,7 +139,7 @@ def test_model_input_requires_a_complete_unambiguous_conversation(finish_model, 
 
 
 @pytest.mark.spec("MOD-002")
-@pytest.mark.diagram("harness-runtime-execution-recovery:prepare")
+@pytest.mark.diagram("harness/execution/call-execution.activity:policy")
 def test_derived_result_and_later_input_do_not_change_fixed_model_input(
     policy_session, finish_model
 ):

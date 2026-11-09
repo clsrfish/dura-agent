@@ -7,7 +7,7 @@ from duraagent.harness.testing import MockModelProvider
 
 @pytest.mark.spec("ARC-001", "RUN-008", "SES-004", "SES-003")
 @pytest.mark.architecture("Session repository")
-@pytest.mark.diagram("architecture-overview:repository")
+@pytest.mark.diagram("architecture/layers.component:repository")
 async def test_repository_preserves_aggregate_identity_and_detached_replay(make_store):
     """Given a repository, when reopened, then creation is unique and history rebuilds its owner."""
     store = make_store()
@@ -37,7 +37,7 @@ async def test_repository_preserves_aggregate_identity_and_detached_replay(make_
 
 @pytest.mark.spec("ARC-001", "RUN-001", "SES-004")
 @pytest.mark.architecture("Session repository")
-@pytest.mark.diagram("architecture-overview:repository")
+@pytest.mark.diagram("architecture/layers.component:repository")
 async def test_repository_reads_committed_history_without_admitting_or_executing_work(make_runtime):
     """Given queued input and a lease, when reading history, then only committed events show."""
     provider = MockModelProvider(

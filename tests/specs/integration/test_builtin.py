@@ -18,14 +18,14 @@ class DeleteArguments:
 
 @pytest.mark.spec("ARC-005", "EXT-007", "DEP-003", "DEP-005", "POL-001", "CAL-005")
 @pytest.mark.architecture("Builtin extension")
-@pytest.mark.mechanism("Inquiry tool", "Tool approval")
+@pytest.mark.builtin("Inquiry tool", "Tool approval")
 @pytest.mark.diagram(
-    "architecture-overview:builtin",
-    "harness-extensions-builtin-approval:approval",
-    "harness-extensions-builtin-approval:derive",
-    "harness-extensions-builtin-approval:inquiry",
-    "harness-extensions-builtin-approval:resume",
-    "harness-domain-call-state-machine:rejection",
+    "architecture/packages.component:builtin",
+    "extensions/builtin/tool-approval.sequence:approval",
+    "extensions/builtin/tool-approval.sequence:derive",
+    "extensions/builtin/tool-approval.sequence:inquiry",
+    "extensions/builtin/tool-approval.sequence:resume",
+    "harness/domain/call.state:rejection",
 )
 @pytest.mark.parametrize(
     "reply",
@@ -178,8 +178,8 @@ async def test_approval_derives_one_inquiry_and_interprets_its_result_after_rest
 
 
 @pytest.mark.spec("DEP-005", "EXT-007", "MOD-001", "RUN-007")
-@pytest.mark.mechanism("Inquiry tool")
-@pytest.mark.diagram("harness-extensions-builtin-approval:inquiry")
+@pytest.mark.builtin("Inquiry tool")
+@pytest.mark.diagram("extensions/builtin/tool-approval.sequence:inquiry")
 @pytest.mark.parametrize(
     "fault", ["session", "call", "assignment", "schema", "missing-answer", "extra-field"]
 )

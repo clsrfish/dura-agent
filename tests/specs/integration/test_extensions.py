@@ -84,7 +84,8 @@ class Rule:
 @pytest.mark.spec("EXT-001")
 @pytest.mark.mechanism("ExtensionSpec", "ExtensionRegistry", "ExtensionFactory")
 @pytest.mark.diagram(
-    "harness-extensions-api-contracts:resolution", "harness-extensions-api-composition:resolve"
+    "harness/extensions/contracts.class:resolution",
+    "harness/extensions/composition.activity:resolve",
 )
 @pytest.mark.parametrize("fault", ["name", "version", "unknown-field", "wrong-type", "range"])
 def test_extension_selection_and_configuration_fail_before_factory_execution(fault):
@@ -165,7 +166,8 @@ def test_extension_defaults_are_validated_before_the_factory_runs():
 @pytest.mark.spec("EXT-002", "EXT-003")
 @pytest.mark.mechanism("Extension", "BoundTool", "CallContributions", "Composition")
 @pytest.mark.diagram(
-    "harness-extensions-api-contracts:contributions", "harness-extensions-api-composition:validate"
+    "harness/extensions/contracts.class:contributions",
+    "harness/extensions/composition.activity:validate",
 )
 @pytest.mark.parametrize(
     "fault",
@@ -234,10 +236,10 @@ async def test_composition_rejects_colliding_names_and_invalid_interception_phas
     "BoundTool", "CallContributions", "Interceptor", "PipelineWrapper", "CallContext", "RunContext"
 )
 @pytest.mark.diagram(
-    "harness-extensions-api-contracts:interception",
-    "harness-extensions-api-contracts:wrapping",
-    "harness-extensions-api-composition:execute",
-    "harness-extensions-api-composition:return",
+    "harness/extensions/contracts.class:interception",
+    "harness/extensions/contracts.class:wrapping",
+    "harness/extensions/composition.activity:execute",
+    "harness/extensions/composition.activity:return",
 )
 async def test_all_execution_points_keep_policy_order_and_wrapper_nesting(make_runtime):
     """Given two bundles, when work runs, then all hooks retain their declared order."""
@@ -300,7 +302,7 @@ async def test_all_execution_points_keep_policy_order_and_wrapper_nesting(make_r
 @pytest.mark.spec("EXT-003")
 @pytest.mark.mechanism("Extension", "Composition", "SessionBinding")
 @pytest.mark.diagram(
-    "harness-extensions-api-contracts:binding", "harness-extensions-api-composition:bind"
+    "harness/extensions/contracts.class:binding", "harness/extensions/composition.activity:bind"
 )
 @pytest.mark.parametrize("change", ["identity", "version", "configuration", "point", "order"])
 async def test_execution_requirements_cannot_change_when_restoring_a_session(
@@ -332,7 +334,7 @@ async def test_execution_requirements_cannot_change_when_restoring_a_session(
 
 @pytest.mark.spec("EXT-001", "EXT-004")
 @pytest.mark.mechanism("ExtensionSpec", "ExtensionFactory", "Interceptor")
-@pytest.mark.diagram("harness-extensions-api-composition:commit")
+@pytest.mark.diagram("harness/extensions/composition.activity:result")
 async def test_profile_selected_policy_events_keep_interceptor_origin(make_runtime):
     """Given a declared bundle, when its Policy contributes Events, then origin names the Policy."""
 
@@ -411,7 +413,9 @@ async def test_wrappers_cannot_replace_fixed_input_or_result_ownership(
 @pytest.mark.spec("EXT-003", "EXT-006")
 @pytest.mark.mechanism("EventObserver", "EventEnvelope", "SessionBinding")
 @pytest.mark.diagram(
-    "harness-extensions-api-contracts:observation", "harness-extensions-api-composition:commit"
+    "harness/extensions/contracts.class:observation",
+    "harness/extensions/composition.activity:commit",
+    "harness/execution/result-commit.sequence:observation",
 )
 async def test_observer_failure_is_reported_without_rewriting_events_or_replaying_observation(
     make_runtime, caplog

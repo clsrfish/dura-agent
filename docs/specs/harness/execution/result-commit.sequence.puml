@@ -1,0 +1,79 @@
+@startuml harness_execution_result_commit_sequence
+title Result commitment - staging, interception, atomic write and observation
+autonumber
+hide footbox
+skinparam shadowing false
+skinparam maxMessageSize 230
+participant SessionExecution as Driver
+participant CallExecution as Execution
+participant RuntimeStore as Store
+participant "Interceptor\nafter phase" as After
+participant Session
+participant "PipelineWrapper\nobservation role" as Observers
+
+' @contract stage RUN-002
+Driver -> Execution : ""CallExecution.advance(session, call)""
+Execution -> Store : ""RuntimeStore.stage_result(report)""
+Store --> Execution : staged : StagedResult\n""StagedResult.response"" + ""StagedResult.result_id""
+' @contract-end
+' @contract after POL-002 RUN-002
+note over Execution
+  Continue within CallExecution.finalize(session, call, staged).
+  CallContext.result = StagedResult.response;
+  CallContext.phase = after.
+end note
+Execution -> After : ""Interceptor.intercept(context)""
+After --> Execution : permit with descriptive Event contributions
+Execution -> Session : ""Session.accept(contributions_and_final)""
+Session --> Execution : prepared : Session; not yet durably committed
+note over Execution, After
+  If after processing fails, surface the error
+  and retain the staged report.
+  Retry finalization without invoking the executor again.
+  Activities define decisions; this view defines ordering.
+end note
+' @contract-end
+' @contract commit RUN-002
+group One atomic durable transition
+  Execution -> Store : ""RuntimeStore.append(events, result_id)""\nconsume ""StagedResult.result_id""
+  note over Execution, Store
+    All facts and acknowledgement commit together
+    under authority and the history-position check.
+  end note
+end
+' @contract-end
+' @contract acknowledgement RUN-002 SES-004
+alt Write acknowledged
+  Store --> Execution : committed
+else Write acknowledgement lost
+  Store --> Execution : ambiguous write error
+  Execution -> Store : ""RuntimeStore.read_history(session_id)""
+  Store --> Execution : durable Event records
+  break Durable Events differ from prepared Session.history
+    Execution --> Driver : surface error; do not report completion
+  end
+  note over Execution, Store
+    Continue only after verifying the complete durable transition.
+    No partial result is accepted as successful commitment.
+  end note
+end
+' @contract-end
+' @contract observation EXT-006
+Execution -> Store : ""RuntimeStore.read_history(session_id)""
+Store --> Execution : ordered Event records; retain only the newly committed suffix
+Execution -> Observers : ""PipelineWrapper.invoke(envelope, continuation)""\nfor each new ""EventEnvelope.event""
+note over Observers
+  Failures are reported, not rolled back.
+  History replay does not replay observations.
+end note
+Execution --> Driver : completed advancement
+' @contract-end
+
+legend bottom
+  Only the result-processing part of CallExecution.advance is expanded here.
+  Invocation and report validation precede staging and are omitted from this interaction.
+  Member definitions: execution/contracts.class, domain/model.class and extensions/contracts.class.
+  The prepared domain value is not a storage write.
+  A process restart uses recovery decisions; it does not resume a saved stack frame.
+endlegend
+@enduml

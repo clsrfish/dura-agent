@@ -54,10 +54,9 @@ def response(content="done"):
 
 @pytest.mark.spec("POL-002", "RUN-002", "RUN-004", "EXT-004")
 @pytest.mark.diagram(
-    "harness-domain-model:policy",
-    "harness-call-progress:after",
-    "harness-runtime-execution-recovery:after-failure",
-    "harness-extensions-api-composition:result",
+    "harness/domain/model.class:policy",
+    "harness/execution/call-execution.activity:after",
+    "harness/extensions/composition.activity:result",
 )
 @pytest.mark.parametrize("violation", ["reject", "derive", "change-result", "progress-event"])
 async def test_after_policy_cannot_retroactively_control_execution(make_runtime, violation):
@@ -102,7 +101,7 @@ async def test_after_policy_cannot_retroactively_control_execution(make_runtime,
 
 
 @pytest.mark.spec("MOD-002")
-@pytest.mark.diagram("harness-call-progress:policy")
+@pytest.mark.diagram("harness/execution/call-execution.activity:policy")
 async def test_policy_cannot_mutate_the_prepared_model_input(make_runtime):
     """Given bound input, when policy changes it, then Provider execution is prevented."""
 
@@ -124,7 +123,7 @@ async def test_policy_cannot_mutate_the_prepared_model_input(make_runtime):
 
 @pytest.mark.spec("PRO-002")
 @pytest.mark.terms("Profile", "Session")
-@pytest.mark.diagram("harness-domain-model:profile")
+@pytest.mark.diagram("harness/domain/model.class:profile")
 async def test_restore_keeps_creation_settings_and_rejects_changed_execution_binding(make_runtime):
     """Given a stored Session, when defaults change, then its original settings still apply."""
     original = SessionChoices(max_operations_per_run=3, system_prompt="Original")
@@ -144,7 +143,7 @@ async def test_restore_keeps_creation_settings_and_rejects_changed_execution_bin
 
 
 @pytest.mark.spec("RUN-008")
-@pytest.mark.diagram("harness-runtime-execution-recovery:creation")
+@pytest.mark.diagram("harness/runtime/session-access.sequence:creation")
 async def test_storage_creation_reports_one_winner_without_replacing_initial_choices(
     make_store, make_session
 ):
@@ -162,7 +161,7 @@ async def test_storage_creation_reports_one_winner_without_replacing_initial_cho
 
 
 @pytest.mark.spec("RUN-008", "PRO-002")
-@pytest.mark.diagram("harness-runtime-execution-recovery:creation")
+@pytest.mark.diagram("harness/runtime/session-access.sequence:creation")
 async def test_strict_creation_rejects_existence_before_execution_binding_mismatch(make_runtime):
     """Given a stored Session, when a differently bound creator requests it, then reject reuse."""
     original, _ = await make_runtime(MockModelProvider([]))
@@ -183,7 +182,7 @@ async def test_strict_creation_rejects_existence_before_execution_binding_mismat
 
 
 @pytest.mark.spec("RUN-009")
-@pytest.mark.diagram("harness-runtime-execution-recovery:inspection")
+@pytest.mark.diagram("harness/runtime/session-access.sequence:inspection")
 async def test_inspection_observes_pending_or_committed_input_without_executing(make_runtime):
     """Given queued input and an owner, when an incompatible reader inspects, then only read."""
     provider = MockModelProvider([response()])
@@ -216,7 +215,7 @@ async def test_inspection_observes_pending_or_committed_input_without_executing(
 
 @pytest.mark.spec("PRO-001", "PRO-002")
 @pytest.mark.terms("Profile", "Session")
-@pytest.mark.diagram("harness-domain-model:profile")
+@pytest.mark.diagram("harness/domain/model.class:profile")
 async def test_profile_choices_initialize_sessions_without_owning_their_lifetime(
     make_store, altered
 ):
@@ -257,7 +256,7 @@ async def test_profile_choices_initialize_sessions_without_owning_their_lifetime
 
 
 @pytest.mark.spec("RUN-001")
-@pytest.mark.diagram("harness-runtime-execution-recovery:admission")
+@pytest.mark.diagram("harness/runtime/session-activation.sequence:admission")
 async def test_input_admission_is_durable_and_first_payload_wins(make_runtime):
     """Given accepted input, when retried and processed after restart, then it executes once."""
     runtime, _ = await make_runtime(MockModelProvider([]))
@@ -297,7 +296,7 @@ async def test_blank_input_identity_is_rejected_instead_of_allocating_a_replacem
 
 
 @pytest.mark.spec("RUN-006")
-@pytest.mark.diagram("harness-call-progress:failure")
+@pytest.mark.diagram("harness/execution/call-execution.activity:failure")
 async def test_definitive_provider_failure_is_final_and_not_automatically_retried(make_runtime):
     """Given a definitive provider error, when a run fails, then later runs do not repeat it."""
     provider = MockModelProvider([RuntimeError("Unavailable")])

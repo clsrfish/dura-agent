@@ -1,4 +1,4 @@
-@startuml harness_domain_call_state_machine
+@startuml harness_domain_call_state
 title Call state machine - status from accepted facts; blocking from derivations
 left to right direction
 hide empty description
@@ -37,7 +37,7 @@ legend bottom
   **Waiting for derived calls**
   Outstanding work addressed to before/executing points blocks advancement.
   No separate Call waiting status or wait/resume Event is written.
-  Completion permits reprocessing; it does not imply approval or success.
+  Completion removes blocking; the receiving point still interprets the result.
   Failure also completes a derived Call.
   **Resumption**
   Before: reassess the ordered chain with local results.

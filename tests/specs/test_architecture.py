@@ -46,7 +46,7 @@ def within(name, package):
 
 @pytest.mark.spec("ARC-001")
 @pytest.mark.architecture("Harness", "Infrastructure port", "Infrastructure adapter")
-@pytest.mark.diagram("architecture-overview:harness")
+@pytest.mark.diagram("architecture/layers.component:harness")
 def test_harness_owns_agent_semantics_without_concrete_infrastructure_or_service_code():
     """Given the Harness artifact, when inspecting its ownership, then outer adapters are absent."""
     root = HARNESS
@@ -95,7 +95,7 @@ def test_harness_owns_agent_semantics_without_concrete_infrastructure_or_service
 
 @pytest.mark.spec("ARC-001")
 @pytest.mark.architecture("Harness", "Runtime")
-@pytest.mark.diagram("architecture-overview:harness")
+@pytest.mark.diagram("architecture/layers.component:harness")
 @pytest.mark.parametrize(
     ("layer", "forbidden"),
     [
@@ -126,7 +126,7 @@ def test_inner_layers_do_not_depend_on_execution_or_test_drivers(layer, forbidde
 
 @pytest.mark.spec("EVT-001")
 @pytest.mark.terms("Event")
-@pytest.mark.diagram("harness-domain-model:events")
+@pytest.mark.diagram("harness/domain/model.class:events")
 def test_domain_event_types_use_the_event_suffix():
     """Given domain Event types, when inspecting their names, then every type ends in Event."""
     event_types = set()
@@ -177,7 +177,7 @@ def test_core_does_not_own_inquiry_or_interruption_domain_records():
 
 @pytest.mark.spec("ARC-005")
 @pytest.mark.architecture("Builtin extension")
-@pytest.mark.diagram("architecture-overview:builtin")
+@pytest.mark.diagram("architecture/packages.component:builtin")
 def test_builtin_depends_only_on_public_harness_and_has_no_reverse_import():
     """Given builtin, when inspecting imports, then it is independent of the host and clients."""
     root = (
@@ -207,7 +207,7 @@ def test_builtin_depends_only_on_public_harness_and_has_no_reverse_import():
 
 @pytest.mark.spec("ARC-001")
 @pytest.mark.architecture("Session repository")
-@pytest.mark.diagram("architecture-overview:repository")
+@pytest.mark.diagram("architecture/layers.component:repository")
 def test_domain_repository_contract_does_not_own_execution_coordination():
     """Given the Session repository, when inspecting its contract, then execution stays outside."""
     assert callable(SessionRepository.create_session)
@@ -220,7 +220,7 @@ def test_domain_repository_contract_does_not_own_execution_coordination():
 
 @pytest.mark.spec("ARC-002")
 @pytest.mark.architecture("Service", "Infrastructure adapter", "Client protocol")
-@pytest.mark.diagram("architecture-overview:service")
+@pytest.mark.diagram("architecture/layers.component:service")
 def test_service_hosts_harness_and_owns_an_independently_usable_client_contract():
     """Given a Service, when inspecting imports, then it uses Harness and owns a pure contract."""
     root = SERVICE
@@ -249,7 +249,7 @@ def test_service_hosts_harness_and_owns_an_independently_usable_client_contract(
 
 @pytest.mark.spec("ARC-002")
 @pytest.mark.architecture("Service", "Client protocol", "Infrastructure adapter")
-@pytest.mark.diagram("architecture-overview:service")
+@pytest.mark.diagram("architecture/layers.component:service")
 def test_service_application_is_independent_of_interfaces_and_concrete_adapters():
     """Given service use cases, when checking dependencies, then only inward contracts are used."""
     imports = dependencies(SERVICE / "application", "duraagent.services.application")
@@ -281,7 +281,7 @@ def test_service_application_is_independent_of_interfaces_and_concrete_adapters(
 
 @pytest.mark.spec("ARC-003")
 @pytest.mark.architecture("Client", "Client protocol", "Client connection")
-@pytest.mark.diagram("architecture-overview:clients")
+@pytest.mark.diagram("architecture/layers.component:clients")
 @pytest.mark.parametrize(
     ("root", "package"),
     [
@@ -383,7 +383,7 @@ def test_dependency_evidence_distinguishes_inward_and_similarly_named_imports(tm
 
 @pytest.mark.spec("ARC-001", "ARC-004")
 @pytest.mark.architecture("Harness")
-@pytest.mark.diagram("architecture-overview:harness")
+@pytest.mark.diagram("architecture/layers.component:harness")
 def test_pure_harness_contracts_and_shared_fixtures_do_not_import_outer_packages():
     """Given Harness scenarios, when checking fixtures, then no outer package is required."""
     imports = dependencies(

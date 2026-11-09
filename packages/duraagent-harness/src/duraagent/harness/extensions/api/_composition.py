@@ -22,6 +22,7 @@ class Composition:
         self.tools: dict[str, BoundTool] = {}
         self.interceptors = {"model_call": [], "tool_call": []}
         self.wrappers = {"model_call": [], "tool_call": [], "run": [], "event_commit": []}
+        self.wrapper_points: dict[str, list[str]] = {"model_call": [], "tool_call": []}
         bindings = []
         requirements = []
         for original in extensions:
@@ -51,8 +52,10 @@ class Composition:
                 self.wrappers[hook].extend(contribution.wrappers)
                 if contribution.interceptors:
                     points.append(f"{hook}:intercept")
-                if contribution.wrappers:
-                    points.extend(f"{hook}:wrap" for _ in contribution.wrappers)
+                for index in range(len(contribution.wrappers)):
+                    point = f"{hook}:wrap:{index}"
+                    points.append(point)
+                    self.wrapper_points[hook].append(f"{extension.id}:{point}")
             self.wrappers["run"].extend(extension.run)
             self.wrappers["event_commit"].extend(extension.event_commit)
             points.extend("run" for _ in extension.run)

@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from duraagent.harness.domain import ModelResultEvent, ToolProposal, ToolResultEvent
-from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
+from duraagent.harness.extensions.api import BoundTool, CallContributions, Extension, ToolDefinition
 from duraagent.harness.runtime import ModelResponse, create_runtime
 from duraagent.services.testing import create_store
 
@@ -22,8 +22,8 @@ class Arguments:
 async def main():
     root = Path(sys.argv[1])
     pause_at = sys.argv[2]
-    confirm = sys.argv[3] == "confirm"
     paused = False
+    execution_id = None
 
     def barrier(boundary):
         nonlocal paused
@@ -54,9 +54,22 @@ async def main():
             )
 
     async def write(arguments):
-        record("effects.jsonl", arguments.value)
-        barrier("effect-applied")
+        journal = root / "effects.jsonl"
+        previous = (
+            [json.loads(line) for line in journal.read_text().splitlines()]
+            if journal.exists()
+            else []
+        )
+        assert execution_id is not None
+        if not any(item["execution_id"] == execution_id for item in previous):
+            record("effects.jsonl", {"execution_id": execution_id, "value": arguments.value})
+            barrier("effect-applied")
         return 7
+
+    async def execute(context, call_next):
+        nonlocal execution_id
+        execution_id = context.execution_id
+        return await call_next(context)
 
     store = create_store(
         location=root / "storage",
@@ -96,6 +109,7 @@ async def main():
             Extension(
                 id="tools",
                 version="1",
+                tool_call=CallContributions(wrappers=(execute,)),
                 tools=(
                     BoundTool(
                         definition=ToolDefinition(
@@ -118,13 +132,6 @@ async def main():
     await runtime.initialize()
     await runtime.submit_message(session_id="session", event_id="input", content="Write")
     barrier("input-admitted")
-    if confirm:
-        session = await runtime.restore(session_id="session")
-        call = session.active_call
-        assert call is not None and call.blocked
-        await runtime.confirm_outcome(
-            session_id="session", call_id=call.request.call_id, outcome="succeeded", result=7
-        )
     await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
     print(
@@ -132,13 +139,12 @@ async def main():
             {
                 "events": [event.event_id for event in session.history],
                 "active": session.active_call is not None,
-                "blocked": session.active_call is not None and session.active_call.blocked,
+                "waiting": session.active_call is not None and session.active_call.waiting,
                 "model_pending": session.model_pending,
                 "tool_results": [
                     {
                         "outcome": event.outcome,
                         "result": event.result,
-                        "confirmed": event.confirmation is not None,
                     }
                     for event in session.history
                     if isinstance(event, ToolResultEvent)

@@ -44,7 +44,7 @@ async def test_console_selects_an_endpoint_on_every_command(capsys):
         ("left send same 'unterminated", "No closing quotation"),
         ("missing status same", "Unknown Runtime endpoint"),
         ("left", "required"),
-        ("left answer same question NaN", "error:"),
+        ("left receipt same call assignment NaN", "error:"),
         ("left login", "invalid choice"),
         ("left resume absent", "Unknown Session"),
     ],
@@ -59,7 +59,7 @@ async def test_command_errors_are_visible_and_do_not_disconnect_client(line, mes
     assert json.loads(output.out) == {"state": "idle"}
     endpoint.status.assert_awaited_once_with(session_id="same")
     endpoint.send.assert_not_called()
-    endpoint.answer.assert_not_called()
+    endpoint.submit_tool_result.assert_not_called()
 
 
 async def test_blank_help_and_eof_do_not_call_the_core(capsys):

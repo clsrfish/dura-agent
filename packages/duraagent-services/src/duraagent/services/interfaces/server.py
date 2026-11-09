@@ -168,6 +168,17 @@ def create_app(runtimes: Mapping[str, Runtime], *, token: str) -> web.Applicatio
         for ws in tuple(sockets):
             await ws.close(code=1001, message=b"Service shutting down")
 
+    async def runtime_lifetime(app: web.Application):
+        started = []
+        try:
+            for runtime in dict.fromkeys(runtimes.values()):
+                await runtime.start()
+                started.append(runtime)
+            yield
+        finally:
+            for runtime in reversed(started):
+                await runtime.close()
+
     app = web.Application(middlewares=[boundary], client_max_size=1024 * 1024)
     app.router.add_get("/v1/runtimes", list_runtimes)
     app.router.add_post(PREFIX, operate, name="create")
@@ -175,12 +186,11 @@ def create_app(runtimes: Mapping[str, Runtime], *, token: str) -> web.Applicatio
     app.router.add_get(PREFIX + "/{session_id}/history", operate, name="history")
     app.router.add_post(PREFIX + "/{session_id}/messages", operate, name="send")
     app.router.add_post(PREFIX + "/{session_id}/continuations", operate, name="resume")
+    app.router.add_post(PREFIX + "/{session_id}/events", operate, name="submit_event")
     app.router.add_post(
-        PREFIX + "/{session_id}/questions/{question_id}/answers", operate, name="answer"
-    )
-    app.router.add_post(
-        PREFIX + "/{session_id}/calls/{call_id}/confirmations", operate, name="confirm"
+        PREFIX + "/{session_id}/calls/{call_id}/receipts", operate, name="submit_tool_result"
     )
     app.router.add_get(PREFIX + "/{session_id}/events", events, name="events")
     app.on_shutdown.append(shutdown)
+    app.cleanup_ctx.append(runtime_lifetime)
     return app

@@ -115,6 +115,7 @@ def completion(litellm, monkeypatch):
 def context(*, events=None, tools=(), settings=None, prompt=None, system="System instructions"):
     return CallContext(
         session_id="session",
+        execution_id="execution",
         request=ModelCallRequestEvent(session_id="session", call_id="current"),
         model_input=ModelInput(
             events=(UserInputEvent(session_id="session", content="Hello"),)
@@ -409,6 +410,7 @@ async def test_real_litellm_serialization_over_mock_http(litellm, monkeypatch, r
 
     async def send(client, request, **kwargs):
         assert request.url.host == "api.githubcopilot.com"
+        assert request.headers["Idempotency-Key"] == "execution"
         requests.append(json.loads(request.content))
         return httpx.Response(
             200,
@@ -490,13 +492,18 @@ async def test_runtime_keeps_tool_execution_and_recovery_ownership(
     first = runtime()
     await first.initialize()
     await first.submit_message(session_id="session", content="Add one to two")
-    await first.run(session_id="session")
+    if incomplete:
+        with pytest.raises(ValueError, match="not definitive"):
+            await first.run(session_id="session")
+    else:
+        await first.run(session_id="session")
     restored = await runtime().restore(session_id="session")
     before = len(calls)
     await runtime().run(session_id="session")
     assert len(calls) == before
     if incomplete:
-        assert restored.active_call.blocked and effects == []
+        assert restored.active_call is None and effects == []
+        assert restored.history[-1].outcome == "failed"
         assert not any(isinstance(event, ToolAssignmentEvent) for event in restored.history)
     else:
         assert restored.active_call is None and effects == [2]

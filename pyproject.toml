@@ -17,6 +17,8 @@ duraagent-services = { workspace = true }
 duraagent-services-protocol = { workspace = true }
 duraagent-clients-cli = { workspace = true }
 duraagent-harness-extensions-arithmetic = { workspace = true }
+duraagent-harness-extensions-builtin = { workspace = true }
+duraagent-clients-web = { workspace = true }
 
 [dependency-groups]
 dev = [
@@ -25,6 +27,8 @@ dev = [
     "duraagent-services-protocol",
     "duraagent-clients-cli",
     "duraagent-harness-extensions-arithmetic",
+    "duraagent-harness-extensions-builtin",
+    "duraagent-clients-web",
     "hatchling>=1.27",
     "pytest>=8.3",
     "pytest-asyncio>=0.25",
@@ -40,7 +44,8 @@ markers = [
     "spec(*requirement_ids): executable Harness behavior, architecture or governance contract",
     "terms(*names): domain vocabulary exercised by a behavior scenario",
     "diagram(*regions): diagram contract regions exercised by a behavior scenario",
-    "mechanism(*names): extension interface contracts exercised by a behavior scenario",
+    "mechanism(*names): execution or extension contracts exercised by a behavior scenario",
+    "builtin(*names): concrete builtin capability vocabulary exercised by a behavior scenario",
     "architecture(*names): product boundary vocabulary exercised by a conformance scenario",
 ]
 

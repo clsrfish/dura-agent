@@ -8,6 +8,7 @@ from pathlib import Path
 from duraagent.harness.domain import (
     ModelResultEvent,
     ModelSettings,
+    ResumeRequestedEvent,
     SessionChoices,
 )
 from duraagent.harness.extensions.arithmetic import arithmetic
@@ -31,16 +32,22 @@ async def run(args):
         extensions=(arithmetic(),),
     )
     await runtime.initialize()
-    if args.message is not None:
-        await runtime.submit_message(
-            session_id=args.session, content=args.message, event_id=args.input_id
-        )
-    await runtime.run(session_id=args.session)
+    await runtime.start()
+    try:
+        if args.message is not None:
+            await runtime.submit_message(
+                session_id=args.session, content=args.message, event_id=args.input_id
+            )
+        else:
+            await runtime.submit_event(ResumeRequestedEvent(session_id=args.session))
+        await runtime.wait_idle(session_id=args.session)
+    finally:
+        await runtime.close()
     session = await runtime.restore(session_id=args.session)
     if session.next_request() is not None:
         raise RuntimeError(
             f"Session {args.session} has unfinished work; "
-            "inspect its history before resuming or explicitly confirming an uncertain outcome"
+            "inspect its history and pending assignments before explicitly resuming"
         )
     result = next(
         (event for event in reversed(session.history) if isinstance(event, ModelResultEvent)), None
@@ -58,7 +65,7 @@ def main():
     parser.add_argument("--model", help="Explicit github_copilot/<model-id> from your account")
     parser.add_argument("--store", type=Path, default=Path(".local/copilot-example"))
     parser.add_argument("--session", default="copilot-example")
-    parser.add_argument("--message", help="Omit to resume without admitting another input")
+    parser.add_argument("--message", help="Omit to submit an explicit resume without a new prompt")
     parser.add_argument("--input-id", help="Stable identity when retrying input submission")
     args = parser.parse_args()
     if args.login:

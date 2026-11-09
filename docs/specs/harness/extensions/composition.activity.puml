@@ -1,0 +1,61 @@
+@startuml harness_extensions_composition_activity
+' @boundary extension
+title Extension assembly - validate, compose and bind before execution
+!pragma useVerticalIf on
+skinparam shadowing false
+
+partition "Resolve and bind" {
+' @contract resolve EXT-001
+start
+:Resolve ""ExtensionSpec.id"", ""ExtensionSpec.version"" and\n""ExtensionSpec.config"" with ""ExtensionRegistry.resolve_all(declarations)"";
+if (Resolution failed?) then (yes)
+  :Reject assembly before any execution;
+  stop
+endif
+:Each ""ExtensionRegistry.resolve(declaration)"" validates configuration,\nuses ""ExtensionFactory.build(configuration)"" and checks the Extension;
+' @contract-end
+' @contract validate EXT-002
+:Assemble bundles with ""Composition.compose(extensions)"";
+if (Unsupported contributions or conflicting identities?) then (yes)
+  :Reject assembly before any execution;
+  stop
+endif
+:Collect ""Extension.tools"", ""Extension.model_call"",\n""Extension.tool_call"", ""Extension.run"" and ""Extension.event_commit"";
+' @contract-end
+' @contract bind EXT-003
+:Build ""Composition.binding"" from execution-affecting contributions\nand ""Extension.bind_to_session"";
+if (Restoring an existing Session?) then (yes)
+  if (""Composition.binding"" matches stored ""Session.binding""?) then (no)
+    :Reject incompatible restoration;
+    stop
+  endif
+endif
+' @contract-end
+}
+partition "Build bound entry points" {
+' @contract execute EXT-004 EXT-005
+:Populate ""Composition.interceptors"" from ""CallContributions.interceptors"";\nretain ""Interceptor.id"", ""Interceptor.binding"" and ""Interceptor.phases"";
+:Populate ""Composition.wrappers"" from ""CallContributions.wrappers"";\nassign ""Composition.wrapper_points"";
+:Use ""Extension.run"" for the run entry in ""Composition.wrappers"";
+' @contract-end
+' @contract result EXT-004
+:Select after entries by ""Interceptor.phases"";\n""Interceptor.intercept(context)"" may only permit descriptive Events there;
+' @contract-end
+' @contract commit EXT-006
+:Use ""Extension.event_commit"" for observation wrappers;\nobservation-only contributions are absent from ""Composition.binding"";
+' @contract-end
+' @contract return EXT-005
+:Return ""Composition.tools"", ""Composition.interceptors"",\n""Composition.wrappers"" and ""Composition.binding"";\nfirst declared ""PipelineWrapper.invoke(context, continuation)"" is outermost;
+stop
+' @contract-end
+}
+
+legend bottom
+  This diagram assembles capabilities; it does not execute a Call.
+  Member definitions: extensions/contracts.class; stored Session.binding is in domain/model.class.
+  Harness execution owns invocation, report staging, commitment and recovery.
+  Runtime supplies the composed capabilities to Session execution.
+  Wrapper continuations are process-local, not persisted workflows.
+  Observation is best-effort and does not replay historical Events.
+endlegend
+@enduml

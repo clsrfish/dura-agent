@@ -1,0 +1,64 @@
+@startuml harness_domain_session_progress_activity
+title Session.next_request() - select or propose the next Call request
+!pragma useVerticalIf on
+skinparam shadowing false
+
+' @contract session SES-001
+start
+:Evaluate ""Session.next_request()"" using\n""Session.config"", ""Session.history"" and ""Session.calls"";
+' @contract-end
+' @contract return DEP-003 MOD-001
+:Read ""Call.recipient"" through ""Call request.origin"";
+if (""Call.recipient"" is not null?) then (local)
+  :Expose the Call through the source's ""Call.received(point)"";\nresult-point derivations inherit ""Call.recipient"";
+else (conversation)
+  :Make ""Call.result"" available to subsequent Model input\nwhen ""Call.recipient"" is null;
+endif
+' @contract-end
+' @contract progress CAL-001 DEP-003
+:Read ""Call.status"" and ""Call.waiting"" from accepted facts;\ncompleted Calls retain ""Call.result"";
+note right
+  Before/executing work blocks its source until
+  addressed Calls and their Tool proposals settle.
+  Success and failure both complete derived work.
+  Completion alone does not grant Policy permission.
+end note
+' @contract-end
+' @contract select CAL-001 DEP-003
+if (""Session.active_call"" exists\nand its ""Call.waiting"" is false?) then (yes)
+  :Return ""Call.request"" unchanged;\n""Call.status"" identifies the processing position;
+' @contract-end
+' @contract proposals CAL-002 DEP-002
+elseif (A completed Model's ""Final result.tool_calls""\nhas a proposal not represented in ""Session.calls""?) then (yes)
+  :Use ""Call.derive(tool_request, result, proposal_id)"";\nkey is ""Tool proposal.proposal_id"";
+  :Return the proposed Call request;\nsource ""Call.status"" stays completed;\nno ""Session.accept(events)"" occurs;
+' @contract-end
+' @contract blocked DEP-003
+elseif (""Session.active_call"" still exists?) then (blocked)
+  :Return its ""Call.request"";\n""Call.waiting"" remains true;
+' @contract-end
+' @contract conversation MOD-001 MOD-002
+elseif (Latest Model with ""Call.recipient"" = null\nhas nonempty ""Final result.tool_calls""?) then (yes)
+  :Return a new Model Call request with ""Call request.origin"" = null;\nsubsequent Model input includes settled Tool results;
+' @contract-end
+' @contract input MOD-001
+elseif (""Session.history"" contains user input\nafter the last root Model Call request?) then (yes)
+  :Return a new Model Call request with ""Call request.origin"" = null;
+' @contract-end
+' @contract continuing SES-001
+else (no next work)
+  :Return null from ""Session.next_request()"";\nSession remains available for further input;
+endif
+stop
+' @contract-end
+
+legend bottom
+  Re-evaluate this decision after accepted requests, starts, results or inputs change.
+  Selecting work neither accepts facts nor invokes a model, tool or interceptor.
+  Member definitions: domain/model.class; null recipient means the conversation.
+  Session.active_call prefers nonwaiting unfinished work, otherwise the first unfinished Call.
+  Before/executing derivations may be Model or Tool Calls, not only conversation Tools.
+  Local Model results may themselves propose Tools; their results stay local.
+  This is domain progression, independent of activation, turn budgets and persistence.
+endlegend
+@enduml

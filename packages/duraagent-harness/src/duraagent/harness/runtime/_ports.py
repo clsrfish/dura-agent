@@ -13,6 +13,7 @@ from ._contracts import (
     SessionSnapshot,
     StagedResult,
     ToolExecution,
+    TurnState,
 )
 
 
@@ -25,13 +26,21 @@ class RuntimeStore(SessionRepository, Protocol):
         """Read history and pending inputs from one consistent, read-only snapshot."""
         ...
 
-    async def enqueue(self, *, session_id: str, item: Event | ToolReceipt) -> Admission:
-        """Admit input atomically against history and earlier queued inputs.
-
-        State-incompatible Answers raise AnswerRejectedError without changing the inbox.
-        Existing input identities return their original admission.
-        """
+    async def enqueue(self, *, session_id: str, item: Event) -> Admission:
+        """Admit identified input atomically against history and earlier queued inputs."""
         ...
+
+    async def pending_sessions(self) -> tuple[str, ...]: ...
+
+    async def read_turn(self, *, session_id: str) -> TurnState | None: ...
+
+    async def begin_turn(self, *, session_id: str, owner: str) -> TurnState: ...
+
+    async def begin_operation(self, *, session_id: str, owner: str, call_id: str) -> None: ...
+
+    async def finish_operation(self, *, session_id: str, owner: str, call_id: str) -> None: ...
+
+    async def mark_idle(self, *, session_id: str, owner: str) -> None: ...
 
     async def pending_inputs(self, *, session_id: str) -> tuple[Event, ...]: ...
 

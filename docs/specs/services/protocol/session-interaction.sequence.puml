@@ -1,4 +1,4 @@
-@startuml services_protocol
+@startuml services_protocol_session_interaction_sequence
 title Service v1: REST commands and live Event synchronization
 autonumber
 skinparam shadowing false

@@ -3,7 +3,7 @@ import json
 import os
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
@@ -14,19 +14,22 @@ import httpx
 import pytest
 
 from duraagent.harness.domain import (
-    AnswerEvent,
     ModelSettings,
+    ResumeRequestedEvent,
     Session,
     SessionChoices,
+    ToolCallRequestEvent,
     ToolProposal,
+    ToolResultEvent,
 )
 from duraagent.harness.extensions.api import BoundTool, CallContributions, Extension, ToolDefinition
+from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import (
     AssignmentTerms,
+    Await,
     Continue,
     ModelResponse,
     Reject,
-    Wait,
     create_runtime,
 )
 from duraagent.services.infrastructure.llm.providers.copilot import CopilotProvider
@@ -119,7 +122,11 @@ def test_create_send_and_idempotent_resume_use_fixed_choices(invoke, store, prov
     original = restored(store).history
     code, report, _ = invoke("send", "demo", "ignored replacement", "--input-id", "message-1")
     assert code == 0 and not report["admission"]["created"]
-    assert invoke("resume", "demo")[0] == 0
+    assert invoke("resume", "demo", "--input-id", "resume-1")[0] == 0
+    assert restored(store).history[:-1] == original
+    assert isinstance(restored(store).history[-1], ResumeRequestedEvent)
+    original = restored(store).history
+    assert invoke("resume", "demo", "--input-id", "resume-1")[0] == 0
     assert restored(store).history == original
     assert len(requests) == 1
     assert requests[0].model_input.system_prompt == "Be brief"
@@ -127,15 +134,14 @@ def test_create_send_and_idempotent_resume_use_fixed_choices(invoke, store, prov
     code, history, _ = invoke("history", "demo")
     assert code == 0 and len(history) == len(original)
     assert [entry["index"] for entry in history] == list(range(len(history)))
-    assert history[-1]["event"]["record"]["type"] == "ModelResultEvent"
+    assert history[-1]["event"]["record"]["type"] == "ResumeRequestedEvent"
 
 
-@pytest.mark.parametrize("command", ["send", "resume", "status", "history", "answer", "confirm"])
+@pytest.mark.parametrize("command", ["send", "resume", "status", "history", "receipt"])
 def test_missing_session_is_not_created_by_a_non_creation_request(invoke, store, command):
     trailing = {
         "send": ["message"],
-        "answer": ["question", "true"],
-        "confirm": ["call", "--outcome", "succeeded", "--result", '"known"'],
+        "receipt": ["call", "assignment", '{"answer":true}'],
     }.get(command, [])
     code, report, error = invoke(command, "demo", *trailing)
     assert code == 1 and report is None and "Unknown Session" in error
@@ -171,44 +177,70 @@ class Approval:
     binding: ClassVar[dict[str, object]] = {}
 
     async def intercept(self, context):
-        answer = next((event for event in context.events if isinstance(event, AnswerEvent)), None)
-        if answer is not None:
-            return Continue() if answer.value else Reject(reason="Permission denied")
-        question = context.question(
-            "permission", {"prompt": "Continue?"}, answer_kind="decision", answer_version=7
+        request = context.derive(
+            ToolCallRequestEvent(
+                session_id=context.session_id,
+                name="inquire",
+                arguments={"prompt": "Continue?"},
+            ),
+            key="approval",
         )
-        return Wait(events=(question,), dependencies=(question.event_id,))
+        inquiry = next((call for call in context.derived if call.request == request), None)
+        if inquiry is not None and inquiry.result is not None:
+            return (
+                Continue()
+                if inquiry.result.result["answer"]
+                else Reject(reason="Permission denied")
+            )
+        return Await(calls=(request,))
 
 
 @pytest.mark.parametrize("approved", [True, False])
-def test_question_answers_preserve_protocol_and_resume(
+def test_inquiry_receipts_preserve_protocol_and_resume(
     invoke, store, provider, install_extension, approved
 ):
     requests, responses = provider
     flags = install_extension(
         Extension(
-            id="approval", version="1", model_call=CallContributions(interceptors=(Approval(),))
+            id="approval",
+            version="1",
+            tools=builtin().tools,
+            model_call=CallContributions(interceptors=(Approval(),)),
         )
     )
     invoke(*flags, "create", "demo", "--model", MODEL)
     code, report, _ = invoke(*flags, "send", "demo", "work")
     assert code == 3 and report["state"] == "waiting" and not requests
-    question = report["questions"][0]
-    assert question["required"] and question["answer_version"] == 7
-    assert invoke(*flags, "resume", "demo")[1]["questions"] == report["questions"]
-    code, _, error = invoke(*flags, "answer", "demo", "absent", "true")
-    assert code == 1 and "not open" in error
+    inquiry = next(call for call in report["active_calls"] if call["assignment"] is not None)
+    assignment_id = inquiry["assignment"]["record"]["fields"]["event_id"]
+    assert invoke(*flags, "resume", "demo")[1]["active_calls"] == report["active_calls"]
+    code, _, error = invoke(
+        *flags, "receipt", "demo", inquiry["call_id"], "absent", '{"answer":true}'
+    )
+    assert code == 1 and "[invalid_request]" in error
     responses.append({"content": "approved"})
     code, report, _ = invoke(
-        *flags, "answer", "demo", question["question_id"], json.dumps(approved)
+        *flags,
+        "receipt",
+        "demo",
+        inquiry["call_id"],
+        assignment_id,
+        json.dumps({"answer": approved}),
     )
     assert code == (0 if approved else 1)
     assert report["state"] == ("idle" if approved else "failed")
-    assert report["questions"] == [] and len(requests) == int(approved)
-    answer = next(event for event in restored(store).history if isinstance(event, AnswerEvent))
-    assert answer.name == "decision" and answer.data_version == 7
-    assert answer.origin_id == "approval" and answer.question_id == question["question_id"]
-    assert invoke(*flags, "answer", "demo", question["question_id"], "true")[0] == 1
+    assert report["active_calls"] == [] and len(requests) == int(approved)
+    answer = restored(store).calls[inquiry["call_id"]].result
+    assert isinstance(answer, ToolResultEvent) and answer.result == {"answer": approved}
+    retry = invoke(
+        *flags,
+        "receipt",
+        "demo",
+        inquiry["call_id"],
+        assignment_id,
+        json.dumps({"answer": approved}),
+    )[1]
+    assert retry["admission"]["created"] is False
 
 
 def test_inspection_does_not_load_capabilities_but_execution_requires_binding(
@@ -216,7 +248,10 @@ def test_inspection_does_not_load_capabilities_but_execution_requires_binding(
 ):
     flags = install_extension(
         Extension(
-            id="approval", version="1", model_call=CallContributions(interceptors=(Approval(),))
+            id="approval",
+            version="1",
+            tools=builtin().tools,
+            model_call=CallContributions(interceptors=(Approval(),)),
         )
     )
     invoke(*flags, "create", "demo", "--model", MODEL)
@@ -230,38 +265,33 @@ def test_inspection_does_not_load_capabilities_but_execution_requires_binding(
     assert asyncio.run(store.pending_inputs(session_id="demo")) == ()
 
 
-def test_unknown_model_outcome_requires_explicit_text_confirmation(invoke, store, provider):
+def test_incomplete_model_report_fails_without_exposing_partial_output(invoke, store, provider):
     requests, responses = provider
     invoke("create", "demo", "--model", MODEL)
     responses.append({"content": "partial", "stop_reason": "length"})
     code, report, _ = invoke("send", "demo", "work")
-    assert code == 3 and report["state"] == "unresolved"
-    call_id = report["active_calls"][0]["call_id"]
-    assert report["active_calls"][0]["unresolved"] is not None
-    assert invoke("resume", "demo")[0] == 3 and len(requests) == 1
-    before = restored(store).history
-    code, _, error = invoke("confirm", "demo", call_id, "--outcome", "succeeded", "--result", "5")
-    assert code == 1 and "[confirmation_rejected]" in error and "requires text" in error
-    assert restored(store).history == before
-    code, report, _ = invoke(
-        "confirm", "demo", call_id, "--outcome", "succeeded", "--result", '"known answer"'
-    )
-    assert code == 0 and report["latest_model_result"]["content"] == "known answer"
-    assert restored(store).calls[call_id].result.confirmation is not None
+    assert code == 1
+    report = invoke("status", "demo")[1]
+    assert report["state"] == "failed" and report["active_calls"] == []
+    assert report["latest_model_result"]["content"] is None
+    assert invoke("resume", "demo")[0] == 1
     assert len(requests) == 1
 
 
-def test_confirmation_cannot_contradict_known_staged_result(
+def test_after_policy_recovery_reuses_known_staged_result(
     invoke, store, provider, install_extension
 ):
     class BrokenAfter:
+        broken = True
         id = "after"
         version = "1"
         phases = ("after",)
         binding: ClassVar[dict[str, object]] = {}
 
         async def intercept(self, context):
-            raise ValueError("After policy failed")
+            if self.broken:
+                raise ValueError("After policy failed")
+            return Continue()
 
     flags = install_extension(
         Extension(
@@ -272,24 +302,11 @@ def test_confirmation_cannot_contradict_known_staged_result(
     provider[1].append({"content": "authoritative"})
     code, _, error = invoke(*flags, "send", "demo", "work")
     assert code == 1 and "Internal service failure" in error
-    call_id = restored(store).active_call.request.call_id
-    code, _, error = invoke(
-        *flags, "confirm", "demo", call_id, "--outcome", "succeeded", "--result", '"invented"'
-    )
-    assert code == 1 and "[confirmation_rejected]" in error and "contradicts" in error
-    assert (
-        invoke(
-            *flags,
-            "confirm",
-            "demo",
-            call_id,
-            "--outcome",
-            "succeeded",
-            "--result",
-            '"authoritative"',
-        )[0]
-        == 0
-    )
+    assert restored(store).active_call.result is None
+    BrokenAfter.broken = False
+    code, report, error = invoke(*flags, "resume", "demo")
+    assert code == 0 and not error
+    assert report["latest_model_result"]["content"] == "authoritative"
     assert len(provider[0]) == 1
 
 
@@ -333,7 +350,7 @@ def tool_response():
     }
 
 
-def test_operation_bound_reports_pending_unaccepted_work(
+def test_operation_bound_reports_idle_and_requires_fresh_input(
     invoke, store, provider, install_extension
 ):
     effects = []
@@ -362,45 +379,52 @@ def test_operation_bound_reports_pending_unaccepted_work(
     asyncio.run(create())
     provider[1].extend([tool_response(), {"content": "5"}])
     code, report, _ = invoke(*flags, "send", "demo", "add")
-    assert code == 3 and report["state"] == "pending" and report["active_calls"] == []
+    assert code == 0 and report["state"] == "idle" and report["active_calls"] == []
     assert effects == []
-    assert invoke(*flags, "resume", "demo")[0] == 3
+    assert invoke(*flags, "resume", "demo")[0] == 0
     assert effects == [4]
     assert invoke(*flags, "resume", "demo")[0] == 0
     before = restored(store).history
     assert invoke(*flags, "resume", "demo")[0] == 0
-    assert restored(store).history == before and len(provider[0]) == 2 and effects == [4]
+    assert restored(store).history[:-1] == before and len(provider[0]) == 2 and effects == [4]
 
 
-def test_uncertain_tool_is_confirmed_without_repeating_the_effect(
+def test_lost_tool_reply_retries_the_same_execution_without_repeating_the_effect(
     invoke, store, provider, install_extension
 ):
     effects = []
+    execution_ids = []
 
     async def uncertain(arguments):
-        effects.append(arguments.value)
-        raise OSError("Effect result was lost")
+        if not effects:
+            effects.append(arguments.value)
+            raise ConnectionError("Effect result was lost")
+        return 5
 
-    flags = install_extension(arithmetic(uncertain))
+    async def record_execution(context, call_next):
+        execution_ids.append(context.execution_id)
+        return await call_next(context)
+
+    flags = install_extension(
+        replace(
+            arithmetic(uncertain),
+            tool_call=CallContributions(wrappers=(record_execution,)),
+        )
+    )
     invoke(*flags, "create", "demo", "--model", MODEL)
     provider[1].extend([tool_response(), {"content": "5"}])
     code, _, error = invoke(*flags, "send", "demo", "add")
     assert code == 1 and "Internal service failure" in error
     code, report, _ = invoke(*flags, "resume", "demo")
-    assert code == 3 and report["state"] == "unresolved"
-    call_id = report["active_calls"][0]["call_id"]
-    code, report, _ = invoke(
-        *flags, "confirm", "demo", call_id, "--outcome", "succeeded", "--result", "5"
-    )
     assert code == 0 and report["latest_model_result"]["content"] == "5"
     assert effects == [4] and len(provider[0]) == 2
-    assert restored(store).calls[call_id].tool_result.result == 5
+    assert len(execution_ids) == 2 and len(set(execution_ids)) == 1
 
 
 @pytest.mark.parametrize("value", ["not-json", "NaN", "Infinity", "1e999", '{"a":1,"a":2}'])
 def test_invalid_json_fails_before_creating_a_store(invoke, store, value):
     with pytest.raises(SystemExit) as error:
-        invoke("answer", "demo", "question", value)
+        invoke("receipt", "demo", "call", "assignment", value)
     assert error.value.code == 2 and not store.path.exists()
 
 
@@ -429,7 +453,7 @@ def test_provider_failure_is_durable_and_new_input_can_continue(invoke, store, p
     assert code == 1 and "Internal service failure" in error
     before = restored(store).history
     assert invoke("resume", "demo")[0] == 1
-    assert restored(store).history == before and len(provider[0]) == 1
+    assert restored(store).history[:-1] == before and len(provider[0]) == 1
     provider[1].append({"content": "recovered"})
     assert invoke("send", "demo", "try again", "--input-id", "new-message")[0] == 0
     assert len(provider[0]) == 2
@@ -494,4 +518,4 @@ def test_module_entrypoint_restores_completed_history_in_a_new_process(invoke, s
     result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["latest_model_result"]["content"] == "persisted"
-    assert restored(store).history == before
+    assert restored(store).history[:-1] == before

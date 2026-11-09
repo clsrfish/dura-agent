@@ -17,7 +17,7 @@ def worker(tmp_path):
     (tmp_path / "clock").write_text(NOW.isoformat())
     processes = []
 
-    def start(pause_at="", *, confirm=False):
+    def start(pause_at=""):
         process = subprocess.Popen(
             [
                 sys.executable,
@@ -25,7 +25,6 @@ def worker(tmp_path):
                 str(Path(__file__).with_name("_process_worker.py")),
                 str(tmp_path),
                 pause_at,
-                "confirm" if confirm else "run",
             ],
             cwd=ROOT,
             stdin=subprocess.PIPE,
@@ -63,11 +62,13 @@ def records(root, name):
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
-def assert_completed(state, root, *, confirmed=False):
+def assert_completed(state, root):
     assert not state["active"] and not state["model_pending"]
     assert len(state["events"]) == len(set(state["events"]))
-    assert state["tool_results"] == [{"outcome": "succeeded", "result": 7, "confirmed": confirmed}]
-    assert records(root, "effects.jsonl") == ["a"]
+    assert state["tool_results"] == [{"outcome": "succeeded", "result": 7}]
+    effects = records(root, "effects.jsonl")
+    assert len(effects) == 1 and effects[0]["value"] == "a"
+    assert effects[0]["execution_id"]
     invocations = records(root, "model.jsonl")
     assert len(invocations) == len(set(invocations)) == 2
 
@@ -92,23 +93,16 @@ def test_killed_process_recovers_only_from_durable_evidence(worker, tmp_path, bo
     (tmp_path / "clock").write_text((NOW + timedelta(seconds=61)).isoformat())
 
     restored = finish(worker())
-    if boundary == "effect-applied":
-        assert restored["active"] and restored["blocked"] and not restored["tool_results"]
-        assert records(tmp_path, "effects.jsonl") == ["a"]
-        assert len(records(tmp_path, "model.jsonl")) == 1
-        assert finish(worker()) == restored
-        assert records(tmp_path, "effects.jsonl") == ["a"]
-        restored = finish(worker(confirm=True))
-    assert_completed(restored, tmp_path, confirmed=boundary == "effect-applied")
+    assert_completed(restored, tmp_path)
     assert finish(worker()) == restored
-    assert_completed(restored, tmp_path, confirmed=boundary == "effect-applied")
+    assert_completed(restored, tmp_path)
 
 
 def test_second_process_cannot_advance_a_session_with_a_live_owner(worker, tmp_path):
     owner = worker("model-staged")
     wait_ready(owner, "model-staged")
     competing = finish(worker())
-    assert competing["active"] and not competing["blocked"] and not competing["tool_results"]
+    assert competing["active"] and not competing["waiting"] and not competing["tool_results"]
     assert len(records(tmp_path, "model.jsonl")) == 1
     assert records(tmp_path, "effects.jsonl") == []
     completed = finish(owner, resume=True)

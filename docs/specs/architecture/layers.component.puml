@@ -1,0 +1,55 @@
+@startuml architecture_layers_component
+title Logical architecture - ownership and dependency direction
+top to bottom direction
+skinparam componentStyle rectangle
+skinparam shadowing false
+skinparam nodesep 40
+skinparam ranksep 45
+' @boundary architecture
+
+component Client
+package Service {
+  component "Client protocol" as Protocol
+  component "Service\napplication / transport / hosting" as Host
+  component "Infrastructure adapter" as Adapter
+}
+package Harness {
+  component "Runtime\nenvironment / Session coordination" as Runtime
+  interface "Infrastructure port\nmodel / execution evidence" as Execution
+  interface "Infrastructure port\nruntime storage" as Store
+  interface "Session repository" as Repository
+}
+
+' @contract clients ARC-003
+' @role Client connection
+Client --> Protocol : Client connection\nresource operations / live Events
+' @contract-end
+' @contract service ARC-002
+Host ..> Protocol : implements
+Host --> Runtime : hosts and delegates
+Host --> Adapter : composes
+Adapter ..|> Execution : implements
+Adapter ..|> Store : implements
+' @contract-end
+' @contract harness ARC-001
+Runtime --> Execution : supplies execution capabilities
+' @contract-end
+' @contract repository ARC-001 RUN-008 SES-004
+Runtime --> Store : supplies storage and execution authority
+Store --|> Repository : extends committed-history contract
+' @contract-end
+
+note bottom of Harness
+  Domain, execution and extension mechanisms belong here.
+  No concrete provider, storage or transport implementation.
+end note
+note right of Protocol
+  Service owns the client contract.
+  Clients never depend on Harness objects or host internals.
+end note
+legend bottom
+  Logical responsibilities only: no distribution names or chosen implementations.
+  A shared process does not remove these boundaries.
+  Concrete packages and adapters are shown in the package composition diagram.
+endlegend
+@enduml

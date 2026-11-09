@@ -25,39 +25,141 @@ The three complementary representations are:
 | Representation | Purpose |
 | --- | --- |
 | This document | Definitions, ownership, invariants and required behavior |
-| [Harness, Service and Clients](architecture-overview.puml) | Product ownership and dependency boundaries |
-| [Service protocol](services-protocol.puml) | Authentication, resource routing, durable streaming and transport failures |
-| [Domain model](harness-domain-model.puml) | Required classes, responsibilities, relationships and invariants |
-| [Call state machine](harness-domain-call-state-machine.puml) | Call status, derived blocking and mandatory final results |
-| [Builtin inquiry and approval](harness-extensions-builtin-approval.puml) | Approval derives an ordinary inquiry Tool Call; neither capability belongs to core |
-| [Event-driven activation](harness-runtime-session-activation.puml) | Durable event ingress, automatic restart recovery and reclaimable Session execution instances |
-| [Session progress](harness-session-progress.puml), [Call progress](harness-call-progress.puml) | Conversation, derived work, Policy and result routing |
-| [Execution and recovery](harness-runtime-execution-recovery.puml) | Harness runtime execution and commitment mechanisms |
-| [Extension contracts](harness-extensions-api-contracts.puml), [extension assembly](harness-extensions-api-composition.puml) | Harness extension interfaces, permitted contributions and composition boundaries |
+| [Logical architecture](architecture/layers.component.puml) | Product ownership and abstract dependency directions, without selected implementations |
+| [Current package composition](architecture/packages.component.puml) | Distribution dependencies, concrete adapters and the Web shell |
+| [Domain model](harness/domain/model.class.puml) | Core concepts, ownership, relationships and invariants |
+| [Call state machine](harness/domain/call.state.puml) | Call status, derived blocking and mandatory final results |
+| [Session progression](harness/domain/session-progress.activity.puml) | Domain work selection, derivation, result recipients and conversation continuation |
+| [Derivation collaboration](harness/domain/derivation.sequence.puml) | A domain interaction: propose work, accept facts, settle local descendants and read results |
+| [Session execution](harness/execution/session-execution.activity.puml) | Drive one bounded turn using domain decisions and durable attempt accounting |
+| [Execution contracts](harness/execution/contracts.class.puml) | Execution responsibilities, durable turn/report/effect values and infrastructure port operations |
+| [Call execution](harness/execution/call-execution.activity.puml) | Apply Policy, execute, stage reports and commit final results |
+| [Result commitment](harness/execution/result-commit.sequence.puml) | Staging before after-interception, atomic facts plus acknowledgement, then observation |
+| [Execution recovery](harness/execution/execution-recovery.activity.puml) | Choose a re-entry point from durable evidence after interruption |
+| [Session access](harness/runtime/session-access.sequence.puml) | Creation and read-only coherent inspection, not execution |
+| [Session activation](harness/runtime/session-activation.sequence.puml) | Durable ingress, wake-up, idle retention and restart discovery |
+| [Extension contracts](harness/extensions/contracts.class.puml) | Core extension interfaces and permitted contributions |
+| [Extension composition](harness/extensions/composition.activity.puml) | Resolve, validate and assemble capabilities without executing Calls |
+| [Builtin tool approval](extensions/builtin/tool-approval.sequence.puml) | Concrete inquiry-based approval using the generic mechanisms |
+| [Service interaction](services/protocol/session-interaction.sequence.puml) | Authentication, resource routing, live Events and transport failures |
 | [`tests/specs/`](../../tests/specs/) | Pure Harness contracts, cross-package integration, independent distribution acceptance and traceability; these are distinct kinds of evidence |
 
-Diagram files share this directory and use hyphenated package prefixes:
-`harness-domain-*`, `harness-runtime-*`, `harness-extensions-api-*` and
-`services-protocol`. Harness-wide business processes use `harness-*` rather than
-assigning a cross-layer process to one implementation subpackage.
-`architecture-overview.puml` describes the boundaries between packages.
+Diagram paths express ownership; filenames express a topic and diagram type:
+`<owner>/<topic>.<class|state|activity|sequence|component>.puml`.
+Concrete capabilities belong under `extensions/<package>`, outside `harness`.
+`services/protocol` describes the client boundary. Logical architecture and current
+package composition are separate views under `architecture`.
+
+### Complementary UML views
+
+Directory ownership and diagram type answer different questions. Choose a type
+for the information being explained; do not make every directory contain every
+type or retell the complete execution in each view.
+
+| View | Primary information | Does not establish |
+| --- | --- | --- |
+| Class | Concepts/contracts, attributes, responsibilities, ownership, multiplicity and static invariants | Invocation order, branching algorithms or transaction timing |
+| Activity | Decisions, guards, loops, work selection and return paths; partitions may identify responsibility | A chronological exchange between concrete participants |
+| Sequence | A bounded interaction: who calls whom, what is returned, and which actions must precede others; include transaction and failure boundaries where relevant | The complete decision space or the ownership/type model |
+| State | Legal transitions of one subject, their triggering facts and guards | A Session-wide orchestration algorithm |
+| Component | Ownership and dependency direction between software boundaries | Domain inheritance or an execution timeline |
+
+Use the views together:
+
+| Topic | Structural or decision view | Interaction view |
+| --- | --- | --- |
+| Session and derivation | The domain class view establishes Session ownership; the Call state view defines transitions; Session progression selects admissible work | The derivation sequence shows proposal versus acceptance, local Model/Tool work, result delivery and reuse of the original request |
+| Execution and recovery | Execution contracts define responsibilities and durable evidence; Call execution covers advancement branches; recovery is an evidence-based decision tree | Result commitment shows storage, after interceptors, domain validation and observers in temporal order, including lost write acknowledgement |
+| Extensions | The contracts class view defines contribution types and authority limits; composition activity defines resolution and assembly decisions | Execution interactions show where the assembled contracts participate; no duplicate assembly sequence is required |
+
+A sequence can contain an `alt` or `loop` fragment when an interaction needs it,
+but a list of recovery conditions and self-calls is an activity, not a useful
+sequence. A class view may state a protocol constraint, but detailed temporal
+rules belong in a state, activity or sequence view. The same requirement may link
+to complementary views; each region still needs behavioral evidence. The filename
+type MUST match the diagram notation.
+
+Sequence participants may denote logical identities across immutable aggregate
+snapshots; a lifeline does not imply independently mutable state or a separate
+repository. Domain interactions show accepted facts, not hidden model/tool I/O.
+
+### Shared model members across views
+
+Class, activity and sequence views MUST share definitions, not merely requirement
+IDs. Class views declare named attributes and operations with their significant
+inputs and outputs. Activity actions reference those operations; guards reference
+those attributes. Sequence messages reuse the same operations on the corresponding
+participant. Explanatory prose may clarify a reference, but MUST NOT replace it with
+a second name for the same responsibility.
+
+Visible monospace references use PlantUML's `""Class.member""` notation, including
+`""Class.operation(arguments)""` for calls. Every activity contract region MUST
+reference a declared member; references in all behavioral views must resolve to
+one class declaration and distinguish attribute access from operation invocation.
+For example, Session progression expands `Session.next_request()`, returns
+`Call.request`, and tests `Call.status` and `Call.waiting`. The derivation sequence
+uses the same `Call.derive(...)`, `Session.accept(...)` and `Call.received(...)`.
+
+These are specification members, not a transcription of private Python methods.
+Signatures omit incidental plumbing, not semantic constraints. `Runtime` delegates
+each leased turn to an internal `SessionExecution`. That component also implements
+the Call-level responsibilities represented by `CallExecution`; the view does not
+require a separate class for each responsibility. Execution metadata belongs in
+that view, not in the domain model. Assembly is
+named `Composition.compose(...)` even when implemented by a constructor.
+
+### Harness diagram responsibilities
+
+Harness is the complete execution system; Runtime is its environment and Session
+coordination role. The following directories separate responsibilities, not Python
+modules, deployment units or a required inventory of classes.
+
+| Directory | Owns | Delegates or excludes |
+| --- | --- | --- |
+| `harness/domain/` | Session ownership and accepted facts; Call state transitions; derivation, blocking, result recipients and next-work decisions | No executor invocation, asynchronous scheduling, turn accounting, persistence transactions or residency management |
+| `harness/execution/` | The per-Session execution turn; applying Policy and composed invocation chains; model/tool execution, report validation, atomic result commitment and evidence-based recovery | Asks the domain what work is legal; uses the environment and authority supplied by Runtime; does not manage multiple Sessions or their residency |
+| `harness/runtime/` | The running environment, injected ports and bound capabilities; Session creation/inspection, input admission, activation, execution authority, retention and reclamation | Delegates each Session's turn to execution; does not redefine domain work selection, Policy decisions or Call recovery algorithms |
+| `harness/extensions/` | Public extension contracts, resolution, validation, composition and execution-affecting bindings | Describes permitted contributions and assembly, not execution of a Session or a concrete capability's behavior |
+
+Read the domain Session progression diagram to understand how accepted facts lead
+to the next request, including processing-local work rather than only the
+conversation Model/Tool cycle. Selecting or proposing a request does not accept or
+execute it; each accepted transition causes a fresh domain evaluation.
+
+Read Session execution for how one turn applies those decisions, Call execution
+for one advancement, and execution recovery for evidence-based re-entry. Runtime
+activation instead answers which Session can run, with what authority, and when its
+process-local instance can be reclaimed. Durable turn accounting belongs to the
+execution flow; Runtime observes that boundary to avoid scheduling exhausted work.
+Extension composition builds the capabilities that execution uses.
+
+These are specification views. The public `duraagent.harness.runtime` API stays
+the host entry point. Its `Runtime` supplies ports, composed capabilities, execution
+authority and a Session restoration function to the internal `SessionExecution`.
+Restoration retains the same missing-Session and binding checks on every reload;
+execution does not duplicate those access rules or depend on the Runtime object.
+The execution component handles turn accounting, Call advancement, interception,
+invocation, commitment and recovery without owning activation workers or leases.
+It is constructed for each run; Runtime retains the logical Session activation
+identity independently. Diagram ownership does not prescribe a Python package move
+or introduce another engine alongside Harness.
+
+Core diagrams MUST use generic Calls, processing points, reports and recipients,
+not inquiry names, approval payloads or selected storage/provider implementations.
+Model/Tool distinctions remain core domain concepts. Concrete diagrams may explain
+how an implementation uses these mechanisms, but do not redefine them.
 
 Diagrams describe concepts, not a required Python class hierarchy. States in the
 state machine diagrams are derived views, not additional persisted status fields.
 Tests assert observable behavior through the public contracts listed below,
 not private attributes, filenames, cache strategies or a particular database
 schema. Constructing an Event proposes a record; only acceptance changes Session
-history, and runtime commitment makes that change durable. Reports and definitive
+history, and execution commitment makes that change durable. Reports and definitive
 result events have different contracts.
 
-This revision specifies the agreed target, not a claim that the current packages
-already conform. The scope of this change is the document, diagrams and executable
-specifications. Ordinary failing scenarios expose missing derivation/status APIs,
-builtin packaging, unified event ingress, execution identity, automatic activation
-and transport contracts; they MUST NOT be skipped, marked
-expected-failing or replaced by a test-local implementation. Superseded Question,
-explicit wait and domain-confirmation scenarios are replaced, not retained as
-alternative normative behavior.
+Behavioral acceptance establishes implementation conformance. Diagram layout or
+file organization is not evidence that a runtime contract works; failing scenarios
+MUST NOT be skipped, marked expected-failing or replaced by test-local implementations.
 
 ## Architecture vocabulary
 
@@ -74,7 +176,7 @@ workspace directory names use hyphens, such as `duraagent-harness`.
 | Term | Definition and boundary | Required by |
 | --- | --- | --- |
 | Harness | `duraagent.harness`: the agent implementation, including its domain, execution, Policy, extension composition and recovery, operating through abstract infrastructure contracts. | ARC-001 |
-| Runtime | A Harness execution instance that invokes domain transitions and coordinates ports; not a network server or a client connection. | ARC-001 |
+| Runtime | The Harness running environment and Session coordinator: supplies bound capabilities and infrastructure ports, manages execution authority and residency, and delegates Session execution; not a second agent engine, network server or client connection. | ARC-001 |
 | Infrastructure port | A Harness-owned abstract contract for model invocation, storage, execution evidence or another external capability. | ARC-001 |
 | Session repository | Domain-owned persistence contract for atomic Session creation and detached, ordered committed history. Execution-specific transactions extend it through runtime ports; it is not a repository for individual Calls. | ARC-001 |
 | Infrastructure adapter | An implementation of a Harness port, composed outside the Harness by the Service or another embedding application. | ARC-001, ARC-002 |
@@ -82,6 +184,7 @@ workspace directory names use hyphens, such as `duraagent-harness`.
 | Client protocol | Service-owned resource operations, wire data and errors, and WebSocket interaction rules. It is not the Harness's Python API or an in-process Runtime Protocol. | ARC-002, ARC-003 |
 | Client | CLI, web, desktop or another presentation/integration implementation using the Service's client protocol, not Harness objects or infrastructure ports. | ARC-003 |
 | Client connection | A Client's transport relationship with a Service; it is not a domain Session, Call or execution lease. | ARC-003 |
+| Concrete extension | An independently distributed implementation of Harness extension contracts, selected by its host rather than installed by Harness. | ARC-004 |
 | Builtin extension | Separately installed inquiry tools and approval rules using public Harness contracts, without a reverse dependency from Harness. | ARC-005 |
 
 ### ARC-001 — Complete Harness, abstract infrastructure
@@ -92,7 +195,10 @@ and recovery remain Harness responsibilities. An embedding application MUST be a
 to use these capabilities without starting a Service or importing a Client.
 The Harness MUST define infrastructure ports, not contain concrete database/provider
 adapters, service transport schemas, server bootstrapping or client implementations.
-Domain, runtime and extension mechanisms remain internal Harness layers.
+Domain behavior, execution mechanisms, runtime coordination and extension composition
+remain internal Harness responsibilities. Runtime supplies the environment and
+coordinates Sessions; the Harness execution flow applies Session decisions through
+that environment. Runtime MUST NOT define a second set of Session progression rules.
 The domain MUST NOT depend on Runtime, extension composition, codecs, test drivers
 or asynchronous execution machinery. Runtime MUST NOT depend on test drivers.
 These dependency directions are repository-wide architecture contracts, not
@@ -202,7 +308,7 @@ do not belong in this vocabulary.
 
 Use these terms in the domain diagram and behavior scenarios. Do not introduce a
 second concept merely because an implementation uses a different name. The
-execution/recovery diagram describes Harness runtime mechanisms; its participants
+execution/recovery diagram describes Harness execution mechanisms; its participants
 are not additions to the domain vocabulary.
 
 The distinctions are intentional: a Tool proposal suggests work, a Call request
@@ -228,11 +334,13 @@ implicit WebSocket delivery or replay guarantee.
   validity of events describing that Call, but has no independent repository.
 - Profile declares defaults; creation commits effective configuration. Restoring a
   Session does not consult a changed Profile to rewrite those choices.
-- Runtime owns event admission, automatic Session activation, execution and
-  recovery. Storage implements atomic persistence and fencing; it does not invent
-  business identity or choose policy. Idle retention belongs to Runtime, not Session.
-- Providers and consumers return report payloads. Runtime represents their arrival
-  as Input events, validates them and proposes domain result Events. Inbox
+- Harness execution owns per-Session turns, Policy sequencing, invocation,
+  commitment and evidence-based recovery. It follows Session domain decisions.
+- Runtime supplies the running environment and owns event admission, Session
+  activation, execution authority and idle retention. Storage implements atomic
+  persistence and fencing; it does not invent business identity or choose Policy.
+- Providers and consumers return report payloads. Harness execution processes their
+  arrival as Input events, validates them and proposes domain result Events. Inbox
   acknowledgement and the corresponding accepted facts commit atomically.
 - Extensions own their payload semantics. Core owns shared identity, derivation,
   status and finality rules even when an extension proposes the events.
@@ -398,7 +506,7 @@ the source Call.
 A Call's status MUST be `before`, `executing` or `completed`. Accepted model
 execution start or Tool assignment advances it to `executing`. Rejection may
 complete it directly from `before`. An authoritative Model Final result may also
-establish completion without a separately recorded start; Runtime MUST record
+establish completion without a separately recorded start; Harness execution MUST record
 start before invoking a model, rather than infer an in-flight execution from a
 missing result. Every completed Call MUST have an accepted
 Final result, and accepting that result MUST make it completed. A missing result
@@ -532,10 +640,29 @@ MUST preserve the report and expose the failure; durable recovery MUST NOT repea
 the known effect or publish a resultless completion. Consuming an already accepted
 result to derive work is distinct from after interception.
 
+## Execution mechanism
+
+These are Harness execution responsibilities, values and ports, not new domain
+entities. Their members are defined in the execution contracts class view and
+reused by execution activities and interactions. They use the `mechanism` evidence
+marker alongside the separate extension interface vocabulary.
+
+| Term | Definition and boundary | Required by |
+| --- | --- | --- |
+| SessionExecution | Drives one bounded Session turn using domain work selection and durable attempt accounting; does not coordinate multiple Sessions. | RUN-006 |
+| CallExecution | Advances one selected Call, stages reports, commits accepted facts and selects safe recovery from evidence; does not own Call state. | RUN-002, RUN-003 |
+| RuntimeStore | Harness execution port extending Session history with durable input, turn accounting, report staging and fenced atomic commitment. | RUN-002, RUN-006 |
+| TurnState | Durable turn identity, charged attempt count, in-flight Call identity and exhaustion; not a domain Session status. | RUN-006 |
+| StagedResult | Durable definitive Report paired with the input acknowledgement handle consumed by final commitment. | RUN-002 |
+| Report | Model output or a Tool receipt supplied to result processing; distinct from an accepted Final result. | RUN-002 |
+| ToolExecutions | Port for claiming local Tool execution and retaining its definitive outcome across interruption. | RUN-003 |
+| ToolExecution | Durable claim or completed effect evidence, including the original receipt time; not the Call's domain status. | RUN-003 |
+
 ## Durable execution requirements
 
-These are Harness runtime contracts preserving the domain, not responsibilities of
-the Session aggregate or additional domain states.
+These are Harness execution and runtime-coordination contracts preserving the
+domain, not responsibilities of the Session aggregate or additional domain states.
+The stable `RUN-*` identifiers cover both roles; they are not directory names.
 
 ### RUN-001 — Durable event admission
 
@@ -653,7 +780,7 @@ commit points. This is a Harness runtime read result, not a new domain Event.
 
 ### RUN-010 — Stable execution identity and trusted idempotency
 
-Before calling a model or tool executor, Runtime MUST persist a unique execution
+Before calling a model or tool executor, Harness execution MUST persist a unique execution
 identifier with its accepted start/assignment. It MUST remain unchanged across
 retries, lease changes, activation eviction and process restart. Different logical
 executions MUST have different identifiers, including across Sessions using the
@@ -725,12 +852,6 @@ An embedding host or Service selects installed extensions through explicit
 factories. A distribution's name and version are separate from its Python import
 path and the extension identity/version recorded in Session bindings.
 
-`duraagent-harness-extensions-builtin` supplies inquiry and approval through these
-same public mechanisms. Inquiry is a Tool Call, not a privileged extension hook.
-Approval derives it in before processing, then interprets its Final result on
-re-entry. The extension MUST prevent approval recursively demanding approval of
-its own inquiry; core MUST NOT grant a tool-name-based exemption.
-
 | Term | Definition and boundary | Required by |
 | --- | --- | --- |
 | ExtensionSpec | Declarative selection of an extension identity, version and configuration; never an import path. | EXT-001 |
@@ -747,8 +868,6 @@ its own inquiry; core MUST NOT grant a tool-name-based exemption.
 | EventObserver | A post-commit role of PipelineWrapper, not an interceptor that can reject an Event. | EXT-006 |
 | Composition | Validates and combines contributions, preserving order and producing executable contracts and Session binding. | EXT-002, EXT-003 |
 | SessionBinding | Fixed execution requirements used to reject incompatible restoration, separate from optional observation. | EXT-003 |
-| Inquiry tool | Builtin ordinary Tool Call collecting a typed human answer through a host executor and an ordinary receipt. | EXT-007, DEP-005 |
-| Tool approval | Builtin before interceptor deriving inquiry work and interpreting its result without performing the original tool action. | EXT-007 |
 
 ### EXT-001 — Explicit, validated resolution
 
@@ -796,10 +915,10 @@ and return unwinds it. Run, model and local tool wrappers surround their own
 invocation boundaries. Tool consumption MUST follow committed assignment.
 Wrappers MAY invoke their continuation or supply a result candidate; they MUST
 NOT change fixed invocation input or return a candidate owned by another Call
-or Session. Runtime validates results and owns commitment. A wrapper is not
+or Session. Harness execution validates results and owns commitment. A wrapper is not
 replayed durable state and MUST NOT be relied on for exactly-once execution.
 Model and tool execution handlers/wrappers may request derived work as specified
-by DEP-003. Runtime records requests with their source processing coordinates and
+by DEP-003. Harness execution records requests with their source processing coordinates and
 supplies local results and the same execution identity on re-entry. Blocking is
 derived from those requests, not a stored wrapper stack or separate wait record.
 
@@ -811,6 +930,17 @@ best-effort, not a delivery guarantee. Restoring/replaying a Session MUST NOT
 republish historical observations. Observation cannot authorize, reject or
 finalize work retroactively. Reliable Session activation belongs to RUN-011,
 not to these disposable observation callbacks.
+
+## Builtin extension vocabulary
+
+These are concrete capability terms, not Harness extension interfaces or new core
+domain types. `duraagent-harness-extensions-builtin` implements them through the
+public derivation, Tool assignment and interception contracts.
+
+| Term | Definition and boundary | Required by |
+| --- | --- | --- |
+| Inquiry tool | Builtin ordinary Tool Call collecting a typed human answer through a host executor and an ordinary receipt. | EXT-007, DEP-005 |
+| Tool approval | Builtin before interceptor deriving inquiry work and interpreting its result without performing the original tool action. | EXT-007 |
 
 ### EXT-007 — Inquiry-based tool approval
 
@@ -843,59 +973,62 @@ without making the Harness depend on that adapter or the network server.
 
 | Public contract | Responsibility | Model anchor |
 | --- | --- | --- |
-| duraagent.harness.domain.Profile | Instructions, model and unique named tool choices | harness-domain-model:profile |
-| duraagent.harness.domain.SessionChoices | Effective choices recorded at Session creation | harness-domain-model:profile |
-| duraagent.harness.domain.ModelSettings | The model-choice value within Profile and Session choices | harness-domain-model:profile |
-| duraagent.harness.domain.Event | Immutable proposed or accepted domain record, without independent entity mutation | harness-domain-model:events |
-| duraagent.harness.domain.Session | Aggregate root owning accepted Events, Calls and atomic transitions | harness-domain-model:events |
-| duraagent.harness.domain.Call | Aggregate-owned entity exposing status, derivation and fixed requested work | harness-domain-model:calls |
-| duraagent.harness.domain.CallOrigin | Immutable source Call/status/point/key coordinates carried by a derived request | harness-domain-model:derivation |
-| duraagent.harness.domain.CallStartedEvent | Accepted model execution start; tool start is its assignment | harness-domain-call-state-machine:start |
-| duraagent.harness.domain.SessionRepository | Domain-owned atomic creation and committed-history persistence contract | architecture-overview:repository |
-| duraagent.harness.domain.SessionCreatedEvent | Creation Event with choices, binding and metadata | harness-domain-model:events |
-| duraagent.harness.domain.UserInputEvent | User-provided conversation Event | harness-domain-model:events |
-| duraagent.harness.domain.ResumeRequestedEvent | Input event requesting a new processing turn without adding a prompt | harness-runtime-session-activation:limit |
-| duraagent.harness.domain.TurnLimitReachedEvent | Persisted user-facing notification of an exhausted turn, never a self-activation input | harness-runtime-session-activation:limit |
-| duraagent.harness.domain.ModelReportedEvent | Input event carrying a model report, not a Final result | harness-runtime-session-activation:admission |
-| duraagent.harness.domain.ToolReportedEvent | Input event carrying a Tool receipt, not a Final result | harness-runtime-session-activation:admission |
-| duraagent.harness.domain.ExternalInputEvent | Source-named external notification admitted through the same inbox | harness-runtime-session-activation:admission |
-| duraagent.harness.domain.ModelCallRequestEvent | Model variant of Call request | harness-domain-model:request |
-| duraagent.harness.domain.ToolCallRequestEvent | Tool variant of Call request, preserving proposal origin | harness-domain-model:request |
-| duraagent.harness.domain.ToolProposal | Suggested input and response-scoped proposal identity | harness-domain-model:proposal |
-| duraagent.harness.domain.ToolAssignmentEvent | Accepted delivery and response terms for an established Call | harness-domain-model:assignment |
-| duraagent.harness.domain.ToolReceipt | Tool-report payload requiring validation; arrival is a ToolReportedEvent | harness-domain-model:assignment |
-| duraagent.harness.domain.ModelResultEvent | Definitive model variant of Final result | harness-domain-model:final |
-| duraagent.harness.domain.ToolResultEvent | Definitive tool variant of Final result, preserving proposal origin | harness-domain-model:final |
-| duraagent.harness.domain.ContributedEvent | Descriptive extension-owned Event, not a lifecycle command | harness-domain-model:policy |
-| duraagent.harness.runtime.ModelInput | Fixed prepared input of a Model Call | harness-call-progress:model |
-| duraagent.harness.runtime.ModelResponse | Unaccepted model report, including truncated output | harness-runtime-execution-recovery:model |
-| duraagent.harness.runtime.AssignmentTerms | Arguments, expected result and deadline within an assignment | harness-call-progress:assignment |
-| duraagent.harness.runtime.Continue | Policy permission and proposed contributions | harness-call-progress:policy |
-| duraagent.harness.runtime.Reject | Policy rejection and proposed descriptive Events | harness-call-progress:reject |
-| duraagent.harness.runtime.Await | Proposed derived requests; requests themselves establish blocking | harness-call-progress:derive |
-| duraagent.harness.runtime.RunLeaseLostError | Report lost execution authority | harness-runtime-execution-recovery:lease |
-| duraagent.harness.runtime.prepare_model_input | Select and validate fixed conversation or processing-local input | harness-call-progress:model |
-| duraagent.harness.runtime.create_runtime | Assemble Harness execution around injected infrastructure ports | harness-runtime-execution-recovery:admission |
-| duraagent.harness.runtime.Runtime | Harness execution instance with host-supplied infrastructure ports | harness-runtime-execution-recovery:admission |
-| duraagent.harness.runtime.SessionAlreadyExistsError | Strict creation did not create the requested Session | harness-runtime-execution-recovery:creation |
-| duraagent.harness.runtime.create_runtime_for_profile | Apply Profile defaults only to new Sessions | harness-domain-model:profile |
-| duraagent.harness.extensions.api.ExtensionSpec | Selected extension identity, version and configuration | harness-extensions-api-contracts:resolution |
-| duraagent.harness.extensions.api.ExtensionRegistry | Validate and resolve explicitly registered factories | harness-extensions-api-contracts:resolution |
-| duraagent.harness.extensions.api.Extension | Bundle supported contributions | harness-extensions-api-contracts:contributions |
-| duraagent.harness.extensions.api.CallContributions | Ordered interception and wrapping contributions | harness-extensions-api-contracts:interception |
-| duraagent.harness.extensions.api.BoundTool | Tool declaration with optional local execution | harness-extensions-api-contracts:contributions |
-| duraagent.harness.extensions.api.ToolDefinition | Name, description and input contract within BoundTool | harness-extensions-api-contracts:contributions |
-| duraagent.harness.extensions.api.InterceptorBinding | Hook, identity, version, phases and configuration within binding | harness-extensions-api-contracts:binding |
-| duraagent.harness.extensions.api.SessionBinding | Required execution capabilities, not current Profile defaults | harness-extensions-api-contracts:binding |
-| duraagent.harness.extensions.builtin.builtin | Factory exposing inquiry and configured tool approval through public contracts | harness-extensions-builtin-approval:approval |
-| duraagent.harness.codec.encode_event | Serialize a proposed or accepted record without a storage envelope | harness-domain-model:events |
-| duraagent.harness.codec.decode_event | Validate and reconstruct the serialized record | harness-domain-model:events |
-| duraagent.harness.testing.MockModelProvider | Scripted provider exercising the real execution path | harness-runtime-execution-recovery:model |
-| duraagent.services.testing.create_store | Select the real persistence adapter outside the Harness for its contract suite | harness-runtime-execution-recovery:finalize |
-| duraagent.services.interfaces.server.create_app | Mount initialized Harness instances behind authenticated transports | services-protocol:routing |
-| duraagent.services.protocol.RequestError | Expected Service request rejection, distinct from an execution outcome or internal fault | services-protocol:rest |
-| duraagent.clients.cli.transport.HttpConnection | Client implementation of REST operations and live Event subscriptions | services-protocol:rest |
-| duraagent.clients.cli.transport.ServiceError | Explicit transport failure, never a successful agent result | services-protocol:failure |
+| duraagent.harness.domain.Profile | Instructions, model and unique named tool choices | harness/domain/model.class:profile |
+| duraagent.harness.domain.SessionChoices | Effective choices recorded at Session creation | harness/domain/model.class:profile |
+| duraagent.harness.domain.ModelSettings | The model-choice value within Profile and Session choices | harness/domain/model.class:profile |
+| duraagent.harness.domain.Event | Immutable proposed or accepted domain record, without independent entity mutation | harness/domain/model.class:events |
+| duraagent.harness.domain.Session | Aggregate root owning accepted Events, Calls and atomic transitions | harness/domain/model.class:events |
+| duraagent.harness.domain.Call | Aggregate-owned entity exposing status, derivation and fixed requested work | harness/domain/model.class:calls |
+| duraagent.harness.domain.CallOrigin | Immutable source Call/status/point/key coordinates carried by a derived request | harness/domain/model.class:derivation |
+| duraagent.harness.domain.CallStartedEvent | Accepted model execution start; tool start is its assignment | harness/domain/call.state:start |
+| duraagent.harness.domain.SessionRepository | Domain-owned atomic creation and committed-history persistence contract | architecture/layers.component:repository |
+| duraagent.harness.domain.SessionCreatedEvent | Creation Event with choices, binding and metadata | harness/domain/model.class:events |
+| duraagent.harness.domain.UserInputEvent | User-provided conversation Event | harness/domain/model.class:events |
+| duraagent.harness.domain.ResumeRequestedEvent | Input event requesting a new processing turn without adding a prompt | harness/runtime/session-activation.sequence:limit |
+| duraagent.harness.domain.TurnLimitReachedEvent | Persisted user-facing notification of an exhausted turn, never a self-activation input | harness/runtime/session-activation.sequence:limit |
+| duraagent.harness.domain.ModelReportedEvent | Input event carrying a model report, not a Final result | harness/runtime/session-activation.sequence:admission |
+| duraagent.harness.domain.ToolReportedEvent | Input event carrying a Tool receipt, not a Final result | harness/runtime/session-activation.sequence:admission |
+| duraagent.harness.domain.ExternalInputEvent | Source-named external notification admitted through the same inbox | harness/runtime/session-activation.sequence:admission |
+| duraagent.harness.domain.ModelCallRequestEvent | Model variant of Call request | harness/domain/model.class:request |
+| duraagent.harness.domain.ToolCallRequestEvent | Tool variant of Call request, preserving proposal origin | harness/domain/model.class:request |
+| duraagent.harness.domain.ToolProposal | Suggested input and response-scoped proposal identity | harness/domain/model.class:proposal |
+| duraagent.harness.domain.ToolAssignmentEvent | Accepted delivery and response terms for an established Call | harness/domain/model.class:assignment |
+| duraagent.harness.domain.ToolReceipt | Tool-report payload requiring validation; arrival is a ToolReportedEvent | harness/domain/model.class:assignment |
+| duraagent.harness.domain.ModelResultEvent | Definitive model variant of Final result | harness/domain/model.class:final |
+| duraagent.harness.domain.ToolResultEvent | Definitive tool variant of Final result, preserving proposal origin | harness/domain/model.class:final |
+| duraagent.harness.domain.ContributedEvent | Descriptive extension-owned Event, not a lifecycle command | harness/domain/model.class:policy |
+| duraagent.harness.runtime.ModelInput | Fixed prepared input of a Model Call | harness/execution/call-execution.activity:delivery |
+| duraagent.harness.runtime.ModelResponse | Unaccepted model report, including truncated output | harness/execution/call-execution.activity:report |
+| duraagent.harness.runtime.AssignmentTerms | Arguments, expected result and deadline within an assignment | harness/execution/call-execution.activity:delivery |
+| duraagent.harness.runtime.Continue | Policy permission and proposed contributions | harness/execution/call-execution.activity:policy |
+| duraagent.harness.runtime.Reject | Policy rejection and proposed descriptive Events | harness/execution/call-execution.activity:reject |
+| duraagent.harness.runtime.Await | Proposed derived requests; requests themselves establish blocking | harness/execution/call-execution.activity:derive |
+| duraagent.harness.runtime.RunLeaseLostError | Report lost execution authority | harness/runtime/session-activation.sequence:lease |
+| duraagent.harness.runtime.prepare_model_input | Select and validate fixed conversation or processing-local input | harness/execution/call-execution.activity:delivery |
+| duraagent.harness.runtime.create_runtime | Assemble Harness execution around injected infrastructure ports | harness/runtime/session-activation.sequence:admission |
+| duraagent.harness.runtime.Runtime | Harness environment and Session-coordination facade with host-supplied ports | harness/runtime/session-activation.sequence:admission |
+| duraagent.harness.runtime.SessionAlreadyExistsError | Strict creation did not create the requested Session | harness/runtime/session-access.sequence:creation |
+| duraagent.harness.runtime.SessionBindingError | Reject execution with capabilities that differ from the accepted Session binding | harness/extensions/contracts.class:binding |
+| duraagent.harness.runtime.InputRejectedError | Reject invalid or conflicting input without reclassifying storage or execution failures | harness/runtime/session-activation.sequence:admission |
+| duraagent.harness.runtime.AssignmentNotFoundError | Reject a receipt referencing an absent assignment | harness/domain/model.class:assignment |
+| duraagent.harness.runtime.create_runtime_for_profile | Apply Profile defaults only to new Sessions | harness/domain/model.class:profile |
+| duraagent.harness.extensions.api.ExtensionSpec | Selected extension identity, version and configuration | harness/extensions/contracts.class:resolution |
+| duraagent.harness.extensions.api.ExtensionRegistry | Validate and resolve explicitly registered factories | harness/extensions/contracts.class:resolution |
+| duraagent.harness.extensions.api.Extension | Bundle supported contributions | harness/extensions/contracts.class:contributions |
+| duraagent.harness.extensions.api.CallContributions | Ordered interception and wrapping contributions | harness/extensions/contracts.class:interception |
+| duraagent.harness.extensions.api.BoundTool | Tool declaration with optional local execution | harness/extensions/contracts.class:contributions |
+| duraagent.harness.extensions.api.ToolDefinition | Name, description and input contract within BoundTool | harness/extensions/contracts.class:contributions |
+| duraagent.harness.extensions.api.InterceptorBinding | Hook, identity, version, phases and configuration within binding | harness/extensions/contracts.class:binding |
+| duraagent.harness.extensions.api.SessionBinding | Required execution capabilities, not current Profile defaults | harness/extensions/contracts.class:binding |
+| duraagent.harness.extensions.builtin.builtin | Factory exposing inquiry and configured tool approval through public contracts | extensions/builtin/tool-approval.sequence:approval |
+| duraagent.harness.codec.encode_event | Serialize a proposed or accepted record without a storage envelope | harness/domain/model.class:events |
+| duraagent.harness.codec.decode_event | Validate and reconstruct the serialized record | harness/domain/model.class:events |
+| duraagent.harness.testing.MockModelProvider | Scripted provider exercising the real execution path | harness/execution/call-execution.activity:report |
+| duraagent.services.testing.create_store | Select the real persistence adapter outside the Harness for its contract suite | harness/execution/call-execution.activity:after |
+| duraagent.services.interfaces.server.create_app | Mount initialized Harness instances behind authenticated transports | services/protocol/session-interaction.sequence:routing |
+| duraagent.services.protocol.RequestError | Expected Service request rejection, distinct from an execution outcome or internal fault | services/protocol/session-interaction.sequence:rest |
+| duraagent.clients.cli.transport.HttpConnection | Client implementation of REST operations and live Event subscriptions | services/protocol/session-interaction.sequence:rest |
+| duraagent.clients.cli.transport.ServiceError | Explicit transport failure, never a successful agent result | services/protocol/session-interaction.sequence:failure |
 
 ### Record and transition surface
 
@@ -912,11 +1045,11 @@ nonblank event name and finite-JSON payload. It records an external observation,
 not an implicit user message, permission or tool completion.
 `ResumeRequestedEvent` carries only ordinary input identity and causal metadata,
 not a new user prompt. `TurnLimitReachedEvent(turn_id=..., limit=..., operations=...)`
-records a nonblank runtime turn identity, its positive configured limit and the
+records a nonblank execution turn identity, its positive configured limit and the
 number of charged attempts at exhaustion. It is committed once per exhausted
 turn and is visible in history and live Event streams. Neither record belongs
 in model conversation input or changes Call status/finality by itself.
-Turn accounting is a runtime concern, not a new domain aggregate or status.
+Turn accounting belongs to Session execution, not a new domain aggregate or status.
 Records use `session_id` and `event_id`; Call records additionally use `call_id`.
 ToolReceipt's `assignment_id` references the ToolAssignmentEvent's `event_id`;
 response terms do not introduce another assignment identity.
@@ -948,6 +1081,10 @@ Session or start execution. Acceptance independently revalidates the origin.
 Before points are bound interceptor IDs; `execution` denotes the bound executor;
 `result` denotes accepted model output and uses a proposal ID as key. Execution
 wrappers needing separate local results use their bound point identities.
+Wrapper points are `extension-id:model_call:wrap:index` or
+`extension-id:tool_call:wrap:index`, where the zero-based index belongs to that
+extension's ordered wrappers at the hook. The terminal executor retains
+`execution`; forwarding through a wrapper does not change the result recipient.
 Binding versions/configuration remain in SessionBinding, not copied into a
 second mutable origin authority.
 
@@ -960,13 +1097,16 @@ Session's prepared tool catalog.
 the corresponding ToolResultEvent; a receipt cannot be passed as an Event to `accept`.
 This is a pure domain operation, not an alternate public input channel.
 `Session.accept` MUST NOT mistake a report Input event for a Final result.
-The Harness runtime persists report arrival as an Input event, stages it, applies
+The Harness execution flow persists report arrival as an Input event, stages it, applies
 after Policy, and atomically accepts resulting Events with input acknowledgement.
-Interrupted execution recovery belongs to Runtime
-and its evidence ports, not a Session confirmation transition.
+Interrupted execution recovery belongs to the execution flow using its evidence
+ports, not a Session confirmation transition. Runtime coordinates when to resume it.
 ModelResponse and ToolReceipt have no authority to become Final results merely
 by being constructed. After interception receives the staged report, not a
 committed result record.
+Nondefinitive reports are rejected at ingress rather than staged as permanent
+unresolved work. A local provider returning incomplete output fails validation:
+its partial content and proposals are not accepted as successful output.
 
 Before interceptors and execution handlers may return `Await(calls=(...))`
 with derived requests from `context.derive(request, key=...)`. The context fixes
@@ -999,6 +1139,9 @@ durable readiness and returns; retention is a nonnegative number of seconds.
 Repeated start is idempotent. `Runtime.close()` is idempotent, stops local processing and releases
 resources without deleting pending work. Service starts/stops its Runtime
 instances with its own process lifetime, not with a client connection.
+`Runtime.wait_idle(session_id=...)` waits for the current host-owned activation
+without taking execution ownership. Cancelling that wait does not cancel Session
+processing; execution errors propagate to the waiter and are logged by the host.
 
 `Runtime.activate(session_id=...)` is a coalescible wake-up hint; durable readiness
 remains authoritative. It does not create a resume input or reset a turn budget.
@@ -1058,6 +1201,13 @@ and checks live inbox/history under execution authority. Readiness is runtime
 metadata reconstructible from durable work, not a Session status or a domain
 event demanding a second unprotected write. Consuming one readiness observation
 MUST NOT erase a newer arrival. History replay stays pure and never replays effects.
+`read_turn` observes durable turn identity, charged attempts, an in-flight Call
+and exhaustion. Under the execution fence, `begin_turn` reuses interrupted work
+or starts a turn eligible for fresh input; `begin_operation` reserves one attempt
+before execution, and `finish_operation` settles its reservation. Final-result and
+derivation commits settle the corresponding reservation atomically. `mark_idle`
+retains the turn boundary and any concurrent input readiness. These are execution
+metadata operations, not accepted domain Events.
 Storage `create_session` atomically persists the creation Event and returns `True`,
 or returns `False` without changing an existing Session. Harness
 `Runtime.create_session` remains idempotent by default; `exist_ok=False` requests
@@ -1081,10 +1231,10 @@ the report later does not change it. External consumer timestamps have no author
 History and effect ports share execution authority and the authoritative clock.
 They also share the atomic receipt-consistency boundary: commitment and claims
 must reject a stale read miss when a receipt has already been accepted. The
-adapter signals this retryable condition with `ReceiptPendingError`; Runtime
+adapter signals this retryable condition with `ReceiptPendingError`; execution
 reselects evidence without treating the condition as a definitive result.
 A registered execution derivation permits continuation after its results arrive.
-It is not proof that a later interrupted effect never occurred; Runtime must
+It is not proof that a later interrupted effect never occurred; execution must
 consult current durable execution evidence before resuming.
 
 Tests may forward this port and interrupt an operation before delegation or
@@ -1106,8 +1256,9 @@ records, waiting states, transport connections or extension bundles.
 
 | Owner | Responsibility |
 | --- | --- |
-| Harness domain | Session aggregate root, owned Call entities, events, value objects, repository contract and pure model-input selection |
-| Harness runtime | Event ingress, automatic activation, idle reclamation, Policy sequencing, recovery, storage/effect/model ports and coherent inspection |
+| Harness domain | Session aggregate root, owned Calls, accepted facts, next-work decisions, derivation and result recipients, repository contract and pure model-input selection |
+| Harness execution | Per-Session turns, Policy sequencing, model/tool invocation, report processing, atomic commitment and evidence-based recovery |
+| Harness runtime | Bound environment and infrastructure ports, event ingress, Session access, activation, execution authority and residency coordination |
 | Harness extensions | Capability declaration, validation and composition, not a transport plugin mechanism |
 | Builtin extension | Inquiry tool schema and before approval rules, packaged outside Harness |
 | Harness record codec | Lossless durable record encoding; not a Service wire envelope or an execution engine |
@@ -1336,20 +1487,37 @@ role annotations use `' @role Term`. Do not invent a class for a state or role.
 Each diagram relationship, status transition and execution/recovery branch
 MUST belong to a named contract region. PlantUML comments delimit a region with
 `' @contract name REQUIREMENT-ID ...` and `' @contract-end`. Scenarios link to it
-with `@pytest.mark.diagram("filename:name")`, without the `.puml` suffix.
+with `@pytest.mark.diagram("relative/path/topic.type:name")`, relative to
+`docs/specs` and without the `.puml` suffix. Discovery is recursive; the relative
+path, not the basename, identifies a diagram.
 References MUST resolve in both directions and cover the region's requirements.
 These annotations do not generate diagrams, prose or behavioral assertions.
 Comment annotations MUST NOT match an editor's diagram start/end patterns.
 The VS Code PlantUML extension scans raw lines, including comments, for
 `@start` or `@end` followed by a word. Only the real diagram delimiters may match;
 the contract terminator uses the `@contract-end` spelling to preserve the full preview.
-Extension diagrams declare `' @boundary extension` and use the separate
-Harness extension interface vocabulary. Their interfaces use `mechanism` scenario
-markers; they MUST NOT be added to the domain `terms` vocabulary merely to pass
+Execution structures declare `' @boundary execution` and use the execution
+mechanism vocabulary. Extension diagrams declare `' @boundary extension` and use
+the separate Harness extension interface vocabulary. Both use `mechanism` scenario
+markers; neither may be added to the domain `terms` vocabulary merely to pass
 cross-checking. Architecture diagrams declare `' @boundary architecture`, use
 the architecture vocabulary and `architecture` scenario markers, and may model
-packages, components and interfaces. All three vocabularies remain distinct.
+packages, components and interfaces. Builtin capability diagrams declare
+`' @boundary builtin`, use the separate builtin vocabulary and `builtin` scenario
+markers. Concrete capability terms MUST NOT enter the core extension vocabulary.
+All five vocabularies remain distinct.
 The same reference, requirement-coverage and no-bypass checks apply to each.
+Vocabulary boundaries are distinct from diagram ownership: execution and runtime
+views may refer to domain concepts without becoming domain behavior diagrams.
+Harness diagrams MUST use one of the four responsibility directories above.
+Domain diagrams MUST NOT claim execution or composition requirements; Runtime
+coordination diagrams MUST NOT define Call, derivation, Model-input or Policy rules.
+Class members have one structural definition. Visible `Class.member` references
+in behavioral views MUST resolve and preserve attribute/operation distinctions.
+Each activity region must use at least one such reference; comment-only links do
+not satisfy this check. Domain behavior must not invoke execution/extension members.
+These structural checks prevent naming drift; scenario assertions still establish
+the semantics of the referenced behavior.
 
 Vocabulary and diagram cross-checks run independently of implementation:
 
@@ -1428,8 +1596,8 @@ script uses `uv` to manage its Click dependency independently of the workspace.
 Rendering reuses the local server. Syntax checks use the full one-shot CLI:
 
 ```bash
-tools/plantuml.py cli -- -checkonly docs/specs/*.puml
-tools/plantuml.py render --format svg -o rendered 'docs/specs/*.puml'
+tools/plantuml.py cli -- -checkonly 'docs/specs/**/*.puml'
+tools/plantuml.py render --format svg -o rendered 'docs/specs/**/*.puml'
 ```
 
 Use `tools/plantuml.py --help` or `tools/plantuml.py render --help` for options.

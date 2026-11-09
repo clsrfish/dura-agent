@@ -1,82 +1,22 @@
 from __future__ import annotations
 
-from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol
 
-from duraagent.harness.domain import (
-    Call,
-    ContributedEvent,
-    ModelResultEvent,
-    QuestionEvent,
-    ToolAssignmentEvent,
-    ToolProposal,
-    ToolReceipt,
-)
+from duraagent.harness.domain import Call, ContributedEvent, ToolAssignmentEvent, ToolReceipt
 from duraagent.harness.domain._validation import Json, nonblank
 from duraagent.harness.domain.events import CallRequestEvent, Event, new_id
 from duraagent.harness.domain.model_input import ModelInput
 from duraagent.harness.domain.repositories import HistoryEntry
-
-
-@dataclass(frozen=True, kw_only=True)
-class ModelResponse:
-    session_id: str
-    call_id: str
-    content: str | None = None
-    outcome: str = "succeeded"
-    error: str | None = None
-    tool_calls: tuple[ToolProposal, ...] = ()
-    stop_reason: str | None = None
-
-    def __post_init__(self):
-        self._validated_output()
-        object.__setattr__(self, "tool_calls", deepcopy(tuple(self.tool_calls)))
-
-    @property
-    def definitive(self) -> bool:
-        return self.outcome == "failed" or self.stop_reason in {
-            None,
-            "stop",
-            "end_turn",
-            "tool_calls",
-        }
-
-    def final_result(self) -> ModelResultEvent:
-        if not self.definitive:
-            raise ValueError("An incomplete model report requires Outcome confirmation")
-        return self._validated_output()
-
-    def _validated_output(self) -> ModelResultEvent:
-        return ModelResultEvent(
-            session_id=self.session_id,
-            call_id=self.call_id,
-            outcome=self.outcome,
-            content=self.content,
-            error=self.error,
-            tool_calls=self.tool_calls,
-        )
-
+from duraagent.harness.domain.value_objects import ModelResponse as ModelResponse
 
 type Report = ModelResponse | ToolReceipt
 
 
 @dataclass(frozen=True, kw_only=True)
-class ChildCallRequest:
-    key: str
-    request: CallRequestEvent
-
-    def __post_init__(self):
-        nonblank(self.key, "child call site")
-        if not isinstance(self.request, CallRequestEvent):
-            raise ValueError("Child work requires a Call request")
-
-
-@dataclass(frozen=True, kw_only=True)
 class Continue:
     events: tuple[Event, ...] = ()
-    children: tuple[ChildCallRequest, ...] = ()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -89,34 +29,43 @@ class Reject:
 
 
 @dataclass(frozen=True, kw_only=True)
-class Wait:
-    dependencies: tuple[str, ...]
+class Await:
+    calls: tuple[CallRequestEvent, ...]
     events: tuple[Event, ...] = ()
-    children: tuple[ChildCallRequest, ...] = ()
 
     def __post_init__(self):
-        if not self.dependencies or len(set(self.dependencies)) != len(self.dependencies):
-            raise ValueError("Waiting requires distinct, nonempty prerequisites")
-        for identity in self.dependencies:
-            nonblank(identity, "prerequisite")
+        if not self.calls or any(
+            not isinstance(call, CallRequestEvent) or call.origin is None for call in self.calls
+        ):
+            raise ValueError("Await requires nonempty derived requests")
+        if len({call.origin for call in self.calls}) != len(self.calls):
+            raise ValueError("Await requires distinct derivation positions")
+        object.__setattr__(self, "calls", tuple(self.calls))
 
 
-type Decision = Continue | Reject | Wait
+type Decision = Continue | Reject | Await
 
 
 @dataclass(frozen=True, kw_only=True)
 class CallContext:
     session_id: str
     request: CallRequestEvent
-    parent: Call | None = None
-    children: tuple[Call, ...] = ()
+    derived: tuple[Call, ...] = ()
     assignment: ToolAssignmentEvent | None = None
+    execution_id: str | None = None
     model_input: ModelInput | None = None
     result: Report | None = None
     events: tuple[ContributedEvent, ...] = ()
     origin_id: str | None = None
     origin_version: str | None = None
     phase: str = "before"
+    point: str = "execution"
+    _call: Call | None = field(default=None, repr=False)
+
+    def derive(self, request: CallRequestEvent, *, key: str) -> CallRequestEvent:
+        if self._call is None or self.phase == "after":
+            raise ValueError("Derivation requires a bound before or execution point")
+        return self._call.derive(request, point=self.point, key=key)
 
     def event(self, name: str, value: Json) -> ContributedEvent:
         if self.origin_id is None or self.origin_version is None:
@@ -131,24 +80,6 @@ class CallContext:
             name=name,
             value=value,
             correlation_id=self.request.correlation_id,
-        )
-
-    def question(
-        self, name: str, value: Json, *, answer_kind: str, answer_version: int
-    ) -> QuestionEvent:
-        event = self.event(name, value)
-        return QuestionEvent(
-            session_id=event.session_id,
-            call_id=event.call_id,
-            origin_id=event.origin_id,
-            origin_version=event.origin_version,
-            hook=event.hook,
-            phase=event.phase,
-            name=event.name,
-            value=event.value,
-            answer_kind=answer_kind,
-            answer_version=answer_version,
-            correlation_id=event.correlation_id,
         )
 
 
@@ -167,13 +98,27 @@ class SessionSnapshot:
 @dataclass(frozen=True, kw_only=True)
 class Admission:
     created: bool
-    item: Event | ToolReceipt
+    item: Event
 
 
 @dataclass(frozen=True, kw_only=True)
 class StagedResult:
     result_id: str
     response: Report
+
+
+@dataclass(frozen=True, kw_only=True)
+class TurnState:
+    turn_id: str
+    operations: int = 0
+    inflight_call_id: str | None = None
+    exhausted: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
+class Activation:
+    state: str
+    activation_id: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -184,8 +129,11 @@ class ToolExecution:
     received_at: datetime | None = None
 
 
-class SessionNotFoundError(LookupError):
+class SessionNotFoundError(KeyError):
     """The requested Session has no accepted history."""
+
+    def __str__(self) -> str:
+        return str(self.args[0])
 
 
 class SessionAlreadyExistsError(ValueError):
@@ -196,16 +144,12 @@ class SessionBindingError(ValueError):
     """The host capabilities cannot execute the stored Session binding."""
 
 
-class QuestionNotOpenError(ValueError):
-    """The requested QuestionEvent is not open in this Session."""
+class InputRejectedError(ValueError):
+    """An input conflicts with the accepted execution contract."""
 
 
-class AnswerRejectedError(ValueError):
-    """An AnswerEvent cannot be admitted against accepted state and earlier queued inputs."""
-
-
-class ConfirmationRejectedError(ValueError):
-    """The proposed confirmation conflicts with state or known evidence."""
+class AssignmentNotFoundError(KeyError):
+    """A receipt references an assignment absent from the target Session."""
 
 
 class RunLeaseLostError(RuntimeError):
@@ -217,4 +161,4 @@ class ReceiptPendingError(ValueError):
 
 
 class Provider(Protocol):
-    async def complete(self, context: CallContext) -> ModelResponse: ...
+    async def complete(self, context: CallContext) -> ModelResponse | Await: ...

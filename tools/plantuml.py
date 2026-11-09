@@ -477,7 +477,7 @@ def build(options, docker_options):
 def cli_command(ctx, arguments):
     """Run the full one-shot PlantUML CLI in a fresh JVM.
 
-    Use -- to separate native arguments: cli -- -checkonly docs/specs/*.puml
+    Use -- to separate native arguments: cli -- -checkonly 'docs/specs/**/*.puml'
     The current directory is mounted writable at /work, without networking.
     """
     ctx.exit(Server(**ctx.obj).cli(arguments))

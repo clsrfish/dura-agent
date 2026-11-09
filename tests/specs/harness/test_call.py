@@ -16,12 +16,12 @@ from duraagent.harness.domain import (
 @pytest.mark.spec("CAL-001")
 @pytest.mark.terms("Call", "Call request")
 @pytest.mark.diagram(
-    "harness-domain-model:calls",
-    "harness-domain-model:request",
-    "harness-domain-call-state-machine:request",
-    "harness-call-progress:select",
-    "harness-session-progress:select",
-    "harness-session-progress:progress",
+    "harness/domain/model.class:calls",
+    "harness/domain/model.class:request",
+    "harness/domain/call.state:request",
+    "harness/execution/call-execution.activity:select",
+    "harness/domain/session-progress.activity:select",
+    "harness/domain/session-progress.activity:progress",
 )
 def test_call_requires_a_committed_request_and_only_one_root_can_be_active(make_session):
     """Given an unfinished root, when another root is proposed, then it cannot become active."""
@@ -79,8 +79,8 @@ def test_call_rejects_foreign_identity_or_call_family(
 @pytest.mark.spec("CAL-001")
 @pytest.mark.terms("Final result")
 @pytest.mark.diagram(
-    "harness-domain-model:final",
-    "harness-domain-call-state-machine:final",
+    "harness/domain/model.class:final",
+    "harness/domain/call.state:final",
 )
 @pytest.mark.parametrize("outcome", ["succeeded", "failed"])
 def test_a_finished_call_cannot_be_finished_again_or_reopened(make_session, finish_model, outcome):
@@ -99,7 +99,7 @@ def test_a_finished_call_cannot_be_finished_again_or_reopened(make_session, fini
 
 @pytest.mark.spec("CAL-002")
 @pytest.mark.terms("Call", "Call request", "Tool proposal", "Tool Call")
-@pytest.mark.diagram("harness-domain-model:request", "harness-domain-model:proposal")
+@pytest.mark.diagram("harness/domain/model.class:request", "harness/domain/model.class:proposal")
 @pytest.mark.parametrize("change", [{"name": "write"}, {"arguments": {"key": "b"}}])
 def test_model_proposed_tool_input_cannot_be_replaced(tool_session, change, altered):
     """Given a model proposal, when requesting different work under its ID, then reject."""
@@ -113,9 +113,9 @@ def test_model_proposed_tool_input_cannot_be_replaced(tool_session, change, alte
 @pytest.mark.spec("CAL-002", "CAL-003")
 @pytest.mark.terms("Tool assignment")
 @pytest.mark.diagram(
-    "harness-domain-model:assignment",
-    "harness-domain-call-state-machine:start",
-    "harness-call-progress:assignment",
+    "harness/domain/model.class:assignment",
+    "harness/domain/call.state:start",
+    "harness/execution/call-execution.activity:delivery",
 )
 @pytest.mark.parametrize("fault", ["input", "name", "duplicate"])
 def test_dispatch_must_deliver_the_original_tool_call_once(tool_session, fault, altered):
@@ -137,7 +137,7 @@ def test_dispatch_must_deliver_the_original_tool_call_once(tool_session, fault, 
 
 @pytest.mark.spec("CAL-003")
 @pytest.mark.terms("Tool Call")
-@pytest.mark.diagram("harness-call-progress:assignment")
+@pytest.mark.diagram("harness/execution/call-execution.activity:delivery")
 def test_undispatched_tool_can_fail_but_cannot_claim_success(tool_session):
     """Given no delivery, when finalizing a tool, then only definitive failure is allowed."""
     session, request, _ = tool_session
@@ -168,10 +168,10 @@ def test_undispatched_tool_can_fail_but_cannot_claim_success(tool_session):
 @pytest.mark.spec("CAL-003", "CAL-004")
 @pytest.mark.terms("Tool receipt")
 @pytest.mark.diagram(
-    "harness-domain-model:assignment",
-    "harness-domain-call-state-machine:final",
-    "harness-call-progress:receipt",
-    "harness-call-progress:pending",
+    "harness/domain/model.class:assignment",
+    "harness/domain/call.state:final",
+    "harness/execution/call-execution.activity:receipt",
+    "harness/execution/call-execution.activity:pending",
 )
 @pytest.mark.parametrize("fault", ["receipt", "schema", "missing-time", "late", "unknown"])
 def test_invalid_receipt_cannot_finish_a_dispatched_tool(
@@ -212,8 +212,8 @@ def test_invalid_receipt_cannot_finish_a_dispatched_tool(
 @pytest.mark.spec("CAL-001", "CAL-004")
 @pytest.mark.terms("Final result")
 @pytest.mark.diagram(
-    "harness-domain-model:final",
-    "harness-domain-call-state-machine:final",
+    "harness/domain/model.class:final",
+    "harness/domain/call.state:final",
 )
 @pytest.mark.parametrize("outcome", ["succeeded", "failed"])
 def test_finished_tool_retains_its_original_outcome(tool_session, receipt_time, outcome, altered):
@@ -238,7 +238,7 @@ def test_finished_tool_retains_its_original_outcome(tool_session, receipt_time, 
 
 @pytest.mark.spec("CAL-001", "CAL-002", "CAL-004")
 @pytest.mark.terms("Tool proposal", "Call request", "Tool Call")
-@pytest.mark.diagram("harness-domain-model:proposal", "harness-domain-model:request")
+@pytest.mark.diagram("harness/domain/model.class:proposal", "harness/domain/model.class:request")
 def test_tool_proposal_establishes_neither_a_call_nor_an_assignment_until_accepted(tool_session):
     """Given a model suggestion, when accepted, then request and assignment stay distinct."""
     requested, request, dispatch = tool_session

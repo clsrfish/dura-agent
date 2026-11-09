@@ -7,7 +7,6 @@ from datetime import datetime
 from duraagent.harness.domain import events, value_objects
 from duraagent.harness.domain._validation import finite_json, revalidated
 from duraagent.harness.domain.events import Event
-from duraagent.harness.runtime._contracts import ModelResponse
 
 _TYPES = {
     value.__name__: value
@@ -15,7 +14,6 @@ _TYPES = {
     for value in vars(module).values()
     if isinstance(value, type) and is_dataclass(value)
 }
-_TYPES["ModelResponse"] = ModelResponse
 
 
 def _encode(value: object) -> object:

@@ -1,18 +1,18 @@
-@startuml harness_extensions_builtin_approval
-' @boundary extension
+@startuml extensions_builtin_tool_approval_sequence
+' @boundary builtin
 ' @role Inquiry tool
 ' @role Tool approval
 title Builtin inquiry and approval - ordinary derived Tool Calls
 autonumber
 hide footbox
 skinparam shadowing false
-participant "CallContext\noriginal tool T" as Context
+participant "Runtime\noriginal tool T" as Context
 participant "Tool approval\nbuiltin before interceptor" as Approval
 participant "Inquiry tool\nordinary tool Q" as Inquiry
 actor "Host / user" as Human
 
 ' @contract approval EXT-007
-Context -> Approval : assess fixed tool and arguments\nwith local derived results
+Context -> Approval : before: detached CallContext\nfixed input and point-local results
 alt No approval needed
   Approval --> Context : Continue
 else Approval required and no result yet
@@ -33,9 +33,9 @@ else Approval required and no result yet
 ' @contract-end
 ' @contract resume POL-001 EXT-007
   Context -> Approval : re-enter before chain\nsame inquiry identity and local result
-  alt Answer allows execution
+  alt Succeeded with boolean answer true
     Approval --> Context : Continue through remaining Policy
-  else Answer denies or inquiry failed
+  else Denied, failed or invalid answer
     Approval --> Context : Reject original tool T
   end
 end

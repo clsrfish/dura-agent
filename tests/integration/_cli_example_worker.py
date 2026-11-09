@@ -11,8 +11,13 @@ from _service_harness import main
 
 import duraagent.harness.extensions.arithmetic as arithmetic_extension
 from duraagent.harness.domain import ToolProposal, ToolResultEvent
+from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import ModelResponse
 from duraagent.services.infrastructure.llm.providers.copilot import CopilotProvider
+
+
+def approval():
+    return builtin(require_approval=("add",))
 
 
 def run() -> int:

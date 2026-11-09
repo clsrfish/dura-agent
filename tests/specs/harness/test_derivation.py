@@ -17,7 +17,10 @@ from duraagent.harness.runtime import AssignmentTerms
 
 @pytest.mark.spec("DEP-001", "DEP-002", "CAL-002")
 @pytest.mark.terms("Derivation")
-@pytest.mark.diagram("harness-domain-model:derivation")
+@pytest.mark.diagram(
+    "harness/domain/model.class:derivation",
+    "harness/domain/derivation.sequence:proposal",
+)
 @pytest.mark.parametrize("kind", ["model", "tool"])
 def test_derivation_attaches_source_without_changing_requested_work(policy_session, kind):
     """Given either work kind, when derived at a bound point, then preserve its fixed request."""
@@ -65,6 +68,7 @@ def test_invalid_derivation_cannot_enter_history(policy_session, fault):
 
 
 @pytest.mark.spec("DEP-002", "CAL-002", "SES-004")
+@pytest.mark.diagram("harness/domain/derivation.sequence:reuse")
 @pytest.mark.parametrize("completed", [False, True])
 def test_same_position_reuses_same_work_and_rejects_changed_input(
     policy_session, finish_model, completed
@@ -117,11 +121,12 @@ def test_local_keys_are_scoped_by_processing_point(make_session):
 @pytest.mark.spec("DEP-003", "CAL-005", "SES-004")
 @pytest.mark.terms("Waiting for derived calls", "Final result", "Call status")
 @pytest.mark.diagram(
-    "harness-domain-model:blocking",
-    "harness-domain-call-state-machine:blocking",
-    "harness-call-progress:blocking",
-    "harness-session-progress:select",
-    "harness-session-progress:progress",
+    "harness/domain/model.class:blocking",
+    "harness/domain/call.state:blocking",
+    "harness/execution/call-execution.activity:blocking",
+    "harness/domain/session-progress.activity:select",
+    "harness/domain/session-progress.activity:progress",
+    "harness/domain/session-progress.activity:blocked",
 )
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("outcome", ["succeeded", "failed"])
@@ -153,7 +158,7 @@ def test_requests_alone_block_source_until_all_results_exist(
 
 
 @pytest.mark.spec("DEP-002", "DEP-003", "DEP-004")
-@pytest.mark.diagram("harness-session-progress:return")
+@pytest.mark.diagram("harness/domain/session-progress.activity:return")
 def test_partial_registration_can_be_reconstructed_without_skipping_remaining_work(
     policy_session, finish_model
 ):
@@ -198,9 +203,9 @@ def test_stale_before_derivation_is_rejected_after_source_advances(
 
 @pytest.mark.spec("DEP-002", "DEP-003", "DEP-004", "CAL-002", "CAL-005", "MOD-002")
 @pytest.mark.diagram(
-    "harness-domain-call-state-machine:result-derivation",
-    "harness-session-progress:proposals",
-    "harness-session-progress:conversation",
+    "harness/domain/call.state:result-derivation",
+    "harness/domain/session-progress.activity:proposals",
+    "harness/domain/session-progress.activity:conversation",
 )
 def test_model_result_derives_multiple_tools_without_reopening_source(make_session, finish_model):
     """Given completed model output, when its tools are accepted, then retain source completion."""
@@ -233,7 +238,13 @@ def test_model_result_derives_multiple_tools_without_reopening_source(make_sessi
 
 
 @pytest.mark.spec("DEP-002", "DEP-003", "CAL-005", "MOD-001")
-@pytest.mark.diagram("harness-session-progress:return", "harness-session-progress:select")
+@pytest.mark.diagram(
+    "harness/domain/session-progress.activity:return",
+    "harness/domain/session-progress.activity:select",
+    "harness/domain/derivation.sequence:acceptance",
+    "harness/domain/derivation.sequence:result",
+    "harness/domain/derivation.sequence:return",
+)
 @pytest.mark.parametrize("position", ["before", "executing"])
 def test_local_model_tool_proposals_inherit_the_processing_recipient(
     policy_session, finish_model, position
@@ -289,8 +300,8 @@ def test_local_model_tool_proposals_inherit_the_processing_recipient(
 
 @pytest.mark.spec("CAL-003", "DEP-002", "DEP-003", "CAL-005")
 @pytest.mark.diagram(
-    "harness-call-progress:consumer-wait",
-    "harness-domain-call-state-machine:start",
+    "harness/execution/call-execution.activity:consumer-wait",
+    "harness/domain/call.state:start",
 )
 @pytest.mark.parametrize("kind", ["model", "tool"])
 def test_executing_tool_derives_work_without_another_assignment(
@@ -336,9 +347,9 @@ def test_executing_tool_derives_work_without_another_assignment(
 
 @pytest.mark.spec("CAL-001", "CAL-004", "CAL-005")
 @pytest.mark.diagram(
-    "harness-domain-call-state-machine:request",
-    "harness-domain-call-state-machine:final",
-    "harness-call-progress:start",
+    "harness/domain/call.state:request",
+    "harness/domain/call.state:final",
+    "harness/execution/call-execution.activity:delivery",
 )
 def test_completed_status_requires_a_final_result(make_session, finish_model):
     """Given a started Call, when a result is accepted, then and only then it is completed."""
@@ -359,7 +370,7 @@ def test_completed_status_requires_a_final_result(make_session, finish_model):
 
 
 @pytest.mark.spec("DEP-006", "POL-001")
-@pytest.mark.diagram("harness-call-progress:reject", "harness-runtime-execution-recovery:reject")
+@pytest.mark.diagram("harness/execution/call-execution.activity:reject")
 def test_source_failure_abandons_only_undelivered_blocking_work(policy_session, finish_model):
     """Given queued blocking work, when its source fails, then only caused failure can settle it."""
     session, source = policy_session

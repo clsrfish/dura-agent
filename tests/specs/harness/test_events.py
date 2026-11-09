@@ -138,7 +138,7 @@ def test_model_outcomes_cannot_express_contradictory_events(fields):
 
 @pytest.mark.spec("CAL-004")
 @pytest.mark.terms("Model Call")
-@pytest.mark.diagram("harness-domain-model:proposal")
+@pytest.mark.diagram("harness/domain/model.class:proposal")
 def test_successful_model_output_may_request_tools_without_text():
     """Given a tool proposal, when text is empty, then successful output remains valid."""
     request = ModelCallRequestEvent(session_id="s")
@@ -155,7 +155,7 @@ def test_successful_model_output_may_request_tools_without_text():
 
 @pytest.mark.spec("CAL-002", "CAL-004")
 @pytest.mark.terms("Tool proposal")
-@pytest.mark.diagram("harness-domain-model:proposal")
+@pytest.mark.diagram("harness/domain/model.class:proposal")
 def test_one_model_response_cannot_reuse_a_proposal_identity():
     """Given duplicate identities in one response, when proposing a Final result, then reject it."""
     proposals = (
