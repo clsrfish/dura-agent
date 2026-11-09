@@ -12,11 +12,11 @@ import httpx
 import pytest
 
 from duraagent.harness.domain import (
+    CallStartedEvent,
     ModelCallRequestEvent,
     ModelResultEvent,
     ModelSettings,
     SessionChoices,
-    ToolAssignmentEvent,
     ToolProposal,
     ToolResultEvent,
     UserInputEvent,
@@ -504,7 +504,10 @@ async def test_runtime_keeps_tool_execution_and_recovery_ownership(
     if incomplete:
         assert restored.active_call is None and effects == []
         assert restored.history[-1].outcome == "failed"
-        assert not any(isinstance(event, ToolAssignmentEvent) for event in restored.history)
+        assert not any(
+            isinstance(event, CallStartedEvent) and event.result_spec is not None
+            for event in restored.history
+        )
     else:
         assert restored.active_call is None and effects == [2]
         assert len(calls) == 2 and restored.history[-1].content == "3"

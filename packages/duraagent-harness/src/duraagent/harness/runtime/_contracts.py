@@ -4,14 +4,20 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol
 
-from duraagent.harness.domain import Call, ContributedEvent, ToolAssignmentEvent, ToolReceipt
+from duraagent.harness.domain import (
+    CallStartedEvent,
+    ContributedEvent,
+    ModelCall,
+    ToolCall,
+    ToolResponse,
+)
 from duraagent.harness.domain._validation import Json, nonblank
 from duraagent.harness.domain.events import CallRequestEvent, Event, new_id
 from duraagent.harness.domain.model_input import ModelInput
 from duraagent.harness.domain.repositories import HistoryEntry
 from duraagent.harness.domain.value_objects import ModelResponse as ModelResponse
 
-type Report = ModelResponse | ToolReceipt
+type Report = ModelResponse | ToolResponse
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -50,8 +56,8 @@ type Decision = Continue | Reject | Await
 class CallContext:
     session_id: str
     request: CallRequestEvent
-    derived: tuple[Call, ...] = ()
-    assignment: ToolAssignmentEvent | None = None
+    derived: tuple[ModelCall | ToolCall, ...] = ()
+    start: CallStartedEvent | None = None
     execution_id: str | None = None
     model_input: ModelInput | None = None
     result: Report | None = None
@@ -60,7 +66,7 @@ class CallContext:
     origin_version: str | None = None
     phase: str = "before"
     point: str = "execution"
-    _call: Call | None = field(default=None, repr=False)
+    _call: ModelCall | ToolCall | None = field(default=None, repr=False)
 
     def derive(self, request: CallRequestEvent, *, key: str) -> CallRequestEvent:
         if self._call is None or self.phase == "after":
@@ -148,8 +154,8 @@ class InputRejectedError(ValueError):
     """An input conflicts with the accepted execution contract."""
 
 
-class AssignmentNotFoundError(KeyError):
-    """A receipt references an assignment absent from the target Session."""
+class ExecutionNotFoundError(KeyError):
+    """A response references an execution absent from the target Session."""
 
 
 class RunLeaseLostError(RuntimeError):

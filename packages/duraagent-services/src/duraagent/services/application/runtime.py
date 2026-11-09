@@ -15,15 +15,15 @@ from duraagent.harness.domain import (
     ModelSettings,
     ResumeRequestedEvent,
     SessionChoices,
-    ToolReceipt,
     ToolReportedEvent,
+    ToolResponse,
     TurnLimitReachedEvent,
     UserInputEvent,
 )
 from duraagent.harness.domain._validation import nonblank
 from duraagent.harness.domain.events import Event, new_id
 from duraagent.harness.runtime import (
-    AssignmentNotFoundError,
+    ExecutionNotFoundError,
     InputRejectedError,
     RunLeaseLostError,
     Runtime,
@@ -172,17 +172,17 @@ class RuntimeEndpoint:
         *,
         session_id: str,
         call_id: str,
-        assignment_id: str,
+        execution_id: str,
         result: Json,
         outcome: Outcome = "succeeded",
     ) -> SessionView:
         with _request_values():
             event = ToolReportedEvent(
                 session_id=session_id,
-                report=ToolReceipt(
+                report=ToolResponse(
                     session_id=session_id,
                     call_id=call_id,
-                    assignment_id=assignment_id,
+                    execution_id=execution_id,
                     result=result,
                     outcome=outcome,
                 ),
@@ -193,7 +193,7 @@ class RuntimeEndpoint:
     async def _admit(self, event: Event) -> Admission:
         try:
             return await self._runtime.submit_event(event)
-        except (InputRejectedError, AssignmentNotFoundError) as error:
+        except (InputRejectedError, ExecutionNotFoundError) as error:
             raise RequestError(code="invalid_request", message=str(error)) from error
 
     async def _advance(self, session_id: str, admission: Admission | None = None) -> SessionView:
@@ -224,7 +224,9 @@ class RuntimeEndpoint:
         state: SessionState
         if not pending and isinstance(session.history[-1], TurnLimitReachedEvent):
             state = "idle"
-        elif current is not None and (current.waiting or current.pending_assignment is not None):
+        elif current is not None and (
+            current.waiting or (current.request.kind == "tool" and current.start is not None)
+        ):
             state = "waiting"
         elif request is not None or pending:
             state = "pending"
@@ -257,7 +259,7 @@ class RuntimeEndpoint:
                     "waiting": call.waiting,
                     "execution_id": call.execution_id,
                     "request": _event(call.request),
-                    "assignment": _event(call.assignment) if call.assignment is not None else None,
+                    "start": _event(call.start) if call.start is not None else None,
                 }
                 for call in calls.values()
                 if not call.finished

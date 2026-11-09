@@ -14,7 +14,7 @@ state "Call status\ncompleted" as Completed
 [*] --> Before : accept fixed request
 ' @contract-end
 ' @contract start CAL-003 CAL-005
-Before --> Executing : accept model start\nor Tool assignment
+Before --> Executing : accept Call start\n[Model or Tool]
 ' @contract-end
 ' @contract rejection POL-001 CAL-005
 Before --> Completed : reject with failed Final result\n[Session admits the whole transition]

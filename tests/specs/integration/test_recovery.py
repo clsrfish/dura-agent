@@ -6,22 +6,22 @@ from typing import ClassVar
 import pytest
 
 from duraagent.harness.domain import (
+    CallStartedEvent,
     ContributedEvent,
     ModelCallRequestEvent,
     ModelResultEvent,
     SessionChoices,
-    ToolAssignmentEvent,
     ToolCallRequestEvent,
     ToolProposal,
-    ToolReceipt,
+    ToolResponse,
     ToolResultEvent,
 )
 from duraagent.harness.extensions.api import BoundTool, CallContributions, Extension, ToolDefinition
 from duraagent.harness.runtime import (
-    AssignmentTerms,
     Continue,
     ModelResponse,
     RunLeaseLostError,
+    ToolResultSpec,
 )
 from duraagent.harness.testing import MockModelProvider
 
@@ -34,8 +34,7 @@ class ValueArguments:
 def tool_extension(*, handler=None, expires_at=None):
 
     async def prepare(arguments):
-        return AssignmentTerms(
-            arguments={"value": arguments.value},
+        return ToolResultSpec(
             result_schema={"type": "integer"},
             expires_at=expires_at,
         )
@@ -76,7 +75,7 @@ def model_result(*, tool=False, stop_reason=None):
 
 
 @pytest.mark.spec("RUN-002", "RUN-003", "POL-002", "SES-004")
-@pytest.mark.mechanism("CallExecution", "RuntimeStore", "StagedResult", "Report")
+@pytest.mark.mechanism("SessionExecution", "RuntimeStore", "StagedResult", "Report")
 @pytest.mark.diagram(
     "harness/execution/contracts.class:commit",
     "harness/execution/call-execution.activity:report",
@@ -188,7 +187,7 @@ async def test_final_commit_is_atomic_and_staged_model_output_is_reused(
 
 
 @pytest.mark.spec("RUN-003", "RUN-004", "RUN-010", "CAL-005")
-@pytest.mark.mechanism("CallExecution", "ToolExecutions", "ToolExecution")
+@pytest.mark.mechanism("SessionExecution", "ToolExecutions", "ToolExecution")
 @pytest.mark.diagram(
     "harness/execution/contracts.class:recovery",
     "harness/execution/call-execution.activity:delivery",
@@ -217,13 +216,13 @@ async def test_interrupted_tool_effect_recovers_from_evidence_without_domain_con
     external_results = {}
 
     async def identify(context, call_next):
-        assert context.execution_id == context.assignment.execution_id
+        assert context.execution_id == context.start.execution_id
         invocations.append(context.execution_id)
         return await call_next(context)
 
     async def write(arguments):
         history = await store.read_history(session_id="session")
-        assert isinstance(history[-1].event, ToolAssignmentEvent)
+        assert isinstance(history[-1].event, CallStartedEvent)
         execution_id = invocations[-1]
         if execution_id not in external_results:
             effects.append(arguments.value)
@@ -247,7 +246,7 @@ async def test_interrupted_tool_effect_recovers_from_evidence_without_domain_con
     await resumed.run(session_id="session")
     finished = await resumed.restore(session_id="session")
     completed_tool = next(call for call in finished.calls.values() if call.request.kind == "tool")
-    assert completed_tool.tool_result.result == 7
+    assert completed_tool.result.result == 7
     assert effects == ["a"] and len(provider.requests) == 1
     assert len(set(invocations)) == 1
     assert len(invocations) == (1 if result_recorded else 2)
@@ -375,11 +374,11 @@ async def test_reply_receipt_time_not_resume_time_decides_expiry(
     )
     await runtime.submit_message(session_id="session", content="Write")
     await runtime.run(session_id="session")
-    dispatch = (await runtime.restore(session_id="session")).active_call.pending_assignment
+    dispatch = (await runtime.restore(session_id="session")).active_call.start
     reply = dict(
         session_id="session",
         call_id=dispatch.call_id,
-        assignment_id=dispatch.event_id,
+        execution_id=dispatch.execution_id,
         result=7,
     )
     if arrives_late:
@@ -397,7 +396,7 @@ async def test_reply_receipt_time_not_resume_time_decides_expiry(
     resumed, _ = await make_runtime(MockModelProvider([model_result()]), extensions=extensions)
     await resumed.run(session_id="session")
     session = await resumed.restore(session_id="session")
-    result = session.calls[dispatch.call_id].tool_result
+    result = session.calls[dispatch.call_id].result
     assert result.outcome == ("failed" if arrives_late else "succeeded")
     if not arrives_late:
         assert result.result == 7
@@ -416,21 +415,23 @@ async def test_invalid_reply_does_not_consume_the_live_dispatch(make_runtime, st
     )
     await runtime.submit_message(session_id="session", content="Write")
     await runtime.run(session_id="session")
-    dispatch = (await runtime.restore(session_id="session")).active_call.pending_assignment
+    dispatch = (await runtime.restore(session_id="session")).active_call.start
     fields = dict(
         session_id="session",
         call_id=dispatch.call_id,
-        assignment_id=dispatch.event_id,
+        execution_id=dispatch.execution_id,
         result=7,
     )
     changed = {
-        "wrong-receipt": {"assignment_id": "wrong"},
+        "wrong-receipt": {"execution_id": "wrong"},
         "wrong-call": {"call_id": "wrong"},
         "wrong-schema": {"result": "not integer"},
     }[fault]
     with pytest.raises(LookupError if fault == "wrong-receipt" else ValueError):
         await runtime.submit_tool_result(**fields | changed)
-    assert await store.read_response(session_id="session", assignment_id=dispatch.event_id) is None
+    assert (
+        await store.read_response(session_id="session", execution_id=dispatch.execution_id) is None
+    )
     assert (await runtime.submit_tool_result(**fields)).created
     assert not any(
         isinstance(event, ToolResultEvent)
@@ -454,11 +455,11 @@ async def test_consumer_timestamp_cannot_override_store_receipt_time(
     )
     await runtime.submit_message(session_id="session", content="Write")
     await runtime.run(session_id="session")
-    dispatch = (await runtime.restore(session_id="session")).active_call.pending_assignment
-    forged = ToolReceipt(
+    dispatch = (await runtime.restore(session_id="session")).active_call.start
+    forged = ToolResponse(
         session_id="session",
         call_id=dispatch.call_id,
-        assignment_id=dispatch.event_id,
+        execution_id=dispatch.execution_id,
         outcome="succeeded",
         result=7,
         received_at=original_time if arrives_late else expires + timedelta(days=1),
@@ -469,7 +470,8 @@ async def test_consumer_timestamp_cannot_override_store_receipt_time(
         with pytest.raises(ValueError):
             await store.enqueue(session_id="session", item=event)
         assert (
-            await store.read_response(session_id="session", assignment_id=dispatch.event_id) is None
+            await store.read_response(session_id="session", execution_id=dispatch.execution_id)
+            is None
         )
     else:
         accepted = await store.enqueue(session_id="session", item=event)
@@ -585,13 +587,13 @@ async def test_interrupted_model_without_staged_output_can_resume_the_same_call(
 
 @pytest.mark.spec("RUN-003", "RUN-005", "RUN-007", "POL-001")
 @pytest.mark.diagram(
-    "harness/execution/execution-recovery.activity:unassigned",
+    "harness/execution/execution-recovery.activity:unstarted",
     "harness/execution/call-execution.activity:claim",
     "harness/execution/execution-recovery.activity:external-pending",
     "harness/execution/session-execution.activity:stalled",
 )
 @pytest.mark.parametrize("phase", ["unassigned", "unclaimed", "external"])
-async def test_recovery_distinguishes_unstarted_work_from_an_external_pending_assignment(
+async def test_recovery_distinguishes_unstarted_work_from_a_started_external_call(
     make_runtime, make_store, store_proxy, phase
 ):
     """Given no effect yet, when recovered, then only eligible local work executes once."""
@@ -614,11 +616,14 @@ async def test_recovery_distinguishes_unstarted_work_from_an_external_pending_as
 
     class InterruptedStore(store_proxy):
         async def append(self, **kwargs):
-            assignment = any(isinstance(event, ToolAssignmentEvent) for event in kwargs["events"])
-            if assignment and phase == "unassigned":
+            start = any(
+                isinstance(event, CallStartedEvent) and event.result_spec is not None
+                for event in kwargs["events"]
+            )
+            if start and phase == "unassigned":
                 raise asyncio.CancelledError
             result = await super().append(**kwargs)
-            if assignment and phase == "unclaimed":
+            if start and phase == "unclaimed":
                 raise asyncio.CancelledError
             return result
 
@@ -647,31 +652,40 @@ async def test_recovery_distinguishes_unstarted_work_from_an_external_pending_as
         pending = await resumed.restore(session_id="session")
         assert pending.history == before.history
         assert provider.requests == [] and effects == []
-        assignment = pending.active_call.pending_assignment
+        start = pending.active_call.start
         await resumed.submit_tool_result(
             session_id="session",
             call_id=call_id,
-            assignment_id=assignment.event_id,
+            execution_id=start.execution_id,
             result=7,
         )
         await resumed.run(session_id="session")
     finished = await resumed.restore(session_id="session")
-    assert finished.calls[call_id].tool_result.result == 7
+    assert finished.calls[call_id].result.result == 7
     assert effects == ([] if phase == "external" else ["a"])
     assert len(before_calls) == (2 if phase == "unassigned" else 1)
-    assert len([event for event in finished.history if isinstance(event, ToolAssignmentEvent)]) == 1
+    assert (
+        len(
+            [
+                event
+                for event in finished.history
+                if isinstance(event, CallStartedEvent) and event.result_spec is not None
+            ]
+        )
+        == 1
+    )
     assert len(initial.requests) == len(provider.requests) == 1
 
 
 @pytest.mark.spec("CAL-003", "DEP-002", "DEP-003", "RUN-003", "RUN-006", "EXT-005")
-@pytest.mark.terms("Derivation", "Tool assignment", "Waiting for derived calls")
-@pytest.mark.mechanism("PipelineWrapper", "CallContext")
+@pytest.mark.terms("Derivation", "Call start", "Waiting for derived calls")
+@pytest.mark.mechanism("Wrapper", "CallContext")
 @pytest.mark.diagram(
     "harness/execution/call-execution.activity:consumer-wait",
     "harness/domain/call.state:blocking",
     "harness/execution/execution-recovery.activity:derived-continuation",
 )
-async def test_execution_derivation_survives_restart_without_reassignment_or_reauthorization(
+async def test_execution_derivation_survives_restart_without_restarting_or_reauthorization(
     make_runtime,
 ):
     """Given an assigned consumer with derived work, when resumed, then the effect runs once."""
@@ -679,7 +693,7 @@ async def test_execution_derivation_survives_restart_without_reassignment_or_rea
     from duraagent.harness.runtime import Await
 
     effects = []
-    assignments = []
+    execution_ids = []
     before_calls = []
 
     class Gate:
@@ -697,12 +711,12 @@ async def test_execution_derivation_survives_restart_without_reassignment_or_rea
         return 7
 
     async def inspect_first(context, call_next):
-        assignments.append(context.assignment.event_id)
+        execution_ids.append(context.start.execution_id)
         if not context.derived:
             child = ModelCallRequestEvent(session_id=context.session_id, prompt="Inspect first")
             return Await(calls=(context.derive(child, key="inspect"),))
         assert len(context.derived) == 1 and context.derived[0].finished
-        assert context.derived[0].model_result.content == "Inspected"
+        assert context.derived[0].result.content == "Inspected"
         return await call_next(context)
 
     extensions = (
@@ -722,7 +736,7 @@ async def test_execution_derivation_survives_restart_without_reassignment_or_rea
     )
     await runtime.submit_message(session_id="session", content="Write after inspection")
     await runtime.run(session_id="session")
-    assert effects == [] and len(assignments) == len(before_calls) == 1
+    assert effects == [] and len(execution_ids) == len(before_calls) == 1
     suspended = await runtime.restore(session_id="session")
     parent = next(call for call in suspended.calls.values() if call.request.kind == "tool")
     assert parent.waiting and parent.status == "executing"
@@ -742,9 +756,18 @@ async def test_execution_derivation_survives_restart_without_reassignment_or_rea
             break
     finished = await resumed.restore(session_id="session")
     assert effects == ["a"] and len(before_calls) == 1
-    assert assignments == [assignments[0], assignments[0]]
-    assert len([event for event in finished.history if isinstance(event, ToolAssignmentEvent)]) == 1
-    assert finished.calls[parent.request.call_id].tool_result.result == 7
+    assert execution_ids == [execution_ids[0], execution_ids[0]]
+    assert (
+        len(
+            [
+                event
+                for event in finished.history
+                if isinstance(event, CallStartedEvent) and event.result_spec is not None
+            ]
+        )
+        == 1
+    )
+    assert finished.calls[parent.request.call_id].result.result == 7
     assert finished.active_call is None
 
 
@@ -841,9 +864,7 @@ async def test_local_durable_report_time_survives_interrupted_delivery(
     resumed, _ = await make_runtime(MockModelProvider([model_result()]), extensions=extensions)
     await resumed.run(session_id="session")
     session = await resumed.restore(session_id="session")
-    result = next(
-        call.tool_result for call in session.calls.values() if call.request.kind == "tool"
-    )
+    result = next(call.result for call in session.calls.values() if call.request.kind == "tool")
     assert result.outcome == ("failed" if late else "succeeded")
     if not late:
         assert result.received_at == expires - timedelta(seconds=1)
@@ -937,18 +958,18 @@ async def test_receipt_arriving_after_a_read_miss_prevents_expiry_or_execution(
             if report is None and not self.injected:
                 self.injected = True
                 history = await self.store.read_history(session_id=kwargs["session_id"])
-                assignment = next(
+                start = next(
                     entry.event
                     for entry in history
-                    if isinstance(entry.event, ToolAssignmentEvent)
-                    and entry.event.event_id == kwargs["assignment_id"]
+                    if isinstance(entry.event, CallStartedEvent)
+                    and entry.event.execution_id == kwargs["execution_id"]
                 )
                 if race == "claimed":
                     request = next(
                         entry.event
                         for entry in history
                         if isinstance(entry.event, ToolCallRequestEvent)
-                        and entry.event.call_id == assignment.call_id
+                        and entry.event.call_id == start.call_id
                     )
                     await self.store.claim_tool_call(
                         session_id=kwargs["session_id"], request=request, owner=self.owner
@@ -957,10 +978,10 @@ async def test_receipt_arriving_after_a_read_miss_prevents_expiry_or_execution(
                     session_id=kwargs["session_id"],
                     item=ToolReportedEvent(
                         session_id=kwargs["session_id"],
-                        report=ToolReceipt(
+                        report=ToolResponse(
                             session_id=kwargs["session_id"],
-                            call_id=assignment.call_id,
-                            assignment_id=assignment.event_id,
+                            call_id=start.call_id,
+                            execution_id=start.execution_id,
                             result=7,
                         ),
                     ),
@@ -980,7 +1001,7 @@ async def test_receipt_arriving_after_a_read_miss_prevents_expiry_or_execution(
     await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
     tool = next(call for call in session.calls.values() if call.request.kind == "tool")
-    assert tool.outcome == "succeeded" and tool.tool_result.result == 7
+    assert tool.outcome == "succeeded" and tool.result.result == 7
     assert effects == [] and session.active_call is None
 
 
@@ -993,12 +1014,12 @@ async def test_final_acknowledgement_cannot_rewrite_the_authoritative_receipt_ti
     make_store, tool_session, storage_clock, altered
 ):
     """Given a receipt, when acknowledging a changed timestamp, then reject all writes."""
-    session, request, assignment = tool_session
+    session, request, start = tool_session
     store = make_store()
     await store.initialize()
     await store.create_session(event=session.history[0])
     assert await store.acquire_run(session_id="session", owner="worker", lease_seconds=60)
-    events = (*session.history[1:], assignment)
+    events = (*session.history[1:], start)
     await store.append(
         session_id="session",
         owner="worker",
@@ -1006,19 +1027,19 @@ async def test_final_acknowledgement_cannot_rewrite_the_authoritative_receipt_ti
         expected_next_index=1,
         events=events,
     )
-    session = session.accept(assignment)
+    session = session.accept(start)
     staged = await store.stage_result(
         session_id="session",
         owner="worker",
         lease_seconds=60,
-        response=ToolReceipt(
+        response=ToolResponse(
             session_id="session",
             call_id=request.call_id,
-            assignment_id=assignment.event_id,
+            execution_id=start.execution_id,
             result=7,
         ),
     )
-    final = session.accept_receipt(staged.response).calls[request.call_id].tool_result
+    final = session.accept_tool_response(staged.response).calls[request.call_id].result
     changed = altered(final, {"received_at": storage_clock.current - timedelta(seconds=1)})
     before = await store.read_history(session_id="session")
     with pytest.raises(ValueError):
@@ -1045,7 +1066,7 @@ async def test_concurrent_receipt_does_not_hide_a_consumer_exception(make_runtim
         await runtime.submit_tool_result(
             session_id="session",
             call_id=call.request.call_id,
-            assignment_id=call.assignment.event_id,
+            execution_id=call.start.execution_id,
             result=7,
         )
         raise RuntimeError("consumer failed after a concurrent receipt")
@@ -1060,5 +1081,5 @@ async def test_concurrent_receipt_does_not_hide_a_consumer_exception(make_runtim
     await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
     tool = next(call for call in session.calls.values() if call.request.kind == "tool")
-    assert tool.outcome == "succeeded" and tool.tool_result.result == 7
+    assert tool.outcome == "succeeded" and tool.result.result == 7
     assert visits == ["a"] and session.active_call is None

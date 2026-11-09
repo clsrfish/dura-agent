@@ -87,7 +87,7 @@ async def test_continuation_admits_resume_and_streams_one_new_limit_notification
     assert len({notice.turn_id for notice in notices}) == 2
     assert all(notice.operations == notice.limit == 1 for notice in notices)
     assert sum(item["event"]["record"]["type"] == "UserInputEvent" for item in expected) == 1
-    assert any(call.pending_assignment is not None for call in session.calls.values())
+    assert any(call.start is not None for call in session.calls.values())
     if request_kind == "identified":
         assert resumes[0].event_id == "resume"
         async with (
@@ -199,10 +199,10 @@ async def test_rest_resources_preserve_harness_creation_admission_and_final_resu
 
 @pytest.mark.spec("SVC-001", "RUN-007")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:rest")
-async def test_external_tool_receipt_endpoint_preserves_assignment_identity(
+async def test_external_tool_receipt_endpoint_preserves_execution_identity(
     make_runtime, serve, external_tool
 ):
-    """Given external work, when posting receipts, then only a matching assignment completes."""
+    """Given external work, when posting receipts, then only a matching start completes."""
     provider = MockModelProvider(
         [
             ModelResponse(
@@ -224,7 +224,7 @@ async def test_external_tool_receipt_endpoint_preserves_assignment_identity(
         async with http.post(
             route,
             json={
-                "assignment_id": "wrong",
+                "execution_id": "wrong",
                 "outcome": "succeeded",
                 "result": "answer",
             },
@@ -234,7 +234,7 @@ async def test_external_tool_receipt_endpoint_preserves_assignment_identity(
         async with http.post(
             route,
             json={
-                "assignment_id": pending.assignment.event_id,
+                "execution_id": pending.start.execution_id,
                 "outcome": "succeeded",
                 "result": "answer",
             },

@@ -27,7 +27,8 @@ The three complementary representations are:
 | This document | Definitions, ownership, invariants and required behavior |
 | [Logical architecture](architecture/layers.component.puml) | Product ownership and abstract dependency directions, without selected implementations |
 | [Current package composition](architecture/packages.component.puml) | Distribution dependencies, concrete adapters and the Web shell |
-| [Domain model](harness/domain/model.class.puml) | Core concepts, ownership, relationships and invariants |
+| [Domain entities](harness/domain/model.class.puml) | Session ownership, independent ModelCall/ToolCall and derivation relationships |
+| [Domain records](harness/domain/records.class.puml) | Actual request, start, result and boundary-value types; record inheritance is separate from entities |
 | [Call state machine](harness/domain/call.state.puml) | Call status, derived blocking and mandatory final results |
 | [Session progression](harness/domain/session-progress.activity.puml) | Domain work selection, derivation, result recipients and conversation continuation |
 | [Derivation collaboration](harness/domain/derivation.sequence.puml) | A domain interaction: propose work, accept facts, settle local descendants and read results |
@@ -68,7 +69,7 @@ Use the views together:
 
 | Topic | Structural or decision view | Interaction view |
 | --- | --- | --- |
-| Session and derivation | The domain class view establishes Session ownership; the Call state view defines transitions; Session progression selects admissible work | The derivation sequence shows proposal versus acceptance, local Model/Tool work, result delivery and reuse of the original request |
+| Session and derivation | The entity class view establishes Session ownership; the records class view expands typed facts; the Call state view defines transitions; Session progression selects admissible work | The derivation sequence shows proposal versus acceptance, local Model/Tool work, result delivery and reuse of the original request |
 | Execution and recovery | Execution contracts define responsibilities and durable evidence; Call execution covers advancement branches; recovery is an evidence-based decision tree | Result commitment shows storage, after interceptors, domain validation and observers in temporal order, including lost write acknowledgement |
 | Extensions | The contracts class view defines contribution types and authority limits; composition activity defines resolution and assembly decisions | Execution interactions show where the assembled contracts participate; no duplicate assembly sequence is required |
 
@@ -86,7 +87,7 @@ repository. Domain interactions show accepted facts, not hidden model/tool I/O.
 ### Shared model members across views
 
 Class, activity and sequence views MUST share definitions, not merely requirement
-IDs. Class views declare named attributes and operations with their significant
+IDs. Class views use actual code type names and declare their attributes and operations with significant
 inputs and outputs. Activity actions reference those operations; guards reference
 those attributes. Sequence messages reuse the same operations on the corresponding
 participant. Explanatory prose may clarify a reference, but MUST NOT replace it with
@@ -95,18 +96,24 @@ a second name for the same responsibility.
 Visible monospace references use PlantUML's `""Class.member""` notation, including
 `""Class.operation(arguments)""` for calls. Every activity contract region MUST
 reference a declared member; references in all behavioral views must resolve to
-one class declaration and distinguish attribute access from operation invocation.
+the corresponding class declarations and distinguish attribute access from operation invocation.
+An instance reference such as `call.status` declares its types visibly in the legend,
+for example `call: ModelCall | ToolCall`; its member MUST exist on every listed type.
 For example, Session progression expands `Session.next_request()`, returns
-`Call.request`, and tests `Call.status` and `Call.waiting`. The derivation sequence
-uses the same `Call.derive(...)`, `Session.accept(...)` and `Call.received(...)`.
+`call.request`, and tests `call.status` and `call.waiting`. The derivation sequence
+uses `ToolCall.derive(...)`, `ModelCall.derive(...)`, `Session.accept(...)`
+and `ToolCall.received(...)` on its concrete participants.
 
-These are specification members, not a transcription of private Python methods.
-Signatures omit incidental plumbing, not semantic constraints. `Runtime` delegates
-each leased turn to an internal `SessionExecution`. That component also implements
-the Call-level responsibilities represented by `CallExecution`; the view does not
-require a separate class for each responsibility. Execution metadata belongs in
-that view, not in the domain model. Assembly is
-named `Composition.compose(...)` even when implemented by a constructor.
+Diagrams show selected actual members, including private execution methods where
+needed. They MUST NOT invent a class or method to name a responsibility, or place
+a concrete result's fields on its base record. Signatures may omit incidental
+plumbing, not semantic constraints. `Runtime` delegates each leased turn to internal
+`SessionExecution`, whose `_advance`, `_tool`, `_finalize` and `_commit` implement
+individual work progression. Recovery is re-entry into these methods, not a
+separate `recover` method. Assembly uses `Composition.__init__`.
+Callable type aliases such as `Wrapper` and unions such as `Report` are labeled
+as type aliases, not entities. Domain terms remain readable prose; `@models`
+annotations bind actual diagram type names to vocabulary for traceability.
 
 ### Harness diagram responsibilities
 
@@ -277,7 +284,7 @@ Inquiry tools and tool-execution approval MUST live in the independent
 contracts. Harness MUST NOT import it or special-case an inquiry tool's name.
 Removing builtin MUST leave ordinary model/tool execution and derivation usable.
 Builtin supplies tool schemas and approval rules; a host supplies the human-facing
-executor and delivers an ordinary Tool receipt. Neither core Question/Answer
+executor and delivers an ordinary Tool response. Neither core Question/Answer
 records nor a separate approval engine belong in the Harness.
 
 ## Ubiquitous language
@@ -293,13 +300,13 @@ do not belong in this vocabulary.
 | Session | The aggregate owning one continuing interaction, its agreed instructions, Events and Calls. It reconstructs accepted facts and supplies owned Call views. Later input or Profile changes do not replace its initial choices. | SES-001, PRO-002, CAL-001 |
 | Event | An immutable, identified record of input or a proposed/accepted domain fact. Durable input admission is distinct from acceptance into Session history. | EVT-001, SES-002 |
 | Input event | An Event carrying user input, an execution report or an external-system notification into the durable inbox; receipt does not itself complete a Call. | EVT-003, RUN-001 |
-| Call | One requested unit of work, belonging to a Session, with fixed intent and at most one Final result. | CAL-001, CAL-002 |
+| Call | Collective term for Model Call or Tool Call: requested work owned by a Session with fixed intent and at most one Final result. It does not imply a common entity class or interface. | CAL-001, CAL-002 |
 | Call request | An Event establishing a Call and fixing what it must do. It does not establish that the work has been performed. | CAL-001, CAL-002 |
 | Model Call | A Call asking a model to respond. Its response may include Tool proposals. | CAL-004, MOD-001 |
 | Tool proposal | A model's suggestion to use a tool with particular input, identified within that Model Call's response. Accepting it establishes a distinct Tool Call and preserves its origin. | CAL-002 |
 | Tool Call | A Call asking a tool to perform an action. A Tool proposal alone does not authorize or deliver that action. | CAL-002, CAL-003 |
-| Tool assignment | An Event assigning an established Tool Call to its executor, with the expected response. It preserves the requested work; it does not prove that the action completed. | CAL-002, CAL-003 |
-| Tool receipt | An executor's report for a Tool assignment, requiring validation and acceptance before it establishes a Final result. | CAL-003, CAL-004 |
+| Call start | The Event beginning execution of an established Model or Tool Call under a stable execution identity. A Tool start also fixes the result schema and deadline. It does not duplicate requested work or prove completion. | CAL-003, CAL-005 |
+| Tool response | An executor's reported outcome for a Tool Call's execution identity, requiring validation and acceptance before it establishes a Final result. It is an input value, not another Call state. | CAL-003, CAL-004 |
 | Call status | The accepted progress position: before execution, executing, or completed. Completed requires a Final result; blocking is derived separately. | CAL-005 |
 | Derivation | A new Call's immutable source: source Call, source status, bound processing point and local key. It expresses provenance and result routing, not nested ownership. | DEP-001, DEP-002 |
 | Waiting for derived calls | A before/executing Call cannot cross its current processing position while work derived there is unfinished. Completion removes this blocker, not Policy or result interpretation. | DEP-003 |
@@ -311,9 +318,15 @@ second concept merely because an implementation uses a different name. The
 execution/recovery diagram describes Harness execution mechanisms; its participants
 are not additions to the domain vocabulary.
 
-The distinctions are intentional: a Tool proposal suggests work, a Call request
-establishes it, a Tool assignment delivers it, a Tool receipt reports it, and a
-Final result settles it. Derivation records where work came from; it does not
+The shared lifecycle is **Call request -> Call start -> Final result**, for both
+Model and Tool Calls. A rejected request may complete without starting.
+Tool proposals belong to model output; Tool responses belong to executor input.
+Neither is an additional lifecycle stage or an entity owned by Call.
+The request is the authority for tool name and arguments; Session binding fixes
+the tool version. Start records only execution identity and, for Tools, the result
+schema and deadline. It does not carry a second copy of the requested work.
+
+Derivation records where work came from; it does not
 make the source its aggregate owner. An inquiry obtains a result; an approval
 Policy interprets it. These are builtin semantics, not special core transitions.
 Durable recovery handles interrupted execution without a separate domain
@@ -345,15 +358,17 @@ implicit WebSocket delivery or replay guarantee.
 - Extensions own their payload semantics. Core owns shared identity, derivation,
   status and finality rules even when an extension proposes the events.
 
-The current domain source groups these roles without generic base classes.
+The current domain source defines ModelCall and ToolCall independently.
+Each owns its lifecycle and concrete rules; neither inherits a shared Call
+class, mixin or protocol. Similar observations are not a separate entity abstraction.
 The module map describes the implementation, not a required class inventory or
 direct Python inheritance layout:
 
 | Module under `duraagent.harness.domain` | Classification and responsibility |
 | --- | --- |
 | `aggregate_roots` | `Session`: creates owned Call views, reconstructs the aggregate, and validates cross-Call relationships and transitions |
-| `entities` | `Call`: an owned view of accepted request/progress facts with local state rules; delegates relationship queries and derivation proposals to its Session |
-| `value_objects` | Profile, choices, binding values, assignment terms, Tool proposals, Tool receipts and derivation coordinates |
+| `entities` | Independent `ModelCall` and `ToolCall`: each owns its typed request/result views and lifecycle validation. Relationship queries and derivation proposals delegate to their owning Session |
+| `value_objects` | Profile, choices, binding values, Tool result constraints, boundary proposals/responses and derivation coordinates |
 | `events` | Immutable input and domain progress Events; validated domain transitions enter Session history |
 | `repositories` | `SessionRepository` contract and `HistoryEntry` read envelope; no concrete persistence or execution coordination |
 | `model_input` | Prepared `ModelInput` value and the pure domain service selecting its bounded input |
@@ -365,12 +380,12 @@ payloads, not additional core records. Repository envelopes are
 read metadata, not domain Events. DDD classifications describe these roles, not
 additional business concepts in the ubiquitous language.
 
-The class diagram defines the required conceptual structure, not merely names:
-Session owns accepted Events and Calls; Call fixes its request and finality;
-Model Call and Tool Call specialize the kinds of work. Call request, Tool
-assignment and Final result are kinds of Event. Tool proposal is
-a suggested value and Tool receipt is a report payload carried by an Input event,
-not itself a Final result. Derivation is a value describing a relationship; Policy is a rule.
+The class diagram uses the actual types: Session owns accepted Events, ModelCall
+and ToolCall. Each entity fixes its own request and finality. CallRequestEvent,
+CallStartedEvent and FinalResultEvent describe record structures; their inheritance
+does not imply entity inheritance. Only ModelResultEvent contains tool_calls.
+ToolProposal and ToolResponse are boundary values. CallOrigin describes derivation;
+Policy is a rule, shown as a note rather than an invented domain class.
 
 Model Calls and Tool Calls can both derive either kind of work. A processing
 point can derive several Calls, distinguished by stable local keys. Source
@@ -479,6 +494,13 @@ Session owns aggregate reconstruction and supplies Call views from its accepted
 facts. Creating or querying a Call MUST NOT construct or replay a Session.
 A Call may read its own accepted facts and query its owning Session, but MUST NOT
 maintain a second aggregate or independently decide cross-Call consistency.
+Session supplies a Model Call for an accepted model request and a Tool Call for
+an accepted tool request. Each concrete entity exposes its own request and result
+types and independently validates its identity, start and finality rules.
+ModelCall MUST NOT interpret tool proposal provenance, result schemas or deadlines.
+ToolCall MUST NOT interpret model response content or tool suggestions.
+They have no common entity base, protocol or mixin. Session and execution APIs
+that handle either kind use the explicit `ModelCall | ToolCall` union.
 
 ### CAL-002 — Stable requested input
 
@@ -488,14 +510,20 @@ response, not across the Session. Distinct responses MAY reuse a proposal
 identity. Each accepted proposal MUST establish its own Session-unique Call
 identity and MUST NOT establish a second Call when accepted again. Call identity
 does not have to equal or differ from the proposal's text; their scopes differ.
-A Tool assignment or derivation MUST preserve the requested input.
+A Call start or derivation MUST preserve the requested input.
 Attaching a derivation MUST NOT rewrite the proposed work.
 
-### CAL-003 — Tool assignment and receipts
+### CAL-003 — Shared execution start and Tool responses
 
-A Tool Call MUST NOT finish successfully before Tool assignment. Failure before
-assignment is valid. An ordinary Tool receipt MUST match the assignment, expected
-response and receipt-time constraints. Duplicate assignment MUST be rejected.
+Model and Tool Calls MUST use the same Call start contract. A Call MUST NOT start
+twice, and distinct Calls in one Session MUST NOT share an execution identity.
+A Tool start MUST fix a result schema and optional deadline; a Model start MUST NOT
+carry Tool-only result constraints. The start references the accepted request
+without duplicating its tool name or arguments.
+A Tool Call MUST NOT finish successfully before Call start. Failure before
+execution start is valid. A Tool response MUST match the Session, Call and
+execution identity, expected result schema and authoritative receipt-time constraints.
+Report correlation MUST use the execution identity rather than looking up an Event identity.
 
 ### CAL-004 — Outcome meaning
 
@@ -503,7 +531,7 @@ A successful model result MUST contain content, which may be empty when proposin
 tools; a failed model result MUST contain an error and no model output.
 Unknown tool outcomes MUST NOT enter history as Final results. Success and failure
 are the only final outcomes; unknown is not a valid outcome label.
-Tool receipts and model responses are reports, not Final results. Validating or
+Tool responses and model responses are reports, not Final results. Validating or
 staging a report MUST NOT itself finish the Call. Usage/telemetry fields are not
 part of this outcome invariant. A successful inquiry may return a negative
 decision; that is still successful information collection, not approval of
@@ -511,8 +539,8 @@ the source Call.
 
 ### CAL-005 — Status and completion
 
-A Call's status MUST be `before`, `executing` or `completed`. Accepted model
-execution start or Tool assignment advances it to `executing`. Rejection may
+A Call's status MUST be `before`, `executing` or `completed`. An accepted
+Call start advances either family to `executing`. Rejection may
 complete it directly from `before`. An authoritative Model Final result may also
 establish completion without a separately recorded start; Harness execution MUST record
 start before invoking a model, rather than infer an in-flight execution from a
@@ -561,7 +589,7 @@ Completion of all currently registered work allows reprocessing, not automatic
 execution or completion of the source.
 
 Before resumption MUST re-evaluate the ordered before chain with processing-point
-local results. Execution resumption MUST keep the original assignment/execution
+local results. Execution resumption MUST keep the original execution start/execution
 start and MUST NOT re-run before Policy. Results MUST NOT leak to unrelated
 processing points or the conversation. Completed-result derivations MUST NOT
 block or reopen their source; the result recipient advances subsequent work.
@@ -593,7 +621,7 @@ Cycles are invalid; an unbounded chain of new Calls is not necessarily a cycle.
 ### DEP-005 — Inquiry result identity
 
 Inquiry is an ordinary Tool Call. Its receipt MUST match Session, Call,
-assignment, result schema and receipt-time constraints. Wrong or duplicate
+execution start, result schema and receipt-time constraints. Wrong or duplicate
 conflicting replies MUST NOT complete it or unblock its source. A valid negative
 answer may successfully complete inquiry; only the approval rule interprets it.
 No QuestionEvent, AnswerEvent or question-specific dependency is required.
@@ -602,7 +630,7 @@ No QuestionEvent, AnswerEvent or question-specific dependency is required.
 
 Failure is not cancellation of outstanding execution. Session MUST reject source
 failure while any unfinished work addressed to it, including work reached through
-queued intermediaries, has an accepted model start or Tool assignment. Such work
+queued intermediaries, has an accepted Call start. Such work
 must finish under its existing execution identity before the source may fail.
 No synthetic failure may stand in for an already delivered effect.
 
@@ -651,9 +679,9 @@ work. Rejection MUST establish failure without executing the Call. Permission
 alone is not an Event. A derived request carries its source position, so it
 requires no associated wait write. Descriptive contributions and rejection results
 still obey atomic acceptance. Policy MUST be reconsidered after derived work completes.
-Before Policy governs work not yet executed or assigned. An existing Tool
-assignment or a staged response MUST NOT re-enter before Policy. An assigned
-tool's execution derivations resume its consumer, not a new authorization or assignment.
+Before Policy governs work not yet started. An existing Call
+start or a staged response MUST NOT re-enter before Policy. A started
+tool's execution derivations resume its consumer, not a new authorization or execution start.
 
 ### POL-002 — Post-execution events
 
@@ -675,12 +703,11 @@ marker alongside the separate extension interface vocabulary.
 
 | Term | Definition and boundary | Required by |
 | --- | --- | --- |
-| SessionExecution | Drives one bounded Session turn using domain work selection and durable attempt accounting; does not coordinate multiple Sessions. | RUN-006 |
-| CallExecution | Advances one selected Call, stages reports, commits accepted facts and selects safe recovery from evidence; does not own Call state. | RUN-002, RUN-003 |
+| SessionExecution | Drives one bounded Session turn, advances selected ModelCall or ToolCall work, stages reports, commits accepted facts and recovers from durable evidence; does not own domain state or coordinate multiple Sessions. | RUN-002, RUN-003, RUN-006 |
 | RuntimeStore | Harness execution port extending Session history with durable input, turn accounting, report staging and fenced atomic commitment. | RUN-002, RUN-006 |
 | TurnState | Durable turn identity, charged attempt count, in-flight Call identity and exhaustion; not a domain Session status. | RUN-006 |
 | StagedResult | Durable definitive Report paired with the input acknowledgement handle consumed by final commitment. | RUN-002 |
-| Report | Model output or a Tool receipt supplied to result processing; distinct from an accepted Final result. | RUN-002 |
+| Report | Model output or a Tool response supplied to result processing; distinct from an accepted Final result. | RUN-002 |
 | ToolExecutions | Port for claiming local Tool execution and retaining its definitive outcome across interruption. | RUN-003 |
 | ToolExecution | Durable claim or completed effect evidence, including the original receipt time; not the Call's domain status. | RUN-003 |
 
@@ -715,8 +742,8 @@ A staged model result or completed tool ledger result MUST be reused rather than
 re-executed. Tool delivery MUST be committed before a consumer runs. Repeated
 resume of a completed interaction MUST NOT create more work.
 Recovery MUST first inspect accepted history and durable execution evidence.
-An unassigned request resumes ordinary pre-execution progress; an assigned local
-tool with no claim may be claimed and executed for the first time. An assigned
+An unstarted request resumes ordinary pre-execution progress; a started local
+tool with no claim may be claimed and executed for the first time. A started
 external tool without a receipt remains pending. Incomplete derivations remain
 blocking; completed derivations permit the correct processing point to resume.
 An interrupted execution without a recorded report is retried using the same
@@ -727,7 +754,7 @@ execution identity and immutable input under RUN-010, not a new logical executio
 Interruption MUST leave the same unfinished Call recoverable through durable
 execution evidence, not introduce OutcomeUnresolvedEvent, OutcomeConfirmation or
 a separate domain status. Recovery MUST reuse recorded output and retain fixed
-input, derivations and assignment identity. No completed Call may lack a result.
+input, derivations and execution start identity. No completed Call may lack a result.
 External systems/tools are required to honor the idempotency contract in RUN-010.
 Harness trusts that contract: a lost response permits retry with the same execution
 identifier, without an additional manual confirmation or uncertainty gate.
@@ -774,10 +801,10 @@ restart with pending new input may begin a new turn.
 A normal run return MUST NOT be interpreted as proof that every Call succeeded.
 Definitive execution errors MUST propagate and remain visible as failed outcomes.
 
-### RUN-007 — Atomic Tool receipt acceptance
+### RUN-007 — Atomic Tool response acceptance
 
-A tool-report Input event MUST be validated against the pending Tool assignment
-before acceptance. Its payload is a Tool receipt, not a committed Final result.
+A tool-report Input event MUST be validated against the pending Call start
+before acceptance. Its payload is a Tool response, not a committed Final result.
 The store MUST stamp receipt time; a supplied timestamp is not authority.
 Identical retries MUST remain idempotent and conflicting replies MUST be rejected.
 An accepted timely reply MUST remain valid if processing happens after expiry;
@@ -807,7 +834,7 @@ commit points. This is a Harness runtime read result, not a new domain Event.
 ### RUN-010 — Stable execution identity and trusted idempotency
 
 Before calling a model or tool executor, Harness execution MUST persist a unique execution
-identifier with its accepted start/assignment. It MUST remain unchanged across
+identifier with its accepted Call start. It MUST remain unchanged across
 retries, lease changes, activation eviction and process restart. Different logical
 executions MUST have different identifiers, including across Sessions using the
 same external target. The request input and selected executor binding MUST remain
@@ -851,7 +878,7 @@ execution instance becomes idle. Calls may still be unfinished or awaiting
 external results. Runtime MAY retain that instance for a
 configured interval so a new event can reuse it, then MUST reclaim it after the
 interval without new activity. Idle instances MUST NOT busy-retry pending external
-assignments. Retention uses the infrastructure clock and is renewed by activity.
+execution starts. Retention uses the infrastructure clock and is renewed by activity.
 
 Reclamation removes only process-local execution state. It MUST NOT close the
 Session, delete history/inbox/evidence, cancel waiting Calls, clear the exhausted
@@ -882,16 +909,16 @@ path and the extension identity/version recorded in Session bindings.
 | --- | --- | --- |
 | ExtensionSpec | Declarative selection of an extension identity, version and configuration; never an import path. | EXT-001 |
 | ExtensionRegistry | Allowlisted resolution of declarations through typed factories. | EXT-001 |
-| ExtensionFactory | Constructs a contribution bundle from validated configuration; must return the selected identity and version. | EXT-001 |
+| Extension factory | Constructs a contribution bundle from validated configuration; must return the selected identity and version. | EXT-001 |
 | Extension | An assembly-time bundle of tools, interception and invocation contributions; has no Session state or execution lifecycle of its own. | EXT-002, EXT-003 |
 | CallContributions | Ordered interceptors and wrappers for one model or tool execution point. | EXT-002, EXT-004, EXT-005 |
 | BoundTool | Tool definition paired with validated input and an optional local handler; absence of a local handler means external result delivery, not success. | EXT-002 |
 | Interceptor | Before/after adapter for Policy. Returns decisions or proposed Events; cannot commit them itself. | EXT-004 |
-| PipelineWrapper | Invocation adapter receiving a detached context and continuation; it is not a durable wait or a recovery mechanism. | EXT-005 |
+| Wrapper | Invocation adapter receiving a detached context and continuation; it is not a durable wait or a recovery mechanism. | EXT-005 |
 | CallContext | Detached execution input for the selected Call; does not expose Session mutation or execution authority. | EXT-005 |
 | RunContext | Identity of one execution attempt, not a Session or a lease capability. | EXT-005 |
-| EventEnvelope | Detached observation of an already committed Event, with recording position and time. | EXT-006 |
-| EventObserver | A post-commit role of PipelineWrapper, not an interceptor that can reject an Event. | EXT-006 |
+| HistoryEntry | Detached observation of an already committed Event, with recording position and time. | EXT-006 |
+| EventObserver | A post-commit role of Wrapper, not an interceptor that can reject an Event. | EXT-006 |
 | Composition | Validates and combines contributions, preserving order and producing executable contracts and Session binding. | EXT-002, EXT-003 |
 | SessionBinding | Fixed execution requirements used to reject incompatible restoration, separate from optional observation. | EXT-003 |
 
@@ -912,7 +939,7 @@ post-commit observation. Composition MUST reject duplicate extension identities,
 tool names and interceptor identities within a hook. The same interceptor identity
 may serve different hooks. Phases MUST be nonempty, unique before/after values.
 Call, run and event wrappers MUST be callable. External tools MAY omit a local
-handler; they still require an assignment and a valid receipt.
+handler; they still require an execution start and a valid receipt.
 
 ### EXT-003 — Stable execution requirements
 
@@ -938,7 +965,7 @@ new request for work.
 
 The first declared wrapper MUST be outermost: entry follows declaration order
 and return unwinds it. Run, model and local tool wrappers surround their own
-invocation boundaries. Tool consumption MUST follow committed assignment.
+invocation boundaries. Tool consumption MUST follow committed execution start.
 Wrappers MAY invoke their continuation or supply a result candidate; they MUST
 NOT change fixed invocation input or return a candidate owned by another Call
 or Session. Harness execution validates results and owns commitment. A wrapper is not
@@ -961,7 +988,7 @@ not to these disposable observation callbacks.
 
 These are concrete capability terms, not Harness extension interfaces or new core
 domain types. `duraagent-harness-extensions-builtin` implements them through the
-public derivation, Tool assignment and interception contracts.
+public derivation, Call start and interception contracts.
 
 | Term | Definition and boundary | Required by |
 | --- | --- | --- |
@@ -973,7 +1000,7 @@ public derivation, Tool assignment and interception contracts.
 Builtin MUST expose an inquiry tool and a before approval interceptor independently
 of core. The interceptor derives an inquiry Call only when configured rules require
 it, and reuses its stable position on re-entry. A negative answer is successful
-inquiry but rejects the original work before assignment. Inquiry failure or an
+inquiry but rejects the original work before execution start. Inquiry failure or an
 answer that is not a boolean MUST reject approval, never grant permission.
 A positive answer permits reassessment of the remaining before chain, not
 bypassing it. Inquiry results used by approval MUST stay local; a model-proposed
@@ -1002,30 +1029,30 @@ without making the Harness depend on that adapter or the network server.
 | duraagent.harness.domain.Profile | Instructions, model and unique named tool choices | harness/domain/model.class:profile |
 | duraagent.harness.domain.SessionChoices | Effective choices recorded at Session creation | harness/domain/model.class:profile |
 | duraagent.harness.domain.ModelSettings | The model-choice value within Profile and Session choices | harness/domain/model.class:profile |
-| duraagent.harness.domain.Event | Immutable proposed or accepted domain record, without independent entity mutation | harness/domain/model.class:events |
-| duraagent.harness.domain.Session | Aggregate root owning accepted Events, Calls and atomic transitions | harness/domain/model.class:events |
-| duraagent.harness.domain.Call | Aggregate-owned entity exposing status, derivation and fixed requested work | harness/domain/model.class:calls |
+| duraagent.harness.domain.Event | Immutable proposed or accepted domain record, without independent entity mutation | harness/domain/records.class:events |
+| duraagent.harness.domain.Session | Aggregate root owning accepted Events, Calls and atomic transitions | harness/domain/records.class:events |
+| duraagent.harness.domain.ModelCall | Session-owned model entity with typed request/result and model-specific validation | harness/domain/model.class:calls |
+| duraagent.harness.domain.ToolCall | Session-owned tool entity validating proposal origin, execution identity, result schema and deadline | harness/domain/model.class:calls |
 | duraagent.harness.domain.CallOrigin | Immutable source Call/status/point/key coordinates carried by a derived request | harness/domain/model.class:derivation |
-| duraagent.harness.domain.CallStartedEvent | Accepted model execution start; tool start is its assignment | harness/domain/call.state:start |
+| duraagent.harness.domain.CallStartedEvent | Shared accepted execution start; Tool starts also fix result constraints | harness/domain/call.state:start |
 | duraagent.harness.domain.SessionRepository | Domain-owned atomic creation and committed-history persistence contract | architecture/layers.component:repository |
-| duraagent.harness.domain.SessionCreatedEvent | Creation Event with choices, binding and metadata | harness/domain/model.class:events |
-| duraagent.harness.domain.UserInputEvent | User-provided conversation Event | harness/domain/model.class:events |
+| duraagent.harness.domain.SessionCreatedEvent | Creation Event with choices, binding and metadata | harness/domain/records.class:events |
+| duraagent.harness.domain.UserInputEvent | User-provided conversation Event | harness/domain/records.class:events |
 | duraagent.harness.domain.ResumeRequestedEvent | Input event requesting a new processing turn without adding a prompt | harness/runtime/session-activation.sequence:limit |
 | duraagent.harness.domain.TurnLimitReachedEvent | Persisted user-facing notification of an exhausted turn, never a self-activation input | harness/runtime/session-activation.sequence:limit |
 | duraagent.harness.domain.ModelReportedEvent | Input event carrying a model report, not a Final result | harness/runtime/session-activation.sequence:admission |
-| duraagent.harness.domain.ToolReportedEvent | Input event carrying a Tool receipt, not a Final result | harness/runtime/session-activation.sequence:admission |
+| duraagent.harness.domain.ToolReportedEvent | Input event carrying a Tool response, not a Final result | harness/runtime/session-activation.sequence:admission |
 | duraagent.harness.domain.ExternalInputEvent | Source-named external notification admitted through the same inbox | harness/runtime/session-activation.sequence:admission |
-| duraagent.harness.domain.ModelCallRequestEvent | Model variant of Call request | harness/domain/model.class:request |
-| duraagent.harness.domain.ToolCallRequestEvent | Tool variant of Call request, preserving proposal origin | harness/domain/model.class:request |
-| duraagent.harness.domain.ToolProposal | Suggested input and response-scoped proposal identity | harness/domain/model.class:proposal |
-| duraagent.harness.domain.ToolAssignmentEvent | Accepted delivery and response terms for an established Call | harness/domain/model.class:assignment |
-| duraagent.harness.domain.ToolReceipt | Tool-report payload requiring validation; arrival is a ToolReportedEvent | harness/domain/model.class:assignment |
-| duraagent.harness.domain.ModelResultEvent | Definitive model variant of Final result | harness/domain/model.class:final |
-| duraagent.harness.domain.ToolResultEvent | Definitive tool variant of Final result, preserving proposal origin | harness/domain/model.class:final |
+| duraagent.harness.domain.ModelCallRequestEvent | Model variant of Call request | harness/domain/records.class:request |
+| duraagent.harness.domain.ToolCallRequestEvent | Tool variant of Call request, preserving proposal origin | harness/domain/records.class:request |
+| duraagent.harness.domain.ToolProposal | Suggested input and response-scoped proposal identity | harness/domain/records.class:proposal |
+| duraagent.harness.domain.ToolResponse | Tool-report payload requiring validation; arrival is a ToolReportedEvent | harness/domain/records.class:start |
+| duraagent.harness.domain.ModelResultEvent | Definitive model variant of Final result | harness/domain/records.class:final |
+| duraagent.harness.domain.ToolResultEvent | Definitive tool variant of Final result, preserving proposal origin | harness/domain/records.class:final |
 | duraagent.harness.domain.ContributedEvent | Descriptive extension-owned Event, not a lifecycle command | harness/domain/model.class:policy |
 | duraagent.harness.runtime.ModelInput | Fixed prepared input of a Model Call | harness/execution/call-execution.activity:delivery |
 | duraagent.harness.runtime.ModelResponse | Unaccepted model report, including truncated output | harness/execution/call-execution.activity:report |
-| duraagent.harness.runtime.AssignmentTerms | Arguments, expected result and deadline within an assignment | harness/execution/call-execution.activity:delivery |
+| duraagent.harness.runtime.ToolResultSpec | Tool result schema and optional deadline, without a second copy of requested input | harness/execution/call-execution.activity:delivery |
 | duraagent.harness.runtime.Continue | Policy permission and proposed contributions | harness/execution/call-execution.activity:policy |
 | duraagent.harness.runtime.Reject | Policy rejection and proposed descriptive Events | harness/execution/call-execution.activity:reject |
 | duraagent.harness.runtime.Await | Proposed derived requests; requests themselves establish blocking | harness/execution/call-execution.activity:derive |
@@ -1036,7 +1063,7 @@ without making the Harness depend on that adapter or the network server.
 | duraagent.harness.runtime.SessionAlreadyExistsError | Strict creation did not create the requested Session | harness/runtime/session-access.sequence:creation |
 | duraagent.harness.runtime.SessionBindingError | Reject execution with capabilities that differ from the accepted Session binding | harness/extensions/contracts.class:binding |
 | duraagent.harness.runtime.InputRejectedError | Reject invalid or conflicting input without reclassifying storage or execution failures | harness/runtime/session-activation.sequence:admission |
-| duraagent.harness.runtime.AssignmentNotFoundError | Reject a receipt referencing an absent assignment | harness/domain/model.class:assignment |
+| duraagent.harness.runtime.ExecutionNotFoundError | Reject a receipt referencing an absent execution start | harness/domain/records.class:start |
 | duraagent.harness.runtime.create_runtime_for_profile | Apply Profile defaults only to new Sessions | harness/domain/model.class:profile |
 | duraagent.harness.extensions.api.ExtensionSpec | Selected extension identity, version and configuration | harness/extensions/contracts.class:resolution |
 | duraagent.harness.extensions.api.ExtensionRegistry | Validate and resolve explicitly registered factories | harness/extensions/contracts.class:resolution |
@@ -1047,8 +1074,8 @@ without making the Harness depend on that adapter or the network server.
 | duraagent.harness.extensions.api.InterceptorBinding | Hook, identity, version, phases and configuration within binding | harness/extensions/contracts.class:binding |
 | duraagent.harness.extensions.api.SessionBinding | Required execution capabilities, not current Profile defaults | harness/extensions/contracts.class:binding |
 | duraagent.harness.extensions.builtin.builtin | Factory exposing inquiry and configured tool approval through public contracts | extensions/builtin/tool-approval.sequence:approval |
-| duraagent.harness.codec.encode_event | Serialize a proposed or accepted record without a storage envelope | harness/domain/model.class:events |
-| duraagent.harness.codec.decode_event | Validate and reconstruct the serialized record | harness/domain/model.class:events |
+| duraagent.harness.codec.encode_event | Serialize a proposed or accepted record without a storage envelope | harness/domain/records.class:events |
+| duraagent.harness.codec.decode_event | Validate and reconstruct the serialized record | harness/domain/records.class:events |
 | duraagent.harness.testing.MockModelProvider | Scripted provider exercising the real execution path | harness/execution/call-execution.activity:report |
 | duraagent.services.testing.create_store | Select the real persistence adapter outside the Harness for its contract suite | harness/execution/call-execution.activity:after |
 | duraagent.services.interfaces.server.create_app | Mount initialized Harness instances behind authenticated transports | services/protocol/session-interaction.sequence:routing |
@@ -1060,9 +1087,9 @@ without making the Harness depend on that adapter or the network server.
 
 All domain event types derive from `Event` and end in `Event`, including
 `SessionCreatedEvent`, `ModelCallRequestEvent`, `CallStartedEvent` and `ToolResultEvent`.
-A Tool proposal, Tool receipt or derivation coordinate is a
+A Tool proposal, Tool response or derivation coordinate is a
 value object, not an Event, and does not receive this suffix. This does not exempt
-report arrival from event ingress: `ToolReportedEvent(report=ToolReceipt(...))`
+report arrival from event ingress: `ToolReportedEvent(report=ToolResponse(...))`
 and `ModelReportedEvent(report=ModelResponse(...))` carry those payloads with
 `session_id` and `event_id`. Report event payload types describe a wire-neutral
 contract; their definitions MUST NOT introduce a domain-to-runtime import.
@@ -1077,15 +1104,14 @@ turn and is visible in history and live Event streams. Neither record belongs
 in model conversation input or changes Call status/finality by itself.
 Turn accounting belongs to Session execution, not a new domain aggregate or status.
 Records use `session_id` and `event_id`; Call records additionally use `call_id`.
-ToolReceipt's `assignment_id` references the ToolAssignmentEvent's `event_id`;
-response terms do not introduce another assignment identity.
-Accepted model starts and Tool assignments also record `execution_id`, available
-as `Call.execution_id` and `CallContext.execution_id`. This identifier names the
+`ToolResponse.execution_id` references `CallStartedEvent.execution_id`, not its
+`event_id`. Event identity identifies a record; execution identity identifies the work.
+Accepted Call starts record `execution_id`, available
+as `ModelCall.execution_id`, `ToolCall.execution_id` and `CallContext.execution_id`. This identifier names the
 logical external execution, not a processing turn or delivery attempt. Its format
-is unspecified; it may reuse an existing globally unique start/assignment identity
-but MUST satisfy RUN-010. Report ownership still validates the referenced Call and
-assignment rather than accepting an unrelated execution's output.
-`Call.execution_id` is `None` before an accepted start/assignment.
+is unspecified but MUST satisfy RUN-010. Report ownership validates the referenced
+Session, Call and execution rather than accepting an unrelated execution's output.
+Each entity's `execution_id` is `None` before an accepted start.
 Call request identities remain fixed after acceptance. A root `ToolCallRequestEvent`
 and its `ToolResultEvent` preserve `model_call_id` and `proposal_id`; the pair identifies
 the originating suggestion. Records may allocate omitted fresh identities;
@@ -1094,10 +1120,12 @@ tests do not prescribe UUIDs, hashing or an ID storage format.
 `Session.replay(history)` and `Session.accept(*events)` validate accepted facts.
 `Session.call(call_id)` obtains an owned view of an accepted Call or rejects an
 unknown identity; `Session.calls` provides the collection. Neither query replays
-the aggregate. Call construction takes its existing Session and an accepted
-identity, never a separate history.
-`next_request()` proposes work without accepting it. `Call.request`, `result`,
-`status`, `waiting`, `derived`, `assignment` and `pending_assignment` are detached
+the aggregate. Concrete `ModelCall` or `ToolCall` construction takes its existing
+Session and an accepted identity of the matching family, never a separate history.
+There is no public `Call` type. `Session.call` and collections expose
+`ModelCall | ToolCall`; each has typed `request` and `result` observations.
+`next_request()` proposes work without accepting it. Each entity's `request`, `result`,
+`status`, `waiting`, `derived` and `start` are detached
 observations. `status` is `before`, `executing` or `completed`; `waiting` is a
 boolean derived from unfinished work, not an accepted wait Event. `derived`
 contains Calls directly sourced at this Call, including completed-result work.
@@ -1109,7 +1137,8 @@ Session owns the relationship queries `derived_calls(call_id)`,
 current status. Call's corresponding observations delegate to these queries.
 Own request/progress facts remain distinct from aggregate-wide relationships.
 
-`Call.derive(request, point=..., key=...)` preserves proposed identity and input,
+`ModelCall.derive(request, point=..., key=...)` and
+`ToolCall.derive(request, point=..., key=...)` delegate to Session, preserving proposed identity and input,
 attaches `CallOrigin(call_id, status, point, key)` as the request's `origin`, and
 resolves an occupied position to its original request when work is equal.
 Conflicting work raises `ValueError`. It does not accept a request, mutate the
@@ -1132,15 +1161,15 @@ the bound catalog; an empty tuple selects no tools. Profile tool choices become
 these initial Session choices, so changing a Profile cannot change an existing
 Session's prepared tool catalog.
 
-`Session.accept_receipt(receipt)` validates a definitive Tool receipt and creates
-the corresponding ToolResultEvent; a receipt cannot be passed as an Event to `accept`.
+`Session.accept_tool_response(response)` validates a definitive Tool response and creates
+the corresponding ToolResultEvent; a response cannot be passed as an Event to `accept`.
 This is a pure domain operation, not an alternate public input channel.
 `Session.accept` MUST NOT mistake a report Input event for a Final result.
 The Harness execution flow persists report arrival as an Input event, stages it, applies
 after Policy, and atomically accepts resulting Events with input acknowledgement.
 Interrupted execution recovery belongs to the execution flow using its evidence
 ports, not a Session confirmation transition. Runtime coordinates when to resume it.
-ModelResponse and ToolReceipt have no authority to become Final results merely
+ModelResponse and ToolResponse have no authority to become Final results merely
 by being constructed. After interception receives the staged report, not a
 committed result record.
 Nondefinitive reports are rejected at ingress rather than staged as permanent
@@ -1150,9 +1179,9 @@ its partial content and proposals are not accepted as successful output.
 Before interceptors and execution handlers may return `Await(calls=(...))`
 with derived requests from `context.derive(request, key=...)`. The context fixes
 the current bound point; callers cannot impersonate another point.
-Consumers receive `context.request`, `assignment` and processing-local `derived`
+Consumers receive `context.request`, `start` and processing-local `derived`
 Calls; the local view includes result-derived Calls inheriting that point's
-recipient, but excludes work addressed to other points. `Call.derived` remains
+recipient, but excludes work addressed to other points. Each entity's `derived` remains
 the direct provenance view, whereas this context view is recipient-scoped.
 Model invocation/interception also receives `model_input`.
 `context.event(...)` proposes a ContributedEvent, not permission to commit.
@@ -1164,7 +1193,7 @@ plain typed dataclasses; no validation framework is prescribed.
 
 `Runtime.submit_event(event)` admits supported Input events to the durable inbox
 and returns admission identity, not proof of completed processing. It rejects
-arbitrary creation, assignment, Final-result or limit-notification injection
+arbitrary creation, execution start, Final-result or limit-notification injection
 through this input API. Explicit resume submits a `ResumeRequestedEvent` through
 this same durable ingress.
 `submit_message` and `submit_tool_result` are typed conveniences over the same
@@ -1309,7 +1338,7 @@ records, waiting states, transport connections or extension bundles.
 | Clients | CLI, web, desktop and other protocol consumers, with presentation and connection management |
 | Test composition | Real infrastructure selection plus deterministic providers/clocks, outside the Harness's production dependency boundary |
 
-Domain-owned binding values and assignment terms contain no executable callbacks.
+Domain-owned binding values and Tool result constraints contain no executable callbacks.
 Their public exports through the runtime/extension namespaces do not introduce
 outward domain imports. Harness orchestration depends on ports, not SQLite or LiteLLM.
 `create_runtime` composes those ports explicitly; merely importing a package
@@ -1365,7 +1394,7 @@ The machine-readable request/response shapes are in `duraagent.services.protocol
 | `POST /{session_id}/messages` | `content`; optional `input_id` | 200, admission plus Harness advancement |
 | `POST /{session_id}/events` | `event` (versioned Input event encoding) | 200, durable admission plus automatic activation; not arbitrary domain-event injection |
 | `POST /{session_id}/continuations` | Optional `input_id` | 200, admit a ResumeRequestedEvent and activate without a new prompt |
-| `POST /{session_id}/calls/{call_id}/receipts` | `assignment_id`, `outcome`, `result` | 200, ordinary Tool receipt admission and advancement |
+| `POST /{session_id}/calls/{call_id}/receipts` | `execution_id`, `outcome`, `result` | 200, ordinary Tool response admission and advancement |
 
 Expected rejections use `{"error":{"code":...,"message":...}}`: invalid request
 400, missing Runtime/Session 404, and state/binding/execution conflicts 409.

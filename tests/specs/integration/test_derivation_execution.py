@@ -11,7 +11,7 @@ from duraagent.harness.domain import (
     SessionChoices,
     ToolCallRequestEvent,
     ToolProposal,
-    ToolReceipt,
+    ToolResponse,
 )
 from duraagent.harness.extensions.api import (
     BoundTool,
@@ -257,7 +257,7 @@ async def test_local_model_tool_results_resume_the_same_point_after_staging_inte
     class Interrupt(store_proxy):
         async def stage_result(self, **kwargs):
             staged = await super().stage_result(**kwargs)
-            if isinstance(kwargs["response"], ToolReceipt):
+            if isinstance(kwargs["response"], ToolResponse):
                 raise asyncio.CancelledError
             return staged
 

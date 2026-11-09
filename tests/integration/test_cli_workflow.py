@@ -25,11 +25,11 @@ from duraagent.harness.domain import (
 from duraagent.harness.extensions.api import BoundTool, CallContributions, Extension, ToolDefinition
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import (
-    AssignmentTerms,
     Await,
     Continue,
     ModelResponse,
     Reject,
+    ToolResultSpec,
     create_runtime,
 )
 from duraagent.services.infrastructure.llm.providers.copilot import CopilotProvider
@@ -141,7 +141,7 @@ def test_create_send_and_idempotent_resume_use_fixed_choices(invoke, store, prov
 def test_missing_session_is_not_created_by_a_non_creation_request(invoke, store, command):
     trailing = {
         "send": ["message"],
-        "receipt": ["call", "assignment", '{"answer":true}'],
+        "receipt": ["call", "start", '{"answer":true}'],
     }.get(command, [])
     code, report, error = invoke(command, "demo", *trailing)
     assert code == 1 and report is None and "Unknown Session" in error
@@ -211,8 +211,12 @@ def test_inquiry_receipts_preserve_protocol_and_resume(
     invoke(*flags, "create", "demo", "--model", MODEL)
     code, report, _ = invoke(*flags, "send", "demo", "work")
     assert code == 3 and report["state"] == "waiting" and not requests
-    inquiry = next(call for call in report["active_calls"] if call["assignment"] is not None)
-    assignment_id = inquiry["assignment"]["record"]["fields"]["event_id"]
+    inquiry = next(
+        call
+        for call in report["active_calls"]
+        if call["kind"] == "tool" and call["start"] is not None
+    )
+    execution_id = inquiry["start"]["record"]["fields"]["execution_id"]
     assert invoke(*flags, "resume", "demo")[1]["active_calls"] == report["active_calls"]
     code, _, error = invoke(
         *flags, "receipt", "demo", inquiry["call_id"], "absent", '{"answer":true}'
@@ -224,7 +228,7 @@ def test_inquiry_receipts_preserve_protocol_and_resume(
         "receipt",
         "demo",
         inquiry["call_id"],
-        assignment_id,
+        execution_id,
         json.dumps({"answer": approved}),
     )
     assert code == (0 if approved else 1)
@@ -237,7 +241,7 @@ def test_inquiry_receipts_preserve_protocol_and_resume(
         "receipt",
         "demo",
         inquiry["call_id"],
-        assignment_id,
+        execution_id,
         json.dumps({"answer": approved}),
     )[1]
     assert retry["admission"]["created"] is False
@@ -317,9 +321,7 @@ class AddArguments:
 
 def arithmetic(handler):
     async def prepare(arguments):
-        return AssignmentTerms(
-            arguments={"value": arguments.value}, result_schema={"type": "integer"}
-        )
+        return ToolResultSpec(result_schema={"type": "integer"})
 
     return Extension(
         id="arithmetic",
@@ -424,7 +426,7 @@ def test_lost_tool_reply_retries_the_same_execution_without_repeating_the_effect
 @pytest.mark.parametrize("value", ["not-json", "NaN", "Infinity", "1e999", '{"a":1,"a":2}'])
 def test_invalid_json_fails_before_creating_a_store(invoke, store, value):
     with pytest.raises(SystemExit) as error:
-        invoke("receipt", "demo", "call", "assignment", value)
+        invoke("receipt", "demo", "call", "start", value)
     assert error.value.code == 2 and not store.path.exists()
 
 

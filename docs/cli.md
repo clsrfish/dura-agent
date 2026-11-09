@@ -167,7 +167,7 @@ automatically retries mutations after an ambiguous response.
 ## Inspection, waiting and recovery
 
 `status` reports choices, pending inputs, unfinished Calls with status, waiting
-state, execution identity, request and assignment, and the latest conversation
+state, execution identity, request and execution start, and the latest conversation
 Model result. Accepted history and pending inputs
 come from one coherent storage snapshot. The snapshot can become stale while
 travelling over the network, but cannot mix different commit points.
@@ -192,11 +192,13 @@ adapter forwards it as `Idempotency-Key`; this does not prove provider-side
 deduplication. After a definitive failure, a new prompt can start new work.
 
 ```bash
-uv run dura-agent receipt demo CALL_ID ASSIGNMENT_ID '{"answer":true}'
+uv run dura-agent receipt demo CALL_ID EXECUTION_ID '{"answer":true}'
 ```
 
-Use the inquiry Call and assignment identities exposed by `status`.
-Receipts must be finite JSON matching the assignment schema. Inquiry is an
+Use the inquiry Call's `call_id` and `execution_id` exposed by `status`, not the
+start Event's `event_id`. The `request` supplies the prompt; `start.result_spec`
+supplies the result schema and deadline.
+Receipts must be finite JSON matching that result schema. Inquiry is an
 ordinary external Tool Call; its successful result is `{"answer": ...}`.
 The builtin approval interceptor accepts only a boolean answer. Equivalent
 receipt retries reuse the first admission; conflicting results are rejected.
@@ -275,7 +277,7 @@ left create demo --model github_copilot/<your-chat-model>
 right create demo --model github_copilot/<your-chat-model>
 left send demo "Use add to calculate 2 + 3" --input-id first
 right status demo
-left receipt demo <inquiry-call-id> <assignment-id> '{"answer":true}'
+left receipt demo <inquiry-call-id> <execution-id> '{"answer":true}'
 left history demo
 quit
 ```

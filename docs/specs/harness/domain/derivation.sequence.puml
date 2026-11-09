@@ -5,22 +5,22 @@ hide footbox
 skinparam shadowing false
 actor "Domain caller" as Caller
 participant Session
-box "Call views owned by the same Session"
-  participant "Call\nsource S" as Source
-  participant "Model Call\nderived M" as Model
+box "Independent entities owned by the same Session"
+  participant "source: ToolCall" as Source
+  participant "model: ModelCall" as Model
 end box
 
 ' @contract ownership CAL-001 SES-004
 Caller -> Session : ""Session.replay(history)""
 Session --> Caller : accepted aggregate snapshot
 Caller -> Session : ""Session.call(source_call_id)""
-Session --> Caller : owned source Call view; no aggregate reconstruction
+Session --> Caller : source: ToolCall selected by accepted request;\nno aggregate reconstruction
 ' @contract-end
 ' @contract proposal DEP-001 DEP-002
-Caller -> Source : ""Call.derive(model_request, P, K)""
+Caller -> Source : ""ToolCall.derive(model_request, P, K)""
 Source -> Session : ""Session.derive_call(source_call_id, model_request, P, K)""
 Session --> Source : validated proposal at stable source/status/point/key
-Source --> Caller : request M : Call request\n""Call request.origin"" = (S, status, P, K)
+Source --> Caller : request M: ModelCallRequestEvent\n""CallRequestEvent.origin"" = CallOrigin(S, status, P, K)
 note over Session, Source
   Derivation constructs a proposal, not accepted work.
   S is provenance, not M's aggregate owner.
@@ -28,37 +28,37 @@ end note
 ' @contract-end
 ' @contract acceptance DEP-003
 Caller -> Session : ""Session.accept(request_M)""
-Session --> Caller : new Session; S has ""Call.waiting"" = true\nand unchanged ""Call.status""
+Session --> Caller : new Session; source has ""ToolCall.waiting"" = true\nand unchanged ""ToolCall.status""
 ' @contract-end
 ' @contract result DEP-002 DEP-003
-Caller -> Session : ""Session.accept(model_final)"", with ""Final result.tool_calls""
-Session --> Caller : M has ""Call.status"" = completed;\nS still has ""Call.waiting"" = true
-Caller -> Model : ""Call.derive(tool_request, result, proposal_id)""
-Model --> Caller : request T : Call request;\nT inherits M's ""Call.recipient""
+Caller -> Session : ""Session.accept(model_final)"", with ""ModelResultEvent.tool_calls""
+Session --> Caller : model has ""ModelCall.status"" = completed;\nsource still has ""ToolCall.waiting"" = true
+Caller -> Model : ""ModelCall.derive(tool_request, result, proposal_id)""
+Model --> Caller : request T: ToolCallRequestEvent;\nT inherits ""ModelCall.recipient""
 Caller -> Session : ""Session.accept(request_T)""
 Session --> Caller : new ""Session.calls"" includes T;\nM stays completed, S stays waiting
 note over Caller, Session
-  Call state rules govern accepted starts, assignments and results.
+  ModelCall and ToolCall independently validate their own lifecycle.
   Executor invocation and persistence are deliberately outside this domain view.
 end note
 ' @contract-end
 ' @contract return DEP-003 MOD-001
-Caller -> Session : ""Session.accept(tool_final)"" before delivery;\n""Final result.outcome"" = failed
-Session --> Caller : new Session; S has ""Call.waiting"" = false;\nM keeps ""Call.status"" = completed
-Caller -> Source : ""Call.received(P)""
+Caller -> Session : ""Session.accept(tool_final)"" before delivery;\n""FinalResultEvent.outcome"" = failed
+Session --> Caller : new Session; source has ""ToolCall.waiting"" = false;\nmodel keeps ""ModelCall.status"" = completed
+Caller -> Source : ""ToolCall.received(P)""
 Source -> Session : ""Session.received_calls(source_call_id, P)""
 Session --> Source : owned Call views addressed to this processing point
-Source --> Caller : M and T : Call[*], each with ""Call.result"";\n""Call.recipient"" = (S, status, P)
+Source --> Caller : M and T with ""ModelCall.result"" and ""ToolCall.result"";\nboth addressed to (S, status, P)
 note over Session, Source
   These results do not start a conversation continuation.
   The receiving point interprets them before S advances.
 end note
 ' @contract-end
 ' @contract reuse DEP-002
-Caller -> Source : ""Call.derive(model_request, P, K)""
+Caller -> Source : ""ToolCall.derive(model_request, P, K)""
 Source -> Session : ""Session.derive_call(source_call_id, model_request, P, K)""
 Session --> Source : original accepted request at the same position
-Source --> Caller : original ""Call.request"" M, not a new identity
+Source --> Caller : original ""ModelCall.request"" M, not a new identity
 ' @contract-end
 
 ' @contract failure DEP-006 SES-002
@@ -68,7 +68,7 @@ alt Started addressed work, including through queued intermediaries
   Session --> Caller : reject whole batch; ""Session.history"" unchanged
 else Unmaterialized local Model Tool proposals
   Caller -> Session : ""Session.accept(source_failure)""
-  Session --> Caller : reject; first materialize ""Final result.tool_calls""
+  Session --> Caller : reject; first materialize ""ModelResultEvent.tool_calls""
 else Only registered, undispatched work remains
   Caller -> Session : ""Session.accept(source_failure, caused_failures)""
   Session --> Caller : complete source and queued recipients atomically;\nomitted or wrongly caused closures reject the whole batch
@@ -78,8 +78,9 @@ end
 legend bottom
   Each response describes the newly accepted aggregate or a view derived from it.
   Call lifelines denote logical identities across aggregate snapshots.
-  Member definitions: domain/model.class; source and Model participants are Call views.
+  Member definitions: domain/model.class and domain/records.class.
+  Source is ToolCall and model is ModelCall.
   Call views have no independent mutable state, inbox or repository.
-  This is a generic derivation scenario, not the complete next-work decision tree.
+  This example uses a ToolCall source; ModelCall sources follow the same Session routing rules.
 endlegend
 @enduml

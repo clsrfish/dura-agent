@@ -164,11 +164,15 @@ async def test_approval_works_with_an_explicit_inquiry_capability_selection(tmp_
     await runtime.submit_message(session_id="session", content="Add")
     await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
-    inquiry = next(call for call in session.calls.values() if call.pending_assignment is not None)
+    inquiry = next(
+        call
+        for call in session.calls.values()
+        if call.request.kind == "tool" and not call.finished and call.start is not None
+    )
     await runtime.submit_tool_result(
         session_id="session",
         call_id=inquiry.request.call_id,
-        assignment_id=inquiry.assignment.event_id,
+        execution_id=inquiry.start.execution_id,
         result={"answer": True},
     )
     await runtime.run(session_id="session")

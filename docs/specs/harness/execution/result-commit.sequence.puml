@@ -4,21 +4,20 @@ autonumber
 hide footbox
 skinparam shadowing false
 skinparam maxMessageSize 230
-participant SessionExecution as Driver
-participant CallExecution as Execution
+participant SessionExecution as Execution
 participant RuntimeStore as Store
 participant "Interceptor\nafter phase" as After
 participant Session
-participant "PipelineWrapper\nobservation role" as Observers
+participant "wrapper: Wrapper\nobservation role" as Observers
 
 ' @contract stage RUN-002
-Driver -> Execution : ""CallExecution.advance(session, call)""
+Execution -> Execution : ""SessionExecution._advance(session, call)""
 Execution -> Store : ""RuntimeStore.stage_result(report)""
 Store --> Execution : staged : StagedResult\n""StagedResult.response"" + ""StagedResult.result_id""
 ' @contract-end
 ' @contract after POL-002 RUN-002
 note over Execution
-  Continue within CallExecution.finalize(session, call, staged).
+  Continue within SessionExecution._finalize(session, call, staged).
   CallContext.result = StagedResult.response;
   CallContext.phase = after.
 end note
@@ -50,7 +49,7 @@ else Write acknowledgement lost
   Execution -> Store : ""RuntimeStore.read_history(session_id)""
   Store --> Execution : durable Event records
   break Durable Events differ from prepared Session.history
-    Execution --> Driver : surface error; do not report completion
+    Execution -> Execution : surface error; do not report completion
   end
   note over Execution, Store
     Continue only after verifying the complete durable transition.
@@ -61,18 +60,19 @@ end
 ' @contract observation EXT-006
 Execution -> Store : ""RuntimeStore.read_history(session_id)""
 Store --> Execution : ordered Event records; retain only the newly committed suffix
-Execution -> Observers : ""PipelineWrapper.invoke(envelope, continuation)""\nfor each new ""EventEnvelope.event""
+Execution -> Observers : ""wrapper(envelope, continuation)""\nfor each new ""HistoryEntry.event""
 note over Observers
   Failures are reported, not rolled back.
   History replay does not replay observations.
 end note
-Execution --> Driver : completed advancement
+Execution -> Execution : return to run after completed advancement
 ' @contract-end
 
 legend bottom
-  Only the result-processing part of CallExecution.advance is expanded here.
+  Only the result-processing part of SessionExecution._advance is expanded here.
   Invocation and report validation precede staging and are omitted from this interaction.
-  Member definitions: execution/contracts.class, domain/model.class and extensions/contracts.class.
+  Member definitions: execution/contracts.class, domain/model.class,
+  domain/records.class and extensions/contracts.class.
   The prepared domain value is not a storage write.
   A process restart uses recovery decisions; it does not resume a saved stack frame.
 endlegend

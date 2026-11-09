@@ -1,12 +1,12 @@
 from duraagent.harness.domain.model_input import ModelInput, prepare_model_input
-from duraagent.harness.domain.value_objects import AssignmentTerms
+from duraagent.harness.domain.value_objects import ToolResultSpec
 
 from ._contracts import (
-    AssignmentNotFoundError,
     Await,
     CallContext,
     Continue,
     Decision,
+    ExecutionNotFoundError,
     InputRejectedError,
     ModelResponse,
     Reject,
@@ -18,12 +18,11 @@ from ._contracts import (
 from ._runtime import Runtime, create_runtime, create_runtime_for_profile
 
 __all__ = [
-    "AssignmentNotFoundError",
-    "AssignmentTerms",
     "Await",
     "CallContext",
     "Continue",
     "Decision",
+    "ExecutionNotFoundError",
     "InputRejectedError",
     "ModelInput",
     "ModelResponse",
@@ -33,6 +32,7 @@ __all__ = [
     "SessionAlreadyExistsError",
     "SessionBindingError",
     "SessionNotFoundError",
+    "ToolResultSpec",
     "create_runtime",
     "create_runtime_for_profile",
     "prepare_model_input",

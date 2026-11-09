@@ -10,16 +10,16 @@ from pathlib import Path
 
 from duraagent.harness.codec import _decode, _encode, decode_event, encode_event
 from duraagent.harness.domain import (
+    CallStartedEvent,
     ExternalInputEvent,
     ModelReportedEvent,
     ModelResultEvent,
     ResumeRequestedEvent,
     Session,
     SessionCreatedEvent,
-    ToolAssignmentEvent,
     ToolCallRequestEvent,
-    ToolReceipt,
     ToolReportedEvent,
+    ToolResponse,
     ToolResultEvent,
     TurnLimitReachedEvent,
     UserInputEvent,
@@ -36,7 +36,7 @@ from duraagent.harness.domain.events import CallRequestEvent, Event, FinalResult
 from duraagent.harness.domain.repositories import HistoryEntry
 from duraagent.harness.runtime._contracts import (
     Admission,
-    AssignmentNotFoundError,
+    ExecutionNotFoundError,
     InputRejectedError,
     ModelResponse,
     ReceiptPendingError,
@@ -340,9 +340,12 @@ class SqliteStore:
                 elif turn is None or not turn.exhausted:
                     session = self._session(connection, session_id)
                     if any(
-                        call.pending_assignment is not None
-                        and call.pending_assignment.terms.expires_at is not None
-                        and call.pending_assignment.terms.expires_at <= self.now()
+                        not call.finished
+                        and not call.waiting
+                        and call.start is not None
+                        and call.start.result_spec is not None
+                        and call.start.result_spec.expires_at is not None
+                        and call.start.result_spec.expires_at <= self.now()
                         for call in session.calls.values()
                     ):
                         ready.append(session_id)
@@ -430,7 +433,7 @@ class SqliteStore:
     ) -> Admission:
         report = event.report
         if (isinstance(report, ModelResponse) and not report.definitive) or (
-            isinstance(report, ToolReceipt) and report.outcome == "unknown"
+            isinstance(report, ToolResponse) and report.outcome == "unknown"
         ):
             raise InputRejectedError("Execution report is not definitive")
         rows = connection.execute(
@@ -445,7 +448,7 @@ class SqliteStore:
             if accepted.event_id != event.event_id and accepted.report.call_id != report.call_id:
                 continue
             proposed = report
-            if isinstance(report, ToolReceipt) and isinstance(accepted.report, ToolReceipt):
+            if isinstance(report, ToolResponse) and isinstance(accepted.report, ToolResponse):
                 proposed = replace(report, received_at=accepted.report.received_at)
             if type(event) is not type(accepted) or not json_equal(proposed, accepted.report):
                 raise InputRejectedError("Conflicting report for an existing execution")
@@ -456,22 +459,26 @@ class SqliteStore:
             raise InputRejectedError("Report has no unfinished runnable Call")
         if isinstance(event, ToolReportedEvent):
             receipt = event.report
-            assignment = call.pending_assignment
+            start = call.start
             if not any(
-                isinstance(item, ToolAssignmentEvent) and item.event_id == receipt.assignment_id
+                isinstance(item, CallStartedEvent) and item.execution_id == receipt.execution_id
                 for item in session.history
             ):
-                raise AssignmentNotFoundError("Unknown Tool assignment")
-            if assignment is None or assignment.event_id != receipt.assignment_id:
-                raise InputRejectedError("Receipt does not match its assignment")
+                raise ExecutionNotFoundError("Unknown Call start")
             if (
-                assignment.terms.expires_at is not None
-                and received_at >= assignment.terms.expires_at
+                start is None
+                or start.result_spec is None
+                or start.execution_id != receipt.execution_id
             ):
-                raise InputRejectedError("Receipt arrived at or after the assignment deadline")
+                raise InputRejectedError("Receipt does not match its start")
+            if (
+                start.result_spec.expires_at is not None
+                and received_at >= start.result_spec.expires_at
+            ):
+                raise InputRejectedError("Receipt arrived at or after the start deadline")
             accepted = replace(event, report=replace(receipt, received_at=received_at))
             try:
-                session.accept_receipt(accepted.report)
+                session.accept_tool_response(accepted.report)
             except ValueError as error:
                 raise InputRejectedError(str(error)) from error
             kind = "tool"
@@ -483,7 +490,7 @@ class SqliteStore:
         self._insert_input(connection, session_id, kind, accepted.event_id, encode_event(accepted))
         return Admission(created=True, item=accepted)
 
-    async def read_response(self, *, session_id: str, assignment_id: str) -> ToolReceipt | None:
+    async def read_response(self, *, session_id: str, execution_id: str) -> ToolResponse | None:
         with closing(self._connect()) as connection:
             rows = connection.execute(
                 "SELECT data FROM inbox WHERE session_id=? AND kind='tool'",
@@ -493,16 +500,16 @@ class SqliteStore:
                 event = decode_event(row["data"])
                 if not isinstance(event, ToolReportedEvent):
                     raise ValueError("Stored response is not a tool-report event")
-                if event.report.assignment_id == assignment_id:
+                if event.report.execution_id == execution_id:
                     return event.report
             return None
 
     @staticmethod
     def _has_pending_receipt(
-        connection: sqlite3.Connection, session_id: str, assignment_id: str
+        connection: sqlite3.Connection, session_id: str, execution_id: str
     ) -> bool:
         return any(
-            isinstance(event, ToolReportedEvent) and event.report.assignment_id == assignment_id
+            isinstance(event, ToolReportedEvent) and event.report.execution_id == execution_id
             for event in SqliteStore._pending_inputs(connection, session_id)
         )
 
@@ -511,7 +518,7 @@ class SqliteStore:
     ) -> StagedResult:
         response = revalidated(response)
         if (
-            not isinstance(response, ModelResponse | ToolReceipt)
+            not isinstance(response, ModelResponse | ToolResponse)
             or response.session_id != session_id
         ):
             raise ValueError("Report belongs to another Session")
@@ -574,7 +581,7 @@ class SqliteStore:
         if row is None:
             return None
         response = _load(row["data"])
-        if not isinstance(response, ModelResponse | ToolReceipt):
+        if not isinstance(response, ModelResponse | ToolResponse):
             raise ValueError("Stored result is not an execution report")
         return StagedResult(result_id=row["result_id"], response=response)
 
@@ -615,7 +622,7 @@ class SqliteStore:
                 "call_id",
                 "outcome",
                 "result",
-                "assignment_id",
+                "execution_id",
                 "received_at",
             )
         )
@@ -659,10 +666,10 @@ class SqliteStore:
                     raise ValueError("Final commitment disagrees with the staged report")
             for offset, event in enumerate(events):
                 if isinstance(event, ToolResultEvent):
-                    assignment = accepted.calls[event.call_id].assignment
+                    start = accepted.calls[event.call_id].start
                     if (
-                        assignment is not None
-                        and self._has_pending_receipt(connection, session_id, assignment.event_id)
+                        start is not None
+                        and self._has_pending_receipt(connection, session_id, start.execution_id)
                         and self._staged(connection, session_id, event.call_id) is None
                     ):
                         raise ReceiptPendingError("An admitted receipt must be staged first")
@@ -767,12 +774,14 @@ class SqliteStore:
                 not isinstance(request, ToolCallRequestEvent)
                 or call is None
                 or not json_equal(call.request, request)
-                or call.pending_assignment is None
+                or call.finished
+                or call.waiting
+                or call.start is None
             ):
-                raise ValueError("Claim requires the exact runnable, assigned Tool Call")
-            assignment = call.pending_assignment
-            if assignment is not None and self._has_pending_receipt(
-                connection, session_id, assignment.event_id
+                raise ValueError("Claim requires the exact runnable, started Tool Call")
+            start = call.start
+            if start is not None and self._has_pending_receipt(
+                connection, session_id, start.execution_id
             ):
                 raise ReceiptPendingError("An admitted receipt supersedes tool execution")
             row = connection.execute(

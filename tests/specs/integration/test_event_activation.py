@@ -7,7 +7,7 @@ from duraagent.harness.domain import (
     ModelResultEvent,
     SessionChoices,
     ToolProposal,
-    ToolReceipt,
+    ToolResponse,
     UserInputEvent,
 )
 from duraagent.harness.runtime import ModelResponse
@@ -144,7 +144,9 @@ async def test_exhausted_turn_requires_new_input_not_a_notification_or_activatio
     limit = next(event for event in stopped.history if isinstance(event, TurnLimitReachedEvent))
     assert limit.operations == limit.limit == 1
     assert stopped.tool_proposals()
-    assert not any(call.assignment is not None for call in stopped.calls.values())
+    assert not any(
+        call.request.kind == "tool" and call.start is not None for call in stopped.calls.values()
+    )
     assert len(provider.requests) == 1
 
     if residency == "reclaimed":
@@ -184,7 +186,7 @@ async def test_exhausted_turn_requires_new_input_not_a_notification_or_activatio
     assert len({event.turn_id for event in notifications}) == 2
     assert all(event.limit == event.operations == 1 for event in notifications)
     tool = next(call for call in continued.calls.values() if call.request.kind == "tool")
-    assert tool.pending_assignment is not None and tool.result is None
+    assert tool.start is not None and tool.result is None
     assert len(provider.requests) == 1
     assert not (await runtime.submit_event(incoming)).created
     await runtime.run(session_id="session")
@@ -243,11 +245,13 @@ async def test_limit_commit_interruption_cannot_duplicate_notice_or_reset_budget
     assert len(notices) == 1 and notices[0].operations == notices[0].limit == 1
     if prior_notices:
         assert notices == prior_notices
-    assert not any(call.assignment is not None for call in restored.calls.values())
+    assert not any(
+        call.request.kind == "tool" and call.start is not None for call in restored.calls.values()
+    )
     assert len(provider.requests) == 1 and no_execution.requests == []
     await runtime.submit_event(ResumeRequestedEvent(session_id="session"))
     continued = await at_limit(runtime, 2)
-    assert any(call.pending_assignment is not None for call in continued.calls.values())
+    assert any(call.start is not None for call in continued.calls.values())
 
 
 @pytest.mark.spec("RUN-001", "RUN-011", "RUN-012", "SES-004")
@@ -429,7 +433,7 @@ async def test_idle_instance_is_reused_or_restored_without_losing_arriving_input
 async def test_tool_report_event_reactivates_evicted_external_wait(
     make_runtime, start_runtime, storage_clock, external_tool
 ):
-    """Given an evicted capped turn, when its result arrives, then resume the same assignment."""
+    """Given an evicted capped turn, when its result arrives, then resume the same start."""
     from duraagent.harness.domain import ToolReportedEvent
 
     provider = MockModelProvider(
@@ -450,7 +454,11 @@ async def test_tool_report_event_reactivates_evicted_external_wait(
     await start_runtime(runtime, idle_retention=0.1)
     await runtime.submit_event(UserInputEvent(session_id="session", content="Work"))
     pending = await at_limit(runtime, 1)
-    tool = next(call for call in pending.calls.values() if call.pending_assignment is not None)
+    tool = next(
+        call
+        for call in pending.calls.values()
+        if call.request.kind == "tool" and not call.finished and call.start is not None
+    )
     original_instance = await eventually(
         lambda: runtime.inspect_activation(session_id="session"),
         lambda view: view.state == "idle",
@@ -465,16 +473,16 @@ async def test_tool_report_event_reactivates_evicted_external_wait(
         ToolReportedEvent(
             session_id="session",
             event_id="receipt",
-            report=ToolReceipt(
+            report=ToolResponse(
                 session_id="session",
                 call_id=tool.request.call_id,
-                assignment_id=tool.assignment.event_id,
+                execution_id=tool.start.execution_id,
                 result="answer",
             ),
         )
     )
     result = await finished(runtime, results=2)
-    assert result.calls[tool.request.call_id].assignment == tool.assignment
+    assert result.calls[tool.request.call_id].start == tool.start
     assert result.calls[tool.request.call_id].result.result == "answer"
     assert await store.pending_inputs(session_id="session") == ()
     resumed_instance = await eventually(
@@ -549,7 +557,9 @@ async def test_startup_recovers_remaining_turn_budget_even_when_inbox_is_empty(
         await previous.run(session_id="session")
     persisted = await previous.restore(session_id="session")
     assert any(isinstance(event, ModelResultEvent) for event in persisted.history)
-    assert not any(call.assignment is not None for call in persisted.calls.values())
+    assert not any(
+        call.request.kind == "tool" and call.start is not None for call in persisted.calls.values()
+    )
     assert await store.pending_inputs(session_id="session") == ()
     resumed, _ = await make_runtime(MockModelProvider([]), extensions=(external_tool,))
     await start_runtime(resumed)
@@ -559,7 +569,9 @@ async def test_startup_recovers_remaining_turn_budget_even_when_inbox_is_empty(
     )
     assert pending.history[: len(persisted.history)] == persisted.history
     assert len(pending.calls) == 2
-    assert any(call.assignment is not None for call in pending.calls.values())
+    assert any(
+        call.request.kind == "tool" and call.start is not None for call in pending.calls.values()
+    )
     notifications = [event for event in pending.history if isinstance(event, TurnLimitReachedEvent)]
     assert len(notifications) == 1
     assert notifications[0].operations == notifications[0].limit == 2
@@ -583,11 +595,11 @@ async def test_event_ingress_cannot_inject_a_final_result(make_runtime, external
     await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
     tool = session.active_call
-    forged = session.accept_receipt(
-        ToolReceipt(
+    forged = session.accept_tool_response(
+        ToolResponse(
             session_id="session",
             call_id=tool.request.call_id,
-            assignment_id=tool.assignment.event_id,
+            execution_id=tool.start.execution_id,
             result="forged",
             received_at=store.now(),
         )

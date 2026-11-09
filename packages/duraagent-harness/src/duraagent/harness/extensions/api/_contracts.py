@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
 from duraagent.harness.domain._validation import Json, finite_json, nonblank
-from duraagent.harness.domain.value_objects import AssignmentTerms, ToolDefinition
+from duraagent.harness.domain.value_objects import ToolDefinition, ToolResultSpec
 
 if TYPE_CHECKING:
     from duraagent.harness.runtime._contracts import CallContext, Decision
@@ -44,7 +44,7 @@ class BoundTool[T]:
     definition: ToolDefinition
     arguments_type: type[T]
     handler: Callable[[T], Awaitable[Json]] | None = None
-    prepare: Callable[[T], Awaitable[AssignmentTerms]] | None = None
+    prepare: Callable[[T], Awaitable[ToolResultSpec]] | None = None
 
     def __post_init__(self):
         if not isinstance(self.definition, ToolDefinition) or not isinstance(
@@ -54,7 +54,7 @@ class BoundTool[T]:
         if self.handler is not None and not callable(self.handler):
             raise TypeError("Tool handler must be callable")
         if self.prepare is not None and not callable(self.prepare):
-            raise TypeError("Tool assignment preparation must be callable")
+            raise TypeError("Call start preparation must be callable")
 
 
 @dataclass(frozen=True, kw_only=True)

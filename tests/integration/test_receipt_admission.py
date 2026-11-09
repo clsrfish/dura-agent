@@ -7,7 +7,7 @@ import pytest
 
 import duraagent.harness.extensions.arithmetic as arithmetic_extension
 from duraagent.clients.cli import console
-from duraagent.harness.domain import ToolProposal, ToolReceipt, ToolReportedEvent
+from duraagent.harness.domain import ToolProposal, ToolReportedEvent, ToolResponse
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import ModelResponse, create_runtime
 from duraagent.harness.runtime._contracts import Admission
@@ -57,7 +57,9 @@ async def waiting(tmp_path, monkeypatch):
         ] == "waiting"
         session = await runtime.inspect(session_id="session")
         inquiry = next(
-            call for call in session.calls.values() if call.pending_assignment is not None
+            call
+            for call in session.calls.values()
+            if call.request.kind == "tool" and not call.finished and call.start is not None
         )
     finally:
         await runtime.close()
@@ -68,10 +70,10 @@ async def waiting(tmp_path, monkeypatch):
 def report(inquiry, value):
     return ToolReportedEvent(
         session_id="session",
-        report=ToolReceipt(
+        report=ToolResponse(
             session_id="session",
             call_id=inquiry.request.call_id,
-            assignment_id=inquiry.assignment.event_id,
+            execution_id=inquiry.start.execution_id,
             result={"answer": value},
         ),
     )
@@ -124,7 +126,7 @@ async def test_concurrent_receipts_deduplicate_equal_results_and_reject_conflict
 
 async def test_console_remains_connected_after_receipt_conflict(waiting, capsys):
     runtime, store, provider, effects, inquiry = waiting
-    prefix = f"shared receipt session {inquiry.request.call_id} {inquiry.assignment.event_id}"
+    prefix = f"shared receipt session {inquiry.request.call_id} {inquiry.start.execution_id}"
 
     async def commands():
         yield prefix + """ '{"answer":true}'"""
@@ -149,7 +151,7 @@ async def test_console_remains_connected_after_receipt_conflict(waiting, capsys)
     "changes",
     [
         {"call_id": "wrong-call"},
-        {"assignment_id": "wrong-assignment"},
+        {"execution_id": "wrong-start"},
         {"result": {}},
         {"result": {"answer": True, "extra": 1}},
         {"outcome": "unknown"},
@@ -175,7 +177,7 @@ async def test_receipt_for_another_session_is_not_admitted(waiting):
         await endpoint.submit_tool_result(
             session_id="other",
             call_id=inquiry.request.call_id,
-            assignment_id=inquiry.assignment.event_id,
+            execution_id=inquiry.start.execution_id,
             result={"answer": True},
         )
     assert caught.value.code == "invalid_request"

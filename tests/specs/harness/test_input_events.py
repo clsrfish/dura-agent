@@ -1,7 +1,7 @@
 import pytest
 
 from duraagent.harness.codec import decode_event, encode_event
-from duraagent.harness.domain import Event, ToolReceipt, UserInputEvent
+from duraagent.harness.domain import Event, ToolResponse, UserInputEvent
 from duraagent.harness.runtime import ModelResponse
 
 
@@ -28,10 +28,10 @@ def make_input_event():
             return ToolReportedEvent(
                 session_id="session",
                 event_id=event_id,
-                report=ToolReceipt(
+                report=ToolResponse(
                     session_id="session",
                     call_id="tool",
-                    assignment_id="assignment",
+                    execution_id="start",
                     result=7,
                 ),
             )
@@ -67,8 +67,8 @@ def test_limit_notification_roundtrips_without_completing_or_failing_a_call(tool
     """Given a limit notification, when replayed, then preserve its notice and unchanged Call."""
     from duraagent.harness.domain import Session, TurnLimitReachedEvent
 
-    session, request, assignment = tool_session
-    before = session.accept(assignment)
+    session, request, start = tool_session
+    before = session.accept(start)
     notice = TurnLimitReachedEvent(session_id="session", turn_id="turn", limit=1, operations=1)
     assert decode_event(encode_event(notice)) == notice
     recorded = Session.replay(before.accept(notice).history)
@@ -82,14 +82,14 @@ def test_report_event_is_not_itself_a_final_result(tool_session):
     """Given a report event, when applied directly, then reject bypassing result validation."""
     from duraagent.harness.domain import ToolReportedEvent
 
-    session, request, assignment = tool_session
-    session = session.accept(assignment)
+    session, request, start = tool_session
+    session = session.accept(start)
     event = ToolReportedEvent(
         session_id="session",
-        report=ToolReceipt(
+        report=ToolResponse(
             session_id="session",
             call_id=request.call_id,
-            assignment_id=assignment.event_id,
+            execution_id=start.execution_id,
             result=7,
         ),
     )
@@ -123,11 +123,11 @@ def test_execution_identity_is_durable_and_distinct_from_processing_attempts(
     request = ModelCallRequestEvent(session_id="session")
     start = CallStartedEvent(session_id="session", call_id=request.call_id)
     model = Session.replay(make_session(request, start).history)
-    session, tool, assignment = tool_session
-    tool_state = Session.replay(session.accept(assignment).history)
-    assert start.execution_id and assignment.execution_id
+    session, tool, tool_start = tool_session
+    tool_state = Session.replay(session.accept(tool_start).history)
+    assert start.execution_id and tool_start.execution_id
     assert model.calls[request.call_id].execution_id == start.execution_id
-    assert tool_state.calls[tool.call_id].execution_id == assignment.execution_id
-    assert start.execution_id != assignment.execution_id
+    assert tool_state.calls[tool.call_id].execution_id == tool_start.execution_id
+    assert start.execution_id != tool_start.execution_id
     another = CallStartedEvent(session_id="other", call_id=request.call_id)
     assert another.execution_id != start.execution_id

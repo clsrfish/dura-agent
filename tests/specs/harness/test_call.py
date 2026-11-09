@@ -1,23 +1,27 @@
+from dataclasses import FrozenInstanceError, fields, replace
 from datetime import timedelta
 from urllib import request as urllib_request
 
 import pytest
 
 from duraagent.harness.domain import (
-    Call,
+    CallStartedEvent,
+    ModelCall,
     ModelCallRequestEvent,
     ModelResultEvent,
     Session,
-    ToolReceipt,
+    ToolCall,
+    ToolResponse,
     ToolResultEvent,
 )
+from duraagent.harness.runtime import ToolResultSpec
 
 
 @pytest.mark.spec("CAL-001")
 @pytest.mark.terms("Call", "Call request")
 @pytest.mark.diagram(
     "harness/domain/model.class:calls",
-    "harness/domain/model.class:request",
+    "harness/domain/records.class:request",
     "harness/domain/call.state:request",
     "harness/execution/call-execution.activity:select",
     "harness/domain/session-progress.activity:select",
@@ -31,7 +35,7 @@ def test_call_requires_a_committed_request_and_only_one_root_can_be_active(make_
         empty.call(request.call_id)
     session = empty.accept(request)
     assert empty.calls == {}
-    assert isinstance(session.call(request.call_id), Call)
+    assert isinstance(session.call(request.call_id), ModelCall)
     with pytest.raises(ValueError):
         session.accept(ModelCallRequestEvent(session_id="session"))
     assert session.active_call.request == request
@@ -82,7 +86,7 @@ def test_call_rejects_foreign_identity_or_call_family(
 @pytest.mark.spec("CAL-001")
 @pytest.mark.terms("Final result")
 @pytest.mark.diagram(
-    "harness/domain/model.class:final",
+    "harness/domain/records.class:final",
     "harness/domain/call.state:final",
 )
 @pytest.mark.parametrize("outcome", ["succeeded", "failed"])
@@ -102,7 +106,9 @@ def test_a_finished_call_cannot_be_finished_again_or_reopened(make_session, fini
 
 @pytest.mark.spec("CAL-002")
 @pytest.mark.terms("Call", "Call request", "Tool proposal", "Tool Call")
-@pytest.mark.diagram("harness/domain/model.class:request", "harness/domain/model.class:proposal")
+@pytest.mark.diagram(
+    "harness/domain/records.class:request", "harness/domain/records.class:proposal"
+)
 @pytest.mark.parametrize("change", [{"name": "write"}, {"arguments": {"key": "b"}}])
 def test_model_proposed_tool_input_cannot_be_replaced(tool_session, change, altered):
     """Given a model proposal, when requesting different work under its ID, then reject."""
@@ -114,28 +120,113 @@ def test_model_proposed_tool_input_cannot_be_replaced(tool_session, change, alte
 
 
 @pytest.mark.spec("CAL-002", "CAL-003")
-@pytest.mark.terms("Tool assignment")
+@pytest.mark.terms("Call start")
 @pytest.mark.diagram(
-    "harness/domain/model.class:assignment",
+    "harness/domain/records.class:start",
     "harness/domain/call.state:start",
     "harness/execution/call-execution.activity:delivery",
 )
-@pytest.mark.parametrize("fault", ["input", "name", "duplicate"])
-def test_dispatch_must_deliver_the_original_tool_call_once(tool_session, fault, altered):
-    """Given a tool request, when dispatch is substituted or repeated, then reject."""
+@pytest.mark.parametrize("fault", ["missing-spec", "invalid-spec", "duplicate"])
+def test_tool_start_requires_its_result_spec_and_cannot_repeat(tool_session, fault, altered):
+    """Given a Tool request, when its start is invalid or repeated, then reject."""
     session, request, dispatch = tool_session
     if fault == "duplicate":
         session = session.accept(dispatch)
         invalid = altered(dispatch, {"event_id": "duplicate"})
-    elif fault == "name":
-        invalid = altered(dispatch, {"tool_name": "write"})
+    elif fault == "missing-spec":
+        invalid = altered(dispatch, {"result_spec": None})
     else:
-        invalid = altered(dispatch, {"terms": altered(dispatch.terms, {"arguments": {"key": "b"}})})
+        invalid = altered(dispatch, {"result_spec": {"result_schema": {}}})
     before = session.history
     with pytest.raises(ValueError):
         session.accept(invalid)
     assert session.history == before
     assert session.calls[request.call_id].request.arguments == {"key": "a"}
+
+
+@pytest.mark.spec("CAL-001", "CAL-002", "CAL-003", "CAL-004", "CAL-005", "RUN-010")
+@pytest.mark.terms("Call", "Call start", "Model Call", "Tool Call")
+@pytest.mark.diagram("harness/domain/records.class:start", "harness/domain/call.state:start")
+@pytest.mark.parametrize("kind", ["model", "tool"])
+def test_call_families_share_request_start_result_lifecycle(
+    kind, make_session, tool_session, finish_model, receipt_time
+):
+    """Given either family, when execution begins, then the same start fact drives its state."""
+    if kind == "model":
+        request = ModelCallRequestEvent(session_id="session")
+        session = make_session(request)
+        start = CallStartedEvent(session_id="session", call_id=request.call_id)
+        response = finish_model(request)
+    else:
+        session, request, start = tool_session
+        response = ToolResultEvent(
+            session_id="session",
+            call_id=request.call_id,
+            model_call_id=request.model_call_id,
+            proposal_id=request.proposal_id,
+            execution_id=start.execution_id,
+            received_at=receipt_time,
+            result=7,
+        )
+    before = session.call(request.call_id)
+    family = ModelCall if kind == "model" else ToolCall
+    assert type(before) is family and type(before.request) is type(request)
+    assert not hasattr(before, "model_result") and not hasattr(before, "tool_result")
+    assert family.__bases__ == (object,)
+    with pytest.raises(FrozenInstanceError):
+        before.request = request
+    with pytest.raises(FrozenInstanceError):
+        before.extra_state = True
+    assert before.status == "before" and before.start is None and before.result is None
+    running = session.accept(start)
+    call = running.call(request.call_id)
+    assert type(call.start) is CallStartedEvent
+    assert call.status == "executing" and call.execution_id == start.execution_id
+    assert call.request == request and call.result is None
+    with pytest.raises(ValueError, match="only start once"):
+        running.accept(replace(start, event_id="second-start", execution_id="second-execution"))
+    assert not {"tool_name", "tool_version", "arguments"} & {field.name for field in fields(start)}
+    assert {field.name for field in fields(ToolResultSpec)} == {"result_schema", "expires_at"}
+    completed = running.accept(response)
+    final = completed.call(request.call_id)
+    assert type(final) is family and type(final.result) is type(response)
+    assert final.status == "completed" and final.start == start and final.result == response
+    assert before.status == "before" and call.status == "executing"
+    assert type(Session.replay(completed.history).call(request.call_id)) is family
+    assert Session.replay(completed.history).calls == completed.calls
+
+
+@pytest.mark.spec("CAL-001", "CAL-003")
+@pytest.mark.terms("Call start")
+def test_model_start_cannot_carry_tool_result_constraints(make_session):
+    """Given a Model request, when tool-only constraints are supplied, then reject atomically."""
+    request = ModelCallRequestEvent(session_id="session")
+    session = make_session(request)
+    with pytest.raises(ValueError, match="Model execution cannot carry"):
+        session.accept(
+            CallStartedEvent(
+                session_id="session", call_id=request.call_id, result_spec=ToolResultSpec()
+            )
+        )
+    assert session.call(request.call_id).status == "before"
+
+
+@pytest.mark.spec("CAL-003", "RUN-010", "SES-002")
+@pytest.mark.terms("Call start")
+def test_execution_identity_cannot_be_shared_by_distinct_calls(make_session, finish_model):
+    """Given a completed execution, when another Call reuses its identity, then reject."""
+    first = ModelCallRequestEvent(session_id="session")
+    start = CallStartedEvent(session_id="session", call_id=first.call_id)
+    session = make_session(first, start, finish_model(first))
+    second = ModelCallRequestEvent(session_id="session")
+    with pytest.raises(ValueError, match="Execution identity"):
+        session.accept(
+            second,
+            CallStartedEvent(
+                session_id="session", call_id=second.call_id, execution_id=start.execution_id
+            ),
+        )
+    assert second.call_id not in session.calls
 
 
 @pytest.mark.spec("CAL-003")
@@ -169,44 +260,49 @@ def test_undispatched_tool_can_fail_but_cannot_claim_success(tool_session):
 
 
 @pytest.mark.spec("CAL-003", "CAL-004")
-@pytest.mark.terms("Tool receipt")
+@pytest.mark.terms("Tool response")
 @pytest.mark.diagram(
-    "harness/domain/model.class:assignment",
+    "harness/domain/records.class:start",
     "harness/domain/call.state:final",
     "harness/execution/call-execution.activity:receipt",
     "harness/execution/call-execution.activity:pending",
 )
-@pytest.mark.parametrize("fault", ["receipt", "schema", "missing-time", "late", "unknown"])
+@pytest.mark.parametrize(
+    "fault", ["receipt", "event-id", "schema", "missing-time", "late", "unknown"]
+)
 def test_invalid_receipt_cannot_finish_a_dispatched_tool(
     tool_session, receipt_time, fault, altered
 ):
     """Given delivery constraints, when a receipt violates them, then the Call remains pending."""
     session, request, dispatch = tool_session
-    dispatch = altered(dispatch, {"terms": altered(dispatch.terms, {"expires_at": receipt_time})})
+    dispatch = altered(
+        dispatch, {"result_spec": altered(dispatch.result_spec, {"expires_at": receipt_time})}
+    )
     session = session.accept(dispatch)
-    result = ToolReceipt(
+    result = ToolResponse(
         session_id="session",
         call_id=request.call_id,
-        assignment_id=dispatch.event_id,
+        execution_id=dispatch.execution_id,
         received_at=receipt_time - timedelta(seconds=1),
         outcome="succeeded",
         result=7,
     )
     changes = {
-        "receipt": {"assignment_id": "another"},
+        "receipt": {"execution_id": "another"},
+        "event-id": {"execution_id": dispatch.event_id},
         "schema": {"result": "not an integer"},
         "missing-time": {"received_at": None},
         "late": {"received_at": receipt_time},
         "unknown": {"outcome": "unknown"},
     }
     with pytest.raises(ValueError):
-        session.accept_receipt(altered(result, changes[fault]))
-    assert session.calls[request.call_id].pending_assignment == dispatch
+        session.accept_tool_response(altered(result, changes[fault]))
+    assert session.calls[request.call_id].start == dispatch
     assert session.calls[request.call_id].result is None
     with pytest.raises(ValueError):
         session.accept(result)
-    finished = session.accept_receipt(result)
-    final = finished.calls[request.call_id].tool_result
+    finished = session.accept_tool_response(result)
+    final = finished.calls[request.call_id].result
     assert isinstance(final, ToolResultEvent) and not isinstance(result, ToolResultEvent)
     assert final.result == result.result and final.outcome == result.outcome
     assert (final.model_call_id, final.proposal_id) == (request.model_call_id, request.proposal_id)
@@ -215,7 +311,7 @@ def test_invalid_receipt_cannot_finish_a_dispatched_tool(
 @pytest.mark.spec("CAL-001", "CAL-004")
 @pytest.mark.terms("Final result")
 @pytest.mark.diagram(
-    "harness/domain/model.class:final",
+    "harness/domain/records.class:final",
     "harness/domain/call.state:final",
 )
 @pytest.mark.parametrize("outcome", ["succeeded", "failed"])
@@ -227,7 +323,7 @@ def test_finished_tool_retains_its_original_outcome(tool_session, receipt_time, 
         call_id=request.call_id,
         model_call_id=request.model_call_id,
         proposal_id=request.proposal_id,
-        assignment_id=dispatch.event_id,
+        execution_id=dispatch.execution_id,
         received_at=receipt_time,
         outcome=outcome,
         result=7 if outcome == "succeeded" else "Rejected",
@@ -236,14 +332,16 @@ def test_finished_tool_retains_its_original_outcome(tool_session, receipt_time, 
     with pytest.raises(ValueError):
         finished.accept(altered(result, {"event_id": "another", "result": 8}))
     assert finished.calls[request.call_id].result == result
-    assert finished.calls[request.call_id].pending_assignment is None
+    assert finished.calls[request.call_id].start == dispatch
 
 
 @pytest.mark.spec("CAL-001", "CAL-002", "CAL-004")
 @pytest.mark.terms("Tool proposal", "Call request", "Tool Call")
-@pytest.mark.diagram("harness/domain/model.class:proposal", "harness/domain/model.class:request")
-def test_tool_proposal_establishes_neither_a_call_nor_an_assignment_until_accepted(tool_session):
-    """Given a model suggestion, when accepted, then request and assignment stay distinct."""
+@pytest.mark.diagram(
+    "harness/domain/records.class:proposal", "harness/domain/records.class:request"
+)
+def test_tool_proposal_is_not_a_call_or_execution_until_accepted(tool_session):
+    """Given a model suggestion, when accepted, then request and start stay distinct."""
     requested, request, dispatch = tool_session
     proposed = Session.replay(requested.history[:-1])
     assert request.call_id not in proposed.calls
@@ -254,9 +352,9 @@ def test_tool_proposal_establishes_neither_a_call_nor_an_assignment_until_accept
     accepted = proposed.accept(request)
     call = accepted.calls[request.call_id]
     assert call.request == request
-    assert call.assignment is None and call.result is None
+    assert call.start is None and call.result is None
     assigned = accepted.accept(dispatch).calls[request.call_id]
-    assert assigned.assignment == dispatch and assigned.result is None
+    assert assigned.start == dispatch and assigned.result is None
 
 
 @pytest.mark.spec("CAL-003", "SES-004")
@@ -270,28 +368,26 @@ def test_receipt_schema_validation_uses_only_local_resources(
         raise AssertionError("Domain validation must not retrieve remote resources")
 
     monkeypatch.setattr(urllib_request, "urlopen", network_forbidden)
-    session, request, assignment = tool_session
+    session, request, start = tool_session
     schema = (
         {"$ref": "https://example.invalid/schema"}
         if external
         else {"$defs": {"value": {"type": "integer"}}, "$ref": "#/$defs/value"}
     )
-    assignment = altered(
-        assignment, {"terms": altered(assignment.terms, {"result_schema": schema})}
-    )
-    session = session.accept(assignment)
-    receipt = ToolReceipt(
+    start = altered(start, {"result_spec": altered(start.result_spec, {"result_schema": schema})})
+    session = session.accept(start)
+    receipt = ToolResponse(
         session_id="session",
         call_id=request.call_id,
-        assignment_id=assignment.event_id,
+        execution_id=start.execution_id,
         received_at=receipt_time,
         result=7,
     )
     if external:
         with pytest.raises(ValueError, match="unavailable resource"):
-            session.accept_receipt(receipt)
+            session.accept_tool_response(receipt)
         assert not session.calls[request.call_id].finished
     else:
-        finished = session.accept_receipt(receipt)
-        assert finished.calls[request.call_id].tool_result.result == 7
+        finished = session.accept_tool_response(receipt)
+        assert finished.calls[request.call_id].result.result == 7
         assert Session.replay(finished.history).calls == finished.calls

@@ -26,11 +26,11 @@ def test_builtin_binds_approval_configuration_and_external_inquiry():
     }
 
 
-async def test_inquiry_prepares_external_assignment_with_answer_schema():
+async def test_inquiry_prepares_only_its_answer_constraints():
     (inquiry,) = builtin().tools
-    terms = await inquiry.prepare(inquiry.arguments_type(prompt="Which file?"))
-    assert terms.arguments == {"prompt": "Which file?"}
-    assert terms.result_schema == {
+    result_spec = await inquiry.prepare(inquiry.arguments_type(prompt="Which file?"))
+    assert result_spec.expires_at is None
+    assert result_spec.result_schema == {
         "type": "object",
         "properties": {"answer": {}},
         "required": ["answer"],

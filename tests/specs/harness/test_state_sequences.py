@@ -13,14 +13,13 @@ from duraagent.harness.domain import (
     ModelCallRequestEvent,
     ModelResultEvent,
     Session,
-    ToolAssignmentEvent,
     ToolCallRequestEvent,
     ToolProposal,
     ToolResultEvent,
     UserInputEvent,
 )
 from duraagent.harness.extensions.api import InterceptorBinding, SessionBinding
-from duraagent.harness.runtime import AssignmentTerms, prepare_model_input
+from duraagent.harness.runtime import ToolResultSpec, prepare_model_input
 
 
 @dataclass(frozen=True)
@@ -285,13 +284,12 @@ def test_nested_branch_sequences_preserve_domain_invariants(
         proposal_id="work",
         origin=CallOrigin(call_id="local", status="completed", point="result", key="work"),
     )
-    assignment = ToolAssignmentEvent(
+    start = CallStartedEvent(
         session_id="session",
-        event_id="assignment-tool",
+        event_id="start-tool",
         call_id="tool",
-        tool_name="read",
         execution_id="execution-tool",
-        terms=AssignmentTerms(arguments={"key": "a"}, result_schema={"type": "string"}),
+        result_spec=ToolResultSpec(result_schema={"type": "string"}),
     )
     tool_result = ToolResultEvent(
         session_id="session",
@@ -299,7 +297,7 @@ def test_nested_branch_sequences_preserve_domain_invariants(
         call_id="tool",
         model_call_id="local",
         proposal_id="work",
-        assignment_id=assignment.event_id,
+        execution_id=start.execution_id,
         received_at=receipt_time,
         result="Local tool output",
         outcome=outcomes[2],
@@ -323,7 +321,7 @@ def test_nested_branch_sequences_preserve_domain_invariants(
         if name != "tool":
             sequence.reject(CallStartedEvent(session_id="session", call_id=name))
         else:
-            sequence.reject(replace(assignment, event_id="reassignment"))
+            sequence.reject(replace(start, event_id="repeated-start"))
 
         if name == "probe":
             local_result = finish_model(
@@ -352,19 +350,19 @@ def test_nested_branch_sequences_preserve_domain_invariants(
                 },
             )
             sequence.reject(
-                replace(tool_result, outcome="succeeded", assignment_id=None, received_at=None)
+                replace(tool_result, outcome="succeeded", execution_id=None, received_at=None)
             )
             sequence.accept(
-                assignment,
+                start,
                 {
                     "tool": replace(
                         sequence.calls["tool"],
                         status="executing",
-                        execution_id=assignment.execution_id,
+                        execution_id=start.execution_id,
                     )
                 },
             )
-            sequence.reject(replace(tool_result, assignment_id="wrong-assignment"))
+            sequence.reject(replace(tool_result, execution_id="wrong-start"))
             sequence.reject(replace(tool_result, proposal_id="wrong-proposal"))
 
     assert not sequence.calls["root"].waiting

@@ -66,7 +66,7 @@ def matches_schema(value: Json, schema: dict[str, Json]) -> None:
     try:
         Draft202012Validator(schema, registry=Registry()).validate(value)
     except ValidationError as error:
-        raise ValueError(f"Response violates its assignment: {error.message}") from error
+        raise ValueError(f"Response violates its result schema: {error.message}") from error
     except Unresolvable as error:
         raise ValueError("Response schema references an unavailable resource") from error
 

@@ -13,8 +13,8 @@ from duraagent.harness.domain import (
     Session,
     SessionChoices,
     SessionCreatedEvent,
-    ToolReceipt,
     ToolReportedEvent,
+    ToolResponse,
     UserInputEvent,
 )
 from duraagent.harness.domain._validation import Json, revalidated
@@ -225,7 +225,7 @@ class Runtime:
         *,
         session_id: str,
         call_id: str,
-        assignment_id: str,
+        execution_id: str,
         result: Json,
         outcome: str = "succeeded",
     ) -> Admission:
@@ -233,10 +233,10 @@ class Runtime:
         return await self.submit_event(
             ToolReportedEvent(
                 session_id=session_id,
-                report=ToolReceipt(
+                report=ToolResponse(
                     session_id=session_id,
                     call_id=call_id,
-                    assignment_id=assignment_id,
+                    execution_id=execution_id,
                     result=result,
                     outcome=outcome,
                 ),

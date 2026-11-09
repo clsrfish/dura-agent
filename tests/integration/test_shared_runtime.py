@@ -91,18 +91,22 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(
         == 3
     )
     report = json.loads(capsys.readouterr().out)
-    inquiry = next(call for call in report["active_calls"] if call["assignment"] is not None)
-    assignment_id = inquiry["assignment"]["record"]["fields"]["event_id"]
+    inquiry = next(
+        call
+        for call in report["active_calls"]
+        if call["kind"] == "tool" and call["start"] is not None
+    )
+    execution_id = inquiry["start"]["record"]["fields"]["execution_id"]
     assert (await runtime.inspect(session_id="shared")).calls[
         inquiry["call_id"]
-    ].assignment.event_id == assignment_id
+    ].start.execution_id == execution_id
     assert effects == []
 
     api_run = asyncio.create_task(
         connection.submit_tool_result(
             session_id="shared",
             call_id=inquiry["call_id"],
-            assignment_id=assignment_id,
+            execution_id=execution_id,
             result={"answer": True},
         )
     )
@@ -325,7 +329,9 @@ async def test_inquiry_routing_uses_target_runtime_not_session_id_alone(tmp_path
         )
         report = json.loads(capsys.readouterr().out)
         questions[name] = next(
-            call for call in report["active_calls"] if call["assignment"] is not None
+            call
+            for call in report["active_calls"]
+            if call["kind"] == "tool" and call["start"] is not None
         )
         runtimes[name], providers[name] = runtime, provider
 
@@ -337,7 +343,7 @@ async def test_inquiry_routing_uses_target_runtime_not_session_id_alone(tmp_path
             "receipt",
             "same-session",
             inquiry["call_id"],
-            inquiry["assignment"]["record"]["fields"]["event_id"],
+            inquiry["start"]["record"]["fields"]["execution_id"],
             '{"answer":true}',
         ]
 
@@ -359,12 +365,12 @@ async def test_inquiry_routing_uses_target_runtime_not_session_id_alone(tmp_path
     )
     capsys.readouterr()
     right = await runtimes["right"].inspect(session_id="same-session")
-    assert right.calls[questions["right"]["call_id"]].pending_assignment is not None
+    assert right.calls[questions["right"]["call_id"]].start is not None
     assert len(providers["right"].requests) == 1
     await connections["right"].submit_tool_result(
         session_id="same-session",
         call_id=questions["right"]["call_id"],
-        assignment_id=questions["right"]["assignment"]["record"]["fields"]["event_id"],
+        execution_id=questions["right"]["start"]["record"]["fields"]["execution_id"],
         result={"answer": False},
     )
     for name, outcome in (("left", "succeeded"), ("right", "failed")):

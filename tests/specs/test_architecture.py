@@ -12,7 +12,7 @@ from duraagent.harness.domain import (
     Event,
     SessionRepository,
     ToolProposal,
-    ToolReceipt,
+    ToolResponse,
 )
 
 PACKAGES = Path(__file__).resolve().parents[2] / "packages"
@@ -42,6 +42,41 @@ def dependencies(root, package, files=None):
 
 def within(name, package):
     return name == package or name.startswith(f"{package}.")
+
+
+@pytest.mark.spec("CAL-001")
+def test_model_and_tool_calls_have_independent_domain_rules():
+    """Given both entities, when inspected, then each owns its rules without a common base."""
+    module = ast.parse((HARNESS / "domain/entities.py").read_text())
+    entities = {node.name: node for node in module.body if isinstance(node, ast.ClassDef)}
+    assert set(entities) == {"ModelCall", "ToolCall"}
+    public = ast.parse((HARNESS / "domain/__init__.py").read_text())
+    exports = next(
+        node.value
+        for node in public.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "__all__" for target in node.targets)
+    )
+    assert "Call" not in ast.literal_eval(exports)
+    for entity in entities.values():
+        assert not entity.bases, f"{entity.name} must not inherit a shared Call abstraction"
+        assert "_check_transition" in {
+            node.name for node in entity.body if isinstance(node, ast.FunctionDef)
+        }
+    model_attributes = {
+        node.attr for node in ast.walk(entities["ModelCall"]) if isinstance(node, ast.Attribute)
+    }
+    assert not model_attributes & {
+        "model_call_id",
+        "proposal_id",
+        "result_schema",
+        "expires_at",
+        "received_at",
+    }
+    tool_attributes = {
+        node.attr for node in ast.walk(entities["ToolCall"]) if isinstance(node, ast.Attribute)
+    }
+    assert not tool_attributes & {"content", "tool_calls"}
 
 
 @pytest.mark.spec("ARC-001")
@@ -126,7 +161,7 @@ def test_inner_layers_do_not_depend_on_execution_or_test_drivers(layer, forbidde
 
 @pytest.mark.spec("EVT-001")
 @pytest.mark.terms("Event")
-@pytest.mark.diagram("harness/domain/model.class:events")
+@pytest.mark.diagram("harness/domain/records.class:events")
 def test_domain_event_types_use_the_event_suffix():
     """Given domain Event types, when inspecting their names, then every type ends in Event."""
     event_types = set()
@@ -147,7 +182,7 @@ def test_domain_event_types_use_the_event_suffix():
 
 
 @pytest.mark.spec("EVT-001")
-@pytest.mark.parametrize("value_type", [ToolProposal, ToolReceipt])
+@pytest.mark.parametrize("value_type", [ToolProposal, ToolResponse])
 def test_reports_and_proposals_are_not_events(value_type):
     """Given a proposed value, when inspecting its type, then it is not an Event."""
     assert not issubclass(value_type, Event)

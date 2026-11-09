@@ -2,7 +2,7 @@ from dataclasses import dataclass
 
 import pytest
 
-from duraagent.harness.domain import ModelResultEvent, Profile, ToolAssignmentEvent, ToolProposal
+from duraagent.harness.domain import CallStartedEvent, ModelResultEvent, Profile, ToolProposal
 from duraagent.harness.extensions.api import (
     BoundTool,
     CallContributions,
@@ -82,7 +82,7 @@ class Rule:
 
 
 @pytest.mark.spec("EXT-001")
-@pytest.mark.mechanism("ExtensionSpec", "ExtensionRegistry", "ExtensionFactory")
+@pytest.mark.mechanism("ExtensionSpec", "ExtensionRegistry", "Extension factory")
 @pytest.mark.diagram(
     "harness/extensions/contracts.class:resolution",
     "harness/extensions/composition.activity:resolve",
@@ -116,7 +116,7 @@ def test_extension_selection_and_configuration_fail_before_factory_execution(fau
 
 
 @pytest.mark.spec("EXT-001")
-@pytest.mark.mechanism("ExtensionRegistry", "ExtensionFactory")
+@pytest.mark.mechanism("ExtensionRegistry", "Extension factory")
 @pytest.mark.parametrize(
     "fault", ["duplicate-registration", "duplicate-selection", "identity", "type"]
 )
@@ -233,7 +233,7 @@ async def test_composition_rejects_colliding_names_and_invalid_interception_phas
 
 @pytest.mark.spec("EXT-002", "EXT-004", "EXT-005")
 @pytest.mark.mechanism(
-    "BoundTool", "CallContributions", "Interceptor", "PipelineWrapper", "CallContext", "RunContext"
+    "BoundTool", "CallContributions", "Interceptor", "Wrapper", "CallContext", "RunContext"
 )
 @pytest.mark.diagram(
     "harness/extensions/contracts.class:interception",
@@ -260,8 +260,8 @@ async def test_all_execution_points_keep_policy_order_and_wrapper_nesting(make_r
         return arguments.value
 
     async def observe(envelope, call_next):
-        if isinstance(envelope.event, ToolAssignmentEvent):
-            trace.append("assignment")
+        if isinstance(envelope.event, CallStartedEvent):
+            trace.append("start")
         return await call_next(envelope)
 
     extensions = tuple(
@@ -288,8 +288,7 @@ async def test_all_execution_points_keep_policy_order_and_wrapper_nesting(make_r
     expected = ["run:a:enter", "run:b:enter"]
     for kind in ("model", "tool", "model"):
         expected += [f"{kind}:before:a", f"{kind}:before:b"]
-        if kind == "tool":
-            expected += ["assignment"]
+        expected += ["start"]
         expected += [f"{kind}:a:enter", f"{kind}:b:enter"]
         if kind == "tool":
             expected += ["effect"]
@@ -333,7 +332,7 @@ async def test_execution_requirements_cannot_change_when_restoring_a_session(
 
 
 @pytest.mark.spec("EXT-001", "EXT-004")
-@pytest.mark.mechanism("ExtensionSpec", "ExtensionFactory", "Interceptor")
+@pytest.mark.mechanism("ExtensionSpec", "Extension factory", "Interceptor")
 @pytest.mark.diagram("harness/extensions/composition.activity:result")
 async def test_profile_selected_policy_events_keep_interceptor_origin(make_runtime):
     """Given a declared bundle, when its Policy contributes Events, then origin names the Policy."""
@@ -378,7 +377,7 @@ async def test_profile_selected_policy_events_keep_interceptor_origin(make_runti
 
 
 @pytest.mark.spec("EXT-005")
-@pytest.mark.mechanism("PipelineWrapper", "CallContext")
+@pytest.mark.mechanism("Wrapper", "CallContext")
 @pytest.mark.parametrize("fault", ["input", "result-owner"])
 async def test_wrappers_cannot_replace_fixed_input_or_result_ownership(
     make_runtime, fault, altered
@@ -411,7 +410,7 @@ async def test_wrappers_cannot_replace_fixed_input_or_result_ownership(
 
 
 @pytest.mark.spec("EXT-003", "EXT-006")
-@pytest.mark.mechanism("EventObserver", "EventEnvelope", "SessionBinding")
+@pytest.mark.mechanism("EventObserver", "HistoryEntry", "SessionBinding")
 @pytest.mark.diagram(
     "harness/extensions/contracts.class:observation",
     "harness/extensions/composition.activity:commit",

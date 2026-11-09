@@ -19,17 +19,17 @@ else Approval required and no result yet
   Approval --> Context : Await inquiry request\nsource T / before / approval / stable key
 ' @contract-end
 ' @contract derive DEP-003 EXT-007
-  Context -> Inquiry : accepted ordinary Tool request\nthen assignment
+  Context -> Inquiry : accepted ordinary Tool request\nthen execution start
   note over Context
     The request itself blocks T.
     No second wait record.
-    Original tool T is not assigned yet.
+    Original tool T has not started yet.
   end note
 ' @contract-end
 ' @contract inquiry DEP-005 EXT-007
   Inquiry -> Human : display prompt using host executor
   Human --> Inquiry : typed answer
-  Inquiry --> Context : ordinary Tool receipt\nvalidate then accept Final result
+  Inquiry --> Context : ordinary Tool response\nvalidate then accept Final result
 ' @contract-end
 ' @contract resume POL-001 EXT-007
   Context -> Approval : re-enter before chain\nsame inquiry identity and local result

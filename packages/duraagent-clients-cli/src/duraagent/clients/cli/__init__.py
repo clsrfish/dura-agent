@@ -45,17 +45,17 @@ def parser() -> argparse.ArgumentParser:
     send.add_argument("--input-id", help="Stable identity for idempotent submission")
     for name, help_text in (
         ("resume", "Continue existing work without submitting a new message"),
-        ("status", "Inspect choices and pending Calls, including inquiry assignments"),
+        ("status", "Inspect choices and pending Calls, including inquiry executions"),
         ("history", "Read accepted Event history"),
     ):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("session")
         if name == "resume":
             command.add_argument("--input-id", help="Stable identity for idempotent resume")
-    receipt = commands.add_parser("receipt", help="Submit a result for an external Tool assignment")
+    receipt = commands.add_parser("receipt", help="Submit a result for an external Call start")
     receipt.add_argument("session")
     receipt.add_argument("call_id")
-    receipt.add_argument("assignment_id")
+    receipt.add_argument("execution_id")
     receipt.add_argument(
         "result", type=_json_value, help='Tool result as JSON; inquiry uses {"answer": ...}'
     )
@@ -92,7 +92,7 @@ async def execute(args: argparse.Namespace, connection: RuntimeProtocol) -> int:
         report = await connection.submit_tool_result(
             session_id=args.session,
             call_id=args.call_id,
-            assignment_id=args.assignment_id,
+            execution_id=args.execution_id,
             outcome=args.outcome,
             result=args.result,
         )

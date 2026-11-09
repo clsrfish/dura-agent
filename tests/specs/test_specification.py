@@ -31,6 +31,7 @@ def vocabulary(text, requirements, *, heading="Ubiquitous language"):
 
 def diagram_concepts(text):
     concepts = set()
+    bindings = dict(re.findall(r"^' @models (\w+) (.+)$", text, re.MULTILINE))
     for line in text.splitlines():
         line = line.strip()
         if line.startswith("' @role "):
@@ -40,7 +41,8 @@ def diagram_concepts(text):
             line,
         )
         if declaration and "<<choice>>" not in line:
-            concepts.add((declaration[1] or declaration[2]).split(r"\n")[0])
+            name = (declaration[1] or declaration[2]).split(r"\n")[0]
+            concepts.add(bindings.get(name, name))
     return concepts
 
 
@@ -125,9 +127,12 @@ def assert_diagram_type(name, text):
 
 def model_members(sources):
     model = {}
+    inheritance = {}
     for name, text in sources.items():
         if not name.endswith(".class"):
             continue
+        for child, parent in re.findall(r"^\s*(\w+)\s+--\|>\s+(\w+)", text, re.MULTILINE):
+            inheritance.setdefault(child, []).append(parent)
         current = None
         for line in text.splitlines():
             declaration = re.match(
@@ -148,12 +153,30 @@ def model_members(sources):
                         f"Duplicate model member: {current}.{member[1]}"
                     )
                     declarations[member[1]] = member[2] is not None
-    return model
+
+    def inherited_members(owner, ancestors=()):
+        assert owner not in ancestors, f"Cyclic diagram inheritance: {owner}"
+        assert owner in model, f"Undefined model class: {owner}"
+        members = {}
+        for parent in inheritance.get(owner, ()):
+            members.update(inherited_members(parent, (*ancestors, owner)))
+        members.update(model[owner][1])
+        return members
+
+    return {
+        owner: (declaration, inherited_members(owner)) for owner, (declaration, _) in model.items()
+    }
 
 
 def assert_model_references(name, text, model):
     active = None
     linked = False
+    instances = {}
+    for legend in re.findall(r"legend bottom\n(.*?)\nendlegend", text, re.DOTALL):
+        for instance, types in re.findall(
+            r"^\s*(\w+): (\w+(?: \| \w+)*)\s*$", legend, re.MULTILINE
+        ):
+            instances[instance] = types.split(" | ")
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith("' @contract "):
@@ -167,16 +190,17 @@ def assert_model_references(name, text, model):
             continue
         for reference in re.finditer(r'""([^".\n]+)\.(\w+)(\([^"\n]*\))?""', line):
             owner, member, invocation = reference.groups()
-            assert owner in model, f"Undefined model class: {owner}"
-            declaration, members = model[owner]
-            assert member in members, f"Undefined model member: {owner}.{member}"
-            assert members[member] == (invocation is not None), (
-                f"Attribute/operation mismatch: {owner}.{member}"
-            )
-            if name.startswith("harness/domain/"):
-                assert declaration.startswith("harness/domain/"), (
-                    f"Domain behavior references a non-domain member: {owner}.{member}"
+            for concrete in instances.get(owner, [owner]):
+                assert concrete in model, f"Undefined model class: {concrete}"
+                declaration, members = model[concrete]
+                assert member in members, f"Undefined model member: {concrete}.{member}"
+                assert members[member] == (invocation is not None), (
+                    f"Attribute/operation mismatch: {concrete}.{member}"
                 )
+                if name.startswith("harness/domain/"):
+                    assert declaration.startswith("harness/domain/"), (
+                        f"Domain behavior references a non-domain member: {concrete}.{member}"
+                    )
             if active is not None:
                 linked = True
 
@@ -218,8 +242,8 @@ def diagram_regions(name, text, requirements, terms):
         ):
             assert active is not None, f"{name}: unlinked diagram behavior: {line}"
             claims += 1
-        for term in diagram_concepts(line):
-            assert term in terms, f"{name}: undefined vocabulary term: {term}"
+    for term in diagram_concepts(text):
+        assert term in terms, f"{name}: undefined vocabulary term: {term}"
     assert active is None, f"{name}: unclosed contract region"
     assert regions, f"{name}: missing diagram contracts"
     references = set(re.findall(r"\b[A-Z]+-\d{3}\b", text))
@@ -434,6 +458,73 @@ def test_vocabulary_and_diagrams_have_requirement_aligned_behavioral_evidence():
 
 
 @pytest.mark.spec("GOV-001")
+def test_class_diagrams_use_existing_code_types_and_members():
+    """Given class diagrams, when compared with source, then names and members are real."""
+    definitions = {}
+    aliases = set()
+    harness = ROOT / "packages/duraagent-harness/src/duraagent/harness"
+    for path in harness.rglob("*.py"):
+        for node in ast.parse(path.read_text()).body:
+            if isinstance(node, ast.ClassDef):
+                assert node.name not in definitions, f"Ambiguous code type: {node.name}"
+                definitions[node.name] = node
+            elif isinstance(node, ast.TypeAlias):
+                aliases.add(node.name.id)
+
+    def code_members(name):
+        definition = definitions[name]
+        members = {}
+        for base in definition.bases:
+            if isinstance(base, ast.Name) and base.id in definitions:
+                members.update(code_members(base.id))
+        for node in definition.body:
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                members[node.name] = not any(
+                    isinstance(item, ast.Name) and item.id == "property"
+                    for item in node.decorator_list
+                )
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                members[node.target.id] = False
+        for node in ast.walk(definition):
+            targets = (
+                node.targets
+                if isinstance(node, ast.Assign)
+                else [node.target]
+                if isinstance(node, ast.AnnAssign)
+                else []
+            )
+            for target in targets:
+                if (
+                    isinstance(target, ast.Attribute)
+                    and isinstance(target.value, ast.Name)
+                    and target.value.id == "self"
+                ):
+                    members[target.attr] = False
+        return members
+
+    sources = {name: path.read_text() for name, path in diagrams(SPEC.parent).items()}
+    for diagram_name, source in sources.items():
+        if not diagram_name.endswith(".class"):
+            continue
+        for child, parent in re.findall(r"^\s*(\w+)\s+--\|>\s+(\w+)", source, re.MULTILINE):
+            assert child in definitions and parent in definitions
+            assert parent in {
+                base.id for base in definitions[child].bases if isinstance(base, ast.Name)
+            }, f"Diagram invents inheritance: {child} -> {parent}"
+    for name, (_, members) in model_members(sources).items():
+        assert name in definitions or name in aliases, f"Diagram invents a code type: {name}"
+        if name in aliases:
+            assert not members, f"Type alias must not invent members: {name}"
+        else:
+            actual = code_members(name)
+            for member, operation in members.items():
+                assert member in actual, f"Diagram invents a member: {name}.{member}"
+                assert actual[member] == operation, (
+                    f"Diagram changes attribute/operation kind: {name}.{member}"
+                )
+
+
+@pytest.mark.spec("GOV-001")
 def test_diagram_annotations_preserve_the_complete_editor_preview():
     """Given diagram annotations, when an editor locates the diagram, then no content is cut off."""
     files = diagrams(SPEC.parent)
@@ -549,14 +640,18 @@ def test_diagram_type_suffix_matches_its_notation(kind, notation, source):
 @pytest.mark.parametrize(
     ("reference", "error"),
     [
-        ("Call.request", None),
-        ("Call.recipient", None),
+        ("ModelCall.request", None),
+        ("ModelCall.recipient", None),
         ("Session.next_request()", None),
-        ("Call.received(point)", None),
-        ("Tool assignment.terms", None),
+        ("ModelCall.received(point)", None),
+        ("CallStartedEvent.result_spec", None),
+        ("call.request", None),
+        ("ModelResultEvent.outcome", None),
+        ("call.received(point)", "Undefined model member"),
+        ("FinalResultEvent.tool_calls", "Undefined model member"),
         ("Executor.run()", "Undefined model class"),
-        ("Call.blocked", "Undefined model member"),
-        ("Call.request()", "Attribute/operation mismatch"),
+        ("ModelCall.blocked", "Undefined model member"),
+        ("call.request()", "Attribute/operation mismatch"),
         ("Session.next_request", "Attribute/operation mismatch"),
     ],
 )
@@ -565,15 +660,22 @@ def test_behavioral_views_reuse_declared_model_members(reference, error):
     model = model_members(
         {
             "harness/domain/model.class": (
-                "class Session {\nnext_request(): Call request?\n}\n"
-                "abstract class Call {\nrequest: Call request\n"
-                "{field} recipient: (Call, status, point)?\nreceived(point): Call[*]\n}\n"
-                'class "Tool assignment" as Assignment {\nterms: response terms\n}\n'
+                "class Session {\nnext_request(): CallRequestEvent?\n}\n"
+                "class ModelCall {\nrequest: ModelCallRequestEvent\n"
+                "recipient: tuple?\nreceived(point): tuple\n}\n"
+                "class ToolCall {\nrequest: ToolCallRequestEvent\n}\n"
+                "class CallStartedEvent {\nresult_spec: ToolResultSpec?\n}\n"
+                "class FinalResultEvent {\noutcome: str\n}\n"
+                "class ModelResultEvent {\ntool_calls: tuple\n}\n"
+                "ModelResultEvent --|> FinalResultEvent\n"
             )
         }
     )
     for kind in ("activity", "sequence"):
-        source = f'\' @contract select CAL-001\n:Use ""{reference}"";\n\' @contract-end\n'
+        source = (
+            f'\' @contract select CAL-001\n:Use ""{reference}"";\n\' @contract-end\n'
+            "legend bottom\n  call: ModelCall | ToolCall\nendlegend\n"
+        )
         if error is None:
             assert_model_references(f"harness/domain/example.{kind}", source, model)
         else:
@@ -584,11 +686,13 @@ def test_behavioral_views_reuse_declared_model_members(reference, error):
 @pytest.mark.spec("GOV-001")
 @pytest.mark.parametrize(
     "body",
-    [":Select eligible work;", '\' ""Call.request""\n:Select eligible work;'],
+    [":Select eligible work;", '\' ""ModelCall.request""\n:Select eligible work;'],
 )
 def test_activity_regions_need_visible_model_references(body):
     """Given prose or comment-only links, when checked, then reject missing visible members."""
-    model = model_members({"harness/domain/model.class": "class Call {\nrequest: Call request\n}"})
+    model = model_members(
+        {"harness/domain/model.class": "class ModelCall {\nrequest: ModelCallRequestEvent\n}"}
+    )
     source = f"' @contract select CAL-001\n{body}\n' @contract-end\n"
     with pytest.raises(AssertionError, match="lacks a visible model member"):
         assert_model_references("harness/domain/example.activity", source, model)
@@ -598,8 +702,8 @@ def test_activity_regions_need_visible_model_references(body):
 @pytest.mark.parametrize(
     ("source", "error"),
     [
-        ("class Call {\n}\nclass Call {\n}", "Duplicate model class"),
-        ("class Call {\nrequest: Event\nrequest(): Event\n}", "Duplicate model member"),
+        ("class ModelCall {\n}\nclass ModelCall {\n}", "Duplicate model class"),
+        ("class ModelCall {\nrequest: Event\nrequest(): Event\n}", "Duplicate model member"),
     ],
 )
 def test_model_members_have_one_structural_definition(source, error):
@@ -785,7 +889,7 @@ def test_test_code_cannot_silently_define_the_production_model(source):
     with pytest.raises(AssertionError):
         assert_public_imports(
             ast.parse(source),
-            {"duraagent.harness.domain.Session": "harness/domain/model.class:events"},
+            {"duraagent.harness.domain.Session": "harness/domain/records.class:events"},
         )
 
 
@@ -793,7 +897,7 @@ def test_test_code_cannot_silently_define_the_production_model(source):
 @pytest.mark.parametrize(
     "row",
     [
-        "| duraagent.harness.domain.Session | | harness/domain/model.class:events |",
+        "| duraagent.harness.domain.Session | | harness/domain/records.class:events |",
         "| duraagent.harness.domain.Session | Own accepted Events | missing:anchor |",
     ],
 )
@@ -802,5 +906,5 @@ def test_public_contracts_need_a_role_and_real_model_anchor(row):
     with pytest.raises(AssertionError, match="Unmodeled public contract"):
         public_contracts(
             "## Public behavior contracts\n" + row,
-            {"harness/domain/model.class:events": {"SES-001"}},
+            {"harness/domain/records.class:events": {"SES-001"}},
         )

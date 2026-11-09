@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Protocol
 
-from duraagent.harness.domain import SessionRepository, ToolReceipt
+from duraagent.harness.domain import SessionRepository, ToolResponse
 from duraagent.harness.domain._validation import Json
 from duraagent.harness.domain.events import CallRequestEvent, Event
 
@@ -44,7 +44,7 @@ class RuntimeStore(SessionRepository, Protocol):
 
     async def pending_inputs(self, *, session_id: str) -> tuple[Event, ...]: ...
 
-    async def read_response(self, *, session_id: str, assignment_id: str) -> ToolReceipt | None: ...
+    async def read_response(self, *, session_id: str, execution_id: str) -> ToolResponse | None: ...
 
     async def acquire_run(self, *, session_id: str, owner: str, lease_seconds: float) -> bool: ...
 

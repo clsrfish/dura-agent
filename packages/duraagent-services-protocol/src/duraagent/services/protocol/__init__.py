@@ -78,7 +78,7 @@ class RuntimeProtocol(Protocol):
         *,
         session_id: str,
         call_id: str,
-        assignment_id: str,
+        execution_id: str,
         result: Json,
         outcome: Outcome = "succeeded",
     ) -> SessionView: ...
@@ -135,11 +135,11 @@ REQUEST_SCHEMAS = {
     "submit_event": object_schema({"event": {"type": "object"}}),
     "submit_tool_result": object_schema(
         {
-            "assignment_id": TEXT,
+            "execution_id": TEXT,
             "outcome": {"enum": ["succeeded", "failed"]},
             "result": {},
         },
-        ["assignment_id", "result"],
+        ["execution_id", "result"],
     ),
 }
 HISTORY_ITEM_SCHEMA = object_schema(
@@ -178,7 +178,7 @@ SESSION_SCHEMA = object_schema(
                     "waiting": {"type": "boolean"},
                     "execution_id": NULLABLE_TEXT,
                     "request": {"type": "object"},
-                    "assignment": {"type": ["object", "null"]},
+                    "start": {"type": ["object", "null"]},
                 }
             ),
         },

@@ -1,140 +1,106 @@
 @startuml harness_domain_model_class
-title Core domain - Session ownership, Call status and derivation
+title Domain entities - Session owns independent ModelCall and ToolCall
 top to bottom direction
 skinparam classAttributeIconSize 0
 skinparam shadowing false
-skinparam nodesep 40
-skinparam ranksep 45
+skinparam nodesep 35
+skinparam ranksep 40
+
+' @models ModelCall Model Call
+' @models ToolCall Tool Call
+' @models CallOrigin Derivation
+' @role Call
 
 class Profile <<value object>> {
-  choices: initial instructions and capabilities
+  system_prompt: str
+  model: ModelSettings
+  tools: tuple[str, ...]?
 }
 class Session <<aggregate root>> {
-  config: fixed initial choices
+  config: SessionChoices
   binding: SessionBinding
-  history: Event[*] {ordered}
-  calls: Call[*] {owned, ordered}
-  active_call: Call?
-  replay(history: Event[*]): Session
-  call(call_id): Call
-  derived_calls(call_id): Call[*]
-  call_recipient(call_id): recipient?
-  received_calls(call_id, point?): Call[*]
-  call_waiting(call_id): boolean
-  derive_call(call_id, request: Call request, point, key): Call request
-  accept(events: Event[*]): Session
-  accept_receipt(receipt: Tool receipt): Session
-  next_request(): Call request?
+  history: list[Event]
+  calls: dict[str, ModelCall | ToolCall]
+  active_call: ModelCall | ToolCall?
+  replay(history): Session
+  call(call_id): ModelCall | ToolCall
+  derived_calls(call_id): tuple[ModelCall | ToolCall, ...]
+  call_recipient(call_id): tuple[str, str, str]?
+  received_calls(call_id, point?): tuple[ModelCall | ToolCall, ...]
+  call_waiting(call_id): bool
+  derive_call(call_id, request, point, key): CallRequestEvent
+  accept(events): Session
+  accept_tool_response(response: ToolResponse): Session
+  next_request(): CallRequestEvent?
 }
-class Event <<event record>> {
-  session_id: identity
-  event_id: identity
+class ModelCall <<entity>> {
+  request: ModelCallRequestEvent
+  result: ModelResultEvent?
+  {field} start: CallStartedEvent?
+  status: str
+  waiting: bool
+  recipient: tuple[str, str, str]?
+  derived: tuple[ModelCall | ToolCall, ...]
+  execution_id: str?
+  derive(request, point, key): CallRequestEvent
+  received(point): tuple[ModelCall | ToolCall, ...]
 }
-abstract class Call <<entity>> {
-  request: Call request {fixed}
-  status: before | executing | completed {derived}
-  waiting: boolean {derived}
-  {field} recipient: (source Call, status, point)? {derived}
-  result: Final result?
-  derived: Call[*]
-  execution_id: identity?
-  assignment: Tool assignment?
-  derive(request: Call request, point, key): Call request
-  received(point): Call[*]
+class ToolCall <<entity>> {
+  request: ToolCallRequestEvent
+  result: ToolResultEvent?
+  {field} start: CallStartedEvent?
+  status: str
+  waiting: bool
+  recipient: tuple[str, str, str]?
+  derived: tuple[ModelCall | ToolCall, ...]
+  execution_id: str?
+  derive(request, point, key): CallRequestEvent
+  received(point): tuple[ModelCall | ToolCall, ...]
 }
-class "Model Call" as ModelCall <<entity>> {
-  one logical model evaluation
-}
-class "Tool Call" as ToolCall <<entity>> {
-  fixed tool and arguments
-}
-class "Call request" as Request <<domain event>> {
-  call_id: Session-unique identity
-  kind: model | tool
-  origin: Derivation? {immutable}
-}
-class Derivation <<value object>> {
-  call_id: source Call identity
-  status: source Call status
-  point: bound processing point
-  key: stable local identity
-}
-class "Tool proposal" as Proposal <<value object>> {
-  proposal_id: response-scoped identity
-  name: tool identity
-  arguments: fixed input
-}
-class "Tool assignment" as Assignment <<domain event>> {
-  execution_id: stable identity
-  terms: input / response schema / deadline
-}
-class "Tool receipt" as Receipt <<value object>> {
-  assignment_id: identity
-  outcome: reported outcome
-  result: reported value
-  received_at: authoritative receipt time
-}
-class "Final result" as Result <<domain event>> {
-  outcome: succeeded | failed {immutable once accepted}
-  tool_calls: Tool proposal[*] {successful Model only}
-}
-class Policy <<rule>> {
-  before(call: Call, received: Call[*]): permit | derive | reject
-  after(report): descriptive Event[*]
+class CallOrigin <<value object>> {
+  call_id: str
+  status: str
+  point: str
+  key: str
 }
 
 ' @contract profile PRO-001 PRO-002
 Profile ..> Session : supplies initial choices
 ' @contract-end
-' @contract events EVT-001 SES-001 SES-002
-Session "1" *-- "1..*" Event : accepted record
-Request --|> Event
-Assignment --|> Event
-Result --|> Event
-' @contract-end
 ' @contract calls CAL-001
-Session "1" *-- "0..*" Call : owns all Calls
-ModelCall -up-|> Call
-ToolCall -up-|> Call
-' @contract-end
-' @contract request CAL-001 CAL-002
-Call "1" --> "1" Request : fixed intent
+Session "1" *-- "0..*" ModelCall : owns
+Session "1" *-- "0..*" ToolCall : owns
+note bottom of ModelCall
+  Validates model identity, start and finality.
+  Rejects tool-only start constraints.
+end note
+note bottom of ToolCall
+  Validates tool identity, start and finality,
+  proposal origin, execution identity,
+  receipt time, result schema and deadline.
+end note
 ' @contract-end
 ' @contract derivation DEP-001 DEP-002
-Request "1" *-- "0..1" Derivation
-Derivation --> "1" Call : source, not owner
-' @contract-end
-' @contract proposal CAL-002 CAL-004
-Result "1" *-- "0..*" Proposal : successful Model output
-Proposal ..> Request : result-point derivation
-' @contract-end
-' @contract assignment CAL-002 CAL-003
-ToolCall "1" --> "0..1" Assignment
-Receipt "0..*" --> "1" Assignment : reported candidates
-' @contract-end
-' @contract final CAL-001 CAL-004
-Call "1" --> "0..1" Result : completed iff accepted
+CallOrigin ..> ModelCall : source, not owner
+CallOrigin ..> ToolCall : source, not owner
 ' @contract-end
 ' @contract blocking DEP-003
-Derivation ..> Result : unfinished before/executing work\nblocks source advancement
+Session ..> CallOrigin : reads source coordinates\nfor waiting and result routing
 ' @contract-end
 ' @contract policy POL-001 POL-002
-Policy ..> Call : reassess local results
-Policy ..> Event : descriptive contributions
+' @role Policy
+note "Policy interprets local results before execution.\nAfter execution it may only contribute descriptive Events.\nIt is a rule, not a domain class." as PolicyRule
+PolicyRule ..> ModelCall
+PolicyRule ..> ToolCall
 ' @contract-end
 
 legend bottom
-  All Calls belong to Session; derivation is not nested ownership.
-  Session reconstructs the aggregate and creates Call views from accepted facts.
-  Call never constructs or replays Session; own-state rules stay on Call.
-  Session owns relationship queries, derivation admission and cross-Call failure constraints.
-  Session.accept and Session.replay return new aggregate snapshots, not storage writes.
-  Call.status, waiting and recipient are queries over accepted facts, not writable fields.
-  A null recipient means the Session conversation; received(point) returns Call views.
-  Session.next_request selects or proposes a Call request; it does not accept or execute it.
-  Model and Tool Calls can each derive Model or Tool Calls.
-  A source/position/key resolves one logical request across re-entry.
-  Members are specification names shared with the activity and sequence views.
-  Types and signatures express the contract, not a required Python class hierarchy.
+  ModelCall and ToolCall own their lifecycle rules independently; neither has a Call base.
+  Session owns both entities and decides derivation admission, waiting and result routing.
+  CallOrigin is provenance carried by a request, not ownership or the source's live status.
+  Each entity reads accepted facts and delegates relationship queries to Session.
+  Neither entity constructs or replays Session.
+  Request, start, result and boundary-value types are expanded in records.class.
+  Class and member names match code; only relevant members are shown.
 endlegend
 @enduml

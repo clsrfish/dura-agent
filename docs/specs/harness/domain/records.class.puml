@@ -1,0 +1,111 @@
+@startuml harness_domain_records_class
+title Domain records - typed requests, execution start and separate results
+top to bottom direction
+skinparam classAttributeIconSize 0
+skinparam shadowing false
+skinparam nodesep 35
+skinparam ranksep 40
+
+' @models CallEvent Event
+' @models CallRequestEvent Call request
+' @models ModelCallRequestEvent Call request
+' @models ToolCallRequestEvent Call request
+' @models ToolProposal Tool proposal
+' @models ToolResponse Tool response
+' @models CallStartedEvent Call start
+' @models ToolResultSpec Call start
+' @models FinalResultEvent Final result
+' @models ModelResultEvent Final result
+' @models ToolResultEvent Final result
+
+class Event <<event record>> {
+  session_id: str
+  event_id: str
+}
+class CallEvent <<event record>> {
+  call_id: str
+}
+class CallRequestEvent <<event record>> {
+  kind: str
+  origin: CallOrigin?
+}
+class ModelCallRequestEvent <<event record>> {
+  prompt: str?
+}
+class ToolCallRequestEvent <<event record>> {
+  name: str
+  arguments: dict[str, Json]
+  model_call_id: str?
+  proposal_id: str?
+}
+class ToolProposal <<model output value>> {
+  proposal_id: str
+  name: str
+  arguments: dict[str, Json]
+}
+class ToolResponse <<executor input value>> {
+  execution_id: str
+  outcome: str
+  result: Json
+  received_at: datetime?
+}
+class CallStartedEvent <<event record>> {
+  execution_id: str
+  result_spec: ToolResultSpec?
+}
+class ToolResultSpec <<value object>> {
+  result_schema: dict[str, Json]
+  expires_at: datetime?
+}
+class FinalResultEvent <<event record>> {
+  outcome: str
+}
+class ModelResultEvent <<event record>> {
+  content: str?
+  error: str?
+  tool_calls: tuple[ToolProposal, ...]
+}
+class ToolResultEvent <<event record>> {
+  result: Json
+  model_call_id: str?
+  proposal_id: str?
+  execution_id: str?
+  received_at: datetime?
+}
+
+' @contract events EVT-001 SES-001 SES-002
+Session "1" *-- "1..*" Event : accepted history
+CallEvent --|> Event
+' @contract-end
+' @contract request CAL-001 CAL-002
+CallRequestEvent --|> CallEvent
+ModelCallRequestEvent --|> CallRequestEvent
+ToolCallRequestEvent --|> CallRequestEvent
+CallRequestEvent "1" *-- "0..1" CallOrigin
+' @contract-end
+' @contract proposal CAL-002 CAL-004
+ModelResultEvent "1" *-- "0..*" ToolProposal
+ToolProposal ..> ToolCallRequestEvent : result-point derivation
+' @contract-end
+' @contract start CAL-002 CAL-003
+CallStartedEvent --|> CallEvent
+CallStartedEvent "1" *-- "0..1" ToolResultSpec
+ToolResponse ..> CallStartedEvent : matches execution_id
+' @contract-end
+' @contract final CAL-001 CAL-004
+FinalResultEvent --|> CallEvent
+ModelResultEvent --|> FinalResultEvent
+ToolResultEvent --|> FinalResultEvent
+' @contract-end
+
+legend bottom
+  Event inheritance describes record structure; it does not unify the two entities.
+  ModelCall uses ModelCallRequestEvent and ModelResultEvent.
+  ToolCall uses ToolCallRequestEvent and ToolResultEvent.
+  Only ModelResultEvent owns tool_calls; ToolResultEvent owns tool-specific outcome fields.
+  Model starts reject result_spec; Tool starts require it.
+  Tool input belongs to ToolCallRequestEvent; tool version belongs to Session.binding.
+  ToolProposal and ToolResponse are boundary values, not additional lifecycle states.
+  Session and CallOrigin are expanded in model.class.
+endlegend
+@enduml

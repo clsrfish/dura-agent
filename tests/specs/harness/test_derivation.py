@@ -3,16 +3,16 @@
 import pytest
 
 from duraagent.harness.domain import (
+    CallStartedEvent,
     ModelCallRequestEvent,
     Session,
-    ToolAssignmentEvent,
     ToolCallRequestEvent,
     ToolProposal,
-    ToolReceipt,
+    ToolResponse,
     ToolResultEvent,
 )
 from duraagent.harness.extensions.api import InterceptorBinding, SessionBinding
-from duraagent.harness.runtime import AssignmentTerms
+from duraagent.harness.runtime import ToolResultSpec
 
 
 @pytest.mark.spec("DEP-001", "DEP-002", "CAL-002")
@@ -304,12 +304,12 @@ def test_local_model_tool_proposals_inherit_the_processing_recipient(
     "harness/domain/call.state:start",
 )
 @pytest.mark.parametrize("kind", ["model", "tool"])
-def test_executing_tool_derives_work_without_another_assignment(
+def test_executing_tool_derives_work_without_another_start(
     tool_session, finish_model, receipt_time, kind
 ):
-    """Given an assigned tool, when derived work completes, then retain execution and assignment."""
-    session, source, assignment = tool_session
-    session = session.accept(assignment)
+    """Given an assigned tool, when derived work completes, then retain execution and start."""
+    session, source, start = tool_session
+    session = session.accept(start)
     proposal = (
         ModelCallRequestEvent(session_id="session", prompt="Inspect")
         if kind == "model"
@@ -322,27 +322,26 @@ def test_executing_tool_derives_work_without_another_assignment(
     if kind == "model":
         session = session.accept(finish_model(request))
     else:
-        delivery = ToolAssignmentEvent(
+        delivery = CallStartedEvent(
             session_id="session",
             call_id=request.call_id,
-            tool_name="read",
-            terms=AssignmentTerms(arguments=request.arguments),
+            result_spec=ToolResultSpec(),
         )
         session = session.accept(delivery)
-        session = session.accept_receipt(
-            ToolReceipt(
+        session = session.accept_tool_response(
+            ToolResponse(
                 session_id="session",
                 call_id=request.call_id,
-                assignment_id=delivery.event_id,
+                execution_id=delivery.execution_id,
                 result="inspected",
                 received_at=receipt_time,
             )
         )
     call = Session.replay(session.history).calls[source.call_id]
     assert not call.waiting and call.status == "executing"
-    assert call.pending_assignment == assignment and call.result is None
+    assert call.start == start and call.result is None
     with pytest.raises(ValueError):
-        session.accept(assignment)
+        session.accept(start)
 
 
 @pytest.mark.spec("CAL-001", "CAL-004", "CAL-005")

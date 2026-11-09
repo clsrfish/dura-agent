@@ -8,18 +8,18 @@ from copy import deepcopy
 from dataclasses import replace
 
 from duraagent.harness.domain import (
-    Call,
     CallStartedEvent,
     ContributedEvent,
     ExternalInputEvent,
+    ModelCall,
     ModelCallRequestEvent,
     ModelReportedEvent,
     ModelResultEvent,
     ResumeRequestedEvent,
     Session,
-    ToolAssignmentEvent,
+    ToolCall,
     ToolCallRequestEvent,
-    ToolReceipt,
+    ToolResponse,
     ToolResultEvent,
     TurnLimitReachedEvent,
     UserInputEvent,
@@ -28,7 +28,7 @@ from duraagent.harness.domain._validation import json_equal, matches_schema, rev
 from duraagent.harness.domain.events import CallRequestEvent, Event
 from duraagent.harness.domain.model_input import prepare_model_input
 from duraagent.harness.domain.repositories import HistoryEntry
-from duraagent.harness.domain.value_objects import AssignmentTerms
+from duraagent.harness.domain.value_objects import ToolResultSpec
 from duraagent.harness.extensions.api._composition import Composition
 from duraagent.harness.extensions.api._contracts import BoundTool, Wrapper
 from duraagent.harness.extensions.api._registry import typed_value
@@ -59,7 +59,7 @@ def _same_context(left: object, right: object) -> bool:
                 for field in (
                     "session_id",
                     "request",
-                    "assignment",
+                    "start",
                     "model_input",
                     "result",
                     "events",
@@ -224,21 +224,24 @@ class SessionExecution:
                 break
         await self.store.mark_idle(session_id=session_id, owner=owner)
 
-    async def _runnable(self, call: Call) -> bool:
-        assignment = call.assignment
-        if assignment is None:
+    async def _runnable(self, call: ModelCall | ToolCall) -> bool:
+        start = call.start
+        if start is None or not isinstance(call, ToolCall):
             return True
-        tool = self.composition.tools.get(assignment.tool_name)
+        request = call.request
+        if start.result_spec is None:
+            raise ValueError("Tool execution has no result specification")
+        tool = self.composition.tools.get(request.name)
         if tool is None or tool.handler is not None:
             return True
         return await self.store.read_response(
-            session_id=call.request.session_id, assignment_id=assignment.event_id
+            session_id=call.request.session_id, execution_id=start.execution_id
         ) is not None or (
-            assignment.terms.expires_at is not None
-            and self.store.now() >= assignment.terms.expires_at
+            start.result_spec.expires_at is not None
+            and self.store.now() >= start.result_spec.expires_at
         )
 
-    async def _advance(self, session: Session, call: Call, owner: str) -> bool:
+    async def _advance(self, session: Session, call: ModelCall | ToolCall, owner: str) -> bool:
         staged = await self.store.staged_result(
             session_id=session.session_id,
             call_id=call.request.call_id,
@@ -254,7 +257,7 @@ class SessionExecution:
                 return True
             session = prepared
             call = session.calls[call.request.call_id]
-        if isinstance(call.request, ModelCallRequestEvent):
+        if isinstance(call, ModelCall):
             if call.start is None:
                 session = await self._commit(
                     session,
@@ -325,7 +328,7 @@ class SessionExecution:
     def _context(
         self,
         session: Session,
-        call: Call,
+        call: ModelCall | ToolCall,
         *,
         origin_id: str | None = None,
         origin_version: str | None = None,
@@ -340,7 +343,7 @@ class SessionExecution:
             execution_id=call.execution_id,
             _call=call,
             point=origin_id or "execution",
-            assignment=call.assignment,
+            start=call.start,
             model_input=prepare_model_input(
                 request, session, tuple(tool.definition for tool in self.composition.tools.values())
             )
@@ -357,7 +360,9 @@ class SessionExecution:
             ),
         )
 
-    async def _before(self, session: Session, call: Call, owner: str) -> Session | None:
+    async def _before(
+        self, session: Session, call: ModelCall | ToolCall, owner: str
+    ) -> Session | None:
         proposed: list[Event] = []
         working = session
         decision: Decision = Continue()
@@ -401,7 +406,10 @@ class SessionExecution:
 
     @staticmethod
     def _derived_additions(
-        session: Session, call: Call, decision: Await, context: CallContext | None = None
+        session: Session,
+        call: ModelCall | ToolCall,
+        decision: Await,
+        context: CallContext | None = None,
     ) -> tuple[CallRequestEvent, ...]:
         additions = []
         for request in decision.calls:
@@ -424,7 +432,7 @@ class SessionExecution:
         return tuple(additions)
 
     async def _accept_await(
-        self, session: Session, call: Call, decision: Await, owner: str
+        self, session: Session, call: ModelCall | ToolCall, decision: Await, owner: str
     ) -> None:
         if decision.events:
             raise ValueError("Execution derivation cannot impersonate an interceptor contribution")
@@ -450,21 +458,23 @@ class SessionExecution:
                 raise ValueError("Policy contribution changed its bound origin")
 
     @staticmethod
-    def _check_report_owner(report: Report, call: Call) -> None:
+    def _check_report_owner(report: Report, call: ModelCall | ToolCall) -> None:
         if (report.session_id, report.call_id) != (call.request.session_id, call.request.call_id):
             raise ValueError("Execution report belongs to another Call")
-        if isinstance(report, ToolReceipt):
-            assignment = call.assignment
-            if assignment is None or report.assignment_id != assignment.event_id:
-                raise ValueError("Execution report belongs to another assignment")
+        if isinstance(report, ModelResponse) != isinstance(call, ModelCall):
+            raise ValueError("Execution report has the wrong Call family")
+        if isinstance(report, ToolResponse):
+            start = call.start
+            if start is None or report.execution_id != start.execution_id:
+                raise ValueError("Execution report belongs to another execution")
 
     @staticmethod
     def _failures(session: Session, call_id: str, reason: str) -> tuple[Event, ...]:
         events: list[Event] = []
 
-        def close(call: Call, cause: str | None = None) -> None:
+        def close(call: ModelCall | ToolCall, cause: str | None = None) -> None:
             request = call.request
-            if isinstance(request, ModelCallRequestEvent):
+            if isinstance(call, ModelCall):
                 result = ModelResultEvent(
                     session_id=session.session_id,
                     call_id=request.call_id,
@@ -472,7 +482,8 @@ class SessionExecution:
                     error=reason,
                     causation_id=cause,
                 )
-            elif isinstance(request, ToolCallRequestEvent):
+            elif isinstance(call, ToolCall):
+                request = call.request
                 result = ToolResultEvent(
                     session_id=session.session_id,
                     call_id=request.call_id,
@@ -492,48 +503,47 @@ class SessionExecution:
         close(session.calls[call_id])
         return tuple(events)
 
-    async def _fail(self, session: Session, call: Call, owner: str, reason: str) -> Session:
+    async def _fail(
+        self, session: Session, call: ModelCall | ToolCall, owner: str, reason: str
+    ) -> Session:
         return await self._commit(
             session, self._failures(session, call.request.call_id, reason), owner
         )
 
-    async def _tool(self, session: Session, call: Call, owner: str) -> bool:
-        request = call.request
-        if not isinstance(request, ToolCallRequestEvent):
+    async def _tool(self, session: Session, call: ModelCall | ToolCall, owner: str) -> bool:
+        if not isinstance(call, ToolCall):
             raise ValueError("Tool execution requires a Tool Call")
+        request = call.request
         tool = self.composition.tools.get(request.name)
         if tool is None or (
             session.config.tools is not None and request.name not in session.config.tools
         ):
             await self._fail(session, call, owner, f"Unavailable tool: {request.name}")
             raise LookupError(f"Unavailable tool: {request.name}")
-        newly_assigned = call.assignment is None
-        if newly_assigned:
+        newly_started = call.start is None
+        if newly_started:
             try:
                 arguments = self._arguments(tool, request)
-                terms = (
-                    await tool.prepare(arguments)
-                    if tool.prepare is not None
-                    else AssignmentTerms(arguments=request.arguments)
+                result_spec = (
+                    await tool.prepare(arguments) if tool.prepare is not None else ToolResultSpec()
                 )
-                assignment = ToolAssignmentEvent(
+                start = CallStartedEvent(
                     session_id=session.session_id,
                     call_id=request.call_id,
-                    tool_name=request.name,
-                    tool_version=tool.definition.version,
-                    terms=terms,
+                    result_spec=result_spec,
                 )
-                session.accept(assignment)
+                session.accept(start)
             except Exception as error:
                 await self._fail(session, call, owner, str(error) or type(error).__name__)
                 raise
-            session = await self._commit(session, (assignment,), owner)
+            session = await self._commit(session, (start,), owner)
             call = session.calls[request.call_id]
-        assignment = call.assignment
-        if assignment is None:
-            raise ValueError("Missing accepted assignment")
+        start = call.start
+        if start is None or start.result_spec is None:
+            raise ValueError("Missing accepted Tool execution start")
+        result_spec = start.result_spec
         report = await self.store.read_response(
-            session_id=session.session_id, assignment_id=assignment.event_id
+            session_id=session.session_id, execution_id=start.execution_id
         )
         execution = await self.tool_executions.read_tool_call(
             session_id=session.session_id, call_id=request.call_id
@@ -541,20 +551,20 @@ class SessionExecution:
         if report is None and execution is not None and execution.state == "completed":
             if execution.outcome is None:
                 raise ValueError("Completed tool effect lacks a definitive report")
-            deadline = assignment.terms.expires_at
+            deadline = result_spec.expires_at
             if (
                 deadline is not None
                 and execution.received_at is not None
                 and execution.received_at >= deadline
             ):
                 await self._fail(
-                    session, call, owner, "Assignment expired before its durable report"
+                    session, call, owner, "Tool execution expired before its durable report"
                 )
                 return True
-            report = ToolReceipt(
+            report = ToolResponse(
                 session_id=session.session_id,
                 call_id=request.call_id,
-                assignment_id=assignment.event_id,
+                execution_id=start.execution_id,
                 outcome=execution.outcome,
                 result=execution.result,
                 received_at=execution.received_at,
@@ -562,12 +572,12 @@ class SessionExecution:
         if report is not None:
             await self._stage_tool(session, call, report, owner)
             return True
-        deadline = assignment.terms.expires_at
+        deadline = result_spec.expires_at
         if deadline is not None and self.store.now() >= deadline:
-            await self._fail(session, call, owner, "Assignment expired")
+            await self._fail(session, call, owner, "Tool execution expired")
             return True
         if tool.handler is None:
-            return newly_assigned
+            return newly_started
         claim = await self.tool_executions.claim_tool_call(
             session_id=session.session_id, request=request, owner=owner
         )
@@ -575,10 +585,10 @@ class SessionExecution:
             if claim.state != "completed":
                 raise ValueError("Execution claim has an invalid state")
             return True
-        produced: ToolReceipt | None = None
+        produced: ToolResponse | None = None
         invoked = False
 
-        async def consume(context: object) -> ToolReceipt:
+        async def consume(context: object) -> ToolResponse:
             nonlocal produced, invoked
             if invoked:
                 raise ValueError("A tool continuation cannot perform its effect twice")
@@ -586,11 +596,11 @@ class SessionExecution:
             if not isinstance(context, CallContext) or tool.handler is None:
                 raise TypeError("Local consumption requires a handler and Call context")
             value = await tool.handler(self._arguments(tool, request))
-            matches_schema(value, assignment.terms.result_schema)
-            produced = ToolReceipt(
+            matches_schema(value, result_spec.result_schema)
+            produced = ToolResponse(
                 session_id=session.session_id,
                 call_id=request.call_id,
-                assignment_id=assignment.event_id,
+                execution_id=start.execution_id,
                 result=value,
             )
             return produced
@@ -607,14 +617,14 @@ class SessionExecution:
                     raise ValueError("A consumer cannot suspend after invoking its effect")
                 self._derived_additions(session, call, outcome)
             else:
-                if not isinstance(outcome, ToolReceipt):
-                    raise TypeError("Tool consumers must return a receipt or derived requests")
+                if not isinstance(outcome, ToolResponse):
+                    raise TypeError("Tool consumers must return a ToolResponse or derived requests")
                 outcome = revalidated(outcome)
                 self._check_report_owner(outcome, call)
                 if outcome.outcome == "unknown":
                     raise ValueError("Execution report is not definitive")
                 if outcome.outcome == "succeeded":
-                    matches_schema(outcome.result, assignment.terms.result_schema)
+                    matches_schema(outcome.result, result_spec.result_schema)
         except Exception as error:
             if produced is not None:
                 await self.tool_executions.complete_tool_call(
@@ -653,7 +663,7 @@ class SessionExecution:
         return typed_value(tool.arguments_type, request.arguments)
 
     async def _stage_tool(
-        self, session: Session, call: Call, report: ToolReceipt, owner: str
+        self, session: Session, call: ModelCall | ToolCall, report: ToolResponse, owner: str
     ) -> None:
         staged = await self.store.stage_result(
             session_id=session.session_id,
@@ -664,17 +674,17 @@ class SessionExecution:
         await self._finalize(session, call, staged, owner)
 
     async def _finalize(
-        self, session: Session, call: Call, staged: StagedResult, owner: str
+        self, session: Session, call: ModelCall | ToolCall, staged: StagedResult, owner: str
     ) -> None:
         report = staged.response
         if (isinstance(report, ModelResponse) and not report.definitive) or (
-            isinstance(report, ToolReceipt) and report.outcome == "unknown"
+            isinstance(report, ToolResponse) and report.outcome == "unknown"
         ):
             raise ValueError("Execution report is not definitive")
         final = (
             report.final_result()
             if isinstance(report, ModelResponse)
-            else session.accept_receipt(report).calls[report.call_id].tool_result
+            else session.accept_tool_response(report).calls[report.call_id].result
         )
         if final is None:
             raise ValueError("Definitive report did not produce a result")

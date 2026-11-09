@@ -115,10 +115,10 @@ async def test_approval_derives_one_inquiry_and_interprets_its_result_after_rest
     inquiry = next(
         call for call in waiting.calls.values() if getattr(call.request, "name", "") == "inquire"
     )
-    assert original.status == "before" and original.waiting and original.assignment is None
+    assert original.status == "before" and original.waiting and original.start is None
     assert inquiry.request.origin.call_id == original.request.call_id
     assert inquiry.request.origin.status == "before"
-    assert inquiry.pending_assignment is not None and effects == []
+    assert inquiry.start is not None and effects == []
     assert not any(
         type(event).__name__ in {"QuestionEvent", "AnswerEvent", "PrerequisitesRequiredEvent"}
         for event in waiting.history
@@ -133,7 +133,7 @@ async def test_approval_derives_one_inquiry_and_interprets_its_result_after_rest
     await resumed.submit_tool_result(
         session_id="session",
         call_id=inquiry.request.call_id,
-        assignment_id=inquiry.assignment.event_id,
+        execution_id=inquiry.start.execution_id,
         outcome="failed" if reply == "inquiry-failed" else "succeeded",
         result="No answer"
         if reply == "inquiry-failed"
@@ -181,7 +181,7 @@ async def test_approval_derives_one_inquiry_and_interprets_its_result_after_rest
 @pytest.mark.builtin("Inquiry tool")
 @pytest.mark.diagram("extensions/builtin/tool-approval.sequence:inquiry")
 @pytest.mark.parametrize(
-    "fault", ["session", "call", "assignment", "schema", "missing-answer", "extra-field"]
+    "fault", ["session", "call", "start", "schema", "missing-answer", "extra-field"]
 )
 async def test_model_proposed_inquiry_uses_receipts_and_returns_to_conversation(
     make_runtime, fault
@@ -212,7 +212,7 @@ async def test_model_proposed_inquiry_uses_receipts_and_returns_to_conversation(
     fields = dict(
         session_id="session",
         call_id=inquiry.request.call_id,
-        assignment_id=inquiry.assignment.event_id,
+        execution_id=inquiry.start.execution_id,
         result={"answer": "a.txt"},
     )
     invalid = dict(fields)
@@ -220,7 +220,7 @@ async def test_model_proposed_inquiry_uses_receipts_and_returns_to_conversation(
         {
             "session": "session_id",
             "call": "call_id",
-            "assignment": "assignment_id",
+            "start": "execution_id",
             "schema": "result",
             "missing-answer": "result",
             "extra-field": "result",

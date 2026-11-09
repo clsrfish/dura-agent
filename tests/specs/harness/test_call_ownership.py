@@ -5,29 +5,28 @@ from dataclasses import replace
 import pytest
 
 from duraagent.harness.domain import (
-    Call,
     CallStartedEvent,
+    ModelCall,
     ModelCallRequestEvent,
     ModelResultEvent,
     Session,
-    ToolAssignmentEvent,
+    ToolCall,
     ToolCallRequestEvent,
     ToolProposal,
     ToolResultEvent,
     UserInputEvent,
 )
 from duraagent.harness.extensions.api import InterceptorBinding, SessionBinding
-from duraagent.harness.runtime import AssignmentTerms
+from duraagent.harness.runtime import ToolResultSpec
 
 
 def start(request):
     if isinstance(request, ModelCallRequestEvent):
         return CallStartedEvent(session_id=request.session_id, call_id=request.call_id)
-    return ToolAssignmentEvent(
+    return CallStartedEvent(
         session_id=request.session_id,
         call_id=request.call_id,
-        tool_name=request.name,
-        terms=AssignmentTerms(arguments=request.arguments),
+        result_spec=ToolResultSpec(),
     )
 
 
@@ -49,7 +48,7 @@ def result(request, *, outcome="failed", cause=None, delivery=None, at=None):
         model_call_id=request.model_call_id,
         proposal_id=request.proposal_id,
         result="done" if outcome == "succeeded" else "failed",
-        assignment_id=delivery.event_id if delivery is not None else None,
+        execution_id=delivery.execution_id if delivery is not None else None,
         received_at=at,
     )
 
@@ -88,11 +87,12 @@ def source_session(make_session, finish_model):
 @pytest.mark.diagram(
     "harness/domain/model.class:calls", "harness/domain/derivation.sequence:ownership"
 )
+@pytest.mark.parametrize("kind", ["model", "tool"])
 def test_call_views_use_existing_session_facts_without_reconstructing_the_owner(
-    policy_session, monkeypatch
+    source_session, kind, monkeypatch
 ):
     """Given an accepted aggregate, when obtaining Call views, then never reconstruct its owner."""
-    session, source = policy_session
+    session, source = source_session(kind, "policy")
     proposal = ModelCallRequestEvent(session_id="session", prompt="Inspect")
     derived = session.call(source.call_id).derive(proposal, point="policy", key="work")
     session = session.accept(derived)
@@ -104,7 +104,11 @@ def test_call_views_use_existing_session_facts_without_reconstructing_the_owner(
     monkeypatch.setattr(Session, "__init__", reconstruct)
     monkeypatch.setattr(Session, "replay", reconstruct)
     call = session.call(source.call_id)
-    assert Call(session, source.call_id) == call
+    family = ModelCall if kind == "model" else ToolCall
+    other_family = ToolCall if kind == "model" else ModelCall
+    assert type(call) is family and family(session, source.call_id) == call
+    with pytest.raises(ValueError, match="wrong Call family"):
+        other_family(session, source.call_id)
     assert call.waiting and call.derived == call.received("policy")
     assert call.derived[0].request == derived
     assert call.derived[0].recipient == (source.call_id, "before", "policy")

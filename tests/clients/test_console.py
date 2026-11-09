@@ -44,7 +44,7 @@ async def test_console_selects_an_endpoint_on_every_command(capsys):
         ("left send same 'unterminated", "No closing quotation"),
         ("missing status same", "Unknown Runtime endpoint"),
         ("left", "required"),
-        ("left receipt same call assignment NaN", "error:"),
+        ("left receipt same call start NaN", "error:"),
         ("left login", "invalid choice"),
         ("left resume absent", "Unknown Session"),
     ],

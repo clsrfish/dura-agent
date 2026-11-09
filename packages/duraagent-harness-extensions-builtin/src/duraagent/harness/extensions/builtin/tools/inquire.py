@@ -1,9 +1,9 @@
-"""External inquiry tool definition and assignment preparation."""
+"""External inquiry tool definition and start preparation."""
 
 from dataclasses import dataclass
 
 from duraagent.harness.extensions.api import BoundTool, ToolDefinition
-from duraagent.harness.runtime import AssignmentTerms
+from duraagent.harness.runtime import ToolResultSpec
 
 
 @dataclass(frozen=True)
@@ -11,9 +11,8 @@ class InquireArguments:
     prompt: str
 
 
-async def _prepare_inquiry(arguments: InquireArguments) -> AssignmentTerms:
-    return AssignmentTerms(
-        arguments={"prompt": arguments.prompt},
+async def _prepare_inquiry(arguments: InquireArguments) -> ToolResultSpec:
+    return ToolResultSpec(
         result_schema={
             "type": "object",
             "properties": {"answer": {}},

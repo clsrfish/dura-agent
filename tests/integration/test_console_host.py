@@ -178,13 +178,21 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
     )
     assert left["state"] == right["state"] == "waiting"
     assert effects == []
-    left_inquiry = next(call for call in left["active_calls"] if call["assignment"] is not None)
-    right_inquiry = next(call for call in right["active_calls"] if call["assignment"] is not None)
+    left_inquiry = next(
+        call
+        for call in left["active_calls"]
+        if call["kind"] == "tool" and call["start"] is not None
+    )
+    right_inquiry = next(
+        call
+        for call in right["active_calls"]
+        if call["kind"] == "tool" and call["start"] is not None
+    )
     executing = asyncio.create_task(
         connections["left"].submit_tool_result(
             session_id="same",
             call_id=left_inquiry["call_id"],
-            assignment_id=left_inquiry["assignment"]["record"]["fields"]["event_id"],
+            execution_id=left_inquiry["start"]["record"]["fields"]["execution_id"],
             result={"answer": True},
         )
     )
@@ -202,7 +210,7 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
         connections,
         commands(
             f"right receipt same {right_inquiry['call_id']} "
-            f"{right_inquiry['assignment']['record']['fields']['event_id']} "
+            f"{right_inquiry['start']['record']['fields']['execution_id']} "
             """'{"answer":false}'""",
             "quit",
         ),

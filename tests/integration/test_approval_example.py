@@ -9,9 +9,9 @@ from pathlib import Path
 import pytest
 
 from duraagent.harness.domain import (
+    CallStartedEvent,
     ResumeRequestedEvent,
     Session,
-    ToolAssignmentEvent,
     ToolCallRequestEvent,
     ToolResultEvent,
 )
@@ -86,13 +86,23 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
     assert effects() == []
     waiting = command("send", "approval", "Add 2 and 3", "--input-id", "addition-1", expected=3)
     assert waiting["state"] == "waiting"
-    inquiry = next(call for call in waiting["active_calls"] if call["assignment"] is not None)
-    assignment_id = inquiry["assignment"]["record"]["fields"]["event_id"]
+    inquiry = next(
+        call
+        for call in waiting["active_calls"]
+        if call["kind"] == "tool" and call["start"] is not None
+    )
+    execution_id = inquiry["start"]["record"]["fields"]["execution_id"]
     request = session().calls[inquiry["call_id"]].request
     assert request.name == "inquire" and request.origin.key == "approval"
     assert "add" in request.arguments["prompt"]
     assert [entry["kind"] for entry in effects()] == ["model"]
-    assert sum(isinstance(event, ToolAssignmentEvent) for event in session().history) == 1
+    assert (
+        sum(
+            isinstance(event, CallStartedEvent) and event.result_spec is not None
+            for event in session().history
+        )
+        == 1
+    )
 
     before = session().history
     assert (
@@ -107,7 +117,7 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
         "receipt",
         "approval",
         inquiry["call_id"],
-        assignment_id,
+        execution_id,
         json.dumps({"answer": json.loads(answer)}),
         factory="duraagent.harness.extensions.builtin:builtin",
         expected=1,
@@ -118,7 +128,7 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
         "receipt",
         "approval",
         inquiry["call_id"],
-        assignment_id,
+        execution_id,
         json.dumps({"answer": json.loads(answer)}),
     )
     assert completed["state"] == "idle" and completed["active_calls"] == []
@@ -147,9 +157,10 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
         )
         assert tool_results[0].result == reason
         assert completed["latest_model_result"]["content"] == f"Denied: {reason}"
-    assert sum(isinstance(event, ToolAssignmentEvent) for event in session().history) == 1 + int(
-        approved
-    )
+    assert sum(
+        isinstance(event, CallStartedEvent) and event.result_spec is not None
+        for event in session().history
+    ) == 1 + int(approved)
     accepted_answer = session().calls[inquiry["call_id"]].result
     assert accepted_answer.result == {"answer": json.loads(answer)}
 
@@ -162,7 +173,7 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
         "receipt",
         "approval",
         inquiry["call_id"],
-        assignment_id,
+        execution_id,
         json.dumps({"answer": json.loads(answer)}),
     )
     assert duplicate["admission"]["created"] is False
@@ -173,17 +184,23 @@ def test_approval_is_scoped_to_each_tool_call_not_the_whole_session(application)
     command, session, effects = application
     create(command)
     first = command("send", "approval", "First addition", "--input-id", "first", expected=3)
-    first_question = next(call for call in first["active_calls"] if call["assignment"] is not None)
+    first_question = next(
+        call
+        for call in first["active_calls"]
+        if call["kind"] == "tool" and call["start"] is not None
+    )
     command(
         "receipt",
         "approval",
         first_question["call_id"],
-        first_question["assignment"]["record"]["fields"]["event_id"],
+        first_question["start"]["record"]["fields"]["execution_id"],
         '{"answer":true}',
     )
     second = command("send", "approval", "Second addition", "--input-id", "second", expected=3)
     second_question = next(
-        call for call in second["active_calls"] if call["assignment"] is not None
+        call
+        for call in second["active_calls"]
+        if call["kind"] == "tool" and call["start"] is not None
     )
     assert second_question != first_question
     assert [item["kind"] for item in effects()] == ["model", "tool", "model", "model"]
@@ -191,7 +208,7 @@ def test_approval_is_scoped_to_each_tool_call_not_the_whole_session(application)
         "receipt",
         "approval",
         second_question["call_id"],
-        second_question["assignment"]["record"]["fields"]["event_id"],
+        second_question["start"]["record"]["fields"]["execution_id"],
         '{"answer":true}',
     )
     history = session().history

@@ -58,7 +58,7 @@ class ActiveCallView(TypedDict):
     waiting: bool
     execution_id: str | None
     request: dict[str, Json]
-    assignment: dict[str, Json] | None
+    start: dict[str, Json] | None
 
 
 class ModelResultView(TypedDict):

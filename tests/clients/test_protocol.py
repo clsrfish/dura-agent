@@ -131,12 +131,12 @@ def snapshot():
             {"session_id": "session", "input_id": "resume-1"},
         ),
         (
-            ["receipt", "session", "call", "assignment", '{"total":5}'],
+            ["receipt", "session", "call", "start", '{"total":5}'],
             "submit_tool_result",
             {
                 "session_id": "session",
                 "call_id": "call",
-                "assignment_id": "assignment",
+                "execution_id": "start",
                 "outcome": "succeeded",
                 "result": {"total": 5},
             },

@@ -58,12 +58,12 @@ def finish_model():
 @pytest.fixture
 def tool_session(make_session, finish_model):
     from duraagent.harness.domain import (
+        CallStartedEvent,
         ModelCallRequestEvent,
-        ToolAssignmentEvent,
         ToolProposal,
         UserInputEvent,
     )
-    from duraagent.harness.runtime import AssignmentTerms
+    from duraagent.harness.runtime import ToolResultSpec
 
     model = ModelCallRequestEvent(session_id="session")
     session = make_session(
@@ -77,12 +77,10 @@ def tool_session(make_session, finish_model):
     )
     request = session.next_request()
     session = session.accept(request)
-    dispatch = ToolAssignmentEvent(
+    dispatch = CallStartedEvent(
         session_id=session.session_id,
         call_id=request.call_id,
-        tool_name=request.name,
-        tool_version="1",
-        terms=AssignmentTerms(arguments=request.arguments, result_schema={"type": "integer"}),
+        result_spec=ToolResultSpec(result_schema={"type": "integer"}),
     )
     return (session, request, dispatch)
 

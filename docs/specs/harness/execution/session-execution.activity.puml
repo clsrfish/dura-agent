@@ -12,27 +12,27 @@ if (""TurnState.exhausted""?) then (yes)
 endif
 ' @contract-end
 ' @contract inputs RUN-001 EVT-003
-:Read ""RuntimeStore.pending_inputs(session_id)"";\n""CallExecution.commit(session, ordinary_inputs)"" before selecting work;
-:Keep Report-carrying Input events for ""CallExecution.advance(session, call)"";
+:Read ""RuntimeStore.pending_inputs(session_id)"";\n""SessionExecution._commit(session, ordinary_inputs)"" before selecting work;
+:Keep Report-carrying Input events for ""SessionExecution._advance(session, call)"";
 ' @contract-end
 ' @contract selection RUN-006
 while (""TurnState.operations"" below the limit in ""Session.config""\nor ""TurnState.inflight_call_id"" is not null?) is (yes)
-  :Reuse ""Call.request"" from ""Session.calls"" at ""TurnState.inflight_call_id"";\notherwise use ""Session.next_request()"";
+  :Reuse ""call.request"" from ""Session.calls"" at ""TurnState.inflight_call_id"";\notherwise use ""Session.next_request()"";
 ' @contract-end
 ' @contract suspend DEP-003 RUN-004 RUN-007
-  if (No request, ""Call.waiting"", or no interrupted attempt\nand ""SessionExecution.runnable(call)"" is false?) then (yes)
+  if (No request, ""call.waiting"", or no interrupted attempt\nand ""SessionExecution._runnable(call)"" is false?) then (yes)
     :""RuntimeStore.mark_idle(session_id)"";\nreturn with unfinished ""Session.calls"" intact;
     stop
   endif
   note right
-    SessionExecution.runnable is true for unassigned/local work.
+    SessionExecution._runnable is true for unstarted/local work.
     External work needs RuntimeStore.read_response or a due
-    deadline in Tool assignment.terms.
+    deadline in CallStartedEvent.result_spec.
   end note
 ' @contract-end
 ' @contract progress RUN-006
-  :""CallExecution.commit(session, request)"" if not yet accepted;\n""RuntimeStore.begin_operation(call_id)"" reserves the attempt;
-  :progressed := ""CallExecution.advance(session, call)"";\n""CallExecution.recover(session, call)"" defines evidence-based re-entry;
+  :""SessionExecution._commit(session, request)"" if not yet accepted;\n""RuntimeStore.begin_operation(call_id)"" reserves the attempt;
+  :progressed := ""SessionExecution._advance(session, call)"";\nuse recorded evidence on re-entry;
   note right
     Errors surface to the caller.
     Interrupted attempts retain their reservation
@@ -48,17 +48,18 @@ while (""TurnState.operations"" below the limit in ""Session.config""\nor ""Turn
 ' @contract-end
 ' @contract limit RUN-006
 endwhile (no)
-:Use ""CallExecution.commit(session, limit_event)"" to persist\none limit notification and ""TurnState.exhausted"" atomically;\npreserve newer input and unfinished work;
+:Use ""SessionExecution._commit(session, limit_event)"" to persist\none limit notification and ""TurnState.exhausted"" atomically;\npreserve newer input and unfinished work;
 :""RuntimeStore.mark_idle(session_id)"";\nreturn to Runtime coordination;
 stop
 ' @contract-end
 
 legend bottom
+  call: ModelCall | ToolCall
   Runtime supplies the environment and execution authority, and owns Session residency.
   Member definitions: execution/contracts.class and domain/model.class.
   Each guard reads the previous operation's result; it does not invoke that operation again.
   Domain Session progression decides which Call or proposal comes next.
   This flow owns the per-Session turn, not coordination between Sessions.
-  Call execution owns Policy, invocation and commitment; recovery owns evidence reuse.
+  _advance and _tool handle Policy, invocation, commitment and evidence-based recovery.
 endlegend
 @enduml

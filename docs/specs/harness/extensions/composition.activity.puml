@@ -12,10 +12,10 @@ if (Resolution failed?) then (yes)
   :Reject assembly before any execution;
   stop
 endif
-:Each ""ExtensionRegistry.resolve(declaration)"" validates configuration,\nuses ""ExtensionFactory.build(configuration)"" and checks the Extension;
+:Each ""ExtensionRegistry.resolve(declaration)"" validates configuration,\nuses ""factory(configuration)"" and checks the Extension;
 ' @contract-end
 ' @contract validate EXT-002
-:Assemble bundles with ""Composition.compose(extensions)"";
+:Assemble bundles with ""Composition.__init__(extensions)"";
 if (Unsupported contributions or conflicting identities?) then (yes)
   :Reject assembly before any execution;
   stop
@@ -45,7 +45,7 @@ partition "Build bound entry points" {
 :Use ""Extension.event_commit"" for observation wrappers;\nobservation-only contributions are absent from ""Composition.binding"";
 ' @contract-end
 ' @contract return EXT-005
-:Return ""Composition.tools"", ""Composition.interceptors"",\n""Composition.wrappers"" and ""Composition.binding"";\nfirst declared ""PipelineWrapper.invoke(context, continuation)"" is outermost;
+:Return ""Composition.tools"", ""Composition.interceptors"",\n""Composition.wrappers"" and ""Composition.binding"";\nfirst declared ""wrapper(context, continuation)"" is outermost;
 stop
 ' @contract-end
 }

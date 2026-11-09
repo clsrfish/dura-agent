@@ -6,7 +6,7 @@ from duraagent.harness.domain import (
     ModelSettings,
     SessionChoices,
     ToolProposal,
-    ToolReceipt,
+    ToolResponse,
     ToolResultEvent,
     UserInputEvent,
 )
@@ -124,10 +124,10 @@ def test_model_input_requires_a_complete_unambiguous_conversation(finish_model, 
         "unmatched-result": (receipt,),
         "unknown": (
             proposed,
-            ToolReceipt(
+            ToolResponse(
                 session_id="session",
                 call_id="tool-call",
-                assignment_id="assignment",
+                execution_id="start",
                 outcome="unknown",
                 result="Maybe",
             ),

@@ -44,7 +44,7 @@ async def core(tmp_path):
         ("resume", {}),
         ("status", {}),
         ("history", {}),
-        ("submit_tool_result", {"call_id": "call", "assignment_id": "assignment", "result": {}}),
+        ("submit_tool_result", {"call_id": "call", "execution_id": "start", "result": {}}),
     ],
 )
 async def test_missing_session_has_one_protocol_code_on_every_operation(core, method, arguments):
@@ -71,13 +71,13 @@ async def test_missing_session_has_one_protocol_code_on_every_operation(core, me
         ("send", {"content": "work", "input_id": ""}),
         ("resume", {"input_id": ""}),
         ("submit_event", {"event": {}}),
-        ("submit_tool_result", {"call_id": "", "assignment_id": "assignment", "result": "known"}),
-        ("submit_tool_result", {"call_id": "call", "assignment_id": "", "result": "known"}),
+        ("submit_tool_result", {"call_id": "", "execution_id": "start", "result": "known"}),
+        ("submit_tool_result", {"call_id": "call", "execution_id": "", "result": "known"}),
         (
             "submit_tool_result",
             {
                 "call_id": "call",
-                "assignment_id": "assignment",
+                "execution_id": "start",
                 "result": float("inf"),
             },
         ),
@@ -152,7 +152,7 @@ async def test_ingress_does_not_reclassify_corrupt_stored_state(core, monkeypatc
         },
         "submit_tool_result": {
             "call_id": "call",
-            "assignment_id": "assignment",
+            "execution_id": "start",
             "result": {"answer": True},
         },
     }[operation]
@@ -181,12 +181,12 @@ async def test_invalid_prior_queued_input_is_not_reclassified_as_new_input_rejec
     assert await store.pending_inputs(session_id="session") == ()
 
 
-async def test_unknown_assignment_has_an_explicit_code(core):
+async def test_unknown_execution_has_an_explicit_code(core):
     endpoint, _, store = core
     await endpoint.create(session_id="session", model="github_copilot/model")
     with pytest.raises(RequestError) as caught:
         await endpoint.submit_tool_result(
-            session_id="session", call_id="call", assignment_id="not-open", result={"answer": True}
+            session_id="session", call_id="call", execution_id="not-open", result={"answer": True}
         )
     assert caught.value.code == "invalid_request"
     assert await store.pending_inputs(session_id="session") == ()
@@ -316,8 +316,12 @@ async def test_runtime_endpoint_returns_detached_json_data(tmp_path):
     assert waiting["state"] == "waiting"
     assert json.loads(json.dumps(waiting, allow_nan=False)) == waiting
     original = deepcopy(waiting)
-    inquiry = next(call for call in waiting["active_calls"] if call["assignment"] is not None)
-    inquiry["assignment"].clear()
+    inquiry = next(
+        call
+        for call in waiting["active_calls"]
+        if call["kind"] == "tool" and call["start"] is not None
+    )
+    inquiry["start"].clear()
     inquiry["request"].clear()
     waiting["choices"]["model"]["name"] = "changed"
     refreshed = await connection.status(session_id="session")

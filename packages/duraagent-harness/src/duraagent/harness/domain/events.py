@@ -10,13 +10,13 @@ from uuid import uuid4
 
 from ._validation import Json, aware_time, finite_json, nonblank
 from .value_objects import (
-    AssignmentTerms,
     CallOrigin,
     ModelResponse,
     SessionBinding,
     SessionChoices,
     ToolProposal,
-    ToolReceipt,
+    ToolResponse,
+    ToolResultSpec,
 )
 
 
@@ -134,19 +134,16 @@ class ToolCallRequestEvent(CallRequestEvent):
 
 
 @dataclass(frozen=True, kw_only=True)
-class ToolAssignmentEvent(CallEvent):
-    tool_name: str
-    tool_version: str = "1"
-    terms: AssignmentTerms
+class CallStartedEvent(CallEvent):
     execution_id: str = field(default_factory=new_id)
+    result_spec: ToolResultSpec | None = None
 
     def __post_init__(self):
         super().__post_init__()
-        nonblank(self.tool_name, "tool name")
-        nonblank(self.tool_version, "tool version")
         nonblank(self.execution_id, "execution identity")
-        if not isinstance(self.terms, AssignmentTerms):
-            raise ValueError("Assignment requires response terms")
+        if self.result_spec is not None and not isinstance(self.result_spec, ToolResultSpec):
+            raise ValueError("Tool execution requires a result specification")
+        object.__setattr__(self, "result_spec", deepcopy(self.result_spec))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -188,7 +185,7 @@ class ToolResultEvent(FinalResultEvent):
     result: Json
     model_call_id: str | None = None
     proposal_id: str | None = None
-    assignment_id: str | None = None
+    execution_id: str | None = None
     received_at: datetime | None = None
 
     def __post_init__(self):
@@ -220,15 +217,6 @@ class ContributedEvent(CallEvent):
             raise ValueError("Invalid contribution data version")
         finite_json(self.value)
         object.__setattr__(self, "value", deepcopy(self.value))
-
-
-@dataclass(frozen=True, kw_only=True)
-class CallStartedEvent(CallEvent):
-    execution_id: str = field(default_factory=new_id)
-
-    def __post_init__(self):
-        super().__post_init__()
-        nonblank(self.execution_id, "execution identity")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -278,11 +266,11 @@ class ModelReportedEvent(Event):
 
 @dataclass(frozen=True, kw_only=True)
 class ToolReportedEvent(Event):
-    report: ToolReceipt
+    report: ToolResponse
 
     def __post_init__(self):
         super().__post_init__()
-        if not isinstance(self.report, ToolReceipt) or self.report.session_id != self.session_id:
+        if not isinstance(self.report, ToolResponse) or self.report.session_id != self.session_id:
             raise ValueError("Tool report belongs to another Session")
         object.__setattr__(self, "report", deepcopy(self.report))
 

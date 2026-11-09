@@ -1,19 +1,19 @@
 @startuml harness_execution_call_execution_activity
-title CallExecution.advance() - advance one selected Call
+title SessionExecution._advance() - advance one selected Call
 !pragma useVerticalIf on
 skinparam shadowing false
 
 ' @contract select CAL-001
 start
-:Enter ""CallExecution.advance(session, call)"" with an accepted ""Call.request"";
-if (""Call.status"" = completed?) then (yes)
-  :Leave ""Call.result"" unchanged;
+:Enter ""SessionExecution._advance(session, call)"" with an accepted ""call.request"";
+if (""call.status"" = completed?) then (yes)
+  :Leave ""call.result"" unchanged;
   stop
 endif
 ' @contract-end
 ' @contract blocking DEP-003
-if (""Call.waiting""?) then (yes)
-  :Return to ""SessionExecution.run(session_id)"";\nkeep ""Call.status"" unchanged;
+if (""call.waiting""?) then (yes)
+  :Return to ""SessionExecution.run(session_id)"";\nkeep ""call.status"" unchanged;
   stop
 endif
 ' @contract-end
@@ -23,62 +23,63 @@ if (""RuntimeStore.staged_result(call_id)"" exists?) then (yes)
 else (no)
 ' @contract-end
 ' @contract policy POL-001 MOD-002
-  if (""Call.status"" = before?) then (yes)
-    :Prepare ""CallContext.model_input"" and ""CallContext.derived""\nusing ""Call.received(point)"";\ndecision := ""Interceptor.intercept(context)"" with ""CallContext.phase"" = before;
+  if (""call.status"" = before?) then (yes)
+    :Prepare ""CallContext.model_input"" and ""CallContext.derived""\nusing ""call.received(point)"";\ndecision := ""Interceptor.intercept(context)"" with ""CallContext.phase"" = before;
 ' @contract-end
 ' @contract reject POL-001 DEP-006
     if (decision = reject?) then (yes)
       :Prepare source failure and causal failures of queued work\nusing ""Session.received_calls(call_id)"" recursively;
-      :""CallExecution.commit(session, failures_and_contributions)"";\n""Session.accept(events)"" enforces the complete failure transition;
+      :""SessionExecution._commit(session, failures_and_contributions)"";\n""Session.accept(events)"" enforces the complete failure transition;
       stop
     endif
 ' @contract-end
 ' @contract derive POL-001 DEP-003 DEP-004
     if (decision = derived requests?) then (yes)
-      :""CallExecution.commit(session, derived_requests)"";\n""Call request.origin"" is immutable and ""Call.waiting"" follows;
+      :""SessionExecution._commit(session, derived_requests)"";\n""CallRequestEvent.origin"" is immutable and ""call.waiting"" follows;
       stop
     endif
   endif
 ' @contract-end
 ' @contract delivery MOD-001 CAL-003 CAL-005 RUN-003 RUN-010
-  if (""Call request.kind"" = model?) then (yes)
-    :Use ""CallContext.model_input"";\n""CallExecution.commit(session, model_start)"" if not already executing;
-  else (Tool Call)
-    :""CallExecution.commit(session, assignment)"" if unassigned;\nretain ""Call.assignment"" on re-entry;
+  if (call is ModelCall?) then (yes)
+    :Use ""CallContext.model_input"";
+  else (ToolCall)
+    :Prepare ""CallStartedEvent.result_spec"" only before execution;
   endif
-  :Retain ""Call.execution_id"" in ""CallContext.execution_id"";
+  :""SessionExecution._commit(session, call_start)"" if not already executing;\nretain ""call.start"" on re-entry;
+  :Retain ""call.execution_id"" in ""CallContext.execution_id"";
 ' @contract-end
 ' @contract claim RUN-005 RUN-007
-  :Read ""RuntimeStore.pending_inputs(session_id)"";\nfor Tools also read ""RuntimeStore.read_response(assignment_id)""\nand ""ToolExecutions.read_tool_call(call_id)"";
+  :Read ""RuntimeStore.pending_inputs(session_id)"";\nfor Tools also read ""RuntimeStore.read_response(execution_id)""\nand ""ToolExecutions.read_tool_call(call_id)"";
   if (No Report and (model provider or ""BoundTool.handler"" available)?) then (yes)
     :For local Tools, ""ToolExecutions.claim_tool_call(request)""\nunder the supplied fence;
 ' @contract-end
 ' @contract effect RUN-003 RUN-010
-    :outcome := ""CallExecution.invoke(context)"" through ""Composition.wrappers"";\nretain ""CallContext.execution_id"" and fixed input;
+    :outcome := invoke the provider or tool handler through ""Composition.wrappers"";\nretain ""CallContext.execution_id"" and fixed input;
 ' @contract-end
 ' @contract consumer-wait DEP-003 EXT-005
     if (outcome contains derived requests?) then (yes)
-      :""CallExecution.commit(session, derived_requests)"";\nretain ""Call.execution_id"" and executing ""Call.status"";
+      :""SessionExecution._commit(session, derived_requests)"";\nretain ""call.execution_id"" and executing ""call.status"";
       stop
     endif
 ' @contract-end
 ' @contract pending CAL-003 RUN-004
   else (no)
     if (No report available?) then (yes)
-      :Retain ""Call.assignment"";\nwait for a Tool receipt or the deadline in ""Tool assignment.terms"";
+      :Retain ""call.start"";\nwait for a Tool response or the deadline in ""CallStartedEvent.result_spec"";
       stop
     endif
   endif
 ' @contract-end
 ' @contract receipt CAL-003 RUN-007
-  if (""Tool receipt.assignment_id"" does not identify ""Call.assignment""\nor the receipt violates ""Tool assignment.terms""?) then (yes)
-    :Reject without consuming ""Call.assignment"";
+  if (Tool response available and (""ToolResponse.execution_id"" differs from ""call.execution_id""\nor the response violates ""CallStartedEvent.result_spec"")?) then (yes)
+    :Reject without consuming ""call.start"";
     stop
   endif
 ' @contract-end
 ' @contract failure RUN-006
   if (Definitive execution error?) then (yes)
-    :""CallExecution.commit(session, failed_result)"";\nexpose the failure;
+    :""SessionExecution._commit(session, failed_result)"";\nexpose the failure;
     stop
   endif
 ' @contract-end
@@ -87,26 +88,28 @@ else (no)
 endif
 ' @contract-end
 ' @contract after POL-002 RUN-002 RUN-004
-:Enter ""CallExecution.finalize(session, call, staged)"";\nuse ""StagedResult.response"" as ""CallContext.result"";\n""Interceptor.intercept(context)"" with ""CallContext.phase"" = after\nmay only contribute descriptive Events;
+:Enter ""SessionExecution._finalize(session, call, staged)"";\nuse ""StagedResult.response"" as ""CallContext.result"";\n""Interceptor.intercept(context)"" with ""CallContext.phase"" = after\nmay only contribute descriptive Events;
 if (After processing or commitment fails?) then (yes)
-  :Preserve ""StagedResult.response"" and expose the error;\n""CallExecution.recover(session, call)"" must reuse recorded evidence;
+  :Preserve ""StagedResult.response"" and expose the error;\n""SessionExecution._advance(session, call)"" must reuse recorded evidence;
   stop
 endif
 ' @contract-end
 ' @contract final POL-002 RUN-002 DEP-003
-:""CallExecution.commit(session, contributions_and_final, result_id)""\nvalidates with ""Session.accept(events)"" and atomically acknowledges ""StagedResult.result_id"";
-:""Call.recipient"" determines local result access\nor the Session conversation;
+:""SessionExecution._commit(session, contributions_and_final, result_id)""\nvalidates with ""Session.accept(events)"" and atomically acknowledges ""StagedResult.result_id"";
+:""call.recipient"" determines local result access\nor the Session conversation;
 ' @contract-end
 ' @contract observe SES-004
-:Pass only newly committed ""EventEnvelope.event"" records\nto ""PipelineWrapper.invoke(envelope, continuation)"" for observation;
+:Pass only newly committed ""HistoryEntry.event"" records\nto ""wrapper(envelope, continuation)"" for observation;
 stop
 ' @contract-end
 
 legend bottom
+  call: ModelCall | ToolCall
   Session execution reserves this advancement's budget before entering.
   Runtime owns residency and authority; recovery selects the durable re-entry point.
   Extension assembly defines the chains; this flow applies their generic contracts.
-  Member definitions: domain/model.class, execution/contracts.class and extensions/contracts.class.
+  Member definitions: domain/model.class, domain/records.class,
+  execution/contracts.class and extensions/contracts.class.
   Guards inspect the preceding invocation's result; they do not call it again.
   Every commit supports observation; it is shown once on the normal result path.
   The result-commit sequence details staging, after interception and atomic acknowledgement.

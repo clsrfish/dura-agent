@@ -173,18 +173,13 @@ class SessionBinding:
 
 
 @dataclass(frozen=True, kw_only=True)
-class AssignmentTerms:
-    arguments: dict[str, Json]
+class ToolResultSpec:
     result_schema: dict[str, Json] = field(default_factory=dict)
     expires_at: datetime | None = None
 
     def __post_init__(self):
-        if not isinstance(self.arguments, dict):
-            raise ValueError("Tool arguments must be a JSON object")
-        finite_json(self.arguments)
         valid_schema(self.result_schema)
         aware_time(self.expires_at)
-        object.__setattr__(self, "arguments", deepcopy(self.arguments))
         object.__setattr__(self, "result_schema", deepcopy(self.result_schema))
 
 
@@ -204,16 +199,16 @@ class ToolProposal:
 
 
 @dataclass(frozen=True, kw_only=True)
-class ToolReceipt:
+class ToolResponse:
     session_id: str
     call_id: str
-    assignment_id: str
+    execution_id: str
     result: Json
     outcome: str = "succeeded"
     received_at: datetime | None = None
 
     def __post_init__(self):
-        for name in ("session_id", "call_id", "assignment_id"):
+        for name in ("session_id", "call_id", "execution_id"):
             nonblank(getattr(self, name), name)
         if self.outcome not in {"succeeded", "failed", "unknown"}:
             raise ValueError("Invalid tool report outcome")
