@@ -27,7 +27,20 @@ class DeleteArguments:
     "harness-extensions-builtin-approval:resume",
     "harness-domain-call-state-machine:rejection",
 )
-@pytest.mark.parametrize("reply", ["allow", "deny", "inquiry-failed", "malformed-answer"])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "allow",
+        "deny",
+        "inquiry-failed",
+        "malformed-answer",
+        "one",
+        "zero",
+        "null",
+        "list",
+        "object",
+    ],
+)
 async def test_approval_derives_one_inquiry_and_interprets_its_result_after_restart(
     make_runtime, reply
 ):
@@ -125,7 +138,16 @@ async def test_approval_derives_one_inquiry_and_interprets_its_result_after_rest
         result="No answer"
         if reply == "inquiry-failed"
         else {
-            "answer": "yes" if reply == "malformed-answer" else reply == "allow",
+            "answer": {
+                "allow": True,
+                "deny": False,
+                "malformed-answer": "yes",
+                "one": 1,
+                "zero": 0,
+                "null": None,
+                "list": [],
+                "object": {},
+            }[reply],
         },
     )
     await resumed.run(session_id="session")
@@ -158,7 +180,9 @@ async def test_approval_derives_one_inquiry_and_interprets_its_result_after_rest
 @pytest.mark.spec("DEP-005", "EXT-007", "MOD-001", "RUN-007")
 @pytest.mark.mechanism("Inquiry tool")
 @pytest.mark.diagram("harness-extensions-builtin-approval:inquiry")
-@pytest.mark.parametrize("fault", ["session", "call", "assignment", "schema"])
+@pytest.mark.parametrize(
+    "fault", ["session", "call", "assignment", "schema", "missing-answer", "extra-field"]
+)
 async def test_model_proposed_inquiry_uses_receipts_and_returns_to_conversation(
     make_runtime, fault
 ):
@@ -198,8 +222,16 @@ async def test_model_proposed_inquiry_uses_receipts_and_returns_to_conversation(
             "call": "call_id",
             "assignment": "assignment_id",
             "schema": "result",
+            "missing-answer": "result",
+            "extra-field": "result",
         }[fault]
-    ] = "wrong"
+    ] = (
+        {}
+        if fault == "missing-answer"
+        else {"answer": "a.txt", "unexpected": True}
+        if fault == "extra-field"
+        else "wrong"
+    )
     with pytest.raises((ValueError, KeyError)):
         await runtime.submit_tool_result(**invalid)
     assert (await runtime.restore(session_id="session")).history == waiting.history
@@ -222,3 +254,18 @@ def test_builtin_rejects_recursive_inquiry_approval_configuration():
 
     with pytest.raises(ValueError):
         builtin(require_approval=("inquire",))
+
+
+@pytest.mark.spec("EXT-003", "EXT-007")
+async def test_builtin_approval_selection_cannot_change_when_restoring_session(make_runtime):
+    """Given bound approval rules, when configuration changes, then restoration rejects it."""
+    from duraagent.harness.extensions.builtin import builtin
+    from duraagent.harness.runtime import SessionBindingError
+
+    runtime, _ = await make_runtime(
+        MockModelProvider([]), extensions=(builtin(require_approval=("delete",)),)
+    )
+    await runtime.submit_message(session_id="session", content="Work")
+    resumed, _ = await make_runtime(MockModelProvider([]), extensions=(builtin(),))
+    with pytest.raises(SessionBindingError):
+        await resumed.run(session_id="session")
