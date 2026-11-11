@@ -82,14 +82,13 @@ def create(command):
 @pytest.mark.parametrize("answer", ["true", "false", '"false"', "1", "null", '{"approved":true}'])
 def test_approval_workflow_survives_separate_cli_processes(application, answer):
     command, session, effects = application
-    assert create(command)["state"] == "idle"
+    assert create(command)["calls"] == []
     assert effects() == []
-    waiting = command("send", "approval", "Add 2 and 3", "--input-id", "addition-1", expected=3)
-    assert waiting["state"] == "waiting"
+    receipt = command("send", "approval", "Add 2 and 3", "--input-id", "addition-1")
+    assert receipt["created"]
+    waiting = command("status", "approval")
     inquiry = next(
-        call
-        for call in waiting["active_calls"]
-        if call["kind"] == "tool" and call["start"] is not None
+        call for call in waiting["calls"] if call["kind"] == "tool" and call["start"] is not None
     )
     assert inquiry["start"]["record"]["fields"]["call_id"] == inquiry["call_id"]
     request = session().calls[inquiry["call_id"]].request
@@ -105,11 +104,9 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
     )
 
     before = session().history
-    assert (
-        command("status", "approval", factory="missing:factory")["active_calls"]
-        == waiting["active_calls"]
-    )
-    assert command("resume", "approval", expected=3)["active_calls"] == waiting["active_calls"]
+    assert command("status", "approval", factory="missing:factory")["calls"] == waiting["calls"]
+    assert command("resume", "approval")["created"]
+    assert command("status", "approval")["calls"] == waiting["calls"]
     assert session().history[:-1] == before
     assert isinstance(session().history[-1], ResumeRequestedEvent) and len(effects()) == 1
     before = session().history
@@ -129,7 +126,7 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
         inquiry["call_id"],
         json.dumps({"answer": json.loads(answer)}),
     )
-    assert completed["state"] == "idle" and completed["active_calls"] == []
+    assert completed["created"] and command("status", "approval")["calls"] == []
     calls = effects()
     approved = answer == "true"
     assert [entry["kind"] for entry in calls] == (
@@ -150,7 +147,7 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
     assert tool_results[0].outcome == ("succeeded" if approved else "failed")
     if approved:
         assert tool_results[0].result == 5
-        assert completed["latest_model_result"]["content"] == "5"
+        assert settled.history[-1].content == "5"
     else:
         reason = (
             "Tool execution was not approved"
@@ -158,7 +155,7 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
             else "Approval requires a JSON boolean: true or false"
         )
         assert tool_results[0].result == reason
-        assert completed["latest_model_result"]["content"] == f"Denied: {reason}"
+        assert settled.history[-1].content == f"Denied: {reason}"
     assert sum(
         isinstance(event, CallStartedEvent) and event.result_spec is not None
         for event in session().history
@@ -172,7 +169,7 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
 
     before = session().history
     resumed = command("resume", "approval")
-    assert resumed == command("status", "approval")
+    assert resumed["created"] and command("status", "approval")["calls"] == []
     before = session().history
     assert len(command("history", "approval")) == len(before)
     duplicate = command(
@@ -181,18 +178,17 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
         inquiry["call_id"],
         json.dumps({"answer": json.loads(answer)}),
     )
-    assert duplicate["admission"]["created"] is False
+    assert duplicate["created"] is False
     assert session().history == before and effects() == calls
 
 
 def test_approval_is_scoped_to_each_tool_call_not_the_whole_session(application):
     command, session, effects = application
     create(command)
-    first = command("send", "approval", "First addition", "--input-id", "first", expected=3)
+    assert command("send", "approval", "First addition", "--input-id", "first")["created"]
+    first = command("status", "approval")
     first_question = next(
-        call
-        for call in first["active_calls"]
-        if call["kind"] == "tool" and call["start"] is not None
+        call for call in first["calls"] if call["kind"] == "tool" and call["start"] is not None
     )
     command(
         "receipt",
@@ -200,11 +196,10 @@ def test_approval_is_scoped_to_each_tool_call_not_the_whole_session(application)
         first_question["call_id"],
         '{"answer":true}',
     )
-    second = command("send", "approval", "Second addition", "--input-id", "second", expected=3)
+    assert command("send", "approval", "Second addition", "--input-id", "second")["created"]
+    second = command("status", "approval")
     second_question = next(
-        call
-        for call in second["active_calls"]
-        if call["kind"] == "tool" and call["start"] is not None
+        call for call in second["calls"] if call["kind"] == "tool" and call["start"] is not None
     )
     assert second_question != first_question
     assert [item["kind"] for item in effects()] == ["model", "tool", "model", "model"]

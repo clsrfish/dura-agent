@@ -11,13 +11,11 @@ from typing import Any
 
 from duraagent.harness.codec import decode_event, encode_event
 from duraagent.harness.domain import (
-    ModelResultEvent,
     ModelSettings,
     ResumeRequestedEvent,
     SessionChoices,
     ToolReportedEvent,
     ToolResponse,
-    TurnLimitReachedEvent,
     UserInputEvent,
 )
 from duraagent.harness.domain._validation import nonblank
@@ -30,14 +28,13 @@ from duraagent.harness.runtime import (
     SessionBindingError,
     SessionNotFoundError,
 )
-from duraagent.harness.runtime._contracts import Admission
 from duraagent.services.protocol.contracts import (
     HistoryItem,
+    InputReceipt,
     Json,
     Outcome,
     RequestError,
-    SessionState,
-    SessionView,
+    SessionResource,
 )
 
 
@@ -89,7 +86,7 @@ class RuntimeEndpoint:
         model: str,
         system_prompt: str = "",
         reasoning_effort: str | None = None,
-    ) -> SessionView:
+    ) -> SessionResource:
         with _request_values():
             nonblank(session_id, "session_id")
             choices = SessionChoices(
@@ -110,27 +107,25 @@ class RuntimeEndpoint:
         session_id: str,
         content: str,
         input_id: str | None = None,
-    ) -> SessionView:
+    ) -> InputReceipt:
         with _request_values():
             message = UserInputEvent(
                 session_id=session_id,
                 content=content,
                 event_id=new_id() if input_id is None else input_id,
             )
-        admission = await self._admit(message)
-        return await self._advance(session_id, admission)
+        return await self._admit(message)
 
     @_operation
-    async def resume(self, *, session_id: str, input_id: str | None = None) -> SessionView:
+    async def resume(self, *, session_id: str, input_id: str | None = None) -> InputReceipt:
         with _request_values():
             event = ResumeRequestedEvent(
                 session_id=session_id, event_id=new_id() if input_id is None else input_id
             )
-        await self._admit(event)
-        return await self._advance(session_id)
+        return await self._admit(event)
 
     @_operation
-    async def status(self, *, session_id: str) -> SessionView:
+    async def status(self, *, session_id: str) -> SessionResource:
         with _request_values():
             nonblank(session_id, "session_id")
         return await self._snapshot(session_id)
@@ -157,13 +152,12 @@ class RuntimeEndpoint:
         *,
         session_id: str,
         event: dict[str, Json],
-    ) -> SessionView:
+    ) -> InputReceipt:
         with _request_values():
             incoming = decode_event(json.dumps(event, allow_nan=False))
             if incoming.session_id != session_id:
                 raise ValueError("Event belongs to another Session")
-        admission = await self._admit(incoming)
-        return await self._advance(session_id, admission)
+        return await self._admit(incoming)
 
     @_operation
     async def submit_tool_result(
@@ -173,7 +167,7 @@ class RuntimeEndpoint:
         call_id: str,
         result: Json,
         outcome: Outcome = "succeeded",
-    ) -> SessionView:
+    ) -> InputReceipt:
         with _request_values():
             event = ToolReportedEvent(
                 session_id=session_id,
@@ -184,58 +178,26 @@ class RuntimeEndpoint:
                     outcome=outcome,
                 ),
             )
-        admission = await self._admit(event)
-        return await self._advance(session_id, admission)
+        return await self._admit(event)
 
-    async def _admit(self, event: Event) -> Admission:
+    async def _admit(self, event: Event) -> InputReceipt:
         try:
-            return await self._runtime.submit_event(event)
+            admission = await self._runtime.submit_event(event)
         except InputRejectedError as error:
             raise RequestError(code="invalid_request", message=str(error)) from error
+        return {
+            "session_id": admission.item.session_id,
+            "created": admission.created,
+            "event_id": admission.item.event_id,
+        }
 
-    async def _advance(self, session_id: str, admission: Admission | None = None) -> SessionView:
-        await self._runtime.wait_idle(session_id=session_id)
-        report = await self._snapshot(session_id)
-        if admission is not None:
-            if not isinstance(admission.item, Event):
-                raise TypeError("Client input admission must contain an Event")
-            report["admission"] = {
-                "created": admission.created,
-                "event_id": admission.item.event_id,
-            }
-        return report
-
-    async def _snapshot(self, session_id: str) -> SessionView:
+    async def _snapshot(self, session_id: str) -> SessionResource:
         session, pending = await self._runtime.inspect_state(session_id=session_id)
-        calls = session.calls
-        request = session.next_request()
-        current = calls.get(request.call_id) if request is not None else None
-        latest = next(
-            (
-                event
-                for event in reversed(session.history)
-                if isinstance(event, ModelResultEvent)
-                and session.call_recipient(event.call_id) is None
-            ),
-            None,
-        )
-        state: SessionState
-        if not pending and isinstance(session.history[-1], TurnLimitReachedEvent):
-            state = "idle"
-        elif current is not None and (
-            current.waiting or (current.request.kind == "tool" and current.start is not None)
-        ):
-            state = "waiting"
-        elif request is not None or pending:
-            state = "pending"
-        elif latest is not None and latest.outcome == "failed":
-            state = "failed"
-        else:
-            state = "idle"
         config = session.config
         return {
             "session_id": session.session_id,
-            "choices": {
+            "version": session.version,
+            "config": {
                 "system_prompt": config.system_prompt,
                 "model": {
                     "name": config.model.name,
@@ -245,11 +207,11 @@ class RuntimeEndpoint:
                 "max_operations_per_run": config.max_operations_per_run,
                 "tools": list(config.tools) if config.tools is not None else None,
             },
-            "state": state,
+            "metadata": session.metadata,
             "pending_inputs": [
                 {"event_id": event.event_id, "type": type(event).__name__} for event in pending
             ],
-            "active_calls": [
+            "calls": [
                 {
                     "call_id": call.request.call_id,
                     "kind": call.request.kind,
@@ -257,18 +219,12 @@ class RuntimeEndpoint:
                     "waiting": call.waiting,
                     "request": _event(call.request),
                     "start": _event(call.start) if call.start is not None else None,
+                    "result": _event(call.result) if call.result is not None else None,
+                    "attempt_failure": (
+                        _event(call.attempt_failure) if call.attempt_failure is not None else None
+                    ),
+                    "retry": _event(call.retry) if call.retry is not None else None,
                 }
-                for call in calls.values()
-                if not call.finished
+                for call in session.calls.values()
             ],
-            "latest_model_result": (
-                {
-                    "call_id": latest.call_id,
-                    "outcome": latest.outcome,
-                    "content": latest.content,
-                    "error": latest.error,
-                }
-                if latest is not None
-                else None
-            ),
         }

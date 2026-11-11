@@ -123,7 +123,7 @@ async def test_binding_mismatch_does_not_prevent_inspection_or_admit_input(core)
             extensions=(arithmetic_extension.arithmetic(),),
         )
     )
-    assert (await differently_bound.status(session_id="session"))["state"] == "idle"
+    assert (await differently_bound.status(session_id="session"))["calls"] == []
     assert await differently_bound.history(session_id="session")
     with pytest.raises(RequestError) as caught:
         await differently_bound.send(session_id="session", content="Do not admit")
@@ -202,13 +202,15 @@ async def test_nondefinitive_model_report_cannot_be_exposed_as_a_final_result(co
         ]
     )
     await endpoint.create(session_id="session", model="github_copilot/model")
+    assert (await endpoint.send(session_id="session", content="work"))["created"]
     with pytest.raises(ValueError, match="not definitive"):
-        await endpoint.send(session_id="session", content="work")
+        await runtime.wait_idle(session_id="session")
     report = await endpoint.status(session_id="session")
-    assert report["state"] == "failed"
-    assert report["active_calls"] == []
-    assert report["latest_model_result"]["content"] is None
-    assert "not definitive" in report["latest_model_result"]["error"]
+    assert report["calls"] == []
+    history = await endpoint.history(session_id="session")
+    final = history[-1]["event"]["record"]["fields"]
+    assert final["content"] is None
+    assert "not definitive" in final["error"]
     assert await store.pending_inputs(session_id="session") == ()
     assert len(runtime.provider.requests) == 1
 
@@ -219,21 +221,20 @@ async def test_busy_run_stays_pending_and_keeps_both_inputs(core):
     await runtime.submit_message(session_id="session", content="work", event_id="input")
     assert await store.acquire_run(session_id="session", owner="other", lease_seconds=60)
     try:
-        assert (await endpoint.resume(session_id="session"))["state"] == "pending"
+        assert (await endpoint.resume(session_id="session"))["created"]
         assert len(await runtime.store.pending_inputs(session_id="session")) == 2
     finally:
         await store.release_run(session_id="session", owner="other")
 
 
-async def test_run_lease_loss_is_reported_without_retrying(core, monkeypatch):
+async def test_admission_does_not_wait_for_execution_authority(core, monkeypatch):
     endpoint, runtime, _ = core
     execute = AsyncMock(side_effect=RunLeaseLostError("Lease expired"))
     await endpoint.create(session_id="session", model="model")
     monkeypatch.setattr(runtime, "wait_idle", execute)
-    with pytest.raises(RequestError) as caught:
-        await endpoint.resume(session_id="session")
-    assert caught.value.code == "execution_conflict"
-    execute.assert_awaited_once_with(session_id="session")
+    receipt = await endpoint.resume(session_id="session")
+    assert receipt["created"]
+    execute.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -268,11 +269,13 @@ async def test_failed_execution_is_still_a_result_not_a_request_error(core):
     )
     await endpoint.create(session_id="session", model="github_copilot/model")
     report = await endpoint.send(session_id="session", content="work")
-    assert report["state"] == "failed"
-    assert report["latest_model_result"]["error"] == "Model declined"
+    assert report["created"]
+    await runtime.wait_idle(session_id="session")
+    history = await endpoint.history(session_id="session")
+    assert history[-1]["event"]["record"]["fields"]["error"] == "Model declined"
 
 
-def test_error_view_is_detached_and_has_a_stable_code():
+def test_error_data_is_detached_and_has_a_stable_code():
     error = RequestError(code="invalid_request", message="Invalid value")
     view = error.as_dict()
     view["message"] = "Changed by caller"
@@ -311,20 +314,19 @@ async def test_runtime_endpoint_returns_detached_json_data(tmp_path):
     assert await store.read_history(session_id="missing") == ()
     created = await connection.create(session_id="session", model="github_copilot/model")
     assert json.loads(json.dumps(created, allow_nan=False)) == created
-    waiting = await connection.send(session_id="session", content="Add 2 and 3", input_id="input")
-    assert waiting["state"] == "waiting"
+    receipt = await connection.send(session_id="session", content="Add 2 and 3", input_id="input")
+    assert receipt == {"session_id": "session", "created": True, "event_id": "input"}
+    await runtime.wait_idle(session_id="session")
+    waiting = await connection.status(session_id="session")
     assert json.loads(json.dumps(waiting, allow_nan=False)) == waiting
     original = deepcopy(waiting)
     inquiry = next(
-        call
-        for call in waiting["active_calls"]
-        if call["kind"] == "tool" and call["start"] is not None
+        call for call in waiting["calls"] if call["kind"] == "tool" and call["start"] is not None
     )
     inquiry["start"].clear()
     inquiry["request"].clear()
-    waiting["choices"]["model"]["name"] = "changed"
+    waiting["config"]["model"]["name"] = "changed"
     refreshed = await connection.status(session_id="session")
-    original.pop("admission")
     assert refreshed == original
     history = await connection.history(session_id="session")
     assert json.loads(json.dumps(history, allow_nan=False)) == history

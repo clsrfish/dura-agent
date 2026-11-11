@@ -5,6 +5,7 @@ Store/extension arguments configure the test host, not the production Client.
 
 import argparse
 import asyncio
+import logging
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -43,9 +44,15 @@ def main(argv=None):
         )
         await runtime.initialize()
         async with TestServer(create_app({"main": runtime}, token=TOKEN)) as server:
-            return await cli.execute(
+            result = await cli.execute(
                 args, HttpConnection(str(server.make_url("/")), runtime="main", token=TOKEN)
             )
+            if args.command in {"send", "resume", "receipt"}:
+                try:
+                    await runtime.wait_idle(session_id=args.session)
+                except Exception:
+                    logging.exception("Test host execution failed after admission")
+            return result
 
     try:
         return asyncio.run(invoke())

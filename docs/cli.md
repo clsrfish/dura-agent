@@ -2,7 +2,8 @@
 
 `dura-agent-service` hosts Harness instances behind REST and WebSocket.
 `dura-agent` is the separate network client; installing it does not install the
-Harness or host. Both use `duraagent-services-protocol`.
+Harness or host. Both use `duraagent-services-protocol`, which defines Service
+resources and admission contracts, not client presentation models.
 
 This guide covers building, running and operating them. The
 [specification](specs/ubiquitous-language.md) owns behavioral and wire contracts;
@@ -132,9 +133,17 @@ automatically retries mutations after an ambiguous response.
 
 ## Inspection, waiting and recovery
 
-`status` reports choices, pending inputs, unfinished Calls with status, waiting
-state, Call identity, request and execution start, and the latest conversation
-Model result. Accepted history and pending inputs
+`send`, `resume` and `receipt` return `session_id`, `event_id` and `created` as
+soon as the input is durably admitted. They do not wait for execution to finish.
+Read `status` or `history`, or subscribe to Events, to observe later progress.
+The CLI prints these records directly rather than choosing a final answer.
+
+`status` reports fixed configuration, metadata, committed version, pending-input
+references and all Calls in the current work segment. Each Call includes its
+domain status, derived-work waiting relation, request, start, result, attempt
+failure and retry arrangement. Completed local Calls remain until the whole
+segment settles; after retirement, their results remain in `history`.
+There is no synthetic Session display state. Accepted history and pending inputs
 come from one coherent storage snapshot. The snapshot can become stale while
 travelling over the network, but cannot mix different commit points.
 Inspection does not execute work or acquire its lease, and does not require the
@@ -173,8 +182,9 @@ receipt retries reuse the first admission; conflicting results are rejected.
 Generic external input uses the protocol's `submit_event` operation.
 
 Commands print JSON on stdout and errors on stderr. Mutation exit codes:
-`0` idle, `3` pending/waiting, `1` failed execution or request/transport
-error. Successful inspection returns `0` regardless of reported execution state;
+`0` confirms successful admission or resource retrieval, not successful agent
+execution; `1` reports a request/transport error. Background execution errors are
+observable in history and current Call data, not the admission exit code;
 argument errors return `2`, and Ctrl-C returns `130`.
 
 ## Python client and live Event synchronization
@@ -224,6 +234,7 @@ runtimes
 left create demo --model github_copilot/<your-chat-model>
 right create demo --model github_copilot/<your-chat-model>
 left send demo "Use add to calculate 2 + 3" --input-id first
+left status demo
 right status demo
 left receipt demo <inquiry-call-id> '{"answer":true}'
 left history demo
@@ -236,5 +247,7 @@ closing the console or retrying the command. Inspect Session state before retryi
 a mutation whose outcome is uncertain. The Service logs the underlying exception.
 `terminal_commands()` supplies cancellable POSIX pipe input or a
 redirected file; other hosts can supply their own asynchronous command stream.
+After sending, inspect for a started `inquire` Call before submitting its receipt.
+Do not immediately quit if this example's host should keep executing.
 The example chooses to close its owned Service when its console exits. This
 composition choice does not make ordinary Client connections own the Service.

@@ -19,8 +19,8 @@ async def commands(*lines):
 
 async def test_console_selects_an_endpoint_on_every_command(capsys):
     left, right = Mock(spec_set=RuntimeProtocol), Mock(spec_set=RuntimeProtocol)
-    left.status.return_value = {"state": "idle", "session_id": "left"}
-    right.status.return_value = {"state": "idle", "session_id": "right"}
+    left.status.return_value = {"session_id": "left"}
+    right.status.return_value = {"session_id": "right"}
     await console.run(
         {"left": left, "right": right},
         commands(
@@ -54,11 +54,11 @@ async def test_console_selects_an_endpoint_on_every_command(capsys):
 async def test_command_errors_are_visible_and_do_not_disconnect_client(line, message, capsys):
     endpoint = Mock(spec_set=RuntimeProtocol)
     endpoint.resume.side_effect = RequestError(code="session_not_found", message="Unknown Session")
-    endpoint.status.return_value = {"state": "idle"}
+    endpoint.status.return_value = {"session_id": "same"}
     await console.run({"left": endpoint}, commands(line, "left status same"))
     output = capsys.readouterr()
     assert message in output.err
-    assert json.loads(output.out) == {"state": "idle"}
+    assert json.loads(output.out) == {"session_id": "same"}
     endpoint.status.assert_awaited_once_with(session_id="same")
     endpoint.send.assert_not_called()
     endpoint.submit_tool_result.assert_not_called()
@@ -85,14 +85,14 @@ async def test_blank_help_and_eof_do_not_call_the_core(capsys):
 async def test_transport_errors_leave_console_available_without_retry(failure, capsys):
     endpoint = Mock(spec_set=RuntimeProtocol)
     endpoint.send.side_effect = failure
-    endpoint.status.return_value = {"state": "idle"}
+    endpoint.status.return_value = {"session_id": "same"}
     await console.run(
         {"left": endpoint},
         commands("left send same message", "left status same", "quit"),
     )
     output = capsys.readouterr()
     assert f"error: {str(failure) or type(failure).__name__}" in output.err
-    assert json.loads(output.out) == {"state": "idle"}
+    assert json.loads(output.out) == {"session_id": "same"}
     endpoint.send.assert_awaited_once_with(session_id="same", content="message", input_id=None)
     endpoint.status.assert_awaited_once_with(session_id="same")
 

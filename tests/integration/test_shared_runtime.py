@@ -91,13 +91,13 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(
             cli.parser().parse_args(["send", "shared", "Add 2 and 3", "--input-id", "message"]),
             connection,
         )
-        == 3
+        == 0
     )
-    report = json.loads(capsys.readouterr().out)
+    assert json.loads(capsys.readouterr().out)["created"]
+    await runtime.wait_idle(session_id="shared")
+    report = await connection.status(session_id="shared")
     inquiry = next(
-        call
-        for call in report["active_calls"]
-        if call["kind"] == "tool" and call["start"] is not None
+        call for call in report["calls"] if call["kind"] == "tool" and call["start"] is not None
     )
     call_id = inquiry["start"]["record"]["fields"]["call_id"]
     assert (await runtime.inspect(session_id="shared")).calls[
@@ -115,15 +115,21 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
         assert await cli.execute(cli.parser().parse_args(["status", "shared"]), connection) == 0
-        assert json.loads(capsys.readouterr().out)["state"] == "waiting"
+        current = json.loads(capsys.readouterr().out)
+        assert any(
+            call["start"] is not None and call["result"] is None for call in current["calls"]
+        )
     finally:
         release.set()
         await asyncio.wait_for(api_run, timeout=5)
+    await runtime.wait_idle(session_id="shared")
     assert effects == [(os.getpid(), asyncio.get_running_loop())]
     assert len(provider.requests) == 2
     before = (await runtime.restore(session_id="shared")).history
     assert await cli.execute(cli.parser().parse_args(["resume", "shared"]), connection) == 0
-    assert json.loads(capsys.readouterr().out)["latest_model_result"]["content"] == "5"
+    assert json.loads(capsys.readouterr().out)["created"]
+    await runtime.wait_idle(session_id="shared")
+    assert before[-1].content == "5"
     assert (await runtime.inspect(session_id="shared")).history[:-1] == before
     assert len([event for event in before if isinstance(event, ToolResultEvent)]) == 2
     initialize.assert_awaited_once()
@@ -163,7 +169,9 @@ async def test_clients_can_choose_session_models_without_mutating_shared_default
         system_prompt="API instructions",
     )
     await connection.send(session_id="api", content="API input")
+    await runtime.wait_idle(session_id="api")
     await cli.execute(cli.parser().parse_args(["send", "cli", "CLI input"]), connection)
+    await runtime.wait_idle(session_id="cli")
     capsys.readouterr()
     assert [(request.model.name, request.system_prompt) for request in provider.requests] == [
         ("github_copilot/api-model", "API instructions"),
@@ -240,6 +248,7 @@ async def test_cli_and_python_clients_target_multiple_runtimes_with_the_same_ses
             content=f"API input {name}",
             input_id="same-api-input",
         )
+        await runtimes[name].wait_idle(session_id="same-session")
 
     arguments = cli.parser().parse_args(
         [
@@ -254,9 +263,10 @@ async def test_cli_and_python_clients_target_multiple_runtimes_with_the_same_ses
     for name, runtime in runtimes.items():
         assert await cli.execute(arguments, connections[name]) == 0
         report = json.loads(capsys.readouterr().out)
-        assert report["latest_model_result"]["content"] == f"CLI {name}"
-        assert report["admission"]["created"]
+        assert report["created"]
+        await runtime.wait_idle(session_id="same-session")
         session = await runtime.inspect(session_id="same-session")
+        assert session.history[-1].content == f"CLI {name}"
         histories[name] = session.history
         assert [
             event.content for event in session.history if isinstance(event, UserInputEvent)
@@ -279,9 +289,8 @@ async def test_cli_and_python_clients_target_multiple_runtimes_with_the_same_ses
             )
             == 0
         )
-        assert (
-            json.loads(capsys.readouterr().out)["latest_model_result"]["content"] == f"CLI {name}"
-        )
+        assert json.loads(capsys.readouterr().out)["created"]
+        await runtime.wait_idle(session_id="same-session")
         assert (await runtime.inspect(session_id="same-session")).history[:-1] == histories[name]
         assert len(providers[name].requests) == 2
 
@@ -327,13 +336,13 @@ async def test_inquiry_routing_uses_target_runtime_not_session_id_alone(tmp_path
                 cli.parser().parse_args(["send", "same-session", "Add 2 and 3"]),
                 connections[name],
             )
-            == 3
+            == 0
         )
-        report = json.loads(capsys.readouterr().out)
+        assert json.loads(capsys.readouterr().out)["created"]
+        await runtime.wait_idle(session_id="same-session")
+        report = await connections[name].status(session_id="same-session")
         questions[name] = next(
-            call
-            for call in report["active_calls"]
-            if call["kind"] == "tool" and call["start"] is not None
+            call for call in report["calls"] if call["kind"] == "tool" and call["start"] is not None
         )
         runtimes[name], providers[name] = runtime, provider
 
@@ -374,6 +383,7 @@ async def test_inquiry_routing_uses_target_runtime_not_session_id_alone(tmp_path
         result={"answer": False},
     )
     for name, outcome in (("left", "succeeded"), ("right", "failed")):
+        await runtimes[name].wait_idle(session_id="same-session")
         session = await runtimes[name].inspect(session_id="same-session")
         requests = {
             event.call_id: event

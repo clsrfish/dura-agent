@@ -132,7 +132,7 @@ def test_workspace_is_virtual_and_resolves_independent_distribution_members():
 
 
 @pytest.mark.spec("ARC-001", "ARC-002", "ARC-003", "ARC-004")
-@pytest.mark.architecture("Harness", "Service", "Client protocol", "Client")
+@pytest.mark.architecture("Harness", "Service", "Service protocol", "Client")
 @pytest.mark.diagram("architecture/packages.component:dependencies")
 def test_wheels_own_disjoint_files_and_declare_independent_dependencies(wheels):
     """Given wheels, when inspecting payloads, then files and dependencies have distinct owners."""
@@ -233,7 +233,7 @@ assert find_spec("litellm") is None
 
 
 @pytest.mark.spec("ARC-002", "ARC-003", "ARC-004")
-@pytest.mark.architecture("Service", "Client protocol", "Client")
+@pytest.mark.architecture("Service", "Service protocol", "Client")
 @pytest.mark.diagram("architecture/packages.component:dependencies")
 def test_protocol_and_cli_install_without_harness_or_server(wheels, environment):
     """Given protocol and CLI wheels, when installing them, then no Harness or host is needed."""

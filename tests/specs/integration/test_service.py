@@ -146,6 +146,11 @@ async def test_external_event_endpoint_uses_automatic_harness_ingress(make_runti
         ) as admitted,
     ):
         assert admitted.status == 200
+        assert await admitted.json() == {
+            "session_id": "session",
+            "event_id": "external",
+            "created": True,
+        }
     async with asyncio.timeout(10):
         while event not in (await runtime.restore(session_id="session")).history:
             await asyncio.sleep(0.01)
@@ -171,12 +176,21 @@ async def test_rest_resources_preserve_harness_creation_admission_and_final_resu
     runtime, _ = await make_runtime(provider)
     connection = client(await serve({runtime_id: runtime}), runtime_id)
     created = await connection.create(session_id=session_id, model="provider-independent-model")
-    assert created["state"] == "idle"
+    assert set(created) == {
+        "session_id",
+        "version",
+        "config",
+        "metadata",
+        "calls",
+        "pending_inputs",
+    }
+    assert created["version"] == 1 and created["calls"] == []
     with pytest.raises(RequestError) as rejected:
         await connection.create(session_id=session_id, model="replacement")
     assert rejected.value.code == "session_exists"
     result = await connection.send(session_id=session_id, content="work", input_id="input")
-    assert result["latest_model_result"]["content"] == "done"
+    assert result == {"session_id": session_id, "event_id": "input", "created": True}
+    await runtime.wait_idle(session_id=session_id)
     history = await connection.history(session_id=session_id)
     assert all(set(item) == {"index", "recorded_at", "event"} for item in history)
     assert [item["event"]["record"]["type"] for item in history] == [
@@ -189,12 +203,18 @@ async def test_rest_resources_preserve_harness_creation_admission_and_final_resu
     ]
     assert all(item["event"]["version"] == 1 for item in history)
     assert history[1]["event"]["record"]["fields"]["event_id"] == "input"
+    assert history[-1]["event"]["record"]["fields"]["content"] == "done"
+    settled = await connection.status(session_id=session_id)
+    assert set(settled) == set(created)
+    assert settled["calls"] == [] and settled["version"] == len(history)
     retry = await connection.send(session_id=session_id, content="ignored", input_id="input")
-    assert retry["admission"] == {"created": False, "event_id": "input"}
+    assert retry == {"session_id": session_id, "created": False, "event_id": "input"}
     assert await connection.history(session_id=session_id) == history
-    assert await connection.resume(session_id=session_id) == await connection.status(
-        session_id=session_id
-    )
+    receipt = await connection.resume(session_id=session_id, input_id="resume")
+    assert receipt == {"session_id": session_id, "created": True, "event_id": "resume"}
+    await runtime.wait_idle(session_id=session_id)
+    settled = await connection.status(session_id=session_id)
+    assert settled["version"] == len(history) + 1 and settled["calls"] == []
     assert len(provider.requests) == 1
 
 
@@ -239,6 +259,10 @@ async def test_external_tool_receipt_endpoint_preserves_call_identity(
             },
         ) as accepted:
             assert accepted.status == 200
+            receipt = await accepted.json()
+            assert set(receipt) == {"session_id", "event_id", "created"}
+            assert receipt["session_id"] == "session" and receipt["created"]
+    await runtime.wait_idle(session_id="session")
     finished = await runtime.restore(session_id="session")
     from duraagent.harness.domain import ToolResultEvent
 
@@ -252,6 +276,53 @@ async def test_external_tool_receipt_endpoint_preserves_call_identity(
     )
     assert finished.quiescent and finished.calls == {}
     assert len(provider.requests) == 2
+
+
+@pytest.mark.spec("SVC-001", "RUN-009", "SES-005")
+@pytest.mark.diagram("services/protocol/session-interaction.sequence:rest")
+async def test_resource_preserves_all_current_work_without_selecting_display_results(
+    make_runtime, serve, external_tool
+):
+    """Given completed and unfinished current Calls, when queried, then serialize both."""
+    provider = MockModelProvider(
+        [
+            ModelResponse(
+                session_id="template",
+                call_id="template",
+                content="use tool",
+                tool_calls=(ModelToolCall(tool_call_id="external", name="external", arguments={}),),
+            )
+        ]
+    )
+    runtime, _ = await make_runtime(provider, extensions=(external_tool,))
+    await runtime.create_session(session_id="session", metadata={"source": "test"})
+    await runtime.submit_message(session_id="session", content="Work")
+    await runtime.run(session_id="session")
+    expected = await runtime.inspect(session_id="session")
+    connection = client(await serve({"main": runtime}))
+    resource = await connection.status(session_id="session")
+    assert resource["version"] == expected.version and resource["metadata"] == {"source": "test"}
+    assert resource["pending_inputs"] == []
+    assert {call["call_id"] for call in resource["calls"]} == set(expected.calls)
+    assert {call["status"] for call in resource["calls"]} == {"completed", "executing"}
+    for item in resource["calls"]:
+        call = expected.call(item["call_id"])
+        assert set(item) == {
+            "call_id",
+            "kind",
+            "status",
+            "waiting",
+            "request",
+            "start",
+            "result",
+            "attempt_failure",
+            "retry",
+        }
+        assert item["status"] == call.status and item["waiting"] == call.waiting
+        for field in ("request", "start", "result", "attempt_failure", "retry"):
+            event = getattr(call, field)
+            assert item[field] == (json.loads(encode_event(event)) if event is not None else None)
+    assert len(provider.requests) == 1
 
 
 @pytest.mark.spec("SVC-001")
@@ -310,7 +381,7 @@ async def test_clients_share_instances_and_select_other_runtimes_and_services(
         (client(url, "right"), "right"),
         (client(url, "left"), "left"),
     ):
-        assert (await connection.status(session_id="same"))["choices"]["model"]["name"] == model
+        assert (await connection.status(session_id="same"))["config"]["model"]["name"] == model
     with pytest.raises(RequestError) as rejected:
         await client(url, "missing").status(session_id="same")
     assert rejected.value.code == "runtime_not_found"
@@ -326,14 +397,17 @@ async def test_live_subscribers_share_new_events_without_replaying_history(make_
     first, second = client(url), client(url)
     await first.create(session_id="session", model="test")
     await first.send(session_id="session", content="before subscription")
+    await runtime.wait_idle(session_id="session")
     before = await first.history(session_id="session")
     async with second.events(session_id="session") as right:
         async with first.events(session_id="session") as left:
             await first.send(session_id="session", content="shared work")
+            await runtime.wait_idle(session_id="session")
             expected = (await first.history(session_id="session"))[len(before) :]
             assert [await asyncio.wait_for(anext(left), timeout=5) for _ in expected] == expected
             assert [await asyncio.wait_for(anext(right), timeout=5) for _ in expected] == expected
         await second.send(session_id="session", content="after the other client leaves")
+        await runtime.wait_idle(session_id="session")
         remaining = (await second.history(session_id="session"))[len(before) + len(expected) :]
         assert [await asyncio.wait_for(anext(right), timeout=5) for _ in remaining] == remaining
     assert len(provider.requests) == 3
@@ -351,11 +425,13 @@ async def test_reconnecting_client_pulls_missed_history_and_applies_only_new_pus
     async with connection.events(session_id="session"):
         local = await connection.history(session_id="session")
     await connection.send(session_id="session", content="while disconnected")
+    await runtime.wait_idle(session_id="session")
     async with connection.events(session_id="session") as stream:
         restored = await connection.history(session_id="session")
         assert len(restored) > len(local)
         local = restored.copy()
         await connection.send(session_id="session", content="while connected")
+        await runtime.wait_idle(session_id="session")
         expected = await connection.history(session_id="session")
         for _ in expected[len(restored) :]:
             item = await asyncio.wait_for(anext(stream), timeout=5)
@@ -376,8 +452,10 @@ async def test_client_deduplicates_history_and_live_overlap_without_losing_event
     before = await connection.history(session_id="session")
     async with connection.events(session_id="session") as stream:
         await connection.send(session_id="session", content="before history read")
+        await runtime.wait_idle(session_id="session")
         local = await connection.history(session_id="session")
         await connection.send(session_id="session", content="after history read")
+        await runtime.wait_idle(session_id="session")
         expected = await connection.history(session_id="session")
         for _ in expected[len(before) :]:
             item = await asyncio.wait_for(anext(stream), timeout=5)
@@ -408,7 +486,8 @@ async def test_subscription_publishes_admitted_facts_before_their_processing(mak
             await ws.send_json({"type": "authenticate", "token": TOKEN})
             assert await ws.receive_json(timeout=5) == {"type": "checkpoint", "cursor": 0}
             pending = await connection.send(session_id="session", content="work", input_id="input")
-            assert pending["state"] == "pending" and provider.requests == []
+            assert pending == {"session_id": "session", "event_id": "input", "created": True}
+            assert provider.requests == []
             event = await ws.receive_json(timeout=5)
             assert event["type"] == "event" and event["item"]["index"] == 1
             assert event["item"]["event"]["record"]["type"] == "UserInputEvent"
@@ -440,13 +519,15 @@ async def test_live_subscription_rejects_query_parameters(make_runtime, serve, q
         assert frame["type"] == "error" and frame["error"]["code"] == "invalid_request"
 
 
-@pytest.mark.spec("SVC-004", "SVC-002")
+@pytest.mark.spec("SVC-001", "SVC-004", "SVC-002")
 @pytest.mark.diagram(
     "services/protocol/session-interaction.sequence:failure",
     "services/protocol/session-interaction.sequence:routing",
 )
-async def test_disconnect_does_not_cancel_shared_harness_execution(make_runtime, serve):
-    """Given a running Call, when its HTTP client disconnects, then shared execution continues."""
+async def test_admission_returns_before_execution_and_client_disconnect_does_not_cancel_it(
+    make_runtime, serve
+):
+    """Given a blocked model, when admitting input, then reply and disconnect before completion."""
     entered, release = asyncio.Event(), asyncio.Event()
     requests = []
 
@@ -460,41 +541,48 @@ async def test_disconnect_does_not_cancel_shared_harness_execution(make_runtime,
     runtime, _ = await make_runtime(Provider())
     connection = client(await serve({"main": runtime}))
     await connection.create(session_id="session", model="test")
-    sending = asyncio.create_task(
-        connection.send(session_id="session", content="work", input_id="input")
-    )
     try:
+        async with ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as http:
+            async with asyncio.timeout(5):
+                async with http.post(
+                    connection.session_url("session") + "/messages",
+                    json={"content": "work", "input_id": "input"},
+                ) as response:
+                    assert response.status == 200
+                    receipt = await response.json()
+            assert receipt == {"session_id": "session", "event_id": "input", "created": True}
         await asyncio.wait_for(entered.wait(), timeout=5)
-        assert (await connection.status(session_id="session"))["state"] == "pending"
-        sending.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await sending
+        resource = await connection.status(session_id="session")
+        assert len(resource["calls"]) == 1
+        assert resource["calls"][0]["status"] == "executing"
+        assert resource["calls"][0]["result"] is None
+        assert not release.is_set()
+        history = await connection.history(session_id="session")
+        assert history[1]["event"]["record"]["fields"]["event_id"] == receipt["event_id"]
     finally:
         release.set()
-
-    async def completed():
-        while True:
-            view = await connection.status(session_id="session")
-            if view["state"] == "idle":
-                return view
-            await asyncio.sleep(0.01)
-
-    result = await asyncio.wait_for(completed(), timeout=5)
-    assert result["latest_model_result"]["content"] == "done"
+    await asyncio.wait_for(runtime.wait_idle(session_id="session"), timeout=5)
+    history = await connection.history(session_id="session")
+    assert history[-1]["event"]["record"]["fields"]["content"] == "done"
     assert len(requests) == 1
 
 
 @pytest.mark.spec("SVC-004")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:failure")
 async def test_internal_failure_is_logged_and_is_not_a_successful_response(
-    make_runtime, serve, caplog
+    make_runtime, serve, caplog, monkeypatch
 ):
     """Given an internal error, when crossing HTTP, then return a logged fault, not success."""
-    runtime, _ = await make_runtime(MockModelProvider([ValueError("private diagnostic")]))
+    from unittest.mock import AsyncMock
+
+    runtime, store = await make_runtime(MockModelProvider([]))
     connection = client(await serve({"main": runtime}))
     await connection.create(session_id="session", model="test")
+    monkeypatch.setattr(
+        store, "read_snapshot", AsyncMock(side_effect=ValueError("private diagnostic"))
+    )
     with pytest.raises(ServiceError) as failure:
-        await connection.send(session_id="session", content="work")
+        await connection.status(session_id="session")
     assert "HTTP 500" in str(failure.value) and "private diagnostic" not in str(failure.value)
     assert "Service operation failed" in caplog.text and "private diagnostic" in caplog.text
 
@@ -512,8 +600,10 @@ async def test_request_failure_is_visible_in_history_and_live_events_without_com
     await connection.create(session_id="session", model="test")
     before = await connection.history(session_id="session")
     async with connection.events(session_id="session") as stream:
-        with pytest.raises(ServiceError):
-            await connection.send(session_id="session", content="Work")
+        receipt = await connection.send(session_id="session", content="Work")
+        assert receipt["created"]
+        with pytest.raises(TimeoutError, match="timed out"):
+            await runtime.wait_idle(session_id="session")
         history = await connection.history(session_id="session")
         pushed = [await asyncio.wait_for(anext(stream), timeout=5) for _ in history[len(before) :]]
     assert pushed == history[len(before) :]
@@ -620,4 +710,4 @@ async def test_real_cli_process_uses_service_without_loading_harness(make_runtim
             process.kill()
             await process.wait()
     assert process.returncode == 0, error.decode()
-    assert json.loads(output)["choices"]["model"]["name"] == "test"
+    assert json.loads(output)["config"]["model"]["name"] == "test"

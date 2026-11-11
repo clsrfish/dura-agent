@@ -13,13 +13,15 @@ from duraagent.services.protocol import (
     ERROR_STATUS,
     HISTORY_ITEM_SCHEMA,
     HISTORY_SCHEMA,
+    INPUT_RECEIPT_SCHEMA,
     SESSION_SCHEMA,
     HistoryItem,
+    InputReceipt,
     Json,
     Outcome,
     RequestError,
     RequestErrorCode,
-    SessionView,
+    SessionResource,
     load_json,
 )
 
@@ -67,7 +69,7 @@ class HttpConnection:
     def session_url(self, session_id: str) -> str:
         return f"{self._root}/{_segment(session_id)}"
 
-    async def _request(self, method: str, url: str, *, body=None, history=False):
+    async def _request(self, method: str, url: str, *, body=None, schema=SESSION_SCHEMA):
         async with (
             ClientSession(timeout=ClientTimeout(total=None, sock_connect=30)) as client,
             client.request(
@@ -84,7 +86,7 @@ class HttpConnection:
                 _reject(error, f"HTTP {response.status}")
             if response.status not in {200, 201}:
                 raise ServiceError(f"Unexpected HTTP status: {response.status}")
-            Draft202012Validator(HISTORY_SCHEMA if history else SESSION_SCHEMA).validate(payload)
+            Draft202012Validator(schema).validate(payload)
             return payload
 
     @asynccontextmanager
@@ -134,9 +136,9 @@ class HttpConnection:
         model: str,
         system_prompt: str = "",
         reasoning_effort: str | None = None,
-    ) -> SessionView:
+    ) -> SessionResource:
         return cast(
-            SessionView,
+            SessionResource,
             await self._request(
                 "POST",
                 self._root,
@@ -155,28 +157,30 @@ class HttpConnection:
         session_id: str,
         content: str,
         input_id: str | None = None,
-    ) -> SessionView:
+    ) -> InputReceipt:
         return cast(
-            SessionView,
+            InputReceipt,
             await self._request(
                 "POST",
                 self.session_url(session_id) + "/messages",
                 body={"content": content, "input_id": input_id},
+                schema=INPUT_RECEIPT_SCHEMA,
             ),
         )
 
-    async def resume(self, *, session_id: str, input_id: str | None = None) -> SessionView:
+    async def resume(self, *, session_id: str, input_id: str | None = None) -> InputReceipt:
         return cast(
-            SessionView,
+            InputReceipt,
             await self._request(
                 "POST",
                 self.session_url(session_id) + "/continuations",
                 body={} if input_id is None else {"input_id": input_id},
+                schema=INPUT_RECEIPT_SCHEMA,
             ),
         )
 
-    async def status(self, *, session_id: str) -> SessionView:
-        return cast(SessionView, await self._request("GET", self.session_url(session_id)))
+    async def status(self, *, session_id: str) -> SessionResource:
+        return cast(SessionResource, await self._request("GET", self.session_url(session_id)))
 
     async def history(self, *, session_id: str) -> list[HistoryItem]:
         return cast(
@@ -184,17 +188,18 @@ class HttpConnection:
             await self._request(
                 "GET",
                 self.session_url(session_id) + "/history",
-                history=True,
+                schema=HISTORY_SCHEMA,
             ),
         )
 
-    async def submit_event(self, *, session_id: str, event: dict[str, Json]) -> SessionView:
+    async def submit_event(self, *, session_id: str, event: dict[str, Json]) -> InputReceipt:
         return cast(
-            SessionView,
+            InputReceipt,
             await self._request(
                 "POST",
                 self.session_url(session_id) + "/events",
                 body={"event": event},
+                schema=INPUT_RECEIPT_SCHEMA,
             ),
         )
 
@@ -205,12 +210,13 @@ class HttpConnection:
         call_id: str,
         result: Json,
         outcome: Outcome = "succeeded",
-    ) -> SessionView:
+    ) -> InputReceipt:
         return cast(
-            SessionView,
+            InputReceipt,
             await self._request(
                 "POST",
                 self.session_url(session_id) + f"/calls/{_segment(call_id)}/receipts",
                 body={"outcome": outcome, "result": result},
+                schema=INPUT_RECEIPT_SCHEMA,
             ),
         )

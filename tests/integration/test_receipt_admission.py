@@ -1,4 +1,5 @@
 import asyncio
+import json
 from dataclasses import replace
 from datetime import UTC, datetime
 from threading import Barrier
@@ -54,9 +55,8 @@ async def waiting(tmp_path, monkeypatch):
     endpoint = RuntimeEndpoint(runtime)
     try:
         await endpoint.create(session_id="session", model="github_copilot/model")
-        assert (await endpoint.send(session_id="session", content="Add 2 and 3"))[
-            "state"
-        ] == "waiting"
+        assert (await endpoint.send(session_id="session", content="Add 2 and 3"))["created"]
+        await runtime.wait_idle(session_id="session")
         session = await runtime.inspect(session_id="session")
         inquiry = next(
             call
@@ -138,7 +138,13 @@ async def test_console_remains_connected_after_receipt_conflict(waiting, capsys)
     await console.run({"shared": RuntimeEndpoint(runtime)}, commands())
     output = capsys.readouterr()
     assert "[invalid_request]" in output.err
-    assert output.out.count('"state": "waiting"') == 2
+    receipt, end = json.JSONDecoder().raw_decode(output.out)
+    resource = json.loads(output.out[end:])
+    assert receipt["created"] and receipt["session_id"] == "session"
+    assert any(call["call_id"] == inquiry.request.call_id for call in resource["calls"])
+    assert resource["pending_inputs"] == [
+        {"event_id": receipt["event_id"], "type": "ToolReportedEvent"}
+    ]
     pending = await store.pending_inputs(session_id="session")
     assert len(pending) == 1 and pending[0].report.result == {"answer": True}
     assert effects == []

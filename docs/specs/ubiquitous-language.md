@@ -122,7 +122,7 @@ workspace directory names use hyphens, such as `duraagent-harness`.
 | Session repository | Domain-owned persistence contract for atomic Session creation and detached, ordered committed history. Execution-specific transactions extend it through runtime ports; it is not a repository for individual Calls. | ARC-001 |
 | Infrastructure adapter | An implementation of a Harness port, composed outside the Harness by the Service or another embedding application. | ARC-001, ARC-002 |
 | Service | `duraagent.services`: hosts Harness instances, composes adapters, and owns the client-facing RESTful and WebSocket boundary. It delegates agent semantics to the Harness. | ARC-002 |
-| Client protocol | Service-owned resource operations, wire data and errors, and WebSocket interaction rules. It is not the Harness's Python API or an in-process Runtime Protocol. | ARC-002, ARC-003 |
+| Service protocol | Service-owned resource operations, wire data, admission receipts, errors and Event delivery rules. It defines neither client read models nor user interaction flows, and is not the Harness's Python API. | ARC-002, ARC-003 |
 | Client | CLI, web, desktop or another presentation/integration implementation using the Service's client protocol, not Harness objects or infrastructure ports. | ARC-003 |
 | Client connection | A Client's transport relationship with a Service; it is not a domain Session, Call or execution lease. | ARC-003 |
 | Concrete extension | An independently distributed implementation of Harness extension contracts, selected by its host rather than installed by Harness. | ARC-004 |
@@ -153,11 +153,14 @@ Schema references resolve locally; domain validation does not retrieve remote re
 ### ARC-002 — Service ownership and delegation
 
 The Service MUST depend inward on the Harness, compose infrastructure adapters and own
-the RESTful + WebSocket client protocol. Hosting, transport routing and projection
-of Harness results belong here; domain transitions, execution authority and recovery
+the RESTful + WebSocket Service protocol. Hosting, transport routing and serialization
+of Harness resources belong here; domain transitions, execution authority and recovery
 MUST NOT be reimplemented in transport handlers. The Service MUST NOT import a
 concrete Client. Shared protocol data MUST be usable without importing the
 Service's runtime, Harness objects or concrete infrastructure.
+The same boundary applies semantically: protocol data MUST be defined by Service
+capabilities, not client display models, answer selection or interaction sequences.
+Client interpretations MUST NOT flow inward through the shared protocol package.
 
 Service use cases belong to `duraagent.services.application`; transport-independent
 result and error contracts live in `duraagent.services.protocol.contracts`.
@@ -176,7 +179,7 @@ An in-process facade is not evidence that these transports have been implemented
 
 ### ARC-003 — Clients use the Service contract
 
-Clients MUST depend on the Service's client protocol, not on Harness Runtime/Session
+Clients MUST depend on the Service protocol, not on Harness Runtime/Session
 objects, Harness ports, service internals or concrete infrastructure. CLI is one
 Client, not the Service composition root. A Client may connect to several Services;
 several Clients may use one Service and its hosted Harness instances. Transport
@@ -274,8 +277,8 @@ uncertainty state or a domain confirmation command.
 
 In particular, a Session is not an HTTP/WebSocket connection; a Call is not an
 HTTP request; and a Final result is not a successful transport response.
-`SessionView` is a Service projection, not an additional Session aggregate or
-persisted domain status. A Service request rejection is distinct from a failed
+`SessionResource` serializes the aggregate's current data, not a client read model
+or an additional Session status. A Service request rejection is distinct from a failed
 Model/Tool Call. Harness post-commit observation is best-effort (EXT-006), not an
 implicit WebSocket delivery or replay guarantee.
 
@@ -1258,38 +1261,55 @@ The v1 baseline uses REST for commands/queries and WebSocket for newly committed
 Events. It does not expose a second agent engine, arbitrary remote method
 invocation, token streaming, runtime scheduler controls or cancellation commands.
 Automatic activation is a Harness guarantee hosted by Service, not a client command.
+The protocol belongs to Service capabilities, independently of any client.
+Services and Clients may both depend on it; it MUST NOT define presentation
+summaries, conversation-answer selection or user interaction flows. Clients own
+those interpretations and any decision to wait, refresh, retry or reconnect.
 
 ### SVC-001 — REST resources preserve Harness semantics
 
 All paths below start with `/v1/runtimes/{runtime}/sessions`. Path identifiers are
 URL-encoded strings. POST bodies MUST be finite JSON objects with the declared
 fields; unknown fields, duplicate keys and wrong types are rejected before Harness
-admission. Session responses use `SessionView`; history returns `HistoryItem[]`.
+admission. Creation and inspection return `SessionResource`; input submission
+returns `InputReceipt`; history returns `HistoryItem[]`.
 The machine-readable request/response shapes are in `duraagent.services.protocol`.
-Final-answer and historical outcome fields MUST remain available after current
-Call entities retire; these are projections of the complete facts, not queries
-that require retaining historical Calls inside Session.
+`SessionResource` contains `session_id`, the committed fact-count `version`, fixed
+`config`, `metadata`, current-work `calls` and pending-input identity/type
+references. Calls include their identities, domain status and derived-work waiting
+relation, request, start, result, latest attempt failure and retry arrangement.
+Completed Calls retained by the current work segment MUST also be represented;
+retirement removes them from this resource, not from history. Configuration,
+Calls, version and pending dispositions MUST come from one coherent snapshot.
+This resource MUST NOT collapse domain progress, execution residency and previous
+outcomes into a synthetic Session state or select a "latest answer".
+Historical results remain available through complete history.
+
+`InputReceipt` contains exactly `session_id`, `event_id` and `created`. It confirms
+durable admission, not processing or Call success. Every input operation, including
+resume, returns the accepted identity; duplicate admission returns the original
+identity with `created=false`. The response MUST NOT wait for a processing turn,
+model invocation, tool execution or idle boundary.
 
 | Method and suffix | Body | Result |
 | --- | --- | --- |
 | `POST` collection (no trailing slash) | `session_id`, `model`; optional `system_prompt`, `reasoning_effort` | 201, strict creation |
 | `GET /{session_id}` | None | 200, coherent state inspection |
 | `GET /{session_id}/history` | None | 200, all accepted Events with zero-based `index`, `recorded_at`, `event` |
-| `POST /{session_id}/messages` | `content`; optional `input_id` | 200, admission plus Harness advancement |
-| `POST /{session_id}/events` | `event` (versioned Input event encoding) | 200, durable admission plus automatic activation; not arbitrary domain-event injection |
-| `POST /{session_id}/continuations` | Optional `input_id` | 200, admit a ResumeRequestedEvent and activate without a new prompt |
-| `POST /{session_id}/calls/{call_id}/receipts` | `outcome`, `result` | 200, ordinary Tool response admission and advancement |
+| `POST /{session_id}/messages` | `content`; optional `input_id` | 200, InputReceipt |
+| `POST /{session_id}/events` | `event` (versioned Input event encoding) | 200, InputReceipt; not arbitrary domain-event injection |
+| `POST /{session_id}/continuations` | Optional `input_id` | 200, InputReceipt for a ResumeRequestedEvent |
+| `POST /{session_id}/calls/{call_id}/receipts` | `outcome`, `result` | 200, InputReceipt for an ordinary Tool response |
 
 Expected rejections use `{"error":{"code":...,"message":...}}`: invalid request
 400, missing Runtime/Session 404, and state/binding/execution conflicts 409.
-Authentication uses 401. HTTP 200 MUST NOT imply a successful Final result:
-`pending`, `waiting` and `failed` are valid response states. Recovery diagnostics
-are execution-layer information, not a fourth Call status.
+Authentication uses 401. HTTP 200 MUST NOT imply a successful Final result.
+Recovery diagnostics are execution-layer information, not a fourth Call status.
 An `input_id` retries the same admission without replacing its first payload.
-Clients MUST NOT automatically retry mutations. Inquiry responses use the ordinary
+Inquiry responses use the ordinary
 receipt endpoint; no core question-answer or domain confirmation endpoint is required.
-HTTP handlers may await the operation's normal response boundary, but automatic
-execution belongs to the started Runtime and survives disconnection. The
+Automatic execution belongs to the started Runtime, separately from the admission
+response, and survives disconnection. The
 continuations endpoint is explicit durable resume input, not a volatile activation
 hint. Its optional `input_id` deduplicates retries; a new request without that field
 receives a fresh event identity. It is one way to continue after a turn limit;
@@ -1325,16 +1345,10 @@ transient model tokens. It includes admitted input/report facts even while their
 processing is pending, and known failure/retry facts without Call completion.
 Each connection has an independent delivery position.
 
-Clients MUST maintain their own local read model. On initial connection or
-reconnection, establish the subscription and receive its initial checkpoint
-**before** querying REST history. Buffer incoming Events during that query,
-rebuild or catch up local state from history, then apply subsequent pushes in order.
-The overlap MUST be deduplicated by position/Event identity; a position gap requires
-explicit history catch-up rather than silently advancing local state. The Python
-client's `events(...)` async context manager waits for readiness before yielding
-the live iterator, so callers can query history inside that context without a
-subscription gap. Pending-processing dispositions are queried separately; their corresponding
-received facts are already in history.
+History positions and Event identities identify overlap between a history response
+and live delivery. The protocol does not prescribe a client read model, display
+order, local persistence or reconnect workflow. Pending-processing dispositions
+are queried separately; their corresponding received facts are already in history.
 
 Reconnection starts at the current tail; the server does not replay missed Events
 or persist client synchronization progress. REST history remains available for
@@ -1347,15 +1361,18 @@ closes subscriptions with 1001; clients decide whether and when to reconnect.
 
 ### SVC-004 — Transport failure is not agent completion
 
-Unexpected handler/execution failures MUST be logged by the Service and returned
+Unexpected request-handler failures MUST be logged by the Service and returned
 as HTTP 500 `internal_error`, without putting private exception diagnostics in
-that response. Cancellation is not converted into success. Disconnecting an HTTP
+that response. Background execution failures MUST remain logged and observable
+through durable facts and current Call data under RUN-013; they MUST NOT change
+a successful admission into an HTTP execution failure. Cancellation is not converted
+into success. Disconnecting an HTTP
 client MUST NOT itself cancel an admitted Harness run; the Service runner disables
 handler cancellation on disconnect. The Harness remains responsible for durable
-outcomes and interruption recovery. Inspect after an ambiguous response; a lost
+outcomes and interruption recovery. A lost
 HTTP reply does not undo admission or effects. Shutdown drains HTTP handlers for
 up to 30 seconds in the standalone host, then Harness interruption/recovery rules
-apply. No automatic replay of side-effecting requests is introduced.
+apply. Transport does not replay side-effecting requests.
 
 ### SVC-005 — Local, explicit host authority
 

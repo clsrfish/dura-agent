@@ -1,9 +1,8 @@
-"""Transport-independent service results and expected request rejections."""
+"""Service resource representations, durable admission receipts and request errors."""
 
-from typing import Literal, NotRequired, TypedDict
+from typing import Literal, TypedDict
 
 type Json = bool | int | float | str | list[Json] | dict[str, Json] | None
-type SessionState = Literal["idle", "pending", "waiting", "failed"]
 type Outcome = Literal["succeeded", "failed"]
 type RequestErrorCode = Literal[
     "unauthorized",
@@ -16,7 +15,7 @@ type RequestErrorCode = Literal[
 ]
 
 
-class RequestErrorView(TypedDict):
+class RequestErrorData(TypedDict):
     code: RequestErrorCode
     message: str
 
@@ -29,57 +28,53 @@ class RequestError(RuntimeError):
         self.message = message
         super().__init__(f"[{code}] {message}")
 
-    def as_dict(self) -> RequestErrorView:
+    def as_dict(self) -> RequestErrorData:
         return {"code": self.code, "message": self.message}
 
 
-class ModelView(TypedDict):
+class ModelConfiguration(TypedDict):
     name: str
     reasoning_effort: str | None
     context_window_tokens: int | None
 
 
-class ChoicesView(TypedDict):
+class SessionConfiguration(TypedDict):
     system_prompt: str
-    model: ModelView
+    model: ModelConfiguration
     max_operations_per_run: int
     tools: list[str] | None
 
 
-class PendingInputView(TypedDict):
+class InputReference(TypedDict):
     event_id: str
     type: str
 
 
-class ActiveCallView(TypedDict):
+class CallResource(TypedDict):
     call_id: str
     kind: str
     status: str
     waiting: bool
     request: dict[str, Json]
     start: dict[str, Json] | None
+    result: dict[str, Json] | None
+    attempt_failure: dict[str, Json] | None
+    retry: dict[str, Json] | None
 
 
-class ModelResultView(TypedDict):
-    call_id: str
-    outcome: str
-    content: str | None
-    error: str | None
-
-
-class AdmissionView(TypedDict):
+class InputReceipt(TypedDict):
+    session_id: str
     created: bool
     event_id: str
 
 
-class SessionView(TypedDict):
+class SessionResource(TypedDict):
     session_id: str
-    choices: ChoicesView
-    state: SessionState
-    pending_inputs: list[PendingInputView]
-    active_calls: list[ActiveCallView]
-    latest_model_result: ModelResultView | None
-    admission: NotRequired[AdmissionView]
+    version: int
+    config: SessionConfiguration
+    metadata: dict[str, Json]
+    pending_inputs: list[InputReference]
+    calls: list[CallResource]
 
 
 class HistoryItem(TypedDict):

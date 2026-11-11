@@ -39,13 +39,13 @@ def parser() -> argparse.ArgumentParser:
     create.add_argument("--model", required=True, type=_model_name)
     create.add_argument("--system-prompt", default="")
     create.add_argument("--reasoning-effort")
-    send = commands.add_parser("send", help="Admit a message and run the existing Session")
+    send = commands.add_parser("send", help="Durably admit a message without waiting for execution")
     send.add_argument("session")
     send.add_argument("message")
     send.add_argument("--input-id", help="Stable identity for idempotent submission")
     for name, help_text in (
         ("resume", "Continue existing work without submitting a new message"),
-        ("status", "Inspect choices and pending Calls, including inquiry executions"),
+        ("status", "Inspect configuration, current Calls and pending input dispositions"),
         ("history", "Read accepted Event history"),
     ):
         command = commands.add_parser(name, help=help_text)
@@ -99,9 +99,7 @@ async def execute(args: argparse.Namespace, connection: RuntimeProtocol) -> int:
             code="invalid_request", message=f"Unsupported client command: {args.command}"
         )
     _print(report)
-    if report["state"] == "failed":
-        return 1
-    return 0 if report["state"] == "idle" else 3
+    return 0
 
 
 async def run(args: argparse.Namespace) -> int:

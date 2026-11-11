@@ -121,7 +121,7 @@ def test_builtin_does_not_depend_on_service_or_clients():
 
 
 @pytest.mark.spec("ARC-002")
-@pytest.mark.architecture("Service", "Infrastructure adapter", "Client protocol")
+@pytest.mark.architecture("Service", "Infrastructure adapter", "Service protocol")
 @pytest.mark.diagram("architecture/layers.component:service")
 def test_service_and_protocol_do_not_import_outer_implementations():
     """Given Service and protocol imports, when checked, then dependencies stay inward."""
@@ -142,11 +142,11 @@ def test_service_and_protocol_do_not_import_outer_implementations():
             or within(name, "aiohttp")
             or within(name, "litellm")
         }
-        assert not forbidden, f"Client protocol loads implementation objects: {path}: {forbidden}"
+        assert not forbidden, f"Service protocol loads implementation objects: {path}: {forbidden}"
 
 
 @pytest.mark.spec("ARC-002")
-@pytest.mark.architecture("Service", "Client protocol", "Infrastructure adapter")
+@pytest.mark.architecture("Service", "Service protocol", "Infrastructure adapter")
 @pytest.mark.diagram("architecture/layers.component:service")
 def test_service_application_is_independent_of_interfaces_and_concrete_adapters():
     """Given service use cases, when checking dependencies, then only inward contracts are used."""
@@ -169,7 +169,7 @@ def test_service_application_is_independent_of_interfaces_and_concrete_adapters(
 
 
 @pytest.mark.spec("ARC-003")
-@pytest.mark.architecture("Client", "Client protocol", "Client connection")
+@pytest.mark.architecture("Client", "Service protocol", "Client connection")
 @pytest.mark.diagram("architecture/layers.component:clients")
 @pytest.mark.parametrize(
     ("root", "package"),

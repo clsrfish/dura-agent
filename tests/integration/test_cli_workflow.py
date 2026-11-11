@@ -14,6 +14,7 @@ import httpx
 import pytest
 
 from duraagent.harness.domain import (
+    ModelResultEvent,
     ModelSettings,
     ModelToolCall,
     ResumeRequestedEvent,
@@ -21,6 +22,7 @@ from duraagent.harness.domain import (
     SessionChoices,
     ToolCallRequestEvent,
     ToolResultEvent,
+    TurnLimitReachedEvent,
 )
 from duraagent.harness.extensions.api import BoundTool, CallContributions, Extension, ToolDefinition
 from duraagent.harness.extensions.builtin import builtin
@@ -109,17 +111,17 @@ def test_create_send_and_idempotent_resume_use_fixed_choices(invoke, store, prov
         "--reasoning-effort",
         "low",
     )
-    assert code == 0 and not error and report["state"] == "idle"
+    assert code == 0 and not error and report["calls"] == [] and report["version"] == 1
     code, _, error = invoke("create", "demo", "--model", "github_copilot/another")
     assert code == 1 and "already exists" in error
     responses.append({"content": "5"})
     code, report, error = invoke("send", "demo", "2 + 3?", "--input-id", "message-1")
     assert code == 0 and not error
-    assert report["latest_model_result"]["content"] == "5"
-    assert report["admission"] == {"created": True, "event_id": "message-1"}
+    assert report == {"session_id": "demo", "created": True, "event_id": "message-1"}
+    assert restored(store).history[-1].content == "5"
     original = restored(store).history
     code, report, _ = invoke("send", "demo", "ignored replacement", "--input-id", "message-1")
-    assert code == 0 and not report["admission"]["created"]
+    assert code == 0 and not report["created"]
     assert invoke("resume", "demo", "--input-id", "resume-1")[0] == 0
     assert restored(store).history[:-1] == original
     assert isinstance(restored(store).history[-1], ResumeRequestedEvent)
@@ -158,10 +160,11 @@ def test_lease_competition_reports_pending_admission(invoke, store, provider):
     invoke("create", "demo", "--model", MODEL)
     assert asyncio.run(store.acquire_run(session_id="demo", owner="other", lease_seconds=60))
     code, report, _ = invoke("send", "demo", "queued", "--input-id", "queued")
-    assert code == 3 and report["state"] == "pending"
-    assert report["pending_inputs"] == [{"event_id": "queued", "type": "UserInputEvent"}]
+    assert code == 0 and report == {"session_id": "demo", "event_id": "queued", "created": True}
     assert requests == []
-    assert invoke("status", "demo")[1]["state"] == "pending"
+    assert invoke("status", "demo")[1]["pending_inputs"] == [
+        {"event_id": "queued", "type": "UserInputEvent"}
+    ]
     asyncio.run(store.release_run(session_id="demo", owner="other"))
     responses.append({"content": "done"})
     assert invoke("resume", "demo")[0] == 0
@@ -217,14 +220,14 @@ def test_inquiry_receipts_preserve_protocol_and_resume(
     )
     invoke(*flags, "create", "demo", "--model", MODEL)
     code, report, _ = invoke(*flags, "send", "demo", "work")
-    assert code == 3 and report["state"] == "waiting" and not requests
+    assert code == 0 and report["created"] and not requests
+    report = invoke(*flags, "status", "demo")[1]
     inquiry = next(
-        call
-        for call in report["active_calls"]
-        if call["kind"] == "tool" and call["start"] is not None
+        call for call in report["calls"] if call["kind"] == "tool" and call["start"] is not None
     )
     assert inquiry["start"]["record"]["fields"]["call_id"] == inquiry["call_id"]
-    assert invoke(*flags, "resume", "demo")[1]["active_calls"] == report["active_calls"]
+    assert invoke(*flags, "resume", "demo")[1]["created"]
+    assert invoke(*flags, "status", "demo")[1]["calls"] == report["calls"]
     code, _, error = invoke(*flags, "receipt", "demo", "absent", '{"answer":true}')
     assert code == 1 and "[invalid_request]" in error
     responses.append({"content": "approved"})
@@ -235,9 +238,9 @@ def test_inquiry_receipts_preserve_protocol_and_resume(
         inquiry["call_id"],
         json.dumps({"answer": approved}),
     )
-    assert code == (0 if approved else 1)
-    assert report["state"] == ("idle" if approved else "failed")
-    assert report["active_calls"] == [] and len(requests) == int(approved)
+    assert code == 0 and report["created"]
+    assert restored(store).quiescent and len(requests) == int(approved)
+    assert restored(store).history[-1].outcome == ("succeeded" if approved else "failed")
     answer = next(
         event
         for event in restored(store).history
@@ -251,7 +254,7 @@ def test_inquiry_receipts_preserve_protocol_and_resume(
         inquiry["call_id"],
         json.dumps({"answer": approved}),
     )[1]
-    assert retry["admission"]["created"] is False
+    assert retry["created"] is False
 
 
 def test_inspection_does_not_load_capabilities_but_execution_requires_binding(
@@ -281,11 +284,12 @@ def test_incomplete_model_report_fails_without_exposing_partial_output(invoke, s
     invoke("create", "demo", "--model", MODEL)
     responses.append({"content": "partial", "stop_reason": "length"})
     code, report, _ = invoke("send", "demo", "work")
-    assert code == 1
+    assert code == 0 and report["created"]
     report = invoke("status", "demo")[1]
-    assert report["state"] == "failed" and report["active_calls"] == []
-    assert report["latest_model_result"]["content"] is None
-    assert invoke("resume", "demo")[0] == 1
+    assert report["calls"] == []
+    assert restored(store).history[-1].content is None
+    assert restored(store).history[-1].outcome == "failed"
+    assert invoke("resume", "demo")[0] == 0
     assert len(requests) == 1
 
 
@@ -312,12 +316,15 @@ def test_after_policy_recovery_reuses_known_staged_result(
     invoke(*flags, "create", "demo", "--model", MODEL)
     provider[1].append({"content": "authoritative"})
     code, _, error = invoke(*flags, "send", "demo", "work")
-    assert code == 1 and "Internal service failure" in error
+    assert code == 0
     assert restored(store).active_call.result is None
     BrokenAfter.broken = False
     code, report, error = invoke(*flags, "resume", "demo")
     assert code == 0 and not error
-    assert report["latest_model_result"]["content"] == "authoritative"
+    result = next(
+        event for event in reversed(restored(store).history) if isinstance(event, ModelResultEvent)
+    )
+    assert report["created"] and result.content == "authoritative"
     assert len(provider[0]) == 1
 
 
@@ -359,7 +366,7 @@ def tool_response():
     }
 
 
-def test_operation_bound_reports_idle_and_requires_fresh_input(
+def test_operation_bound_preserves_work_and_requires_fresh_input(
     invoke, store, provider, install_extension
 ):
     effects = []
@@ -388,7 +395,8 @@ def test_operation_bound_reports_idle_and_requires_fresh_input(
     asyncio.run(create())
     provider[1].extend([tool_response(), {"content": "5"}])
     code, report, _ = invoke(*flags, "send", "demo", "add")
-    assert code == 0 and report["state"] == "idle" and report["active_calls"] == []
+    assert code == 0 and report["created"]
+    assert isinstance(restored(store).history[-1], TurnLimitReachedEvent)
     assert effects == []
     assert invoke(*flags, "resume", "demo")[0] == 0
     assert effects == [4]
@@ -422,10 +430,10 @@ def test_lost_tool_reply_retries_the_same_execution_without_repeating_the_effect
     )
     invoke(*flags, "create", "demo", "--model", MODEL)
     provider[1].extend([tool_response(), {"content": "5"}])
-    code, _, error = invoke(*flags, "send", "demo", "add")
-    assert code == 1 and "Internal service failure" in error
+    code, _, _ = invoke(*flags, "send", "demo", "add")
+    assert code == 0
     code, report, _ = invoke(*flags, "resume", "demo")
-    assert code == 0 and report["latest_model_result"]["content"] == "5"
+    assert code == 0 and report["created"] and restored(store).history[-1].content == "5"
     assert effects == [4] and len(provider[0]) == 2
     assert len(call_ids) == 2 and len(set(call_ids)) == 1
 
@@ -458,10 +466,10 @@ def test_invalid_extension_fails_before_store_creation(
 def test_provider_failure_is_durable_and_new_input_can_continue(invoke, store, provider):
     invoke("create", "demo", "--model", MODEL)
     provider[1].append(ValueError("Protocol error"))
-    code, _, error = invoke("send", "demo", "fail", "--input-id", "failed-message")
-    assert code == 1 and "Internal service failure" in error
+    code, _, _ = invoke("send", "demo", "fail", "--input-id", "failed-message")
+    assert code == 0
     before = restored(store).history
-    assert invoke("resume", "demo")[0] == 1
+    assert invoke("resume", "demo")[0] == 0
     assert restored(store).history[:-1] == before and len(provider[0]) == 1
     provider[1].append({"content": "recovered"})
     assert invoke("send", "demo", "try again", "--input-id", "new-message")[0] == 0
@@ -526,5 +534,6 @@ def test_module_entrypoint_restores_completed_history_in_a_new_process(invoke, s
     ]
     result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout)["latest_model_result"]["content"] == "persisted"
+    assert json.loads(result.stdout)["created"]
+    assert before[-1].content == "persisted"
     assert restored(store).history[:-1] == before

@@ -1,52 +1,49 @@
-"""Service-owned client contracts, independent of Harness and host implementation objects."""
+"""Service-owned wire contracts, independent of clients and Harness implementation objects."""
 
 import json
 from typing import Any, Protocol
 
 from .contracts import (
-    ActiveCallView,
-    AdmissionView,
-    ChoicesView,
+    CallResource,
     HistoryItem,
+    InputReceipt,
+    InputReference,
     Json,
-    ModelResultView,
-    ModelView,
+    ModelConfiguration,
     Outcome,
-    PendingInputView,
     RequestError,
     RequestErrorCode,
-    RequestErrorView,
-    SessionState,
-    SessionView,
+    RequestErrorData,
+    SessionConfiguration,
+    SessionResource,
 )
 
 __all__ = [
     "ERROR_STATUS",
     "HISTORY_ITEM_SCHEMA",
     "HISTORY_SCHEMA",
+    "INPUT_RECEIPT_SCHEMA",
     "REQUEST_SCHEMAS",
     "SESSION_SCHEMA",
-    "ActiveCallView",
-    "AdmissionView",
-    "ChoicesView",
+    "CallResource",
     "HistoryItem",
+    "InputReceipt",
+    "InputReference",
     "Json",
-    "ModelResultView",
-    "ModelView",
+    "ModelConfiguration",
     "Outcome",
-    "PendingInputView",
     "RequestError",
     "RequestErrorCode",
-    "RequestErrorView",
+    "RequestErrorData",
     "RuntimeProtocol",
-    "SessionState",
-    "SessionView",
+    "SessionConfiguration",
+    "SessionResource",
     "load_json",
 ]
 
 
 class RuntimeProtocol(Protocol):
-    """Client operations on one Service-hosted Runtime, independent of transport."""
+    """Resource and admission operations on one Service-hosted Runtime."""
 
     async def create(
         self,
@@ -55,7 +52,7 @@ class RuntimeProtocol(Protocol):
         model: str,
         system_prompt: str = "",
         reasoning_effort: str | None = None,
-    ) -> SessionView: ...
+    ) -> SessionResource: ...
 
     async def send(
         self,
@@ -63,15 +60,15 @@ class RuntimeProtocol(Protocol):
         session_id: str,
         content: str,
         input_id: str | None = None,
-    ) -> SessionView: ...
+    ) -> InputReceipt: ...
 
-    async def resume(self, *, session_id: str, input_id: str | None = None) -> SessionView: ...
+    async def resume(self, *, session_id: str, input_id: str | None = None) -> InputReceipt: ...
 
-    async def status(self, *, session_id: str) -> SessionView: ...
+    async def status(self, *, session_id: str) -> SessionResource: ...
 
     async def history(self, *, session_id: str) -> list[HistoryItem]: ...
 
-    async def submit_event(self, *, session_id: str, event: dict[str, Json]) -> SessionView: ...
+    async def submit_event(self, *, session_id: str, event: dict[str, Json]) -> InputReceipt: ...
 
     async def submit_tool_result(
         self,
@@ -80,7 +77,7 @@ class RuntimeProtocol(Protocol):
         call_id: str,
         result: Json,
         outcome: Outcome = "succeeded",
-    ) -> SessionView: ...
+    ) -> InputReceipt: ...
 
 
 ERROR_STATUS: dict[RequestErrorCode, int] = {
@@ -144,10 +141,14 @@ HISTORY_ITEM_SCHEMA = object_schema(
     {"index": {"type": "integer", "minimum": 0}, "recorded_at": TEXT, "event": {"type": "object"}}
 )
 HISTORY_SCHEMA = {"type": "array", "items": HISTORY_ITEM_SCHEMA}
+INPUT_RECEIPT_SCHEMA = object_schema(
+    {"session_id": TEXT, "created": {"type": "boolean"}, "event_id": TEXT}
+)
 SESSION_SCHEMA = object_schema(
     {
         "session_id": TEXT,
-        "choices": object_schema(
+        "version": {"type": "integer", "minimum": 1},
+        "config": object_schema(
             {
                 "system_prompt": TEXT,
                 "model": object_schema(
@@ -161,12 +162,12 @@ SESSION_SCHEMA = object_schema(
                 "tools": {"type": ["array", "null"], "items": TEXT},
             }
         ),
-        "state": {"enum": ["idle", "pending", "waiting", "failed"]},
+        "metadata": {"type": "object"},
         "pending_inputs": {
             "type": "array",
             "items": object_schema({"event_id": TEXT, "type": TEXT}),
         },
-        "active_calls": {
+        "calls": {
             "type": "array",
             "items": object_schema(
                 {
@@ -176,30 +177,11 @@ SESSION_SCHEMA = object_schema(
                     "waiting": {"type": "boolean"},
                     "request": {"type": "object"},
                     "start": {"type": ["object", "null"]},
+                    "result": {"type": ["object", "null"]},
+                    "attempt_failure": {"type": ["object", "null"]},
+                    "retry": {"type": ["object", "null"]},
                 }
             ),
         },
-        "latest_model_result": {
-            "anyOf": [
-                {"type": "null"},
-                object_schema(
-                    {
-                        "call_id": TEXT,
-                        "outcome": {"enum": ["succeeded", "failed"]},
-                        "content": NULLABLE_TEXT,
-                        "error": NULLABLE_TEXT,
-                    }
-                ),
-            ]
-        },
-        "admission": object_schema({"created": {"type": "boolean"}, "event_id": TEXT}),
     },
-    [
-        "session_id",
-        "choices",
-        "state",
-        "pending_inputs",
-        "active_calls",
-        "latest_model_result",
-    ],
 )

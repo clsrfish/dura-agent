@@ -31,6 +31,38 @@ async def commands(*lines):
         yield line
 
 
+async def eventually(read, predicate):
+    async with asyncio.timeout(10):
+        while True:
+            value = await read()
+            if predicate(value):
+                return value
+            await asyncio.sleep(0.01)
+
+
+async def inquiry_resource(connection):
+    return await eventually(
+        lambda: connection.status(session_id="same"),
+        lambda resource: any(
+            call["kind"] == "tool"
+            and call["request"]["record"]["fields"]["name"] == "inquire"
+            and call["start"] is not None
+            and call["result"] is None
+            for call in resource["calls"]
+        ),
+    )
+
+
+async def final_history(connection):
+    return await eventually(
+        lambda: connection.history(session_id="same"),
+        lambda history: (
+            history[-1]["event"]["record"]["type"] == "ModelResultEvent"
+            and not history[-1]["event"]["record"]["fields"]["tool_calls"]["tuple"]
+        ),
+    )
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX asynchronous pipes")
 def test_host_console_entrypoint_keeps_distinct_stores_and_restores_after_restart(tmp_path):
     arguments = [
@@ -68,8 +100,8 @@ def test_host_console_entrypoint_keeps_distinct_stores_and_restores_after_restar
     )
     assert len(reports) == 4
     assert reports[0] == reports[2] and reports[1] == reports[3]
-    assert reports[2]["choices"]["model"]["name"] == "github_copilot/left"
-    assert reports[3]["choices"]["model"]["name"] == "github_copilot/right"
+    assert reports[2]["config"]["model"]["name"] == "github_copilot/left"
+    assert reports[3]["config"]["model"]["name"] == "github_copilot/right"
     assert invoke("left status same\nright status same\nquit\n") == reports[2:]
 
 
@@ -170,23 +202,21 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
         ),
     )
     capsys.readouterr()
-    left = await connections["left"].status(session_id="same")
-    right = await connections["right"].send(
-        session_id="same",
-        content="Add 2 and 3",
-        input_id="same-input",
-    )
-    assert left["state"] == right["state"] == "waiting"
+    left = await inquiry_resource(connections["left"])
+    assert (
+        await connections["right"].send(
+            session_id="same",
+            content="Add 2 and 3",
+            input_id="same-input",
+        )
+    )["created"]
+    right = await inquiry_resource(connections["right"])
     assert effects == []
     left_inquiry = next(
-        call
-        for call in left["active_calls"]
-        if call["kind"] == "tool" and call["start"] is not None
+        call for call in left["calls"] if call["kind"] == "tool" and call["start"] is not None
     )
     right_inquiry = next(
-        call
-        for call in right["active_calls"]
-        if call["kind"] == "tool" and call["start"] is not None
+        call for call in right["calls"] if call["kind"] == "tool" and call["start"] is not None
     )
     executing = asyncio.create_task(
         connections["left"].submit_tool_result(
@@ -199,12 +229,13 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
         await asyncio.wait_for(entered.wait(), timeout=5)
         await console.run(connections, commands("left status same", "right status same", "quit"))
         output = capsys.readouterr().out
-        assert output.count('"state": "waiting"') == 2
-        assert not executing.done()
+        assert output.count('"status": "executing"') == 2
+        assert (await asyncio.wait_for(executing, timeout=5))["created"]
     finally:
         release.set()
         await asyncio.wait_for(executing, timeout=5)
-    assert (await executing)["latest_model_result"]["content"] == "5"
+    history = await final_history(connections["left"])
+    assert history[-1]["event"]["record"]["fields"]["content"] == "5"
     await console.run(
         connections,
         commands(
@@ -213,13 +244,13 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
             "quit",
         ),
     )
-    assert (await connections["right"].status(session_id="same"))["state"] == "idle"
+    await final_history(connections["right"])
     retry = await connections["left"].send(
         session_id="same",
         content="Retry after console exit",
         input_id="same-input",
     )
-    assert retry["admission"]["created"] is False
+    assert retry["created"] is False
     assert effects == [(2, 3)]
     assert len(initialized) == 2 and len(set(initialized)) == 2
     assert [len(provider.requests) for provider in providers] == [2, 2]
@@ -237,19 +268,22 @@ async def test_provider_failure_over_http_keeps_console_and_host_available(
         commands(
             "left create same --model github_copilot/model",
             "left send same message --input-id first",
-            "left status same",
             "quit",
         ),
     )
     output = capsys.readouterr()
-    assert "error: HTTP 500: Internal service failure" in output.err
-    assert str(failure) not in output.err
+    assert output.err == ""
     decoder = json.JSONDecoder()
     _, end = decoder.raw_decode(output.out.lstrip())
-    inspected = json.loads(output.out.lstrip()[end:])
+    receipt = json.loads(output.out.lstrip()[end:])
+    assert receipt == {"session_id": "same", "event_id": "first", "created": True}
+    history = await final_history(connections["left"])
+    assert history[-1]["event"]["record"]["fields"]["outcome"] == "failed"
+    assert history[-1]["event"]["record"]["fields"]["error"] == str(failure)
+    await console.run(connections, commands("left status same", "quit"))
+    inspected = json.loads(capsys.readouterr().out)
     assert inspected == await connections["left"].status(session_id="same")
-    assert inspected["latest_model_result"]["outcome"] == "failed"
-    assert inspected["latest_model_result"]["error"] == str(failure)
+    assert inspected["calls"] == []
     assert len(provider.requests) == 1
 
 

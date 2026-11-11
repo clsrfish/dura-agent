@@ -9,10 +9,16 @@ from unittest.mock import Mock
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from jsonschema import Draft202012Validator, ValidationError
 
 from duraagent.clients import cli
 from duraagent.clients.cli.transport import HttpConnection, ServiceError
-from duraagent.services.protocol import RequestError, RuntimeProtocol
+from duraagent.services.protocol import (
+    INPUT_RECEIPT_SCHEMA,
+    SESSION_SCHEMA,
+    RequestError,
+    RuntimeProtocol,
+)
 
 
 @pytest.mark.parametrize(
@@ -87,7 +93,8 @@ async def test_live_client_rejects_gaps_duplicates_and_invalid_checkpoints(kind,
 def snapshot():
     return {
         "session_id": "session",
-        "choices": {
+        "version": 1,
+        "config": {
             "system_prompt": "",
             "model": {
                 "name": "github_copilot/model",
@@ -97,11 +104,23 @@ def snapshot():
             "max_operations_per_run": 16,
             "tools": None,
         },
-        "state": "idle",
+        "metadata": {},
         "pending_inputs": [],
-        "active_calls": [],
-        "latest_model_result": None,
+        "calls": [],
     }
+
+
+def test_resources_and_admission_receipts_have_distinct_wire_contracts(snapshot):
+    receipt = {"session_id": "session", "event_id": "input", "created": True}
+    Draft202012Validator(SESSION_SCHEMA).validate(snapshot)
+    Draft202012Validator(INPUT_RECEIPT_SCHEMA).validate(receipt)
+    with pytest.raises(ValidationError):
+        Draft202012Validator(SESSION_SCHEMA).validate(receipt)
+    with pytest.raises(ValidationError):
+        Draft202012Validator(INPUT_RECEIPT_SCHEMA).validate(snapshot)
+    for extra in ("state", "latest_model_result", "admission"):
+        with pytest.raises(ValidationError):
+            Draft202012Validator(SESSION_SCHEMA).validate({**snapshot, extra: None})
 
 
 @pytest.mark.parametrize(
@@ -144,7 +163,13 @@ def snapshot():
 )
 async def test_cli_uses_only_protocol_operations(arguments, method, parameters, snapshot, capsys):
     connection = Mock(spec_set=RuntimeProtocol)
-    response = [] if method == "history" else snapshot
+    response = (
+        []
+        if method == "history"
+        else snapshot
+        if method in {"create", "status"}
+        else {"session_id": "session", "event_id": "input", "created": True}
+    )
     getattr(connection, method).return_value = response
     assert await cli.execute(cli.parser().parse_args(arguments), connection) == 0
     assert json.loads(capsys.readouterr().out) == response
@@ -152,25 +177,21 @@ async def test_cli_uses_only_protocol_operations(arguments, method, parameters, 
     assert len(connection.mock_calls) == 1
 
 
-@pytest.mark.parametrize(
-    ("state", "code"),
-    [("idle", 0), ("failed", 1), ("pending", 3), ("waiting", 3)],
-)
-async def test_client_maps_protocol_state_without_inspecting_runtime(state, code, snapshot, capsys):
+@pytest.mark.parametrize("created", [False, True])
+async def test_client_reports_admission_without_querying_or_waiting(created, capsys):
     connection = Mock(spec_set=RuntimeProtocol)
-    snapshot["state"] = state
-    connection.resume.return_value = snapshot
-    assert await cli.execute(cli.parser().parse_args(["resume", "session"]), connection) == code
-    assert json.loads(capsys.readouterr().out)["state"] == state
-    connection.status.return_value = snapshot
-    assert await cli.execute(cli.parser().parse_args(["status", "session"]), connection) == 0
+    receipt = {"session_id": "session", "event_id": "resume", "created": created}
+    connection.resume.return_value = receipt
+    assert await cli.execute(cli.parser().parse_args(["resume", "session"]), connection) == 0
+    assert json.loads(capsys.readouterr().out) == receipt
+    assert len(connection.mock_calls) == 1
 
 
 async def test_client_can_change_protocol_endpoints_without_a_core(snapshot, capsys):
     first, second = Mock(spec_set=RuntimeProtocol), Mock(spec_set=RuntimeProtocol)
     first.status.return_value = deepcopy(snapshot)
     second.status.return_value = deepcopy(snapshot)
-    second.status.return_value["choices"]["model"]["name"] = "github_copilot/second"
+    second.status.return_value["config"]["model"]["name"] = "github_copilot/second"
     arguments = cli.parser().parse_args(["status", "session"])
     for connection in (first, second, first):
         assert await cli.execute(arguments, connection) == 0

@@ -28,13 +28,19 @@ Service -> Service : resolve a host-owned started Runtime\nshared across clients
 Client -> Service : REST resource operation + finite JSON body
 Service -> Service : validate declared request shape
 Service -> Runtime : delegate Harness operation
-Runtime --> Service : detached state/history or explicit rejection
+Runtime --> Service : durable admission / resource / history\nor explicit request rejection
 Service --> Client : 201 / 200 data or 400 / 404 / 409 error\ntransport success != Call success
+note over Service, Runtime
+  Input responses confirm admission without waiting for execution.
+  Queries expose configuration, version, current Calls and dispositions.
+  No client display state or selected latest answer.
+end note
 ' @contract-end
 ' @contract resume SVC-001 RUN-006 RUN-011
 Client -> Service : POST continuations {optional input_id}\nexplicit resume without a new prompt
 Service -> Runtime : admit ResumeRequestedEvent through durable ingress
-Runtime --> Service : admission / detached state
+Runtime --> Service : admitted Event identity and created flag
+Service --> Client : InputReceipt
 note over Service, Runtime
   Resume or another new Input event permits a new bounded turn.
   Limit notifications inform clients but never self-resume.
@@ -50,24 +56,24 @@ note over Service, Runtime
 end note
 ' @contract-end
 
-== Subscribe, catch up, then apply live Events ==
+== Committed history and live delivery ==
 ' @contract stream SVC-003
 Client -> Service : subscribe / reconnect without a history cursor
 Service -> Runtime : read current committed history tail
 Runtime --> Service : current position N
 Service --> Client : initial checkpoint N; subscription is ready
-Client -> Service : REST history query\nwhile live Events are buffered
+Client -> Service : independent REST history query
 Service -> Runtime : read accepted durable history
 Runtime --> Service : committed Events with positions
 Service --> Client : history query response
 Service --> Client : ordered new Event frames\nafter N + checkpoints
-Client -> Client : rebuild local state; deduplicate overlap\napply each new Event in order
 note over Service, Runtime
   No historical Event push, including on reconnect.
   Admitted input/report facts are visible before processing completes.
   Processing metadata is not a fabricated completion Event.
   No tool execution during observation or history reads.
   Observation does not use best-effort callbacks.
+  Client interpretation and interaction are outside this contract.
 end note
 ' @contract-end
 
@@ -76,8 +82,8 @@ end note
 Client -> Service : disconnect during admitted execution
 Service -> Runtime : retain host-owned execution
 Runtime --> Service : completed result or unfinished work\nwith execution-layer recovery information
-Service -> Service : log unexpected errors; never fabricate success
+Service -> Service : log background failures independently of admission\nrequest-handler failures return internal_error
 Client -> Service : inspect durable outcome\nafter an ambiguous response
-Service --> Client : state, or generic internal_error for handler failure
+Service --> Client : resource/history, or generic internal_error for handler failure
 ' @contract-end
 @enduml

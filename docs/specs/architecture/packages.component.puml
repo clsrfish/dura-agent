@@ -8,7 +8,7 @@ skinparam ranksep 45
 ' @boundary architecture
 
 component "Harness\nduraagent.harness" as Harness <<duraagent-harness>>
-component "Client protocol\nduraagent.services.protocol" as Protocol <<duraagent-services-protocol>>
+component "Service protocol\nduraagent.services.protocol" as Protocol <<duraagent-services-protocol>>
 package "Service\nduraagent.services" as Service <<duraagent-services>> {
   component "Service\napplication / interfaces / bootstrap" as Host
   component "Infrastructure adapter\nstorage.sqlite / llm.providers.copilot" as Adapter

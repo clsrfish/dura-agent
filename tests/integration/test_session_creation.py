@@ -66,15 +66,15 @@ async def test_concurrent_client_creation_has_one_winner(
     assert isinstance(rejected[0].__cause__, SessionAlreadyExistsError)
     winner = results.index(succeeded[0])
     choice = 0 if same_choices else winner
-    assert succeeded[0]["choices"]["model"]["name"] == f"github_copilot/model-{choice}"
-    assert succeeded[0]["choices"]["system_prompt"] == f"instructions-{choice}"
+    assert succeeded[0]["config"]["model"]["name"] == f"github_copilot/model-{choice}"
+    assert succeeded[0]["config"]["system_prompt"] == f"instructions-{choice}"
     history = await store.read_history(session_id="same")
     assert len(history) == 1 and isinstance(history[0].event, SessionCreatedEvent)
     restored = await runtimes[winner].restore(session_id="same")
     assert restored.binding == runtimes[winner].composition.binding
     assert restored.config.model.name == f"github_copilot/model-{choice}"
     for endpoint in endpoints:
-        assert (await endpoint.status(session_id="same"))["choices"] == succeeded[0]["choices"]
+        assert (await endpoint.status(session_id="same"))["config"] == succeeded[0]["config"]
     assert await store.pending_inputs(session_id="same") == ()
     assert all(not runtime.provider.requests for runtime in runtimes)
 
