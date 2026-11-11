@@ -1,4 +1,4 @@
-"""Service process composition and host-side Copilot authentication."""
+"""Service process composition and host-side GitHub Copilot authentication."""
 
 import argparse
 import importlib
@@ -16,7 +16,7 @@ from aiohttp import web
 from duraagent.harness.extensions.api import Extension
 from duraagent.harness.runtime import Runtime, create_runtime
 
-from .infrastructure.llm.providers.copilot import CopilotProvider
+from .infrastructure.llm.providers.github_copilot import GitHubCopilotProvider
 from .infrastructure.storage.sqlite import SqliteStore
 from .interfaces.server import create_app
 
@@ -41,14 +41,16 @@ async def create_runtimes(
     locations: Mapping[str, Path],
     *,
     extensions: tuple[Extension, ...] = (),
+    provider_id: str = "github-copilot",
 ) -> dict[str, Runtime]:
     runtimes = {}
+    provider = GitHubCopilotProvider(instance_id=provider_id)
     for name, location in locations.items():
         store = SqliteStore(location=location, now=lambda: datetime.now(UTC))
         runtime = create_runtime(
             store=store,
             tool_executions=store,
-            provider=CopilotProvider(),
+            provider=provider,
             extensions=extensions,
         )
         await runtime.initialize()
@@ -64,7 +66,9 @@ def login() -> None:
         authenticator.get_access_token()
     token_file = Path(authenticator.access_token_file)
     if not token_file.is_file() or token_file.stat().st_size == 0:
-        raise OSError("Copilot credentials were not saved; check the LiteLLM token directory")
+        raise OSError(
+            "GitHub Copilot credentials were not saved; check the LiteLLM token directory"
+        )
     print(json.dumps({"authentication": "cached", "model_access_verified": False}))
 
 
@@ -73,6 +77,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runtime", action="append", default=[], metavar="NAME=STORE_DIRECTORY")
     parser.add_argument("--extension", action="append", default=[], metavar="MODULE:FACTORY")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument(
+        "--provider-id",
+        default="github-copilot",
+        help="Stable identity of this configured GitHub Copilot provider instance",
+    )
     parser.add_argument("command", choices=("serve", "login"))
     args = parser.parse_args(argv)
     try:
@@ -93,7 +102,12 @@ def main(argv: list[str] | None = None) -> int:
         extensions = _extensions(args.extension)
 
         async def application():
-            return create_app(await create_runtimes(locations, extensions=extensions), token=token)
+            return create_app(
+                await create_runtimes(
+                    locations, extensions=extensions, provider_id=args.provider_id
+                ),
+                token=token,
+            )
 
         web.run_app(
             application(),
@@ -105,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except ModuleNotFoundError as error:
         message = (
-            "Copilot dependencies are missing; install duraagent-services[copilot]"
+            "GitHub Copilot dependencies are missing; install duraagent-services[github-copilot]"
             if error.name is not None and error.name.partition(".")[0] == "litellm"
             else str(error)
         )

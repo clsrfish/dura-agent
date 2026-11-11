@@ -14,10 +14,12 @@ from duraagent.services.protocol import (
     HISTORY_ITEM_SCHEMA,
     HISTORY_SCHEMA,
     INPUT_RECEIPT_SCHEMA,
+    MODELS_SCHEMA,
     SESSION_SCHEMA,
     HistoryItem,
     InputReceipt,
     Json,
+    ModelResource,
     Outcome,
     RequestError,
     RequestErrorCode,
@@ -63,11 +65,18 @@ class HttpConnection:
     def __init__(self, base_url: str, *, runtime: str, token: str):
         if not base_url.startswith(("http://", "https://")) or not runtime.strip() or not token:
             raise ValueError("Connection requires an HTTP(S) URL, Runtime name and token")
-        self._root = f"{base_url.rstrip('/')}/v1/runtimes/{_segment(runtime)}/sessions"
+        self._runtime_url = f"{base_url.rstrip('/')}/v1/runtimes/{_segment(runtime)}"
+        self._root = self._runtime_url + "/sessions"
         self._token = token
 
     def session_url(self, session_id: str) -> str:
         return f"{self._root}/{_segment(session_id)}"
+
+    async def models(self) -> list[ModelResource]:
+        return cast(
+            list[ModelResource],
+            await self._request("GET", self._runtime_url + "/models", schema=MODELS_SCHEMA),
+        )
 
     async def _request(self, method: str, url: str, *, body=None, schema=SESSION_SCHEMA):
         async with (

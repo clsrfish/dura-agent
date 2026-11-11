@@ -611,7 +611,7 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
-copilot = [
+github-copilot = [
     { name = "httpx", extra = ["socks"] },
     { name = "litellm", extra = ["mcp"] },
 ]
@@ -621,11 +621,11 @@ requires-dist = [
     { name = "aiohttp", specifier = ">=3.12,<4" },
     { name = "duraagent-harness", editable = "packages/duraagent-harness" },
     { name = "duraagent-services-protocol", editable = "packages/duraagent-services-protocol" },
-    { name = "httpx", extras = ["socks"], marker = "extra == 'copilot'", specifier = ">=0.28.1" },
+    { name = "httpx", extras = ["socks"], marker = "extra == 'github-copilot'", specifier = ">=0.28.1" },
     { name = "jsonschema", specifier = ">=4.23" },
-    { name = "litellm", extras = ["mcp"], marker = "extra == 'copilot'", specifier = ">=1.108.2,<1.109" },
+    { name = "litellm", extras = ["mcp"], marker = "extra == 'github-copilot'", specifier = ">=1.108.2,<1.109" },
 ]
-provides-extras = ["copilot"]
+provides-extras = ["github-copilot"]
 
 [[package]]
 name = "duraagent-services-protocol"
@@ -644,7 +644,7 @@ dev = [
     { name = "duraagent-harness" },
     { name = "duraagent-harness-extensions-arithmetic" },
     { name = "duraagent-harness-extensions-builtin" },
-    { name = "duraagent-services", extra = ["copilot"] },
+    { name = "duraagent-services", extra = ["github-copilot"] },
     { name = "duraagent-services-protocol" },
     { name = "hatchling" },
     { name = "pyright" },
@@ -662,7 +662,7 @@ dev = [
     { name = "duraagent-harness", editable = "packages/duraagent-harness" },
     { name = "duraagent-harness-extensions-arithmetic", editable = "packages/duraagent-harness-extensions-arithmetic" },
     { name = "duraagent-harness-extensions-builtin", editable = "packages/duraagent-harness-extensions-builtin" },
-    { name = "duraagent-services", extras = ["copilot"], editable = "packages/duraagent-services" },
+    { name = "duraagent-services", extras = ["github-copilot"], editable = "packages/duraagent-services" },
     { name = "duraagent-services-protocol", editable = "packages/duraagent-services-protocol" },
     { name = "hatchling", specifier = ">=1.27" },
     { name = "pyright", specifier = ">=1.1.400" },

@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol
+from urllib.parse import quote
 
 from duraagent.harness.domain import ToolResponse
 from duraagent.harness.domain._validation import Json, nonblank
@@ -145,7 +146,27 @@ class SessionVersionConflictError(RuntimeError):
     """Concurrent admission invalidated the candidate aggregate version."""
 
 
+@dataclass(frozen=True, kw_only=True)
+class ModelDescriptor:
+    provider_id: str
+    provider_type: str
+    vendor: str
+    model_id: str
+
+    def __post_init__(self):
+        for field_name in ("provider_id", "provider_type", "vendor", "model_id"):
+            nonblank(getattr(self, field_name), field_name)
+
+    @property
+    def name(self) -> str:
+        return "/".join(
+            quote(value, safe="") for value in (self.provider_id, self.vendor, self.model_id)
+        )
+
+
 class Provider(Protocol):
+    async def models(self) -> tuple[ModelDescriptor, ...]: ...
+
     async def complete(
         self, model_input: ModelInput, *, session_id: str, call_id: str
     ) -> ModelResponse: ...

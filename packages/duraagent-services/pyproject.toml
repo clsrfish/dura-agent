@@ -11,7 +11,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-copilot = ["httpx[socks]>=0.28.1", "litellm[mcp]>=1.108.2,<1.109"]
+github-copilot = ["httpx[socks]>=0.28.1", "litellm[mcp]>=1.108.2,<1.109"]
 
 [project.scripts]
 dura-agent-service = "duraagent.services.bootstrap:main"

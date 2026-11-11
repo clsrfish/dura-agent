@@ -10,6 +10,7 @@ from .contracts import (
     InputReference,
     Json,
     ModelConfiguration,
+    ModelResource,
     Outcome,
     RequestError,
     RequestErrorCode,
@@ -23,6 +24,8 @@ __all__ = [
     "HISTORY_ITEM_SCHEMA",
     "HISTORY_SCHEMA",
     "INPUT_RECEIPT_SCHEMA",
+    "MODELS_SCHEMA",
+    "MODEL_SCHEMA",
     "REQUEST_SCHEMAS",
     "SESSION_SCHEMA",
     "CallResource",
@@ -31,6 +34,7 @@ __all__ = [
     "InputReference",
     "Json",
     "ModelConfiguration",
+    "ModelResource",
     "Outcome",
     "RequestError",
     "RequestErrorCode",
@@ -44,6 +48,8 @@ __all__ = [
 
 class RuntimeProtocol(Protocol):
     """Resource and admission operations on one Service-hosted Runtime."""
+
+    async def models(self) -> list[ModelResource]: ...
 
     async def create(
         self,
@@ -116,6 +122,13 @@ def object_schema(properties: dict[str, Any], required: list[str] | None = None)
 
 TEXT = {"type": "string"}
 NULLABLE_TEXT = {"type": ["string", "null"]}
+MODEL_SCHEMA = object_schema(
+    {
+        field: {"type": "string", "minLength": 1}
+        for field in ("name", "provider_id", "provider_type", "vendor", "model_id")
+    }
+)
+MODELS_SCHEMA = {"type": "array", "items": MODEL_SCHEMA}
 REQUEST_SCHEMAS = {
     "create": object_schema(
         {

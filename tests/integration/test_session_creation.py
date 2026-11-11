@@ -52,7 +52,7 @@ async def test_concurrent_client_creation_has_one_winner(
             *(
                 endpoint.create(
                     session_id="same",
-                    model=f"github_copilot/model-{0 if same_choices else index}",
+                    model=f"github-copilot/openai/model-{0 if same_choices else index}",
                     system_prompt=f"instructions-{0 if same_choices else index}",
                 )
                 for index, endpoint in enumerate(endpoints)
@@ -66,13 +66,13 @@ async def test_concurrent_client_creation_has_one_winner(
     assert isinstance(rejected[0].__cause__, SessionAlreadyExistsError)
     winner = results.index(succeeded[0])
     choice = 0 if same_choices else winner
-    assert succeeded[0]["config"]["model"]["name"] == f"github_copilot/model-{choice}"
+    assert succeeded[0]["config"]["model"]["name"] == f"github-copilot/openai/model-{choice}"
     assert succeeded[0]["config"]["system_prompt"] == f"instructions-{choice}"
     history = await store.read_history(session_id="same")
     assert len(history) == 1 and isinstance(history[0].event, SessionCreatedEvent)
     restored = await runtimes[winner].restore(session_id="same")
     assert restored.binding == runtimes[winner].composition.binding
-    assert restored.config.model.name == f"github_copilot/model-{choice}"
+    assert restored.config.model.name == f"github-copilot/openai/model-{choice}"
     for endpoint in endpoints:
         assert (await endpoint.status(session_id="same"))["config"] == succeeded[0]["config"]
     assert await store.pending_inputs(session_id="same") == ()
@@ -175,7 +175,9 @@ async def test_invalid_store_result_is_not_misreported_as_a_creation_conflict(
     create = AsyncMock(return_value=invalid_result)
     monkeypatch.setattr(store, "create_session", create)
     with pytest.raises(TypeError, match="must report whether it created"):
-        await RuntimeEndpoint(runtime).create(session_id="session", model="github_copilot/model")
+        await RuntimeEndpoint(runtime).create(
+            session_id="session", model="github-copilot/openai/model"
+        )
     create.assert_awaited_once()
 
 
@@ -191,5 +193,7 @@ async def test_creation_faults_are_not_misreported_as_an_existing_session(
     )
     monkeypatch.setattr(store, "create_session", AsyncMock(side_effect=failure))
     with pytest.raises(type(failure)) as caught:
-        await RuntimeEndpoint(runtime).create(session_id="session", model="github_copilot/model")
+        await RuntimeEndpoint(runtime).create(
+            session_id="session", model="github-copilot/openai/model"
+        )
     assert caught.value is failure

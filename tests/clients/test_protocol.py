@@ -15,6 +15,7 @@ from duraagent.clients import cli
 from duraagent.clients.cli.transport import HttpConnection, ServiceError
 from duraagent.services.protocol import (
     INPUT_RECEIPT_SCHEMA,
+    MODELS_SCHEMA,
     SESSION_SCHEMA,
     RequestError,
     RuntimeProtocol,
@@ -97,7 +98,7 @@ def snapshot():
         "config": {
             "system_prompt": "",
             "model": {
-                "name": "github_copilot/model",
+                "name": "github-copilot/openai/model",
                 "reasoning_effort": None,
                 "context_window_tokens": None,
             },
@@ -124,14 +125,39 @@ def test_resources_and_admission_receipts_have_distinct_wire_contracts(snapshot)
 
 
 @pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        ["github-copilot/openai/model"],
+        [{"name": "github-copilot/openai/model"}],
+        [{"name": "x", "provider_id": "", "provider_type": "p", "vendor": "v", "model_id": "m"}],
+    ],
+)
+async def test_model_catalog_requires_complete_identity_resources(payload):
+    with pytest.raises(ValidationError):
+        Draft202012Validator(MODELS_SCHEMA).validate(payload)
+
+    async def models(request):
+        return web.json_response(payload)
+
+    app = web.Application()
+    app.router.add_get("/v1/runtimes/main/models", models)
+    async with TestServer(app) as server:
+        connection = HttpConnection(str(server.make_url("/")), runtime="main", token="test-token")
+        with pytest.raises(ValidationError):
+            await connection.models()
+
+
+@pytest.mark.parametrize(
     ("arguments", "method", "parameters"),
     [
+        (["models"], "models", {}),
         (
-            ["create", "session", "--model", "github_copilot/model"],
+            ["create", "session", "--model", "github-copilot/openai/model"],
             "create",
             {
                 "session_id": "session",
-                "model": "github_copilot/model",
+                "model": "github-copilot/openai/model",
                 "system_prompt": "",
                 "reasoning_effort": None,
             },
@@ -165,7 +191,7 @@ async def test_cli_uses_only_protocol_operations(arguments, method, parameters, 
     connection = Mock(spec_set=RuntimeProtocol)
     response = (
         []
-        if method == "history"
+        if method in {"models", "history"}
         else snapshot
         if method in {"create", "status"}
         else {"session_id": "session", "event_id": "input", "created": True}
@@ -191,7 +217,7 @@ async def test_client_can_change_protocol_endpoints_without_a_core(snapshot, cap
     first, second = Mock(spec_set=RuntimeProtocol), Mock(spec_set=RuntimeProtocol)
     first.status.return_value = deepcopy(snapshot)
     second.status.return_value = deepcopy(snapshot)
-    second.status.return_value["config"]["model"]["name"] = "github_copilot/second"
+    second.status.return_value["config"]["model"]["name"] = "github-copilot/openai/second"
     arguments = cli.parser().parse_args(["status", "session"])
     for connection in (first, second, first):
         assert await cli.execute(arguments, connection) == 0

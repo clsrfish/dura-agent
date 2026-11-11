@@ -34,10 +34,10 @@ from duraagent.harness.runtime import (
     ToolResultSpec,
     create_runtime,
 )
-from duraagent.services.infrastructure.llm.providers.copilot import CopilotProvider
+from duraagent.services.infrastructure.llm.providers.github_copilot import GitHubCopilotProvider
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 
-MODEL = "github_copilot/gpt-4.1"
+MODEL = "github-copilot/openai/gpt-4.1"
 
 
 @pytest.fixture(autouse=True)
@@ -64,7 +64,7 @@ def provider(monkeypatch):
             raise result
         return ModelResponse(session_id=session_id, call_id=call_id, **result)
 
-    monkeypatch.setattr(CopilotProvider, "complete", complete)
+    monkeypatch.setattr(GitHubCopilotProvider, "complete", complete)
     return requests, responses
 
 
@@ -112,7 +112,7 @@ def test_create_send_and_idempotent_resume_use_fixed_choices(invoke, store, prov
         "low",
     )
     assert code == 0 and not error and report["calls"] == [] and report["version"] == 1
-    code, _, error = invoke("create", "demo", "--model", "github_copilot/another")
+    code, _, error = invoke("create", "demo", "--model", "github-copilot/openai/another")
     assert code == 1 and "already exists" in error
     responses.append({"content": "5"})
     code, report, error = invoke("send", "demo", "2 + 3?", "--input-id", "message-1")
@@ -382,7 +382,7 @@ def test_operation_bound_preserves_work_and_requires_fresh_input(
         runtime = create_runtime(
             store=store,
             tool_executions=store,
-            provider=CopilotProvider(),
+            provider=GitHubCopilotProvider(),
             extensions=(extension,),
             default_session_config=SessionChoices(
                 model=ModelSettings(name=MODEL),
@@ -486,7 +486,7 @@ def test_optional_litellm_is_not_needed_for_create_inspect_or_idle_resume(invoke
     assert invoke("history", "demo")[0] == 0
     assert invoke("resume", "demo")[0] == 0
     code, _, error = invoke("login")
-    assert code == 1 and "duraagent-services[copilot]" in error
+    assert code == 1 and "duraagent-services[github-copilot]" in error
 
 
 @pytest.mark.parametrize("saved", [True, False])

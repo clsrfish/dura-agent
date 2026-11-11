@@ -11,7 +11,7 @@ component "Harness\nduraagent.harness" as Harness <<duraagent-harness>>
 component "Service protocol\nduraagent.services.protocol" as Protocol <<duraagent-services-protocol>>
 package "Service\nduraagent.services" as Service <<duraagent-services>> {
   component "Service\napplication / interfaces / bootstrap" as Host
-  component "Infrastructure adapter\nstorage.sqlite / llm.providers.copilot" as Adapter
+  component "Infrastructure adapter\nstorage.sqlite / llm.providers.github_copilot" as Adapter
 }
 component "Client\nduraagent.clients.cli" as CLI <<duraagent-clients-cli>>
 component "Client\nduraagent.clients.web (shell)" as Web <<duraagent-clients-web>>

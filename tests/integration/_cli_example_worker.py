@@ -13,7 +13,7 @@ import duraagent.harness.extensions.arithmetic as arithmetic_extension
 from duraagent.harness.domain import ModelToolCall, ToolResultEvent
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import ModelResponse
-from duraagent.services.infrastructure.llm.providers.copilot import CopilotProvider
+from duraagent.services.infrastructure.llm.providers.github_copilot import GitHubCopilotProvider
 
 
 def approval():
@@ -59,7 +59,7 @@ def run() -> int:
         raise AssertionError("Approval example acceptance must not access the network")
 
     with (
-        patch.object(CopilotProvider, "complete", complete),
+        patch.object(GitHubCopilotProvider, "complete", complete),
         patch.object(arithmetic_extension, "add", add),
         patch.object(httpx.Client, "send", no_network),
         patch.object(httpx.AsyncClient, "send", no_network),

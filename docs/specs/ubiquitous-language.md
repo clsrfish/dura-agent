@@ -109,7 +109,7 @@ These are software-boundary terms, not new domain entities. The package names
 workspace members have independent distribution metadata and version constraints.
 
 Concrete adapters are grouped by capability under `duraagent.services.infrastructure`:
-`storage.sqlite` implements Harness storage ports, and `llm.providers.copilot` implements the
+`storage.sqlite` implements Harness storage ports, and `llm.providers.github_copilot` implements the
 Harness model provider port. Port contracts remain in the Harness, not in concrete
 adapter packages. The common Python namespace is `duraagent`; distribution and
 workspace directory names use hyphens, such as `duraagent-harness`.
@@ -631,10 +631,10 @@ completed. It MUST NOT be abandoned merely because that producing Model is
 completed. Completed results remain unchanged and no delivered effect is rolled
 back. All Calls remain owned by Session.
 
-## Model execution input requirements
+## Model provider requirements
 
-These requirements govern the execution-side projection used to invoke a Model
-Call. `ModelInput` and `prepare_model_input()` belong to Harness execution, not
+These requirements govern model discovery and the execution-side projection used to invoke a
+Model Call. `ModelInput` and `prepare_model_input()` belong to Harness execution, not
 the domain model. Execution reads accepted Session facts, request boundaries and
 recipient relationships to construct the input; neither Session nor ModelCall
 depends on this representation. Providers translate it into their wire format.
@@ -660,11 +660,36 @@ Model input MUST reject mixed Sessions, duplicate identities, unmatched or missi
 tool results and nonfinal reports. A suspended model Call's input MUST remain
 stable across replies and later input. Interceptor checks MUST NOT silently alter fixed input. ModelInput MUST be
 constructed at the terminal model-invocation boundary, not precomputed for before
-or after interception or persisted inside Session/ModelCall. A Provider receives
+or after interception or persisted inside Session/ModelCall. For invocation, a Provider receives
 only that prepared input and stable Session/Call identity; wrappers above the
 Provider retain the ability to derive work and re-enter.
 A new root Model Call MUST NOT be accepted while the preceding root model's
 Model tool calls remain unrequested or unfinished.
+
+### MOD-003 — Discoverable models and provider-instance identity
+
+`Provider.models()` asynchronously queries the models available through its configured
+integration. `Runtime.models()` exposes that catalog without creating, activating or
+advancing a Session. Each `ModelDescriptor` contains nonblank `provider_id`,
+`provider_type`, `vendor` and `model_id`. Provider type identifies an adapter kind;
+provider ID identifies a configured logical instance, not a Runtime, process or Python object.
+Hosts MUST assign distinct, stable IDs to independently configured instances, including
+instances of the same type. Multiple Runtimes may share one configured instance.
+
+`ModelDescriptor.name` is the canonical unique selector: percent-encode each UTF-8
+component of `(provider_id, vendor, model_id)` separately, leaving only URI-unreserved
+characters unescaped, then join with `/`. Embedded separators and literal percent signs
+MUST NOT cause collisions. Provider type remains separate metadata; it is not a substitute
+for instance identity. A catalog MUST reject duplicate selectors rather than choose an
+arbitrary entry. Query failure MUST remain an explicit error, not an empty catalog or a
+static fallback.
+
+Clients may select a returned name for `ModelSettings.name`. The domain retains this
+opaque, fixed choice; creation, inspection and replay MUST NOT query model availability.
+Catalog changes do not rewrite Session choices or retry identities. Concrete adapters
+must resolve the selected instance, vendor and model exactly, or reject invocation;
+they MUST NOT silently change vendor, provider instance or model.
+Catalog data is execution-environment information, not Session domain state or history.
 
 ## Execution mechanism
 
@@ -677,7 +702,8 @@ marker alongside the separate extension interface vocabulary.
 | --- | --- | --- |
 | SessionExecution | Drives one bounded Session turn, advances selected ModelCall or ToolCall work, stages reports, commits accepted facts and recovers from durable evidence; does not own domain state or coordinate multiple Sessions. | RUN-002, RUN-003, RUN-006 |
 | ModelInput | Execution-side input projected from accepted Session facts for one Model Call; carries bounded history or a local prompt, settings and tools. Reconstructible, not a persisted domain record. | MOD-001, MOD-002 |
-| Provider | Terminal external-model adapter receiving ModelInput and stable Session/Call identity, returning a model report; it neither reads the aggregate nor derives work. | MOD-002, RUN-010 |
+| Provider | External-model port exposing available models and executing prepared input with stable Session/Call identity; it neither reads the aggregate nor derives work. | MOD-002, MOD-003, RUN-010 |
+| ModelDescriptor | Available model coordinates and canonical selector, separating configured provider instance identity from adapter type; not domain state. | MOD-003 |
 | RuntimeStore | Harness execution port extending Session history with durable input, turn accounting, report staging and fenced atomic commitment. | RUN-002, RUN-006 |
 | TurnState | Durable turn identity, charged attempt count, in-flight Call identity and exhaustion; not a domain Session status. | RUN-006 |
 | StagedResult | Durable definitive Report paired with the input acknowledgement handle consumed by final commitment. | RUN-002 |
@@ -1083,6 +1109,7 @@ not production contracts. Concrete store selection belongs to
 | duraagent.harness.runtime.ExecutionPoint | Bound participant metadata without copied domain state | harness/execution/contracts.class:participants |
 | duraagent.harness.runtime.ModelInput | Execution-side input projected for a Model Call | harness/execution/contracts.class:input |
 | duraagent.harness.runtime.ModelResponse | Unaccepted model report, including truncated output | harness/execution/call-execution.activity:report |
+| duraagent.harness.runtime.ModelDescriptor | Discoverable model identity within a configured provider instance | harness/execution/contracts.class:catalog |
 | duraagent.harness.runtime.ToolResultSpec | Tool result schema and optional deadline, without a second copy of requested input | harness/execution/call-execution.activity:delivery |
 | duraagent.harness.runtime.Continue | Interceptor permission and proposed contributions | harness/execution/call-execution.activity:before |
 | duraagent.harness.runtime.Reject | Interceptor rejection and proposed descriptive Events | harness/execution/call-execution.activity:reject |
@@ -1192,11 +1219,14 @@ arguments plus keyword `session_id` and `call_id`; deriving tool behavior belong
 in wrappers above that handler. EXT-004, EXT-005, EXT-008 and EXT-009 define decisions.
 Retryable transport failures use `ConnectionError` or `TimeoutError` with a
 safe, client-visible reason; adapters translate provider-specific transient errors.
+The independent `Provider.models()` operation returns `tuple[ModelDescriptor, ...]`
+under MOD-003; it takes no Session or Call argument.
 
 ### Event ingress and activation surface
 
 | Runtime API | Contract |
 | --- | --- |
+| `models()` | Query and validate provider model identities without Session access, under MOD-003 |
 | `submit_event(event)` | Durable Input-event admission under EVT-003 and RUN-001 |
 | `submit_message`, `submit_tool_result` | Typed conveniences over that ingress |
 | `initialize()` | Initialize storage without execution |
@@ -1268,7 +1298,14 @@ those interpretations and any decision to wait, refresh, retry or reconnect.
 
 ### SVC-001 — REST resources preserve Harness semantics
 
-All paths below start with `/v1/runtimes/{runtime}/sessions`. Path identifiers are
+`GET /v1/runtimes/{runtime}/models` returns `ModelResource[]` for the selected
+Runtime's provider. Each resource contains `name`, `provider_id`, `provider_type`,
+`vendor` and `model_id`, following MOD-003. It requires no Session and performs no
+Session admission or execution. Discovery failures use the request-handler failure
+boundary, not a successful empty list. Resources contain identity data, not picker
+selection, presentation order, a recommended model or client interaction policy.
+
+All Session paths below start with `/v1/runtimes/{runtime}/sessions`. Path identifiers are
 URL-encoded strings. POST bodies MUST be finite JSON objects with the declared
 fields; unknown fields, duplicate keys and wrong types are rejected before Harness
 admission. Creation and inspection return `SessionResource`; input submission

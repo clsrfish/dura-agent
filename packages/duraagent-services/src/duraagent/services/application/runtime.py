@@ -32,6 +32,7 @@ from duraagent.services.protocol.contracts import (
     HistoryItem,
     InputReceipt,
     Json,
+    ModelResource,
     Outcome,
     RequestError,
     SessionResource,
@@ -77,6 +78,19 @@ class RuntimeEndpoint:
 
     def __init__(self, runtime: Runtime):
         self._runtime = runtime
+
+    @_operation
+    async def models(self) -> list[ModelResource]:
+        return [
+            {
+                "name": model.name,
+                "provider_id": model.provider_id,
+                "provider_type": model.provider_type,
+                "vendor": model.vendor,
+                "model_id": model.model_id,
+            }
+            for model in await self._runtime.models()
+        ]
 
     @_operation
     async def create(

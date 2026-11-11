@@ -94,14 +94,14 @@ def test_host_console_entrypoint_keeps_distinct_stores_and_restores_after_restar
         return reports
 
     reports = invoke(
-        "left create same --model github_copilot/left\n"
-        "right create same --model github_copilot/right\n"
+        "left create same --model github-copilot/openai/left\n"
+        "right create same --model github-copilot/openai/right\n"
         "left status same\nright status same\nquit\n"
     )
     assert len(reports) == 4
     assert reports[0] == reports[2] and reports[1] == reports[3]
-    assert reports[2]["config"]["model"]["name"] == "github_copilot/left"
-    assert reports[3]["config"]["model"]["name"] == "github_copilot/right"
+    assert reports[2]["config"]["model"]["name"] == "github-copilot/openai/left"
+    assert reports[3]["config"]["model"]["name"] == "github-copilot/openai/right"
     assert invoke("left status same\nright status same\nquit\n") == reports[2:]
 
 
@@ -185,7 +185,7 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
         for content in ("5", "Not approved")
     ]
     provider_iterator = iter(providers)
-    monkeypatch.setattr(shared_runtime, "CopilotProvider", lambda: next(provider_iterator))
+    monkeypatch.setattr(shared_runtime, "GitHubCopilotProvider", lambda: next(provider_iterator))
     connections = await network_hosts(
         {
             "left": tmp_path / "left",
@@ -195,8 +195,8 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
     await console.run(
         connections,
         commands(
-            "left create same --model github_copilot/model",
-            "right create same --model github_copilot/model",
+            "left create same --model github-copilot/openai/model",
+            "right create same --model github-copilot/openai/model",
             'left send same "Add 2 and 3" --input-id same-input',
             "quit",
         ),
@@ -261,12 +261,12 @@ async def test_provider_failure_over_http_keeps_console_and_host_available(
 ):
     failure = RuntimeError("Provider rejected request")
     provider = MockModelProvider([failure])
-    monkeypatch.setattr(shared_runtime, "CopilotProvider", lambda: provider)
+    monkeypatch.setattr(shared_runtime, "GitHubCopilotProvider", lambda: provider)
     connections = await network_hosts({"left": tmp_path})
     await console.run(
         connections,
         commands(
-            "left create same --model github_copilot/model",
+            "left create same --model github-copilot/openai/model",
             "left send same message --input-id first",
             "quit",
         ),

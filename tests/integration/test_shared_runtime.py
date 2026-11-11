@@ -80,7 +80,9 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(
     connection = RuntimeEndpoint(runtime)
     assert (
         await cli.execute(
-            cli.parser().parse_args(["create", "shared", "--model", "github_copilot/cli-model"]),
+            cli.parser().parse_args(
+                ["create", "shared", "--model", "github-copilot/openai/cli-model"]
+            ),
             connection,
         )
         == 0
@@ -156,7 +158,7 @@ async def test_clients_can_choose_session_models_without_mutating_shared_default
                 "create",
                 "cli",
                 "--model",
-                "github_copilot/cli-model",
+                "github-copilot/openai/cli-model",
                 "--system-prompt",
                 "CLI instructions",
             ]
@@ -165,7 +167,7 @@ async def test_clients_can_choose_session_models_without_mutating_shared_default
     )
     await connection.create(
         session_id="api",
-        model="github_copilot/api-model",
+        model="github-copilot/openai/api-model",
         system_prompt="API instructions",
     )
     await connection.send(session_id="api", content="API input")
@@ -174,15 +176,17 @@ async def test_clients_can_choose_session_models_without_mutating_shared_default
     await runtime.wait_idle(session_id="cli")
     capsys.readouterr()
     assert [(request.model.name, request.system_prompt) for request in provider.requests] == [
-        ("github_copilot/api-model", "API instructions"),
-        ("github_copilot/cli-model", "CLI instructions"),
+        ("github-copilot/openai/api-model", "API instructions"),
+        ("github-copilot/openai/cli-model", "CLI instructions"),
     ]
     assert runtime.defaults == SessionChoices()
     await runtime.create_session(
         session_id="api",
         config=SessionChoices(model=ModelSettings(name="replacement")),
     )
-    assert (await runtime.inspect(session_id="api")).config.model.name == "github_copilot/api-model"
+    assert (
+        await runtime.inspect(session_id="api")
+    ).config.model.name == "github-copilot/openai/api-model"
     with pytest.raises(ValueError, match="not available"):
         await runtime.create_session(
             session_id="invalid",
@@ -231,7 +235,7 @@ async def test_cli_and_python_clients_target_multiple_runtimes_with_the_same_ses
                         "create",
                         "same-session",
                         "--model",
-                        f"github_copilot/{name}",
+                        f"github-copilot/openai/{name}",
                         "--system-prompt",
                         name,
                     ]
@@ -276,7 +280,7 @@ async def test_cli_and_python_clients_target_multiple_runtimes_with_the_same_ses
         ]
         assert len(providers[name].requests) == 2
         assert all(
-            request.model.name == f"github_copilot/{name}" and request.system_prompt == name
+            request.model.name == f"github-copilot/openai/{name}" and request.system_prompt == name
             for request in providers[name].requests
         )
         assert runtime.defaults == SessionChoices()
@@ -324,7 +328,7 @@ async def test_inquiry_routing_uses_target_runtime_not_session_id_alone(tmp_path
             provider=provider,
             extensions=(arithmetic_extension.arithmetic(), builtin(require_approval=("add",))),
             default_session_config=SessionChoices(
-                model=ModelSettings(name=f"github_copilot/{name}")
+                model=ModelSettings(name=f"github-copilot/openai/{name}")
             ),
         )
         await runtime.initialize()

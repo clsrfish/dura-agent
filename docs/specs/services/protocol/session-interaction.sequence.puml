@@ -24,6 +24,12 @@ Service -> Service : resolve a host-owned started Runtime\nshared across clients
 ' @contract-end
 
 == REST commands and queries ==
+' @contract catalog MOD-003 SVC-001
+Client -> Service : GET /v1/runtimes/{runtime}/models
+Service -> Runtime : query provider catalog without a Session
+Runtime --> Service : model identities or discovery failure
+Service --> Client : ModelResource[] or explicit request-handler error
+' @contract-end
 ' @contract rest SVC-001
 Client -> Service : REST resource operation + finite JSON body
 Service -> Service : validate declared request shape

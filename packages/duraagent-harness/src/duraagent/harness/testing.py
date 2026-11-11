@@ -3,14 +3,23 @@ from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import replace
 
-from duraagent.harness.runtime._contracts import ModelResponse
+from duraagent.harness.runtime._contracts import ModelDescriptor, ModelResponse
 from duraagent.harness.runtime._model_input import ModelInput
 
 
 class MockModelProvider:
-    def __init__(self, responses: Iterable[ModelResponse | Exception]):
+    def __init__(
+        self,
+        responses: Iterable[ModelResponse | Exception],
+        *,
+        models: Iterable[ModelDescriptor] = (),
+    ):
         self._responses = deque(responses)
+        self._models = tuple(models)
         self.requests: list[ModelInput] = []
+
+    async def models(self) -> tuple[ModelDescriptor, ...]:
+        return deepcopy(self._models)
 
     async def complete(
         self, model_input: ModelInput, *, session_id: str, call_id: str

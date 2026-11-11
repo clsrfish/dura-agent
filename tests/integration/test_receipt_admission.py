@@ -54,7 +54,7 @@ async def waiting(tmp_path, monkeypatch):
     await runtime.start()
     endpoint = RuntimeEndpoint(runtime)
     try:
-        await endpoint.create(session_id="session", model="github_copilot/model")
+        await endpoint.create(session_id="session", model="github-copilot/openai/model")
         assert (await endpoint.send(session_id="session", content="Add 2 and 3"))["created"]
         await runtime.wait_idle(session_id="session")
         session = await runtime.inspect(session_id="session")
@@ -196,7 +196,7 @@ async def test_receipt_retry_cannot_use_another_inputs_identity(waiting, report_
 async def test_receipt_for_another_session_is_not_admitted(waiting):
     runtime, store, _, _, inquiry = waiting
     endpoint = RuntimeEndpoint(runtime)
-    await endpoint.create(session_id="other", model="github_copilot/model")
+    await endpoint.create(session_id="other", model="github-copilot/openai/model")
     with pytest.raises(RequestError) as caught:
         await endpoint.submit_tool_result(
             session_id="other",

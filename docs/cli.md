@@ -38,8 +38,8 @@ uv build --package duraagent-harness-extensions-arithmetic
 Wheels and source distributions are written to `dist/`; building does not publish.
 Install selected wheels into a separate environment using `pip install --find-links
 dist PACKAGE_NAME`, or the equivalent `uv pip install` command. The CLI needs only
-the protocol distribution and its transport dependencies. Service Copilot support
-is the optional `duraagent-services[copilot]` extra.
+the protocol distribution and its transport dependencies. Service GitHub Copilot support
+is the optional `duraagent-services[github-copilot]` extra.
 
 The Web distribution is an empty shell, without an entry point or protocol implementation.
 For embedding, compose `arithmetic()` with `builtin(require_approval=("add",))`
@@ -61,9 +61,9 @@ uv sync --locked
 uv run dura-agent-service login
 ```
 
-Login runs on the host synchronously, saves Copilot credentials through LiteLLM
-and does not invoke a model. Choose a Chat Completions-capable model available to
-your account. Execution may consume your subscription allowance.
+Login runs on the host synchronously, saves GitHub Copilot credentials through LiteLLM
+and does not invoke a model. Query the available models after starting the Service.
+Execution may consume your subscription allowance.
 LiteLLM stores credentials in `~/.config/litellm/github_copilot` by default;
 `GITHUB_COPILOT_TOKEN_DIR` can select another directory outside the repository.
 Login in another Copilot application does not replace this login.
@@ -83,6 +83,12 @@ uv run dura-agent-service \
 ```
 
 The Service listens on `127.0.0.1:8765`; `--port` changes its port.
+`--provider-id` sets the configured provider instance's stable ID (default
+`github-copilot`). The hosted Runtimes share that instance. Use distinct IDs for
+independent provider configurations, including separate hosts/accounts; keep an ID
+unchanged across restarts. An ID is a namespace, not a credential or authentication
+selector: the stock host uses the credentials selected by `GITHUB_COPILOT_TOKEN_DIR`.
+Embedded hosts can construct `GitHubCopilotProvider(instance_id="work")` directly.
 Without `--runtime`, it mounts `main` at `~/.local/share/dura-agent`.
 Runtime names must be unique. Each path selects a real SQLite store; deliberately
 using the same path also shares that store's Sessions and execution authority.
@@ -102,7 +108,8 @@ use Bearer authentication. Do not expose this listener as an unauthenticated pro
 With the same token configured in the Client environment:
 
 ```bash
-uv run dura-agent create demo --model 'github_copilot/<your-chat-model>' \
+uv run dura-agent models
+uv run dura-agent create demo --model 'github-copilot/openai/<your-chat-model>' \
   --system-prompt 'Answer briefly.'
 uv run dura-agent send demo 'What is 2 + 3?' --input-id first-message
 uv run dura-agent status demo
@@ -117,9 +124,37 @@ which names it supports. Global routing options precede the command:
 
 ```bash
 uv run dura-agent --url http://127.0.0.1:8765 --runtime research \
-  create demo --model 'github_copilot/<your-chat-model>'
+  create demo --model 'github-copilot/openai/<your-chat-model>'
 uv run dura-agent --runtime research status demo
 ```
+
+`models` performs `GET /v1/runtimes/{runtime}/models`, without creating a Session.
+Copy a returned `name` into `create --model`. For example:
+
+```json
+[
+  {
+    "name": "github-copilot/openai/gpt-4.1",
+    "provider_id": "github-copilot",
+    "provider_type": "github-copilot",
+    "vendor": "openai",
+    "model_id": "gpt-4.1"
+  }
+]
+```
+
+The example is illustrative, not a guaranteed model. Names encode
+`provider_id/vendor/model_id`; separators and percent signs inside each component
+are percent-encoded. Thus `work/openai/gpt-4.1` and `personal/openai/gpt-4.1`
+refer to different configured instances of the same `github-copilot` provider type.
+The GitHub Copilot adapter reads the authenticated `/models` endpoint on every
+query, lowercases the returned vendor, and includes enabled chat models supporting
+Chat Completions. It does not filter by picker visibility. Before invocation it
+checks the exact name against the current catalog; removed or mismatched models
+fail explicitly instead of falling back. Discovery and completion share the same
+request limiter across instances, including `Retry-After` cooldowns.
+Authentication, transport and malformed-catalog failures are errors, not empty lists.
+Discovery never rewrites persisted Session choices, and replay does not contact the provider.
 
 Service URL, Runtime name and Session identity together address work. The same
 Client may select different targets on successive operations; multiple Clients
@@ -231,8 +266,9 @@ host token. Each instance has the approval-gated arithmetic example mounted:
 
 ```text
 runtimes
-left create demo --model github_copilot/<your-chat-model>
-right create demo --model github_copilot/<your-chat-model>
+left models
+left create demo --model github-copilot/openai/<your-chat-model>
+right create demo --model github-copilot/openai/<your-chat-model>
 left send demo "Use add to calculate 2 + 3" --input-id first
 left status demo
 right status demo

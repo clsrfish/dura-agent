@@ -17,7 +17,7 @@ from duraagent.clients import cli
 from duraagent.clients.cli.transport import HttpConnection, ServiceError
 from duraagent.harness.runtime import create_runtime
 from duraagent.services import bootstrap
-from duraagent.services.infrastructure.llm.providers.copilot import CopilotProvider
+from duraagent.services.infrastructure.llm.providers.github_copilot import GitHubCopilotProvider
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from duraagent.services.interfaces.server import create_app
 from duraagent.services.protocol import RequestError
@@ -40,7 +40,10 @@ def main(argv=None):
         )
         store = SqliteStore(location=host.store, now=lambda: datetime.now(UTC))
         runtime = create_runtime(
-            store=store, tool_executions=store, provider=CopilotProvider(), extensions=extensions
+            store=store,
+            tool_executions=store,
+            provider=GitHubCopilotProvider(),
+            extensions=extensions,
         )
         await runtime.initialize()
         async with TestServer(create_app({"main": runtime}, token=TOKEN)) as server:

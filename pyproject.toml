@@ -23,7 +23,7 @@ duraagent-clients-web = { workspace = true }
 [dependency-groups]
 dev = [
     "duraagent-harness",
-    "duraagent-services[copilot]",
+    "duraagent-services[github-copilot]",
     "duraagent-services-protocol",
     "duraagent-clients-cli",
     "duraagent-harness-extensions-arithmetic",

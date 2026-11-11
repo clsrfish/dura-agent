@@ -25,6 +25,7 @@ from duraagent.harness.extensions.api._composition import Composition
 from ._contracts import (
     Activation,
     Admission,
+    ModelDescriptor,
     Provider,
     RunContext,
     SessionAlreadyExistsError,
@@ -71,6 +72,15 @@ class Runtime:
 
     async def initialize(self) -> None:
         await self.store.initialize()
+
+    async def models(self) -> tuple[ModelDescriptor, ...]:
+        models = tuple(await self.provider.models())
+        if any(not isinstance(model, ModelDescriptor) for model in models):
+            raise TypeError("Provider catalog must contain ModelDescriptor values")
+        models = tuple(revalidated(model) for model in models)
+        if len({model.name for model in models}) != len(models):
+            raise ValueError("Provider catalog contains duplicate model identities")
+        return models
 
     async def start(self, *, idle_retention: float = 60) -> None:
         if not isfinite(idle_retention) or idle_retention < 0:

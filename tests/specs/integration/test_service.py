@@ -12,7 +12,7 @@ from aiohttp.test_utils import TestServer
 from duraagent.clients.cli.transport import HttpConnection, ServiceError
 from duraagent.harness.codec import encode_event
 from duraagent.harness.domain import ModelToolCall
-from duraagent.harness.runtime import ModelResponse
+from duraagent.harness.runtime import ModelDescriptor, ModelResponse
 from duraagent.harness.testing import MockModelProvider
 from duraagent.services.protocol import RequestError
 
@@ -25,6 +25,139 @@ def client(url, runtime="main"):
 
 def response(text="done"):
     return ModelResponse(session_id="template", call_id="template", content=text)
+
+
+@pytest.mark.spec("MOD-003", "SVC-001", "SVC-002")
+@pytest.mark.mechanism("Provider", "ModelDescriptor")
+@pytest.mark.diagram("services/protocol/session-interaction.sequence:catalog")
+async def test_model_catalog_routes_by_runtime_and_preserves_provider_instance_identity(
+    make_runtime, make_store, serve
+):
+    """Given two same-type instances, when queried over HTTP, then preserve distinct model names."""
+    runtimes, providers = {}, {}
+    for instance in ("personal", "work"):
+        providers[instance] = MockModelProvider(
+            [],
+            models=(
+                ModelDescriptor(
+                    provider_id=instance,
+                    provider_type="same-type",
+                    vendor="vendor",
+                    model_id="model",
+                ),
+            ),
+        )
+        runtimes[instance], _ = await make_runtime(
+            providers[instance],
+            store=make_store(instance),
+        )
+    url = await serve(runtimes)
+    for instance in runtimes:
+        catalog = await client(url, instance).models()
+        assert catalog == [
+            {
+                "name": f"{instance}/vendor/model",
+                "provider_id": instance,
+                "provider_type": "same-type",
+                "vendor": "vendor",
+                "model_id": "model",
+            }
+        ]
+        assert providers[instance].requests == []
+        with pytest.raises(RequestError) as caught:
+            await client(url, instance).status(session_id="not-created")
+        assert caught.value.code == "session_not_found"
+    with pytest.raises(RequestError) as missing:
+        await client(url, "missing").models()
+    assert missing.value.code == "runtime_not_found"
+    async with (
+        ClientSession() as http,
+        http.get(url + "/v1/runtimes/work/models") as denied,
+    ):
+        assert denied.status == 401
+
+
+@pytest.mark.spec("MOD-003", "SVC-001", "SVC-004")
+@pytest.mark.diagram("services/protocol/session-interaction.sequence:catalog")
+@pytest.mark.parametrize(
+    "failure", [ConnectionError("Unavailable"), ValueError("Malformed catalog")]
+)
+async def test_catalog_failure_is_an_explicit_service_error(make_runtime, serve, failure, caplog):
+    """Given failed discovery, when Service is queried, then return a logged error."""
+
+    class Provider(MockModelProvider):
+        async def models(self):
+            raise failure
+
+    runtime, _ = await make_runtime(Provider([]))
+    with pytest.raises(ServiceError, match="HTTP 500"):
+        await client(await serve({"main": runtime})).models()
+    assert "Service operation failed" in caplog.text
+
+
+@pytest.mark.spec("MOD-003")
+@pytest.mark.mechanism("Provider", "ModelDescriptor")
+async def test_session_creation_and_replay_keep_choices_without_catalog_queries(make_runtime):
+    """Given offline discovery, when creating or replaying a Session, then retain its choice."""
+
+    class Provider(MockModelProvider):
+        async def models(self):
+            raise AssertionError("Session reconstruction must not discover models")
+
+    runtime, _ = await make_runtime(Provider([]))
+    from duraagent.harness.domain import ModelSettings, SessionChoices
+
+    await runtime.create_session(
+        session_id="session",
+        config=SessionChoices(model=ModelSettings(name="work/vendor/model")),
+    )
+    before = await runtime.inspect(session_id="session")
+    restored, _ = await make_runtime(Provider([]))
+    after = await restored.restore(session_id="session")
+    assert after.config.model.name == "work/vendor/model"
+    assert after.history == before.history
+
+
+@pytest.mark.spec("MOD-003", "SVC-001", "ARC-003")
+@pytest.mark.diagram("services/protocol/session-interaction.sequence:catalog")
+async def test_real_cli_queries_models_without_session_or_harness_import(make_runtime, serve):
+    """Given a catalog, when the standalone CLI queries it, then no Session or Harness is needed."""
+    model = ModelDescriptor(
+        provider_id="work",
+        provider_type="type",
+        vendor="vendor",
+        model_id="model",
+    )
+    runtime, _ = await make_runtime(MockModelProvider([], models=(model,)))
+    url = await serve({"main": runtime})
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import runpy, sys; sys.modules['duraagent.harness'] = None; "
+        "runpy.run_module('duraagent.clients.cli', run_name='__main__')",
+        "--url",
+        url,
+        "models",
+        env={**os.environ, "DURA_AGENT_TOKEN": TOKEN},
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        output, error = await asyncio.wait_for(process.communicate(), timeout=15)
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    assert process.returncode == 0, error.decode()
+    assert json.loads(output) == [
+        {
+            "name": model.name,
+            "provider_id": "work",
+            "provider_type": "type",
+            "vendor": "vendor",
+            "model_id": "model",
+        }
+    ]
 
 
 @pytest.mark.spec("RUN-006", "RUN-011", "SVC-001", "SVC-003")

@@ -32,6 +32,14 @@ class RequestError(RuntimeError):
         return {"code": self.code, "message": self.message}
 
 
+class ModelResource(TypedDict):
+    name: str
+    provider_id: str
+    provider_type: str
+    vendor: str
+    model_id: str
+
+
 class ModelConfiguration(TypedDict):
     name: str
     reasoning_effort: str | None

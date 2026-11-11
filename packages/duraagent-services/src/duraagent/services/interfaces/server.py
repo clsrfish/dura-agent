@@ -181,6 +181,7 @@ def create_app(runtimes: Mapping[str, Runtime], *, token: str) -> web.Applicatio
 
     app = web.Application(middlewares=[boundary], client_max_size=1024 * 1024)
     app.router.add_get("/v1/runtimes", list_runtimes)
+    app.router.add_get("/v1/runtimes/{runtime}/models", operate, name="models")
     app.router.add_post(PREFIX, operate, name="create")
     app.router.add_get(PREFIX + "/{session_id}", operate, name="status")
     app.router.add_get(PREFIX + "/{session_id}/history", operate, name="history")

@@ -38,7 +38,15 @@ class ModelInput <<execution value>> {
   tools: tuple[ToolDefinition, ...]
 }
 class Provider <<port>> {
+  models(): tuple[ModelDescriptor, ...]
   complete(model_input, session_id, call_id): ModelResponse
+}
+class ModelDescriptor <<execution value>> {
+  provider_id: str
+  provider_type: str
+  vendor: str
+  model_id: str
+  name: str
 }
 class TurnState <<durable value>> {
   turn_id: str
@@ -74,6 +82,14 @@ class ExecutionPoint <<bound value>> {
 
 ' @contract input MOD-001 MOD-002
 SessionExecution --> ModelInput : constructs from Session facts\nwith prepare_model_input()
+' @contract-end
+' @contract catalog MOD-003
+Provider --> ModelDescriptor : queries currently available models
+note right of ModelDescriptor
+  name = encoded instance / encoded vendor / encoded model.
+  Configured instance ID is stable and distinct from provider type.
+  No Session access, invocation, default selection or silent fallback.
+end note
 ' @contract-end
 ' @contract provider MOD-002 RUN-010
 SessionExecution --> Provider : invoke after committed start

@@ -66,7 +66,7 @@ async def test_missing_session_has_one_protocol_code_on_every_operation(core, me
     ("method", "arguments"),
     [
         ("create", {"model": ""}),
-        ("create", {"model": "github_copilot/model", "system_prompt": 7}),
+        ("create", {"model": "github-copilot/openai/model", "system_prompt": 7}),
         ("send", {"content": 7}),
         ("send", {"content": "work", "input_id": ""}),
         ("resume", {"input_id": ""}),
@@ -104,17 +104,17 @@ async def test_inspection_and_resume_validate_the_session_identifier(core, metho
 
 async def test_duplicate_creation_is_a_conflict_not_a_reconfiguration(core):
     endpoint, _, store = core
-    await endpoint.create(session_id="session", model="github_copilot/original")
+    await endpoint.create(session_id="session", model="github-copilot/openai/original")
     before = await store.read_history(session_id="session")
     with pytest.raises(RequestError) as caught:
-        await endpoint.create(session_id="session", model="github_copilot/replacement")
+        await endpoint.create(session_id="session", model="github-copilot/openai/replacement")
     assert caught.value.code == "session_exists"
     assert await store.read_history(session_id="session") == before
 
 
 async def test_binding_mismatch_does_not_prevent_inspection_or_admit_input(core):
     endpoint, _, store = core
-    await endpoint.create(session_id="session", model="github_copilot/model")
+    await endpoint.create(session_id="session", model="github-copilot/openai/model")
     differently_bound = RuntimeEndpoint(
         create_runtime(
             store=store,
@@ -180,7 +180,7 @@ async def test_invalid_prior_queued_input_is_not_reclassified_as_new_input_rejec
 
 async def test_unknown_execution_has_an_explicit_code(core):
     endpoint, _, store = core
-    await endpoint.create(session_id="session", model="github_copilot/model")
+    await endpoint.create(session_id="session", model="github-copilot/openai/model")
     with pytest.raises(RequestError) as caught:
         await endpoint.submit_tool_result(
             session_id="session", call_id="call", result={"answer": True}
@@ -201,7 +201,7 @@ async def test_nondefinitive_model_report_cannot_be_exposed_as_a_final_result(co
             ),
         ]
     )
-    await endpoint.create(session_id="session", model="github_copilot/model")
+    await endpoint.create(session_id="session", model="github-copilot/openai/model")
     assert (await endpoint.send(session_id="session", content="work"))["created"]
     with pytest.raises(ValueError, match="not definitive"):
         await runtime.wait_idle(session_id="session")
@@ -217,7 +217,7 @@ async def test_nondefinitive_model_report_cannot_be_exposed_as_a_final_result(co
 
 async def test_busy_run_stays_pending_and_keeps_both_inputs(core):
     endpoint, runtime, store = core
-    await endpoint.create(session_id="session", model="github_copilot/model")
+    await endpoint.create(session_id="session", model="github-copilot/openai/model")
     await runtime.submit_message(session_id="session", content="work", event_id="input")
     assert await store.acquire_run(session_id="session", owner="other", lease_seconds=60)
     try:
@@ -267,7 +267,7 @@ async def test_failed_execution_is_still_a_result_not_a_request_error(core):
             ),
         ]
     )
-    await endpoint.create(session_id="session", model="github_copilot/model")
+    await endpoint.create(session_id="session", model="github-copilot/openai/model")
     report = await endpoint.send(session_id="session", content="work")
     assert report["created"]
     await runtime.wait_idle(session_id="session")
@@ -312,7 +312,7 @@ async def test_runtime_endpoint_returns_detached_json_data(tmp_path):
         await connection.send(session_id="missing", content="Do not implicitly create")
     assert error.value.code == "session_not_found"
     assert await store.read_history(session_id="missing") == ()
-    created = await connection.create(session_id="session", model="github_copilot/model")
+    created = await connection.create(session_id="session", model="github-copilot/openai/model")
     assert json.loads(json.dumps(created, allow_nan=False)) == created
     receipt = await connection.send(session_id="session", content="Add 2 and 3", input_id="input")
     assert receipt == {"session_id": "session", "created": True, "event_id": "input"}
