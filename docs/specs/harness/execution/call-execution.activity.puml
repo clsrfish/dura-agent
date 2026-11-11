@@ -47,10 +47,14 @@ else (no)
   :""SessionExecution._commit(session, call_start)"" if not already executing;\nretain ""call.start"" on re-entry;
   :Pass the committed Session version, Call identity and bound ExecutionPoint;
 ' @contract-end
-' @contract claim RUN-005 RUN-007
+' @contract claim RUN-003 RUN-005 RUN-006 RUN-007
   :Read ""RuntimeStore.pending_inputs(session_id)"";\nfor Tools also read ""RuntimeStore.read_response(call_id)""\nand ""ToolExecutions.read_tool_call(call_id)"";
   if (No Report and (model provider or ""BoundTool.handler"" available)?) then (yes)
     :For local Tools, ""ToolExecutions.claim_tool_call(request)""\nunder the supplied fence;
+    if (Claim reveals a completed ToolExecution?) then (yes)
+      :Reselect the recorded output within the same advancement;\ndo not settle the reservation or invoke an effect;
+      stop
+    endif
 ' @contract-end
 ' @contract effect RUN-003 RUN-010 RUN-013
     :Invoke ""Composition.wrappers"" with Session, call_id and ExecutionPoint;
@@ -69,8 +73,12 @@ else (no)
       stop
     endif
 ' @contract-end
-' @contract consumer-wait DEP-003 EXT-005
+' @contract consumer-wait DEP-003 EXT-005 RUN-013
     if (outcome contains derived requests?) then (yes)
+      if (Decision also contains Interceptor Events?) then (yes)
+        :""SessionExecution._commit(session, failure_fact_and_causal_results)"";\nexpose the invalid decision without accepting its contributions or requests;
+        stop
+      endif
       :""SessionExecution._commit(session, derived_requests)"";\nretain ""call.request"" and executing ""call.status"";
       stop
     endif

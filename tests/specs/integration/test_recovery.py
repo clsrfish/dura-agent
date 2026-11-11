@@ -1537,11 +1537,39 @@ async def test_report_admitted_inside_wrapper_prevents_terminal_invocation(
 
 
 @pytest.mark.spec("RUN-004", "RUN-006", "RUN-013", "EVT-004", "EXT-005")
+@pytest.mark.diagram("harness/execution/call-execution.activity:consumer-wait")
 @pytest.mark.parametrize("kind", ["model", "tool"])
-async def test_definitive_wrapper_failure_without_output_is_a_failed_attempt(make_runtime, kind):
+@pytest.mark.parametrize("failure", ["exception", "contributed-await"])
+async def test_definitive_wrapper_failure_without_output_is_a_failed_attempt(
+    make_runtime, kind, failure
+):
     """Given no produced output, when execution wrapping fails, then retain failure and Final."""
+    from duraagent.harness.runtime import Await
 
     async def broken(session, call_id, point, call_next):
+        if failure == "contributed-await":
+            return Await(
+                calls=(
+                    session.derive_call(
+                        call_id,
+                        ModelCallRequestEvent(session_id=session.session_id, prompt="Inspect"),
+                        point=point.point,
+                        key="inspect",
+                    ),
+                ),
+                events=(
+                    ContributedEvent(
+                        session_id=session.session_id,
+                        call_id=call_id,
+                        origin_id=point.origin_id,
+                        origin_version=point.origin_version,
+                        hook=point.hook,
+                        phase="before",
+                        name="invalid-wrapper-contribution",
+                        value=True,
+                    ),
+                ),
+            )
         raise ValueError("invalid execution wrapper")
 
     async def unexpected(arguments, *, session_id, call_id):
@@ -1559,11 +1587,11 @@ async def test_definitive_wrapper_failure_without_output_is_a_failed_attempt(mak
         provider, extensions=(tool_extension(handler=unexpected), wrapper)
     )
     await runtime.submit_message(session_id="session", content="Work")
-    with pytest.raises(ValueError, match="invalid execution wrapper"):
+    with pytest.raises(ValueError) as caught:
         await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
     failures = [event for event in session.history if isinstance(event, CallAttemptFailedEvent)]
-    assert len(failures) == 1 and failures[0].reason == "invalid execution wrapper"
+    assert len(failures) == 1 and failures[0].reason == str(caught.value)
     result = next(
         event
         for event in session.history
@@ -1572,6 +1600,8 @@ async def test_definitive_wrapper_failure_without_output_is_a_failed_attempt(mak
     )
     assert result.outcome == "failed"
     assert len(provider.requests) == int(kind == "tool")
+    assert sum(isinstance(event, ModelCallRequestEvent) for event in session.history) == 1
+    assert not any(isinstance(event, ContributedEvent) for event in session.history)
 
 
 @pytest.mark.spec("RUN-003", "RUN-005", "RUN-006", "RUN-010", "RUN-013")
@@ -1739,3 +1769,109 @@ async def test_conflicting_local_output_cannot_poison_an_admitted_tool_report(ma
     result = next(event for event in settled.history if isinstance(event, ToolResultEvent))
     assert result.outcome == "succeeded" and result.result == 7
     assert settled.quiescent and len(effects) == 1
+
+
+@pytest.mark.spec("RUN-003", "RUN-006", "RUN-007")
+@pytest.mark.diagram("harness/execution/call-execution.activity:claim")
+@pytest.mark.parametrize("claim_number", [1, 2])
+async def test_completed_claim_preserves_the_current_advancement_budget(
+    make_runtime, make_store, store_proxy, claim_number
+):
+    """Given completion found during a claim, when reselecting evidence, then keep the same slot."""
+    from duraagent.harness.domain import ResumeRequestedEvent, TurnLimitReachedEvent
+
+    class ConcurrentCompletion(store_proxy):
+        claims = 0
+
+        async def claim_tool_call(self, **kwargs):
+            claim = await super().claim_tool_call(**kwargs)
+            self.claims += 1
+            if self.claims == claim_number:
+                return await self.store.complete_tool_call(**kwargs, outcome="succeeded", result=7)
+            return claim
+
+    effects = []
+
+    async def write(arguments, *, session_id, call_id):
+        effects.append(call_id)
+        return 8
+
+    provider = MockModelProvider([model_result(tool=True), model_result()])
+    runtime, store = await make_runtime(
+        provider,
+        extensions=(tool_extension(handler=write),),
+        store=ConcurrentCompletion(make_store()),
+        config=SessionChoices(max_operations_per_run=2),
+    )
+    await runtime.submit_message(session_id="session", content="Work")
+    await runtime.run(session_id="session")
+    stopped = await runtime.restore(session_id="session")
+    results = [event for event in stopped.history if isinstance(event, ToolResultEvent)]
+    assert len(results) == 1 and results[0].outcome == "succeeded" and results[0].result == 7
+    assert stopped.next_request().kind == "model"
+    turn = await store.read_turn(session_id="session")
+    assert turn.operations == 2 and turn.exhausted and turn.inflight_call_id is None
+    limits = [event for event in stopped.history if isinstance(event, TurnLimitReachedEvent)]
+    assert len(limits) == 1 and limits[0].turn_id == turn.turn_id
+    assert len(provider.requests) == 1 and effects == []
+    await runtime.run(session_id="session")
+    assert (await runtime.restore(session_id="session")).history == stopped.history
+    await runtime.submit_event(ResumeRequestedEvent(session_id="session"))
+    await runtime.run(session_id="session")
+    assert (await runtime.restore(session_id="session")).quiescent
+    assert len(provider.requests) == 2 and effects == []
+
+
+@pytest.mark.spec("DEP-003", "EXT-004", "EXT-008", "RUN-002")
+@pytest.mark.diagram("harness/execution/call-execution.activity:derive")
+async def test_before_derivation_keeps_its_descriptive_contribution(make_runtime):
+    """Given before interception, when it derives work with a note, then commit both together."""
+    from duraagent.harness.runtime import Await
+
+    class Annotate(Gate):
+        async def intercept(self, session, call_id, point, *, report=None):
+            call = session.call(call_id)
+            if call.request.prompt is not None or call.received(point.point):
+                return Continue()
+            return Await(
+                calls=(
+                    session.derive_call(
+                        call_id,
+                        ModelCallRequestEvent(session_id=session.session_id, prompt="Inspect"),
+                        point=point.point,
+                        key="inspect",
+                    ),
+                ),
+                events=(
+                    ContributedEvent(
+                        session_id=session.session_id,
+                        call_id=call_id,
+                        origin_id=point.origin_id,
+                        origin_version=point.origin_version,
+                        hook=point.hook,
+                        phase=point.phase,
+                        name="inspection-started",
+                        value=True,
+                    ),
+                ),
+            )
+
+    provider = MockModelProvider([model_result(), model_result()])
+    runtime, _ = await make_runtime(
+        provider,
+        extensions=(
+            Extension(
+                id="annotation",
+                version="1",
+                model_call=CallContributions(interceptors=(Annotate(),)),
+            ),
+        ),
+    )
+    await runtime.submit_message(session_id="session", content="Work")
+    await runtime.run(session_id="session")
+    session = await runtime.restore(session_id="session")
+    notes = [event for event in session.history if isinstance(event, ContributedEvent)]
+    requests = [event for event in session.history if isinstance(event, ModelCallRequestEvent)]
+    assert len(notes) == 1 and notes[0].call_id == requests[0].call_id
+    assert session.history.index(requests[1]) == session.history.index(notes[0]) + 1
+    assert len(requests) == len(provider.requests) == 2 and session.quiescent

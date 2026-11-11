@@ -518,6 +518,8 @@ class SessionExecution:
         decision: Await,
         point: ExecutionPoint | None = None,
     ) -> tuple[CallRequestEvent, ...]:
+        if decision.events and (point is None or point.phase != "before"):
+            raise ValueError("Execution derivation cannot impersonate an interceptor contribution")
         additions = []
         for request in decision.calls:
             origin = request.origin
@@ -541,8 +543,6 @@ class SessionExecution:
     async def _accept_await(
         self, session: Session, call: ModelCall | ToolCall, decision: Await, owner: str
     ) -> None:
-        if decision.events:
-            raise ValueError("Execution derivation cannot impersonate an interceptor contribution")
         additions = self._derived_additions(session, call, decision)
         if additions:
             await self._commit(session, additions, owner)
@@ -670,7 +670,7 @@ class SessionExecution:
         if claim.state != "claimed":
             if claim.state != "completed":
                 raise ValueError("Execution claim has an invalid state")
-            return True
+            raise ReceiptPendingError("Known tool output superseded invocation")
         produced: ToolResponse | None = None
         invoked = False
         boundary_error: Exception | None = None

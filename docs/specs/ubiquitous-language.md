@@ -808,6 +808,8 @@ A normal run return MUST NOT be interpreted as proof that every Call succeeded.
 Definitive execution errors MUST propagate and remain visible as failed outcomes.
 Reselecting concurrently admitted evidence within an interrupted advancement MUST
 retain its original reservation rather than charge another attempt.
+This also applies when a claim reveals completed tool output after an earlier
+read miss.
 Runtime idle does not imply domain quiescence (SES-005).
 
 ### RUN-007 — Atomic Tool response acceptance
@@ -1018,7 +1020,8 @@ fixed invocation input or return a candidate owned by another Call
 or Session. Harness execution validates results and owns commitment. A wrapper is not
 replayed durable state and MUST NOT be relied on for exactly-once execution.
 Model and tool execution handlers/wrappers may request derived work as specified
-by DEP-003. Harness execution records requests with their source processing coordinates and
+by DEP-003. A wrapper's derived-work decision MUST NOT also contribute
+Interceptor Events. Harness execution records requests with their source processing coordinates and
 supplies local results and the same Call identity on re-entry. Blocking is
 derived from those requests, not a stored wrapper stack or separate wait record.
 After invoking its terminal effect, a wrapper MUST NOT suspend for new derived
