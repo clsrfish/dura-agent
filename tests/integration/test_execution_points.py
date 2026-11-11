@@ -14,11 +14,11 @@ from duraagent.harness.extensions.api import (
     CallContributions,
     Extension,
 )
-from duraagent.harness.extensions.arithmetic import arithmetic
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import Await, ModelResponse, create_runtime
 from duraagent.harness.testing import MockModelProvider
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
+from examples.arithmetic import arithmetic
 
 
 def response(content="", *, tool=False):

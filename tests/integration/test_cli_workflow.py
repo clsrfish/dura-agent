@@ -12,6 +12,7 @@ from typing import ClassVar
 import _service_harness as bootstrap
 import httpx
 import pytest
+from litellm.llms.github_copilot.authenticator import Authenticator
 
 from duraagent.harness.domain import (
     ModelResultEvent,
@@ -476,23 +477,22 @@ def test_provider_failure_is_durable_and_new_input_can_continue(invoke, store, p
     assert len(provider[0]) == 2
 
 
-def test_optional_litellm_is_not_needed_for_create_inspect_or_idle_resume(invoke, monkeypatch):
-    for name in tuple(sys.modules):
-        if name.startswith("litellm."):
-            monkeypatch.setitem(sys.modules, name, None)
-    monkeypatch.setitem(sys.modules, "litellm", None)
+def test_create_inspect_and_idle_resume_do_not_authenticate_or_invoke_models(
+    invoke, monkeypatch, provider
+):
+    def unexpected_login(self):
+        raise AssertionError("Idle operations must not authenticate with GitHub Copilot")
+
+    monkeypatch.setattr(Authenticator, "get_access_token", unexpected_login)
     assert invoke("create", "demo", "--model", MODEL)[0] == 0
     assert invoke("status", "demo")[0] == 0
     assert invoke("history", "demo")[0] == 0
     assert invoke("resume", "demo")[0] == 0
-    code, _, error = invoke("login")
-    assert code == 1 and "duraagent-services[github-copilot]" in error
+    assert provider[0] == []
 
 
 @pytest.mark.parametrize("saved", [True, False])
 def test_login_is_synchronous_and_requires_saved_credentials(invoke, store, monkeypatch, saved):
-    from litellm.llms.github_copilot.authenticator import Authenticator
-
     def login(self):
         with pytest.raises(RuntimeError, match="no running event loop"):
             asyncio.get_running_loop()
@@ -524,9 +524,8 @@ def test_module_entrypoint_restores_completed_history_in_a_new_process(invoke, s
     }
     command = [
         sys.executable,
-        "-c",
-        "import runpy, sys; sys.modules['litellm'] = None; "
-        "runpy.run_module('_service_harness', run_name='__main__')",
+        "-m",
+        "_service_harness",
         "--store",
         str(store.path.parent),
         "resume",

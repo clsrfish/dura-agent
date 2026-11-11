@@ -24,10 +24,6 @@ MEMBERS = {
     ),
     "duraagent-clients-cli": ("duraagent/clients/cli", {"duraagent-services-protocol"}),
     "duraagent-clients-web": ("duraagent/clients/web", set()),
-    "duraagent-harness-extensions-arithmetic": (
-        "duraagent/harness/extensions/arithmetic",
-        {"duraagent-harness"},
-    ),
     "duraagent-harness-extensions-builtin": (
         "duraagent/harness/extensions/builtin",
         {"duraagent-harness"},
@@ -171,7 +167,7 @@ def test_wheels_own_disjoint_files_and_declare_independent_dependencies(wheels):
             assert dependencies == expected_dependencies
             if name == "duraagent-services-protocol":
                 assert not requirements
-    assert "duraagent/harness/extensions/arithmetic/__init__.py" in owners
+    assert "duraagent/harness/extensions/builtin/__init__.py" in owners
     assert "duraagent/harness/extensions/api/__init__.py" in owners
 
 
@@ -196,7 +192,7 @@ assert {item.metadata["Name"] for item in distributions()
         if item.metadata["Name"].startswith("duraagent-")} == {"duraagent-harness"}
 assert find_spec("duraagent.services") is None
 assert find_spec("duraagent.clients") is None
-assert find_spec("duraagent.harness.extensions.arithmetic") is None
+assert find_spec("duraagent.harness.extensions.builtin") is None
 assert find_spec("aiohttp") is None
 assert find_spec("litellm") is None
 """,
@@ -242,11 +238,16 @@ def test_protocol_and_cli_install_without_harness_or_server(wheels, environment)
         environment,
         """
 from importlib.util import find_spec
-from duraagent.services.protocol import RequestError, RuntimeProtocol
+from duraagent.services.protocol import CreateSessionInput, InputReceipt, RequestError
+request: CreateSessionInput = {"session_id": "session", "model": "provider/vendor/model"}
+receipt: InputReceipt = {"session_id": request["session_id"], "event_id": "input", "created": True}
+assert receipt["session_id"] == "session"
 assert RequestError(code="invalid_request", message="bad").as_dict()["code"] == "invalid_request"
 assert find_spec("duraagent.harness") is None
 assert find_spec("duraagent.services.application") is None
 assert find_spec("aiohttp") is None
+assert find_spec("jsonschema") is None
+assert find_spec("duraagent.clients") is None
 """,
     )
     install(environment, wheels, "duraagent-clients-cli")
@@ -259,6 +260,7 @@ from duraagent.clients.cli.transport import HttpConnection
 assert parser().parse_args(["status", "demo"]).session == "demo"
 assert find_spec("duraagent.harness") is None
 assert find_spec("duraagent.services.application") is None
+assert find_spec("litellm") is None
 """,
     )
     run(str(environment), "-I", "-m", "duraagent.clients.cli", "--help", cwd=environment.parent)
@@ -267,77 +269,23 @@ assert find_spec("duraagent.services.application") is None
         environment,
         """
 from importlib.util import find_spec
-from duraagent.services.interfaces.server import create_app
+from duraagent.services.infrastructure.llm.providers.github_copilot import GitHubCopilotProvider
+from duraagent.services.bootstrap import create_app
 from duraagent.services.testing import create_store
+assert GitHubCopilotProvider().instance_id == "github-copilot"
 assert callable(create_app)
 assert callable(create_store)
-assert find_spec("litellm") is None
-assert find_spec("duraagent.harness.extensions.arithmetic") is None
+assert find_spec("litellm") is not None
+assert find_spec("httpx") is not None
+assert find_spec("duraagent.harness.extensions.builtin") is None
 """,
     )
     run(str(environment), "-I", "-m", "duraagent.services", "--help", cwd=environment.parent)
 
 
-@pytest.mark.spec("ARC-001", "ARC-004")
-@pytest.mark.architecture("Harness", "Concrete extension")
+@pytest.mark.spec("ARC-001", "ARC-004", "ARC-005")
+@pytest.mark.architecture("Harness", "Concrete extension", "Builtin extension")
 @pytest.mark.diagram("architecture/packages.component:dependencies")
-def test_extension_installs_against_harness_only_and_uninstalls_without_removing_harness(
-    wheels, environment
-):
-    """Given a separately installed extension, when removing it, then the Harness remains usable."""
-    install(environment, wheels, "duraagent-harness-extensions-arithmetic")
-    inspect(
-        environment,
-        """
-import asyncio
-from importlib.util import find_spec
-import duraagent
-import duraagent.harness
-import duraagent.harness.extensions
-from duraagent.harness.extensions.api import Extension
-from duraagent.harness.extensions.arithmetic import AddArguments, arithmetic
-from duraagent.harness.runtime import Runtime
-extension = arithmetic()
-assert isinstance(extension, Extension)
-assert asyncio.run(extension.tools[0].handler(
-    AddArguments(2, 3), session_id="session", call_id="add"
-)) == 5
-assert duraagent.__file__ is None
-assert duraagent.harness.__file__ is None
-assert duraagent.harness.extensions.__file__ is None
-assert find_spec("duraagent.services") is None
-assert find_spec("duraagent.clients") is None
-assert find_spec("aiohttp") is None
-""",
-    )
-    run(
-        "uv",
-        "pip",
-        "uninstall",
-        "--python",
-        str(environment),
-        "duraagent-harness-extensions-arithmetic",
-        cwd=environment.parent,
-    )
-    inspect(
-        environment,
-        """
-from importlib.metadata import distribution, PackageNotFoundError
-from duraagent.harness.extensions.api import Extension, ExtensionRegistry
-from duraagent.harness.runtime import Runtime
-assert callable(ExtensionRegistry)
-try:
-    distribution("duraagent-harness-extensions-arithmetic")
-except PackageNotFoundError:
-    pass
-else:
-    raise AssertionError("Extension distribution was not removed")
-assert distribution("duraagent-harness")
-""",
-    )
-
-
-@pytest.mark.spec("ARC-004", "ARC-005")
 def test_builtin_installs_without_service_and_can_be_removed_independently(wheels, environment):
     """Given the builtin wheel, when installed and removed, then Harness stays independent."""
     install(environment, wheels, "duraagent-harness-extensions-builtin")
@@ -345,11 +293,20 @@ def test_builtin_installs_without_service_and_can_be_removed_independently(wheel
         environment,
         """
 from importlib.util import find_spec
+import duraagent
+import duraagent.harness
+import duraagent.harness.extensions
+from duraagent.harness.extensions.api import Extension
 from duraagent.harness.extensions.builtin import builtin
 extension = builtin()
+assert isinstance(extension, Extension)
 assert any(tool.definition.name == "inquire" for tool in extension.tools)
+assert duraagent.__file__ is None
+assert duraagent.harness.__file__ is None
+assert duraagent.harness.extensions.__file__ is None
 assert find_spec("duraagent.services") is None
 assert find_spec("duraagent.clients") is None
+assert find_spec("aiohttp") is None
 """,
     )
     run(

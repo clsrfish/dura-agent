@@ -117,7 +117,7 @@ def make_runtime(make_store):
 async def serve():
     from aiohttp.test_utils import TestServer
 
-    from duraagent.services.interfaces.server import create_app
+    from duraagent.services.bootstrap import create_app
 
     async with AsyncExitStack() as stack:
 

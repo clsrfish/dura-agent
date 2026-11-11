@@ -1,0 +1,86 @@
+"""Client-side JSON decoding and response validation for the Service HTTP API."""
+
+import json
+from typing import Any
+
+
+def load_json(text: str) -> Any:
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError(f"Duplicate JSON key: {key}")
+            result[key] = value
+        return result
+
+    value = json.loads(text, object_pairs_hook=pairs)
+    json.dumps(value, allow_nan=False)
+    return value
+
+
+def object_schema(properties: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties),
+        "additionalProperties": False,
+    }
+
+
+TEXT = {"type": "string"}
+NULLABLE_TEXT = {"type": ["string", "null"]}
+MODEL_SCHEMA = object_schema(
+    {
+        field: {"type": "string", "minLength": 1}
+        for field in ("name", "provider_id", "provider_type", "vendor", "model_id")
+    }
+)
+MODELS_SCHEMA = {"type": "array", "items": MODEL_SCHEMA}
+HISTORY_ITEM_SCHEMA = object_schema(
+    {"index": {"type": "integer", "minimum": 0}, "recorded_at": TEXT, "event": {"type": "object"}}
+)
+HISTORY_SCHEMA = {"type": "array", "items": HISTORY_ITEM_SCHEMA}
+INPUT_RECEIPT_SCHEMA = object_schema(
+    {"session_id": TEXT, "created": {"type": "boolean"}, "event_id": TEXT}
+)
+SESSION_SCHEMA = object_schema(
+    {
+        "session_id": TEXT,
+        "version": {"type": "integer", "minimum": 1},
+        "config": object_schema(
+            {
+                "system_prompt": TEXT,
+                "model": object_schema(
+                    {
+                        "name": TEXT,
+                        "reasoning_effort": NULLABLE_TEXT,
+                        "context_window_tokens": {"type": ["integer", "null"]},
+                    }
+                ),
+                "max_operations_per_run": {"type": "integer"},
+                "tools": {"type": ["array", "null"], "items": TEXT},
+            }
+        ),
+        "metadata": {"type": "object"},
+        "pending_inputs": {
+            "type": "array",
+            "items": object_schema({"event_id": TEXT, "type": TEXT}),
+        },
+        "calls": {
+            "type": "array",
+            "items": object_schema(
+                {
+                    "call_id": TEXT,
+                    "kind": TEXT,
+                    "status": {"enum": ["before", "executing", "completed"]},
+                    "waiting": {"type": "boolean"},
+                    "request": {"type": "object"},
+                    "start": {"type": ["object", "null"]},
+                    "result": {"type": ["object", "null"]},
+                    "attempt_failure": {"type": ["object", "null"]},
+                    "retry": {"type": ["object", "null"]},
+                }
+            ),
+        },
+    }
+)

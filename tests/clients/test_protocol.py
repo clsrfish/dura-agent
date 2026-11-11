@@ -12,14 +12,52 @@ from aiohttp.test_utils import TestServer
 from jsonschema import Draft202012Validator, ValidationError
 
 from duraagent.clients import cli
-from duraagent.clients.cli.transport import HttpConnection, ServiceError
-from duraagent.services.protocol import (
+from duraagent.clients.cli._wire import (
     INPUT_RECEIPT_SCHEMA,
     MODELS_SCHEMA,
     SESSION_SCHEMA,
-    RequestError,
-    RuntimeProtocol,
 )
+from duraagent.clients.cli.transport import Connection, HttpConnection, ServiceError
+from duraagent.services.protocol import RequestError
+
+
+@pytest.mark.parametrize("transport", ["http", "websocket"])
+@pytest.mark.parametrize(
+    ("code", "status"),
+    [
+        ("unauthorized", 401),
+        ("runtime_not_found", 404),
+        ("invalid_request", 400),
+        ("session_not_found", 404),
+        ("session_exists", 409),
+        ("binding_mismatch", 409),
+        ("execution_conflict", 409),
+    ],
+)
+async def test_service_errors_survive_each_client_transport(transport, code, status):
+    async def reject(request):
+        error = {"code": code, "message": "Rejected"}
+        if transport == "http":
+            return web.json_response({"error": error}, status=status)
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        await ws.send_json({"type": "error", "error": error})
+        await ws.close(code=1008)
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/v1/runtimes/main/sessions/session", reject)
+    app.router.add_get("/v1/runtimes/main/sessions/session/events", reject)
+    async with TestServer(app) as server:
+        connection = HttpConnection(str(server.make_url("/")), runtime="main", token="test")
+        with pytest.raises(RequestError) as caught:
+            if transport == "http":
+                await connection.status(session_id="session")
+            else:
+                async with connection.events(session_id="session"):
+                    pytest.fail("A rejected subscription must not become ready")
+        assert caught.value.code == code and caught.value.message == "Rejected"
 
 
 @pytest.mark.parametrize(
@@ -188,7 +226,7 @@ async def test_model_catalog_requires_complete_identity_resources(payload):
     ],
 )
 async def test_cli_uses_only_protocol_operations(arguments, method, parameters, snapshot, capsys):
-    connection = Mock(spec_set=RuntimeProtocol)
+    connection = Mock(spec_set=Connection)
     response = (
         []
         if method in {"models", "history"}
@@ -205,7 +243,7 @@ async def test_cli_uses_only_protocol_operations(arguments, method, parameters, 
 
 @pytest.mark.parametrize("created", [False, True])
 async def test_client_reports_admission_without_querying_or_waiting(created, capsys):
-    connection = Mock(spec_set=RuntimeProtocol)
+    connection = Mock(spec_set=Connection)
     receipt = {"session_id": "session", "event_id": "resume", "created": created}
     connection.resume.return_value = receipt
     assert await cli.execute(cli.parser().parse_args(["resume", "session"]), connection) == 0
@@ -214,7 +252,7 @@ async def test_client_reports_admission_without_querying_or_waiting(created, cap
 
 
 async def test_client_can_change_protocol_endpoints_without_a_core(snapshot, capsys):
-    first, second = Mock(spec_set=RuntimeProtocol), Mock(spec_set=RuntimeProtocol)
+    first, second = Mock(spec_set=Connection), Mock(spec_set=Connection)
     first.status.return_value = deepcopy(snapshot)
     second.status.return_value = deepcopy(snapshot)
     second.status.return_value["config"]["model"]["name"] = "github-copilot/openai/second"
@@ -226,7 +264,7 @@ async def test_client_can_change_protocol_endpoints_without_a_core(snapshot, cap
 
 
 async def test_protocol_errors_are_not_replaced_by_success_output(capsys):
-    connection = Mock(spec_set=RuntimeProtocol)
+    connection = Mock(spec_set=Connection)
     connection.resume.side_effect = LookupError("Unknown Session")
     with pytest.raises(LookupError, match="Unknown Session"):
         await cli.execute(cli.parser().parse_args(["resume", "missing"]), connection)
@@ -235,7 +273,7 @@ async def test_protocol_errors_are_not_replaced_by_success_output(capsys):
 
 @pytest.mark.parametrize("command", ["login", "unsupported"])
 async def test_non_protocol_commands_cannot_trigger_execution(command, capsys):
-    connection = Mock(spec_set=RuntimeProtocol)
+    connection = Mock(spec_set=Connection)
     with pytest.raises(RequestError):
         await cli.execute(argparse.Namespace(command=command), connection)
     assert connection.mock_calls == []
@@ -250,7 +288,7 @@ for module in (
     'duraagent.harness.runtime', 'duraagent.harness.domain', 'duraagent.services.infrastructure',
     'duraagent.harness.extensions', 'duraagent.harness.codec', 'duraagent.harness.testing',
     'duraagent.services.application.runtime', 'duraagent.harness.bootstrap', 'litellm',
-    'duraagent.services.interfaces.server',
+    'duraagent.services.bootstrap', 'duraagent.services.interfaces',
 ):
     sys.modules[module] = None
 from duraagent.clients import cli

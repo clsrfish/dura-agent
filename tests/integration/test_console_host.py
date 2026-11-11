@@ -11,12 +11,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-import duraagent.harness.extensions.arithmetic as arithmetic_extension
 from duraagent.clients.cli import console
 from duraagent.harness.domain import ModelToolCall
 from duraagent.harness.runtime import ModelResponse
 from duraagent.harness.testing import MockModelProvider
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
+from examples import arithmetic as arithmetic_extension
 
 example = spec_from_file_location(
     "shared_runtime_example", Path(__file__).resolve().parents[2] / "examples/shared_runtime.py"

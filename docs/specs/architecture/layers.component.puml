@@ -10,7 +10,9 @@ skinparam ranksep 45
 component Client
 package Service {
   component "Service protocol" as Protocol
-  component "Service\napplication / transport / hosting" as Host
+  component "Service\ncomposition root / hosting" as Host
+  component "Service interfaces\nREST / WebSocket endpoints" as Interfaces
+  component "Service application\nuse cases" as Application
   component "Infrastructure adapter" as Adapter
 }
 package Harness {
@@ -22,12 +24,18 @@ package Harness {
 
 ' @contract clients ARC-003
 ' @role Client connection
-Client --> Protocol : Client connection\nresource operations / live Events
+Client ..> Protocol : Service input / output types
+Client --> Interfaces : Client connection\nresource operations / live Events
 ' @contract-end
 ' @contract service ARC-002
-Host ..> Protocol : implements
-Host --> Runtime : hosts and delegates
+Host --> Interfaces : mounts endpoints and transport boundary
+Host --> Application : assembles use cases
+Host --> Runtime : manages startup / shutdown
 Host --> Adapter : composes
+Interfaces ..> Protocol : Service input / output types
+Interfaces --> Application : delegates requests
+Application --> Runtime : invokes Harness capabilities
+Application ..> Protocol : input / output / error types
 Adapter ..|> Execution : implements
 Adapter ..|> Store : implements
 ' @contract-end
@@ -44,8 +52,8 @@ note bottom of Harness
   No concrete provider, storage or transport implementation.
 end note
 note right of Protocol
-  Service capabilities define the wire contract.
-  No client display models or user interaction flows.
+  Transport-independent Service input and output types.
+  No HTTP status codes, wire schemas, codecs or client connections.
   Clients never depend on Harness objects or host internals.
 end note
 legend bottom

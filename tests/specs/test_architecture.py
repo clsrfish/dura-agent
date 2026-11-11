@@ -121,6 +121,29 @@ def test_builtin_does_not_depend_on_service_or_clients():
 
 
 @pytest.mark.spec("ARC-002")
+@pytest.mark.architecture(
+    "Service", "Service interfaces", "Service application", "Service protocol"
+)
+@pytest.mark.diagram("architecture/layers.component:service")
+def test_service_interfaces_delegate_inward_without_host_or_infrastructure_dependencies():
+    """Given endpoint imports, when checked, then composition and Runtime stay outside."""
+    imports = dependencies(SERVICE / "interfaces", "duraagent.services.interfaces")
+    forbidden = (
+        "duraagent.harness",
+        "duraagent.services.bootstrap",
+        "duraagent.services.infrastructure",
+        "duraagent.clients",
+    )
+    violations = {
+        path: sorted(
+            name for name in names if any(within(name, boundary) for boundary in forbidden)
+        )
+        for path, names in imports.items()
+    }
+    assert not any(violations.values()), f"Interfaces bypass application use cases: {violations}"
+
+
+@pytest.mark.spec("ARC-002")
 @pytest.mark.architecture("Service", "Infrastructure adapter", "Service protocol")
 @pytest.mark.diagram("architecture/layers.component:service")
 def test_service_and_protocol_do_not_import_outer_implementations():
@@ -139,14 +162,29 @@ def test_service_and_protocol_do_not_import_outer_implementations():
                 within(name, "duraagent.services")
                 and not within(name, "duraagent.services.protocol")
             )
-            or within(name, "aiohttp")
-            or within(name, "litellm")
+            or any(
+                within(name, boundary)
+                for boundary in (
+                    "aiohttp",
+                    "httpx",
+                    "http",
+                    "urllib",
+                    "websockets",
+                    "json",
+                    "jsonschema",
+                    "litellm",
+                )
+            )
         }
-        assert not forbidden, f"Service protocol loads implementation objects: {path}: {forbidden}"
+        assert not forbidden, (
+            f"Service data contracts depend on implementation: {path}: {forbidden}"
+        )
 
 
 @pytest.mark.spec("ARC-002")
-@pytest.mark.architecture("Service", "Service protocol", "Infrastructure adapter")
+@pytest.mark.architecture(
+    "Service", "Service application", "Service protocol", "Infrastructure adapter"
+)
 @pytest.mark.diagram("architecture/layers.component:service")
 def test_service_application_is_independent_of_interfaces_and_concrete_adapters():
     """Given service use cases, when checking dependencies, then only inward contracts are used."""

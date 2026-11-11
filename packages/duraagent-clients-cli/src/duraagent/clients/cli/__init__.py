@@ -1,4 +1,4 @@
-"""Command-line input/output using only the public interaction protocol."""
+"""Command-line input/output through client connections to Service operations."""
 
 from __future__ import annotations
 
@@ -11,9 +11,10 @@ import sys
 from aiohttp import ClientError
 from jsonschema import ValidationError
 
-from duraagent.services.protocol import Json, RequestError, RuntimeProtocol, load_json
+from duraagent.services.protocol import Json, RequestError
 
-from .transport import HttpConnection, ServiceError
+from ._wire import load_json
+from .transport import Connection, HttpConnection, ServiceError
 
 
 def _json_value(text: str) -> Json:
@@ -69,7 +70,7 @@ def _print(value: object) -> None:
     print(json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2))
 
 
-async def execute(args: argparse.Namespace, connection: RuntimeProtocol) -> int:
+async def execute(args: argparse.Namespace, connection: Connection) -> int:
     """Use a selected protocol endpoint; no core ownership or permanent binding."""
     if args.command == "models":
         _print(await connection.models())

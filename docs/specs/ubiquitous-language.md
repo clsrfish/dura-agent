@@ -6,8 +6,8 @@ target model; implementation conformance is measured by `tests/specs`, not assum
 Requirement IDs identify semantics, not an implementation or compatibility promise.
 
 The product has three boundaries: an infrastructure-independent **Harness**, a
-Harness-backed **Service** exposing a **RESTful + WebSocket** client protocol, and
-**Clients** implementing that protocol. The Harness is a complete agent execution
+Harness-backed **Service** exposing a **RESTful + WebSocket** API, and
+**Clients** consuming that API. The Harness is a complete agent execution
 implementation, not just domain records or an HTTP client. It defines the agent's
 capability boundary; neither a Service nor a Client supplies a second agent engine.
 
@@ -15,7 +15,7 @@ The domain and execution requirements below govern the Harness. Architecture
 requirements govern ownership and dependencies across the three boundaries.
 Network transport is outside the Harness, not outside the product. Performance,
 distributed scheduling, compression algorithms and billing remain outside this
-baseline. The Service protocol section defines the v1 REST resources, shared-host
+baseline. The Service transport section defines the v1 REST resources, shared-host
 authentication and live committed-Event subscriptions. It is a local,
 single-authority service baseline, not a multi-tenant deployment or a web/desktop UI.
 
@@ -122,7 +122,9 @@ workspace directory names use hyphens, such as `duraagent-harness`.
 | Session repository | Domain-owned persistence contract for atomic Session creation and detached, ordered committed history. Execution-specific transactions extend it through runtime ports; it is not a repository for individual Calls. | ARC-001 |
 | Infrastructure adapter | An implementation of a Harness port, composed outside the Harness by the Service or another embedding application. | ARC-001, ARC-002 |
 | Service | `duraagent.services`: hosts Harness instances, composes adapters, and owns the client-facing RESTful and WebSocket boundary. It delegates agent semantics to the Harness. | ARC-002 |
-| Service protocol | Service-owned resource operations, wire data, admission receipts, errors and Event delivery rules. It defines neither client read models nor user interaction flows, and is not the Harness's Python API. | ARC-002, ARC-003 |
+| Service interfaces | HTTP/WebSocket endpoint definitions that translate requests and responses through Service application use cases, without composing dependencies or managing Runtime lifetimes. | ARC-002 |
+| Service application | Transport-independent Service use cases that invoke Harness capabilities and produce Service result/error contracts, without depending on interfaces, concrete adapters or clients. | ARC-002 |
+| Service protocol | Transport-independent Service input/output types, including resource data, admission receipts and expected errors. It defines no transport protocol, serialization, client connection abstraction or interaction policy. | ARC-002, ARC-003 |
 | Client | CLI, web, desktop or another presentation/integration implementation using the Service's client protocol, not Harness objects or infrastructure ports. | ARC-003 |
 | Client connection | A Client's transport relationship with a Service; it is not a domain Session, Call or execution lease. | ARC-003 |
 | Concrete extension | An independently distributed implementation of Harness extension contracts, selected by its host rather than installed by Harness. | ARC-004 |
@@ -153,7 +155,7 @@ Schema references resolve locally; domain validation does not retrieve remote re
 ### ARC-002 — Service ownership and delegation
 
 The Service MUST depend inward on the Harness, compose infrastructure adapters and own
-the RESTful + WebSocket Service protocol. Hosting, transport routing and serialization
+its RESTful + WebSocket transport boundary. Hosting, transport routing and serialization
 of Harness resources belong here; domain transitions, execution authority and recovery
 MUST NOT be reimplemented in transport handlers. The Service MUST NOT import a
 concrete Client. Shared protocol data MUST be usable without importing the
@@ -163,13 +165,23 @@ capabilities, not client display models, answer selection or interaction sequenc
 Client interpretations MUST NOT flow inward through the shared protocol package.
 
 Service use cases belong to `duraagent.services.application`; transport-independent
-result and error contracts live in `duraagent.services.protocol.contracts`.
-REST/WebSocket adapters belong to `duraagent.services.interfaces`. The Service-owned
-public protocol is independently distributed as `duraagent-services-protocol`,
+input, output and error contracts live in `duraagent.services.protocol.contracts`.
+These contracts MUST NOT contain HTTP status mappings, request/response wire schemas,
+JSON codecs, WebSocket frames or client connection interfaces. Input data includes
+Session/Call identities regardless of whether a transport puts them in a URL,
+message body or another envelope.
+REST/WebSocket endpoint definitions belong to `duraagent.services.interfaces`;
+they MUST NOT construct the host Application, assemble Runtime dependencies or
+manage Runtime lifetimes. `duraagent.services.bootstrap` is the composition root:
+it assembles infrastructure and application use cases, mounts endpoints, configures
+the transport boundary and manages host resources and Runtime startup/shutdown.
+The Service-owned input/output contracts are independently distributed as
+`duraagent-services-protocol`,
 without Harness, server or concrete-adapter dependencies.
-Interfaces MUST delegate to application use cases. Application use cases MUST
+Interfaces MUST delegate to application use cases, without importing Harness,
+concrete infrastructure or the composition root. Application use cases MUST
 depend inward on the Harness, not on interfaces, concrete adapters or clients.
-The public protocol may expose application contract types, but importing it MUST
+The protocol package exposes application data contracts; importing it MUST
 NOT load application execution, the Harness or server implementation.
 
 The architecture checks establish package-level import dependency direction,
@@ -179,11 +191,14 @@ An in-process facade is not evidence that these transports have been implemented
 
 ### ARC-003 — Clients use the Service contract
 
-Clients MUST depend on the Service protocol, not on Harness Runtime/Session
+Clients MUST use Service input/output contracts, not Harness Runtime/Session
 objects, Harness ports, service internals or concrete infrastructure. CLI is one
 Client, not the Service composition root. A Client may connect to several Services;
 several Clients may use one Service and its hosted Harness instances. Transport
 connection identity MUST NOT become the identity or lifecycle of a domain Session.
+Connection abstractions, transport codecs and response validation belong to
+Clients, not to the Service input/output package. Service endpoints independently
+own transport request validation and translate their envelopes into use-case inputs.
 
 An application directly embedding the Harness is a **Harness caller**, not a Client in
 this architecture. Sharing a Python process does not remove these boundaries.
@@ -1159,7 +1174,7 @@ not production contracts. Concrete store selection belongs to
 | duraagent.harness.codec.decode_event | Validate and reconstruct the serialized record | harness/domain/records.class:events |
 | duraagent.harness.testing.MockModelProvider | Scripted provider exercising the real execution path | harness/execution/call-execution.activity:report |
 | duraagent.services.testing.create_store | Select the real persistence adapter outside the Harness for its contract suite | harness/execution/call-execution.activity:after |
-| duraagent.services.interfaces.server.create_app | Mount initialized Harness instances behind authenticated transports | services/protocol/session-interaction.sequence:routing |
+| duraagent.services.bootstrap.create_app | Compose authenticated transports, mount endpoints and manage initialized Runtime lifetimes | services/protocol/session-interaction.sequence:routing |
 | duraagent.services.protocol.RequestError | Expected Service request rejection, distinct from an execution outcome or internal fault | services/protocol/session-interaction.sequence:rest |
 | duraagent.clients.cli.transport.HttpConnection | Client implementation of REST operations and live Event subscriptions | services/protocol/session-interaction.sequence:rest |
 | duraagent.clients.cli.transport.ServiceError | Explicit transport failure, never a successful agent result | services/protocol/session-interaction.sequence:failure |
@@ -1309,16 +1324,18 @@ after a write, rather than subclassing an adapter or simulating its business log
 Adversarial tests may alter public values, but accepted state remains isolated
 under SES-003. GOV-001 defines the suite's evidence boundaries.
 
-## Service protocol
+## Service transport
 
 The v1 baseline uses REST for commands/queries and WebSocket for newly committed
 Events. It does not expose a second agent engine, arbitrary remote method
 invocation, token streaming, runtime scheduler controls or cancellation commands.
 Automatic activation is a Harness guarantee hosted by Service, not a client command.
-The protocol belongs to Service capabilities, independently of any client.
-Services and Clients may both depend on it; it MUST NOT define presentation
-summaries, conversation-answer selection or user interaction flows. Clients own
-those interpretations and any decision to wait, refresh, retry or reconnect.
+This network API is an adapter over Service capabilities, not the contents of
+`duraagent-services-protocol`. That package contains only transport-independent
+Service input/output contracts, which Services and Clients may both use. Neither
+the Service data contracts nor the network API define presentation summaries,
+conversation-answer selection or user interaction flows. Clients own those
+interpretations and any decision to wait, refresh, retry or reconnect.
 
 ### SVC-001 — REST resources preserve Harness semantics
 
@@ -1334,7 +1351,9 @@ URL-encoded strings. POST bodies MUST be finite JSON objects with the declared
 fields; unknown fields, duplicate keys and wrong types are rejected before Harness
 admission. Creation and inspection return `SessionResource`; input submission
 returns `InputReceipt`; history returns `HistoryItem[]`.
-The machine-readable request/response shapes are in `duraagent.services.protocol`.
+Service input/output types are in `duraagent.services.protocol`. HTTP body schemas
+belong to the endpoints; JSON decoding and response schemas belong to each
+transport adapter, not to the shared input/output package.
 `SessionResource` contains `session_id`, the committed fact-count `version`, fixed
 `config`, `metadata`, current-work `calls` and pending-input identity/type
 references. Calls include their identities, domain status and derived-work waiting

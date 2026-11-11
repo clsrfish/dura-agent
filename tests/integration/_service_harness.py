@@ -17,9 +17,9 @@ from duraagent.clients import cli
 from duraagent.clients.cli.transport import HttpConnection, ServiceError
 from duraagent.harness.runtime import create_runtime
 from duraagent.services import bootstrap
+from duraagent.services.bootstrap import create_app
 from duraagent.services.infrastructure.llm.providers.github_copilot import GitHubCopilotProvider
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
-from duraagent.services.interfaces.server import create_app
 from duraagent.services.protocol import RequestError
 
 TOKEN = "test-only-service-token-not-a-credential"

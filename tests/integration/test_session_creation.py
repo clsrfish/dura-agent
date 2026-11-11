@@ -5,13 +5,13 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-import duraagent.harness.extensions.arithmetic as arithmetic_extension
 from duraagent.harness.domain import ModelSettings, SessionChoices, SessionCreatedEvent
 from duraagent.harness.runtime import SessionAlreadyExistsError, create_runtime
 from duraagent.harness.testing import MockModelProvider
 from duraagent.services.application.runtime import RuntimeEndpoint
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from duraagent.services.protocol import RequestError
+from examples import arithmetic as arithmetic_extension
 
 
 @pytest.mark.parametrize("shared_runtime", [True, False])

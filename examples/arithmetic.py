@@ -1,4 +1,4 @@
-"""Arithmetic tools; execution policy is supplied by separate extensions."""
+"""Local tool fixture shared by examples and integration tests."""
 
 from dataclasses import dataclass
 

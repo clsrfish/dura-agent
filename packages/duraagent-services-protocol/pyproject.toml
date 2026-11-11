@@ -1,7 +1,7 @@
 [project]
 name = "duraagent-services-protocol"
 version = "0.1.0"
-description = "Lightweight DuraAgent service contracts and wire schemas"
+description = "Transport-independent DuraAgent service input and output contracts"
 requires-python = ">=3.12"
 dependencies = []
 

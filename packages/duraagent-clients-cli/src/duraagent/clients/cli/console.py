@@ -11,9 +11,9 @@ from collections.abc import AsyncGenerator, AsyncIterable, Mapping
 from aiohttp import ClientError
 
 from duraagent.clients import cli
-from duraagent.services.protocol import RequestError, RuntimeProtocol
+from duraagent.services.protocol import RequestError
 
-from .transport import ServiceError
+from .transport import Connection, ServiceError
 
 
 async def terminal_commands() -> AsyncGenerator[str, None]:
@@ -46,7 +46,7 @@ async def terminal_commands() -> AsyncGenerator[str, None]:
             pipe.close()
 
 
-async def run(connections: Mapping[str, RuntimeProtocol], commands: AsyncIterable[str]) -> None:
+async def run(connections: Mapping[str, Connection], commands: AsyncIterable[str]) -> None:
     """Consume commands without constructing, initializing or stopping any Runtime."""
     if not connections:
         raise ValueError("The console requires at least one Runtime endpoint")

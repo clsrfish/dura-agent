@@ -1,6 +1,6 @@
-"""Service resource representations, durable admission receipts and request errors."""
+"""Transport-independent Service inputs, outputs and request errors."""
 
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 type Json = bool | int | float | str | list[Json] | dict[str, Json] | None
 type Outcome = Literal["succeeded", "failed"]
@@ -30,6 +30,35 @@ class RequestError(RuntimeError):
 
     def as_dict(self) -> RequestErrorData:
         return {"code": self.code, "message": self.message}
+
+
+class SessionInput(TypedDict):
+    session_id: str
+
+
+class CreateSessionInput(SessionInput):
+    model: str
+    system_prompt: NotRequired[str]
+    reasoning_effort: NotRequired[str | None]
+
+
+class SendMessageInput(SessionInput):
+    content: str
+    input_id: NotRequired[str | None]
+
+
+class ResumeSessionInput(SessionInput):
+    input_id: NotRequired[str | None]
+
+
+class SubmitEventInput(SessionInput):
+    event: dict[str, Json]
+
+
+class SubmitToolResultInput(SessionInput):
+    call_id: str
+    result: Json
+    outcome: NotRequired[Outcome]
 
 
 class ModelResource(TypedDict):

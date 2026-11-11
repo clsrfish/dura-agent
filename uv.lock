@@ -12,7 +12,6 @@ members = [
     "duraagent-clients-cli",
     "duraagent-clients-web",
     "duraagent-harness",
-    "duraagent-harness-extensions-arithmetic",
     "duraagent-harness-extensions-builtin",
     "duraagent-services",
     "duraagent-services-protocol",
@@ -578,17 +577,6 @@ requires-dist = [
 ]
 
 [[package]]
-name = "duraagent-harness-extensions-arithmetic"
-version = "0.1.0"
-source = { editable = "packages/duraagent-harness-extensions-arithmetic" }
-dependencies = [
-    { name = "duraagent-harness" },
-]
-
-[package.metadata]
-requires-dist = [{ name = "duraagent-harness", editable = "packages/duraagent-harness" }]
-
-[[package]]
 name = "duraagent-harness-extensions-builtin"
 version = "0.1.0"
 source = { editable = "packages/duraagent-harness-extensions-builtin" }
@@ -607,12 +595,8 @@ dependencies = [
     { name = "aiohttp" },
     { name = "duraagent-harness" },
     { name = "duraagent-services-protocol" },
-    { name = "jsonschema" },
-]
-
-[package.optional-dependencies]
-github-copilot = [
     { name = "httpx", extra = ["socks"] },
+    { name = "jsonschema" },
     { name = "litellm", extra = ["mcp"] },
 ]
 
@@ -621,11 +605,10 @@ requires-dist = [
     { name = "aiohttp", specifier = ">=3.12,<4" },
     { name = "duraagent-harness", editable = "packages/duraagent-harness" },
     { name = "duraagent-services-protocol", editable = "packages/duraagent-services-protocol" },
-    { name = "httpx", extras = ["socks"], marker = "extra == 'github-copilot'", specifier = ">=0.28.1" },
+    { name = "httpx", extras = ["socks"], specifier = ">=0.28.1" },
     { name = "jsonschema", specifier = ">=4.23" },
-    { name = "litellm", extras = ["mcp"], marker = "extra == 'github-copilot'", specifier = ">=1.108.2,<1.109" },
+    { name = "litellm", extras = ["mcp"], specifier = ">=1.108.2,<1.109" },
 ]
-provides-extras = ["github-copilot"]
 
 [[package]]
 name = "duraagent-services-protocol"
@@ -642,9 +625,8 @@ dev = [
     { name = "duraagent-clients-cli" },
     { name = "duraagent-clients-web" },
     { name = "duraagent-harness" },
-    { name = "duraagent-harness-extensions-arithmetic" },
     { name = "duraagent-harness-extensions-builtin" },
-    { name = "duraagent-services", extra = ["github-copilot"] },
+    { name = "duraagent-services" },
     { name = "duraagent-services-protocol" },
     { name = "hatchling" },
     { name = "pyright" },
@@ -660,9 +642,8 @@ dev = [
     { name = "duraagent-clients-cli", editable = "packages/duraagent-clients-cli" },
     { name = "duraagent-clients-web", editable = "packages/duraagent-clients-web" },
     { name = "duraagent-harness", editable = "packages/duraagent-harness" },
-    { name = "duraagent-harness-extensions-arithmetic", editable = "packages/duraagent-harness-extensions-arithmetic" },
     { name = "duraagent-harness-extensions-builtin", editable = "packages/duraagent-harness-extensions-builtin" },
-    { name = "duraagent-services", extras = ["github-copilot"], editable = "packages/duraagent-services" },
+    { name = "duraagent-services", editable = "packages/duraagent-services" },
     { name = "duraagent-services-protocol", editable = "packages/duraagent-services-protocol" },
     { name = "hatchling", specifier = ">=1.27" },
     { name = "pyright", specifier = ">=1.1.400" },

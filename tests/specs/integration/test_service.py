@@ -4,9 +4,10 @@ import asyncio
 import json
 import os
 import sys
+from unittest.mock import AsyncMock
 
 import pytest
-from aiohttp import ClientSession, web
+from aiohttp import ClientSession, WSMsgType, web
 from aiohttp.test_utils import TestServer
 
 from duraagent.clients.cli.transport import HttpConnection, ServiceError
@@ -14,6 +15,7 @@ from duraagent.harness.codec import encode_event
 from duraagent.harness.domain import ModelToolCall
 from duraagent.harness.runtime import ModelDescriptor, ModelResponse
 from duraagent.harness.testing import MockModelProvider
+from duraagent.services.bootstrap import create_app
 from duraagent.services.protocol import RequestError
 
 TOKEN = "test-only-service-token-not-a-credential"
@@ -25,6 +27,64 @@ def client(url, runtime="main"):
 
 def response(text="done"):
     return ModelResponse(session_id="template", call_id="template", content=text)
+
+
+@pytest.mark.spec("ARC-002", "SVC-002", "RUN-011", "RUN-012")
+@pytest.mark.diagram(
+    "services/protocol/session-interaction.sequence:routing",
+    "services/protocol/session-interaction.sequence:activation",
+)
+@pytest.mark.parametrize("startup_failure", [False, True])
+async def test_host_manages_each_runtime_once_and_cleans_up_partial_startup(
+    make_runtime, make_store, monkeypatch, startup_failure
+):
+    """Given aliased Runtimes, when hosting succeeds or fails, then close each started instance."""
+    first, _ = await make_runtime(MockModelProvider([]), store=make_store("first"))
+    second, _ = await make_runtime(MockModelProvider([]), store=make_store("second"))
+    starts = [AsyncMock(wraps=runtime.start) for runtime in (first, second)]
+    closes = [AsyncMock(wraps=runtime.close) for runtime in (first, second)]
+    for runtime, start, close in zip((first, second), starts, closes, strict=True):
+        monkeypatch.setattr(runtime, "start", start)
+        monkeypatch.setattr(runtime, "close", close)
+    if startup_failure:
+        starts[1].side_effect = OSError("Runtime startup unavailable")
+    server = TestServer(create_app({"first": first, "alias": first, "second": second}, token=TOKEN))
+    try:
+        if startup_failure:
+            with pytest.raises(OSError, match="Runtime startup unavailable"):
+                await server.start_server()
+        else:
+            await server.start_server()
+            for close in closes:
+                close.assert_not_awaited()
+    finally:
+        await server.close()
+    for start in starts:
+        start.assert_awaited_once()
+    closes[0].assert_awaited_once()
+    if startup_failure:
+        closes[1].assert_not_awaited()
+    else:
+        closes[1].assert_awaited_once()
+
+
+@pytest.mark.spec("ARC-002", "SVC-003")
+@pytest.mark.diagram("services/protocol/session-interaction.sequence:stream")
+async def test_host_shutdown_closes_live_endpoint_subscriptions(make_runtime):
+    """Given an authenticated live subscription, when the host stops, then close its socket."""
+    runtime, _ = await make_runtime(MockModelProvider([]))
+    await runtime.create_session(session_id="session")
+    async with (
+        TestServer(create_app({"main": runtime}, token=TOKEN)) as server,
+        ClientSession() as http,
+        http.ws_connect(server.make_url("/v1/runtimes/main/sessions/session/events")) as ws,
+    ):
+        await ws.send_json({"type": "authenticate", "token": TOKEN})
+        assert (await ws.receive_json())["type"] == "checkpoint"
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            tasks.create_task(server.close())
+            message = await ws.receive()
+            assert message.type == WSMsgType.CLOSE and ws.close_code == 1001
 
 
 @pytest.mark.spec("MOD-003", "SVC-001", "SVC-002")

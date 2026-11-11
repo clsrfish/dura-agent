@@ -3,11 +3,17 @@
 `dura-agent-service` hosts Harness instances behind REST and WebSocket.
 `dura-agent` is the separate network client; installing it does not install the
 Harness or host. Both use `duraagent-services-protocol`, which defines Service
-resources and admission contracts, not client presentation models.
+input/output data and expected errors, independently of transports and clients.
 
 This guide covers building, running and operating them. The
 [specification](specs/ubiquitous-language.md) owns behavioral and wire contracts;
 [package composition](specs/architecture/packages.component.puml) shows dependencies.
+
+Service endpoint definitions live in `duraagent.services.interfaces` and delegate
+to `duraagent.services.application` use cases. `duraagent.services.bootstrap` owns
+dependency composition, the HTTP Application and Runtime startup/shutdown.
+Embedded hosts use `duraagent.services.bootstrap.create_app` to mount initialized
+Runtime instances.
 
 ## Workspace and independent packages
 
@@ -22,7 +28,6 @@ and version, and a `src/duraagent/...` import tree:
 | `duraagent-services` | `duraagent.services` application, interfaces and infrastructure |
 | `duraagent-clients-cli` | `duraagent.clients.cli` |
 | `duraagent-clients-web` | `duraagent.clients.web` (empty shell) |
-| `duraagent-harness-extensions-arithmetic` | `duraagent.harness.extensions.arithmetic` |
 | `duraagent-harness-extensions-builtin` | `duraagent.harness.extensions.builtin` |
 
 `uv sync --locked` installs the development group and workspace members as editable
@@ -32,21 +37,23 @@ published wheels declare ordinary version constraints, not local paths.
 ```bash
 uv build --all-packages
 uv build --package duraagent-harness
-uv build --package duraagent-harness-extensions-arithmetic
+uv build --package duraagent-harness-extensions-builtin
 ```
 
 Wheels and source distributions are written to `dist/`; building does not publish.
 Install selected wheels into a separate environment using `pip install --find-links
 dist PACKAGE_NAME`, or the equivalent `uv pip install` command. The CLI needs only
-the protocol distribution and its transport dependencies. Service GitHub Copilot support
-is the optional `duraagent-services[github-copilot]` extra.
+the protocol distribution and its transport dependencies. The Service includes
+GitHub Copilot support and installs its HTTP and LiteLLM dependencies directly.
 
 The Web distribution is an empty shell, without an entry point or protocol implementation.
-For embedding, compose `arithmetic()` with `builtin(require_approval=("add",))`
+For embedding, compose your tool extensions with `builtin(require_approval=("tool_name",))`
 to require approval; `builtin()` alone provides inquiry.
 If Session tool choices are explicit, include `inquire` as well as approved
 tools. See the [builtin guide](../packages/duraagent-harness-extensions-builtin/README.md)
 for its configuration and host interaction.
+The addition tool used by repository examples and integration tests lives in
+`examples/arithmetic.py`; it is not an independently distributed package.
 
 Check independent installation, the isolated Harness contracts and extension removal:
 
@@ -77,7 +84,6 @@ export DURA_AGENT_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsaf
 uv run dura-agent-service \
   --runtime main=.local/main \
   --runtime research=.local/research \
-  --extension duraagent.harness.extensions.arithmetic:arithmetic \
   --extension duraagent.harness.extensions.builtin:builtin \
   serve
 ```
@@ -248,7 +254,7 @@ as above. On a gap or disconnect, explicitly reconnect and repeat the sequence;
 there is no automatic reconnect or server-side catch-up. Query `status` separately
 for pending inputs. Leaving a subscription closes its socket, not the shared Session.
 
-The [Service protocol](specs/ubiquitous-language.md#service-protocol) defines frames,
+The [Service transport specification](specs/ubiquitous-language.md#service-transport) defines frames,
 errors and shutdown behavior. An ambiguous response may follow durable admission
 or an effect: inspect before retrying. Restart recovers eligible work but does not
 bypass an exhausted turn without fresh input.

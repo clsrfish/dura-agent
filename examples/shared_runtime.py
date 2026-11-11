@@ -14,12 +14,12 @@ from aiohttp import web
 
 from duraagent.clients.cli import console
 from duraagent.clients.cli.transport import HttpConnection
-from duraagent.harness.extensions.arithmetic import arithmetic
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import RunLeaseLostError, Runtime, create_runtime
+from duraagent.services.bootstrap import create_app
 from duraagent.services.infrastructure.llm.providers.github_copilot import GitHubCopilotProvider
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
-from duraagent.services.interfaces.server import create_app
+from examples.arithmetic import arithmetic
 
 
 async def create_runtimes(locations: Mapping[str, Path]) -> dict[str, Runtime]:

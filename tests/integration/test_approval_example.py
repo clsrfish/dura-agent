@@ -35,7 +35,7 @@ def application(tmp_path):
                 "--store",
                 str(store.path.parent),
                 "--extension",
-                "duraagent.harness.extensions.arithmetic:arithmetic",
+                "examples.arithmetic:arithmetic",
                 "--extension",
                 factory,
                 *arguments,

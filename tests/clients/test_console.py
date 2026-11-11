@@ -8,8 +8,8 @@ import pytest
 from aiohttp import ClientConnectionError
 
 from duraagent.clients.cli import console
-from duraagent.clients.cli.transport import ServiceError
-from duraagent.services.protocol import RequestError, RuntimeProtocol
+from duraagent.clients.cli.transport import Connection, ServiceError
+from duraagent.services.protocol import RequestError
 
 
 async def commands(*lines):
@@ -18,7 +18,7 @@ async def commands(*lines):
 
 
 async def test_console_selects_an_endpoint_on_every_command(capsys):
-    left, right = Mock(spec_set=RuntimeProtocol), Mock(spec_set=RuntimeProtocol)
+    left, right = Mock(spec_set=Connection), Mock(spec_set=Connection)
     left.status.return_value = {"session_id": "left"}
     right.status.return_value = {"session_id": "right"}
     await console.run(
@@ -52,7 +52,7 @@ async def test_console_selects_an_endpoint_on_every_command(capsys):
     ],
 )
 async def test_command_errors_are_visible_and_do_not_disconnect_client(line, message, capsys):
-    endpoint = Mock(spec_set=RuntimeProtocol)
+    endpoint = Mock(spec_set=Connection)
     endpoint.resume.side_effect = RequestError(code="session_not_found", message="Unknown Session")
     endpoint.status.return_value = {"session_id": "same"}
     await console.run({"left": endpoint}, commands(line, "left status same"))
@@ -65,7 +65,7 @@ async def test_command_errors_are_visible_and_do_not_disconnect_client(line, mes
 
 
 async def test_blank_help_and_eof_do_not_call_the_core(capsys):
-    endpoint = Mock(spec_set=RuntimeProtocol)
+    endpoint = Mock(spec_set=Connection)
     await console.run({"left": endpoint}, commands("", "help", "left --help"))
     output = capsys.readouterr()
     assert "<runtime> <command>" in output.err
@@ -83,7 +83,7 @@ async def test_blank_help_and_eof_do_not_call_the_core(capsys):
     ],
 )
 async def test_transport_errors_leave_console_available_without_retry(failure, capsys):
-    endpoint = Mock(spec_set=RuntimeProtocol)
+    endpoint = Mock(spec_set=Connection)
     endpoint.send.side_effect = failure
     endpoint.status.return_value = {"session_id": "same"}
     await console.run(
@@ -134,7 +134,7 @@ async def test_client_cancellation_is_not_swallowed_or_retried():
         entered.set()
         await asyncio.Event().wait()
 
-    endpoint = Mock(spec_set=RuntimeProtocol)
+    endpoint = Mock(spec_set=Connection)
     endpoint.send.side_effect = sending
     client = asyncio.create_task(
         console.run({"left": endpoint}, commands("left send same message"))
@@ -150,7 +150,7 @@ async def test_client_cancellation_is_not_swallowed_or_retried():
 
 @pytest.mark.parametrize("failure", [ValueError("Invalid history"), LookupError("Internal lookup")])
 async def test_console_does_not_swallow_unexpected_endpoint_faults(failure, capsys):
-    endpoint = Mock(spec_set=RuntimeProtocol)
+    endpoint = Mock(spec_set=Connection)
     endpoint.resume.side_effect = failure
 
     async def commands():

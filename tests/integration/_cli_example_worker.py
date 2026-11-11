@@ -9,11 +9,11 @@ from unittest.mock import patch
 import httpx
 from _service_harness import main
 
-import duraagent.harness.extensions.arithmetic as arithmetic_extension
 from duraagent.harness.domain import ModelToolCall, ToolResultEvent
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import ModelResponse
 from duraagent.services.infrastructure.llm.providers.github_copilot import GitHubCopilotProvider
+from examples import arithmetic as arithmetic_extension
 
 
 def approval():

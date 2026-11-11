@@ -2,7 +2,7 @@
 
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing, asynccontextmanager
-from typing import NoReturn, cast
+from typing import NoReturn, Protocol, cast, get_args
 from urllib.parse import quote
 
 from aiohttp import ClientSession, ClientTimeout, TraceConfig, WSMessage, WSMsgType
@@ -10,12 +10,6 @@ from jsonschema import Draft202012Validator
 from yarl import URL
 
 from duraagent.services.protocol import (
-    ERROR_STATUS,
-    HISTORY_ITEM_SCHEMA,
-    HISTORY_SCHEMA,
-    INPUT_RECEIPT_SCHEMA,
-    MODELS_SCHEMA,
-    SESSION_SCHEMA,
     HistoryItem,
     InputReceipt,
     Json,
@@ -24,8 +18,56 @@ from duraagent.services.protocol import (
     RequestError,
     RequestErrorCode,
     SessionResource,
+)
+
+from ._wire import (
+    HISTORY_ITEM_SCHEMA,
+    HISTORY_SCHEMA,
+    INPUT_RECEIPT_SCHEMA,
+    MODELS_SCHEMA,
+    SESSION_SCHEMA,
     load_json,
 )
+
+
+class Connection(Protocol):
+    """Client-side access to Service operations using transport-independent input/output data."""
+
+    async def models(self) -> list[ModelResource]: ...
+
+    async def create(
+        self,
+        *,
+        session_id: str,
+        model: str,
+        system_prompt: str = "",
+        reasoning_effort: str | None = None,
+    ) -> SessionResource: ...
+
+    async def send(
+        self,
+        *,
+        session_id: str,
+        content: str,
+        input_id: str | None = None,
+    ) -> InputReceipt: ...
+
+    async def resume(self, *, session_id: str, input_id: str | None = None) -> InputReceipt: ...
+
+    async def status(self, *, session_id: str) -> SessionResource: ...
+
+    async def history(self, *, session_id: str) -> list[HistoryItem]: ...
+
+    async def submit_event(self, *, session_id: str, event: dict[str, Json]) -> InputReceipt: ...
+
+    async def submit_tool_result(
+        self,
+        *,
+        session_id: str,
+        call_id: str,
+        result: Json,
+        outcome: Outcome = "succeeded",
+    ) -> InputReceipt: ...
 
 
 class ServiceError(RuntimeError):
@@ -36,7 +78,7 @@ def _reject(error: object, transport: str) -> NoReturn:
     if not isinstance(error, dict) or not isinstance(error.get("message"), str):
         raise ServiceError(f"Malformed error response ({transport})")
     code = error.get("code")
-    if isinstance(code, str) and code in ERROR_STATUS:
+    if isinstance(code, str) and code in get_args(RequestErrorCode.__value__):
         raise RequestError(code=cast(RequestErrorCode, code), message=error["message"])
     raise ServiceError(f"{transport}: {error['message']}")
 

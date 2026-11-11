@@ -5,16 +5,18 @@ import asyncio
 from datetime import UTC, datetime
 from pathlib import Path
 
+from litellm.llms.github_copilot.authenticator import Authenticator
+
 from duraagent.harness.domain import (
     ModelResultEvent,
     ModelSettings,
     ResumeRequestedEvent,
     SessionChoices,
 )
-from duraagent.harness.extensions.arithmetic import arithmetic
 from duraagent.harness.runtime import create_runtime
 from duraagent.services.infrastructure.llm.providers.github_copilot import GitHubCopilotProvider
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
+from examples.arithmetic import arithmetic
 
 
 async def run(args):
@@ -72,8 +74,6 @@ def main():
     parser.add_argument("--input-id", help="Stable identity when retrying input submission")
     args = parser.parse_args()
     if args.login:
-        from litellm.llms.github_copilot.authenticator import Authenticator
-
         Authenticator().get_access_token()
         print("GitHub Copilot sign-in completed; credentials are managed by LiteLLM.")
         return

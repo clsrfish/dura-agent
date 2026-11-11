@@ -15,6 +15,23 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import quote, urlsplit
 from weakref import WeakKeyDictionary
 
+import httpx
+import litellm
+from litellm.exceptions import (
+    APIConnectionError,
+    InternalServerError,
+    RateLimitError,
+    ServiceUnavailableError,
+    Timeout,
+)
+from litellm.llms.github_copilot.authenticator import Authenticator
+from litellm.llms.github_copilot.common_utils import (
+    DEFAULT_GITHUB_COPILOT_API_BASE,
+    get_copilot_default_headers,
+)
+from litellm.types.utils import Choices
+from litellm.types.utils import ModelResponse as LiteLLMResponse
+
 from duraagent.harness.domain import (
     ModelResultEvent,
     ModelToolCall,
@@ -166,9 +183,6 @@ def _finish_reason(raw: object) -> str:
 def _response(
     session_id: str, call_id: str, value: ModelInput, response: object, reason: str
 ) -> ModelResponse:
-    from litellm.types.utils import Choices
-    from litellm.types.utils import ModelResponse as LiteLLMResponse
-
     if (
         not isinstance(response, LiteLLMResponse)
         or len(response.choices) != 1
@@ -237,13 +251,6 @@ class GitHubCopilotProvider:
         self.instance_id = instance_id
 
     async def models(self) -> tuple[ModelDescriptor, ...]:
-        import httpx
-        from litellm.llms.github_copilot.authenticator import Authenticator
-        from litellm.llms.github_copilot.common_utils import (
-            DEFAULT_GITHUB_COPILOT_API_BASE,
-            get_copilot_default_headers,
-        )
-
         async with _request_slot(self.timeout) as gate:
             authenticator = Authenticator()
             headers = get_copilot_default_headers(authenticator.get_api_key())
@@ -365,17 +372,6 @@ class GitHubCopilotProvider:
             raise ValueError(
                 f"Model is not available from GitHub Copilot instance {self.instance_id}"
             )
-        import litellm
-        from litellm.exceptions import (
-            APIConnectionError,
-            InternalServerError,
-            RateLimitError,
-            ServiceUnavailableError,
-            Timeout,
-        )
-        from litellm.llms.github_copilot.authenticator import Authenticator
-        from litellm.llms.github_copilot.common_utils import get_copilot_default_headers
-
         # LiteLLM otherwise downgrades GitHub Copilot system messages to assistant messages.
         litellm.disable_copilot_system_to_assistant = True
         reasons: list[str | ValueError] = []

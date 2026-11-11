@@ -7,7 +7,6 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-import duraagent.harness.extensions.arithmetic as arithmetic_extension
 from duraagent.harness.codec import encode_event
 from duraagent.harness.domain import ModelToolCall, UserInputEvent
 from duraagent.harness.extensions.builtin import builtin
@@ -20,7 +19,8 @@ from duraagent.harness.runtime import (
 from duraagent.harness.testing import MockModelProvider
 from duraagent.services.application.runtime import RuntimeEndpoint
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
-from duraagent.services.protocol import RequestError, RuntimeProtocol
+from duraagent.services.protocol import CreateSessionInput, RequestError, SendMessageInput
+from examples import arithmetic as arithmetic_extension
 
 
 @pytest.fixture
@@ -307,14 +307,23 @@ async def test_runtime_endpoint_returns_detached_json_data(tmp_path):
     )
     await runtime.initialize()
     await runtime.start()
-    connection: RuntimeProtocol = RuntimeEndpoint(runtime)
+    connection = RuntimeEndpoint(runtime)
     with pytest.raises(RequestError) as error:
         await connection.send(session_id="missing", content="Do not implicitly create")
     assert error.value.code == "session_not_found"
     assert await store.read_history(session_id="missing") == ()
-    created = await connection.create(session_id="session", model="github-copilot/openai/model")
+    create_input: CreateSessionInput = {
+        "session_id": "session",
+        "model": "github-copilot/openai/model",
+    }
+    created = await connection.create(**create_input)
     assert json.loads(json.dumps(created, allow_nan=False)) == created
-    receipt = await connection.send(session_id="session", content="Add 2 and 3", input_id="input")
+    send_input: SendMessageInput = {
+        "session_id": "session",
+        "content": "Add 2 and 3",
+        "input_id": "input",
+    }
+    receipt = await connection.send(**send_input)
     assert receipt == {"session_id": "session", "created": True, "event_id": "input"}
     await runtime.wait_idle(session_id="session")
     waiting = await connection.status(session_id="session")

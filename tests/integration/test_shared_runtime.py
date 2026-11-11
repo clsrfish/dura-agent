@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-import duraagent.harness.extensions.arithmetic as arithmetic_extension
 from duraagent.clients import cli
 from duraagent.harness.domain import (
     ModelSettings,
@@ -22,6 +21,7 @@ from duraagent.harness.testing import MockModelProvider
 from duraagent.services.application.runtime import RuntimeEndpoint
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from duraagent.services.protocol import RequestError
+from examples import arithmetic as arithmetic_extension
 
 
 @pytest.fixture

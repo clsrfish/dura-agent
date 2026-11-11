@@ -15,14 +15,14 @@ package "Service\nduraagent.services" as Service <<duraagent-services>> {
 }
 component "Client\nduraagent.clients.cli" as CLI <<duraagent-clients-cli>>
 component "Client\nduraagent.clients.web (shell)" as Web <<duraagent-clients-web>>
-component "Concrete extension\narithmetic" as Arithmetic <<duraagent-harness-extensions-arithmetic>>
-component "Builtin extension\ninquiry / tool approval" as Builtin <<duraagent-harness-extensions-builtin>>
+package "Concrete extension" {
+  component "Builtin extension\ninquiry / tool approval" as Builtin <<duraagent-harness-extensions-builtin>>
+}
 
 ' @contract dependencies ARC-004
 Host --> Harness : versioned dependency
 Host --> Protocol : versioned dependency
 CLI --> Protocol : versioned dependency
-Arithmetic --> Harness : public extension contracts
 Adapter --> Harness : implements ports
 ' @contract-end
 ' @contract builtin ARC-005
@@ -34,7 +34,7 @@ note bottom of Web
   Future interaction uses the Service protocol.
 end note
 legend bottom
-  Stereotypes identify the seven published distributions; the uv root is development-only.
+  Stereotypes identify the six published distributions; the uv root is development-only.
   Shared namespace parents use PEP 420; distributions own disjoint files.
   Harness and protocol do not install the host, clients or concrete extensions.
   SQLite and GitHub Copilot are current adapter choices, not core architecture requirements.
