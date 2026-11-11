@@ -274,10 +274,14 @@ class SqliteStore:
             connection.execute("UPDATE sessions SET idle=0 WHERE session_id=?", (session_id,))
             return turn
 
-    async def begin_operation(self, *, session_id: str, owner: str, call_id: str) -> None:
+    async def begin_operation(
+        self, *, session_id: str, owner: str, call_id: str, expected_next_index: int
+    ) -> None:
         with self._transaction() as connection:
             self._fence(connection, session_id, owner)
             session = self._session(connection, session_id)
+            if session.version != expected_next_index:
+                raise SessionVersionConflictError("Invocation requires a fresh Session decision")
             turn = self._turn(connection, session_id)
             if turn is None or turn.exhausted or call_id not in session.calls:
                 raise ValueError("An advancement requires an eligible turn and accepted Call")
@@ -464,6 +468,16 @@ class SqliteStore:
         call = session.calls.get(report.call_id)
         if call is None or call.finished:
             raise InputRejectedError("Report has no unfinished Call")
+        if isinstance(event, ToolReportedEvent):
+            execution = self._read_execution(connection, session_id, report.call_id)
+            if execution is not None and execution.state == "completed":
+                if execution.outcome != event.report.outcome or not json_equal(
+                    execution.result, event.report.result
+                ):
+                    raise InputRejectedError("Receipt contradicts the recorded tool effect")
+                if execution.received_at is None:
+                    raise ValueError("Completed tool effect lacks its durable report time")
+                received_at = execution.received_at
         accepted = (
             replace(event, report=replace(event.report, received_at=received_at))
             if isinstance(event, ToolReportedEvent)
@@ -519,22 +533,11 @@ class SqliteStore:
                     self.now(),
                 )
             else:
-                time = self.now()
-                execution = self._read_execution(connection, session_id, response.call_id)
-                if execution is not None and execution.state == "completed":
-                    if (
-                        not json_equal(execution.result, response.result)
-                        or execution.outcome != response.outcome
-                    ):
-                        raise ValueError("Receipt contradicts the recorded tool effect")
-                    if execution.received_at is None:
-                        raise ValueError("Completed tool effect lacks its durable report time")
-                    time = execution.received_at
                 admission = self._admit_report(
                     connection,
                     session_id,
                     ToolReportedEvent(session_id=session_id, report=response),
-                    time,
+                    self.now(),
                 )
             if not isinstance(admission.item, ModelReportedEvent | ToolReportedEvent):
                 raise ValueError("Report admission returned a non-report")
@@ -768,7 +771,22 @@ class SqliteStore:
             call = session.calls.get(request.call_id)
             if call is None or not json_equal(call.request, request) or call.finished:
                 raise ValueError("Completion requires the unfinished claimed Call")
-            instant = self.now()
+            receipt = next(
+                (
+                    event.report
+                    for event in self._pending_inputs(connection, session_id)
+                    if isinstance(event, ToolReportedEvent)
+                    and event.report.call_id == request.call_id
+                ),
+                None,
+            )
+            if receipt is not None and (
+                receipt.outcome != outcome or not json_equal(receipt.result, result)
+            ):
+                raise InputRejectedError("Tool output contradicts an admitted receipt")
+            instant = self.now() if receipt is None else receipt.received_at
+            if instant is None:
+                raise ValueError("An admitted tool report lacks its durable receipt time")
             cursor = connection.execute(
                 "UPDATE executions SET state='completed', outcome=?, result=?, received_at=? "
                 "WHERE session_id=? AND call_id=? AND owner=? AND state='claimed'",

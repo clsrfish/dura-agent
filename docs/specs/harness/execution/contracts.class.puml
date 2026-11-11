@@ -23,7 +23,7 @@ class RuntimeStore <<port>> {
   read_response(session_id, call_id): ToolResponse?
   begin_turn(session_id): TurnState
   read_turn(session_id): TurnState?
-  begin_operation(call_id): void
+  begin_operation(call_id, expected_next_index): void
   finish_operation(call_id): void
   mark_idle(session_id): void
   stage_result(response: Report): StagedResult

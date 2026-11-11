@@ -227,7 +227,10 @@ class SessionExecution:
             if not await self._runnable(call):
                 break
             await self.store.begin_operation(
-                session_id=session_id, owner=owner, call_id=request.call_id
+                session_id=session_id,
+                owner=owner,
+                call_id=request.call_id,
+                expected_next_index=session.version,
             )
             progressed = await self._advance(session, call, owner)
             await self.store.finish_operation(
@@ -320,11 +323,24 @@ class SessionExecution:
             )
             produced: ModelResponse | None = None
             invoked = False
+            boundary_error: Exception | None = None
 
             async def invoke() -> ModelResponse:
-                nonlocal produced, invoked
+                nonlocal produced, invoked, boundary_error
+                if boundary_error is not None:
+                    raise boundary_error
                 if invoked:
                     raise ValueError("A model continuation cannot invoke its provider twice")
+                try:
+                    await self.store.begin_operation(
+                        session_id=session.session_id,
+                        owner=owner,
+                        call_id=call.request.call_id,
+                        expected_next_index=session.version,
+                    )
+                except Exception as error:
+                    boundary_error = error
+                    raise
                 invoked = True
                 request = call.request
                 if not isinstance(request, ModelCallRequestEvent):
@@ -352,6 +368,8 @@ class SessionExecution:
                     if supplied is not None
                     else await self._invoke_call(session, call, invoke)
                 )
+                if boundary_error is not None:
+                    raise boundary_error
                 if isinstance(report, Await):
                     if invoked:
                         raise ValueError(
@@ -366,6 +384,8 @@ class SessionExecution:
                     if not report.definitive:
                         raise ValueError("Execution report is not definitive")
             except Exception as error:
+                if boundary_error is not None:
+                    raise
                 if produced is not None:
                     await self._receive(session, produced, owner)
                 elif isinstance(error, ConnectionError | TimeoutError):
@@ -374,6 +394,7 @@ class SessionExecution:
                     try:
                         await self._fail(session, call, owner, str(error) or type(error).__name__)
                     except ReceiptPendingError:
+                        await self._attempt_failed(call, owner, error)
                         logger.warning(
                             "Model failure retained alongside a pending report", exc_info=True
                         )
@@ -385,9 +406,10 @@ class SessionExecution:
             return True
         try:
             return await self._tool(session, call, owner)
-        except ReceiptPendingError:
-            logger.debug("Concurrent receipt superseded the tool progression snapshot")
-            return True
+        except ReceiptPendingError as error:
+            raise SessionVersionConflictError(
+                "Concurrent receipt superseded the tool progression snapshot"
+            ) from error
 
     async def _invoke_call(
         self,
@@ -651,11 +673,31 @@ class SessionExecution:
             return True
         produced: ToolResponse | None = None
         invoked = False
+        boundary_error: Exception | None = None
 
         async def consume() -> ToolResponse:
-            nonlocal produced, invoked
+            nonlocal produced, invoked, boundary_error
+            if boundary_error is not None:
+                raise boundary_error
             if invoked:
                 raise ValueError("A tool continuation cannot perform its effect twice")
+            try:
+                await self.store.begin_operation(
+                    session_id=session.session_id,
+                    owner=owner,
+                    call_id=request.call_id,
+                    expected_next_index=session.version,
+                )
+                current = await self.tool_executions.claim_tool_call(
+                    session_id=session.session_id, request=request, owner=owner
+                )
+                if current.state == "completed":
+                    raise ReceiptPendingError("Known tool output superseded invocation")
+                if current.state != "claimed":
+                    raise ValueError("Execution claim has an invalid state")
+            except Exception as error:
+                boundary_error = error
+                raise
             invoked = True
             if tool.handler is None:
                 raise TypeError("Local consumption requires a handler")
@@ -674,6 +716,8 @@ class SessionExecution:
 
         try:
             outcome = await self._invoke_call(session, call, consume)
+            if boundary_error is not None:
+                raise boundary_error
             if isinstance(outcome, Await):
                 if invoked:
                     raise ValueError("A consumer cannot suspend after invoking its effect")
@@ -688,6 +732,8 @@ class SessionExecution:
                 if outcome.outcome == "succeeded":
                     matches_schema(outcome.result, result_spec.result_schema)
         except Exception as error:
+            if boundary_error is not None:
+                raise
             if produced is not None:
                 await self.tool_executions.complete_tool_call(
                     session_id=session.session_id,
@@ -699,10 +745,11 @@ class SessionExecution:
             elif isinstance(error, ConnectionError | TimeoutError):
                 await self._attempt_failed(call, owner, error)
                 raise
-            elif invoked:
+            else:
                 try:
                     await self._fail(session, call, owner, str(error) or type(error).__name__)
                 except ReceiptPendingError:
+                    await self._attempt_failed(call, owner, error)
                     logger.warning(
                         "Consumer failure retained alongside a pending receipt", exc_info=True
                     )

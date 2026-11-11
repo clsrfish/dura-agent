@@ -205,14 +205,18 @@ def test_extension_contributions_must_be_supported_and_durably_bound(fault):
 
 @pytest.mark.spec("EXT-002")
 @pytest.mark.mechanism("Composition", "CallContributions", "BoundTool")
+@pytest.mark.diagram("harness/extensions/composition.activity:validate")
 @pytest.mark.parametrize(
-    "fault", ["bundle", "tool", "interceptor", "empty-phase", "phase", "duplicate-phase"]
+    "fault",
+    ["bundle", "tool", "interceptor", "callback", "empty-phase", "phase", "duplicate-phase"],
 )
 async def test_composition_rejects_colliding_names_and_invalid_interception_phases(
-    make_runtime, fault
+    make_runtime, altered, fault
 ):
     """Given conflicting contributions, when composed, then execution cannot start."""
     first, second = (Rule("same"), Rule("same"))
+    if fault == "callback":
+        first = altered(first, {"intercept": None})
     if "phase" in fault:
         first.phases = {
             "empty-phase": (),
@@ -237,7 +241,7 @@ async def test_composition_rejects_colliding_names_and_invalid_interception_phas
         ),
     )
     provider = MockModelProvider([])
-    with pytest.raises(ValueError):
+    with pytest.raises(TypeError if fault == "callback" else ValueError):
         await make_runtime(provider, extensions=extensions)
     assert provider.requests == []
 

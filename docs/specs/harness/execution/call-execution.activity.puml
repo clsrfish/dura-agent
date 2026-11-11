@@ -52,8 +52,22 @@ else (no)
   if (No Report and (model provider or ""BoundTool.handler"" available)?) then (yes)
     :For local Tools, ""ToolExecutions.claim_tool_call(request)""\nunder the supplied fence;
 ' @contract-end
-' @contract effect RUN-003 RUN-010
-    :Invoke ""Composition.wrappers"" with Session, call_id and ExecutionPoint;\nat the terminal model boundary project ModelInput;\ninvoke provider or fixed tool arguments with stable Session/Call identity;
+' @contract effect RUN-003 RUN-010 RUN-013
+    :Invoke ""Composition.wrappers"" with Session, call_id and ExecutionPoint;
+    if (Terminal continuation invoked directly or through a wrapper?) then (yes)
+      :""RuntimeStore.begin_operation(call_id, expected_next_index)""\nrechecks the same reservation, current version, authority and retry eligibility;\nfor Tools recheck ""ToolExecutions.claim_tool_call(request)"";
+      if (Concurrent report, changed version or failed infrastructure check?) then (yes)
+        :Reselect current evidence within the same budget slot,\nor expose the infrastructure error;\ndo not invoke or manufacture an execution failure;
+        stop
+      endif
+      :At the terminal model boundary project ModelInput;\ninvoke provider or fixed tool arguments with stable Session/Call identity;
+    endif
+' @contract-end
+' @contract known-output RUN-003 RUN-004 EXT-005
+    if (Wrapper fails after valid output was produced?) then (yes)
+      :Preserve the model Report or ToolExecution evidence;\nexpose the wrapper error without discarding known output;
+      stop
+    endif
 ' @contract-end
 ' @contract consumer-wait DEP-003 EXT-005
     if (outcome contains derived requests?) then (yes)
@@ -70,6 +84,7 @@ else (no)
   endif
 ' @contract-end
 ' @contract receipt CAL-003 RUN-007
+  :Admission and local output recording reject contradictions\nwith an accepted report or recorded ToolExecution;\nmatching output retains its first durable receipt time;
   if (Tool response available and (""ToolResponse.session_id"" or ""ToolResponse.call_id"" differs\nfrom ""CallRequestEvent.session_id"" or ""CallRequestEvent.call_id""\nor the response violates ""CallStartedEvent.result_spec"")?) then (yes)
     :Reject without consuming ""call.start"";
     stop
@@ -82,9 +97,13 @@ else (no)
     stop
   endif
 ' @contract-end
-' @contract failure RUN-006
+' @contract failure RUN-006 EVT-004 RUN-013
   if (Definitive execution error?) then (yes)
-    :""SessionExecution._commit(session, Session.failure_results(call_id, reason))"";\nexpose the failure;
+    :For a started Call retain CallAttemptFailedEvent;\n""SessionExecution._commit(session, failure_fact_and_causal_results)""\nuses ""Session.failure_results(call_id, reason)"";
+    if (An admitted report supersedes failed Final results?) then (yes)
+      :Commit the observed failure fact alone;\npreserve the report for result processing;
+    endif
+    :Expose the execution error;
     stop
   endif
 ' @contract-end

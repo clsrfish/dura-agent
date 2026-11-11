@@ -40,6 +40,8 @@ class Composition:
             for hook in ("model_call", "tool_call"):
                 contribution = getattr(extension, hook)
                 for interceptor in contribution.interceptors:
+                    if not callable(getattr(interceptor, "intercept", None)):
+                        raise TypeError("Interceptors must provide a callable intercept operation")
                     binding = InterceptorBinding(
                         id=interceptor.id,
                         version=interceptor.version,

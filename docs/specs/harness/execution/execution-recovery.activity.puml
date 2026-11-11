@@ -19,9 +19,18 @@ elseif (""call.waiting""?) then (yes)
 elseif (""RuntimeStore.staged_result(call_id)"" exists?) then (yes)
   :Reuse ""StagedResult.response"" and ""StagedResult.result_id"";\nre-enter ""SessionExecution._finalize(session, call, staged)"";
 ' @contract-end
-' @contract ledger-result RUN-003
+' @contract pending-report RUN-003 RUN-013
+elseif (""RuntimeStore.pending_inputs(session_id)"" contains this Call's report?) then (yes)
+  :Reuse the admitted Model or Tool Report regardless of retry due time;\n""RuntimeStore.stage_result(report)"" then finalization;
+' @contract-end
+' @contract ledger-result RUN-003 RUN-007
 elseif (""ToolExecutions.read_tool_call(call_id)""\nhas ""ToolExecution.state"" = completed?) then (yes)
-  :Reuse ""ToolExecution.result"", ""ToolExecution.outcome""\nand ""ToolExecution.received_at"";\nre-enter ""RuntimeStore.stage_result(report)"" then finalization;
+  :Read ""ToolExecution.result"", ""ToolExecution.outcome""\nand ""ToolExecution.received_at"";
+  if (Recorded receipt misses the fixed execution deadline?) then (yes)
+    :Commit the expired Call's failure under current authority;\ndo not accept late output or repeat its effect;
+  else (no)
+    :Reuse the output and original receipt time;\nre-enter ""RuntimeStore.stage_result(report)"" then finalization;
+  endif
 ' @contract-end
 ' @contract external-pending RUN-003 RUN-007
 elseif (call is ToolCall and ""ToolCall.start"" exists\nand ""BoundTool.handler"" is absent?) then (yes)
@@ -42,6 +51,7 @@ elseif (""call.status"" = executing?) then (yes)
 ' @contract-end
 ' @contract retry-invocation RUN-010
   :Re-enter the provider or tool handler through ""Composition.wrappers""\nwith the same ""call.request"";\ndo not repeat ""SessionExecution._before(session, call, owner)"";
+  :Recheck ""RuntimeStore.begin_operation(call_id, expected_next_index)""\nat the terminal continuation, preserving the original reservation;
 ' @contract-end
 ' @contract unstarted RUN-003 EXT-008
 else (work not started)

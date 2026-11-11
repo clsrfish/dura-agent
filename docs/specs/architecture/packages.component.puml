@@ -37,6 +37,6 @@ legend bottom
   Stereotypes identify the seven published distributions; the uv root is development-only.
   Shared namespace parents use PEP 420; distributions own disjoint files.
   Harness and protocol do not install the host, clients or concrete extensions.
-  SQLite and Copilot are current adapter choices, not core architecture requirements.
+  SQLite and GitHub Copilot are current adapter choices, not core architecture requirements.
 endlegend
 @enduml

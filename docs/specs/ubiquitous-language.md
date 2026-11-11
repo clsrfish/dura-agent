@@ -806,6 +806,8 @@ twice. Restart without a new eligible input preserves idle after the limit;
 restart with pending new input may begin a new turn.
 A normal run return MUST NOT be interpreted as proof that every Call succeeded.
 Definitive execution errors MUST propagate and remain visible as failed outcomes.
+Reselecting concurrently admitted evidence within an interrupted advancement MUST
+retain its original reservation rather than charge another attempt.
 Runtime idle does not imply domain quiescence (SES-005).
 
 ### RUN-007 — Atomic Tool response acceptance
@@ -820,6 +822,11 @@ Claiming a local effect and committing expiry or recovery evidence MUST atomical
 check for an already accepted receipt. A receipt arriving after a read miss
 requires evidence selection again, not a new effect or a competing conclusion.
 Final acknowledgement MUST preserve the authoritative receipt time.
+These checks also apply to previously recorded local tool output: admission MUST
+reject contradictory reports before activation, while a matching report retains
+that output's original durable receipt time. Conversely, recording local output
+MUST NOT introduce contradictory recovery evidence alongside an admitted report
+or prevent that accepted report from completing the Call.
 Reselecting concurrent evidence MUST NOT suppress an execution exception.
 
 ### RUN-008 — Atomic creation decision
@@ -901,6 +908,10 @@ A known model/tool invocation failure MUST be recorded as CallAttemptFailedEvent
 before it is exposed as recoverable work. Recoverable transport failure retains
 the accepted start and request, not a definitive failed result. Definitive failure
 also records the appropriate Final result and any required causal closure.
+If an admitted report supersedes that failed Final result, the observed failure
+fact MUST still be retained; selecting a report does not erase an invocation error.
+Execution-wrapper failure without known output follows the same failure rules;
+failure after producing valid output preserves that output for recovery instead.
 Persisting either kind of fact MUST obey the Session version and authority checks;
 a storage failure MUST be exposed, not relabeled as an executor failure.
 
@@ -908,7 +919,11 @@ An accepted retry arrangement MUST survive restart. Execution MUST NOT invoke
 before `retry_at`, create a new logical Call, rerun before interception or reset
 an exhausted budget. Before invocation it MUST atomically recheck accepted reports,
 finality, authority and retry eligibility. A report accepted meanwhile takes
-precedence over retry. Waiting for a due time MUST not busy-loop. A host-proposed
+precedence over retry. This check MUST also hold at the terminal continuation after
+an invocation wrapper has yielded; an earlier check before entering wrappers is
+not sufficient. A failed infrastructure check MUST NOT be converted into an
+invocation failure or overridden by a wrapper-supplied result.
+Waiting for a due time MUST not busy-loop. A host-proposed
 retry arrangement is not a new external input and does not grant another turn.
 Explicit resume records a due-now arrangement for each unfinished failed Call
 without an arrangement or known output, atomically with processing that resume.
@@ -965,6 +980,7 @@ model invocation wrapping, local tool consumption wrapping, run wrapping and
 post-commit observation. Composition MUST reject duplicate extension identities,
 tool names and interceptor identities within a hook. The same interceptor identity
 may serve different hooks. Phases MUST be nonempty, unique before/after values.
+Interceptors MUST provide a callable `intercept` operation.
 Call, run and event wrappers MUST be callable. External tools MAY omit a local
 handler; they still require an execution start and a valid receipt.
 

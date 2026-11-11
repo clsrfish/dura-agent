@@ -6,6 +6,7 @@ from typing import ClassVar
 import pytest
 
 from duraagent.harness.domain import (
+    CallAttemptFailedEvent,
     CallStartedEvent,
     ContributedEvent,
     ModelCallRequestEvent,
@@ -815,6 +816,7 @@ async def test_execution_derivation_survives_restart_without_restarting_or_reaut
 
 
 @pytest.mark.spec("RUN-003", "RUN-004", "EXT-005")
+@pytest.mark.diagram("harness/execution/call-execution.activity:known-output")
 @pytest.mark.parametrize("failure", [ValueError, ConnectionError, TimeoutError])
 async def test_wrapper_failure_cannot_discard_known_effect_evidence(make_runtime, altered, failure):
     """Given known output and invalid wrapping, when resumed, then reuse durable evidence."""
@@ -883,6 +885,7 @@ async def test_invalid_local_result_is_a_definitive_execution_failure(make_runti
 
 
 @pytest.mark.spec("RUN-003", "RUN-007")
+@pytest.mark.diagram("harness/execution/execution-recovery.activity:ledger-result")
 @pytest.mark.parametrize("late", [False, True])
 async def test_local_durable_report_time_survives_interrupted_delivery(
     make_runtime, make_store, store_proxy, storage_clock, late
@@ -979,7 +982,7 @@ async def test_completed_derivation_resumes_the_same_idempotent_execution_after_
     assert len(final_provider.requests) == 1
 
 
-@pytest.mark.spec("RUN-003", "RUN-007")
+@pytest.mark.spec("RUN-003", "RUN-006", "RUN-007")
 @pytest.mark.diagram(
     "harness/execution/call-execution.activity:receipt",
     "harness/execution/call-execution.activity:claim",
@@ -1047,6 +1050,7 @@ async def test_receipt_arriving_after_a_read_miss_prevents_expiry_or_execution(
             tool_extension(handler=write if race == "claim" else None, expires_at=expires),
         ),
         store=ConcurrentReceiptStore(make_store()),
+        config=SessionChoices(max_operations_per_run=3),
     )
     await runtime.submit_message(session_id="session", content="Write")
     await runtime.run(session_id="session")
@@ -1100,7 +1104,7 @@ async def test_final_acknowledgement_preserves_the_staged_tool_report(
     assert await store.read_history(session_id="session") == before
 
 
-@pytest.mark.spec("RUN-004", "RUN-006", "RUN-007")
+@pytest.mark.spec("RUN-004", "RUN-006", "RUN-007", "EVT-004", "RUN-013")
 async def test_concurrent_receipt_does_not_hide_a_consumer_exception(make_runtime):
     """Given a report, when consumption raises, then expose the error and retain evidence."""
     visits = []
@@ -1123,6 +1127,9 @@ async def test_concurrent_receipt_does_not_hide_a_consumer_exception(make_runtim
     await runtime.submit_message(session_id="session", content="Write")
     with pytest.raises(RuntimeError, match="consumer failed"):
         await runtime.run(session_id="session")
+    failed = await runtime.restore(session_id="session")
+    failures = [event for event in failed.history if isinstance(event, CallAttemptFailedEvent)]
+    assert len(failures) == 1 and "consumer failed" in failures[0].reason
     await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
     tool = next(event for event in session.history if isinstance(event, ToolResultEvent))
@@ -1136,6 +1143,7 @@ async def test_concurrent_receipt_does_not_hide_a_consumer_exception(make_runtim
     "harness/execution/call-execution.activity:retry",
     "harness/execution/execution-recovery.activity:retry",
     "harness/execution/execution-recovery.activity:retry-invocation",
+    "harness/execution/execution-recovery.activity:pending-report",
 )
 @pytest.mark.parametrize("receipt_wins", [False, True])
 async def test_retry_restores_intent_identity_and_input_without_repeating_known_output(
@@ -1239,6 +1247,7 @@ async def test_failure_fact_persistence_error_is_not_an_execution_result(
 
 
 @pytest.mark.spec("RUN-003", "RUN-004", "EXT-005", "EXT-009")
+@pytest.mark.diagram("harness/execution/call-execution.activity:known-output")
 @pytest.mark.parametrize("failure", [ValueError, ConnectionError, TimeoutError, "derive"])
 async def test_model_wrapper_failure_preserves_known_output(make_runtime, failure):
     """Given provider output, when its wrapper fails, then recover without repeating it."""
@@ -1351,9 +1360,12 @@ async def test_model_derivation_persistence_error_does_not_finalize_source(
     )
 
 
-@pytest.mark.spec("RUN-004", "RUN-007", "EVT-004")
+@pytest.mark.spec("RUN-004", "RUN-006", "RUN-007", "EVT-004", "RUN-013")
+@pytest.mark.diagram("harness/execution/call-execution.activity:failure")
 @pytest.mark.parametrize("receipt", [False, True])
-async def test_definitive_model_failure_records_attempt_unless_report_wins(make_runtime, receipt):
+async def test_definitive_model_failure_records_attempt_even_when_report_wins(
+    make_runtime, receipt
+):
     """Given an invocation error, when a valid report races it, then preserve that report."""
     from duraagent.harness.domain import CallAttemptFailedEvent, ModelReportedEvent
 
@@ -1385,7 +1397,7 @@ async def test_definitive_model_failure_records_attempt_unless_report_wins(make_
         session = await runtime.restore(session_id="session")
     failures = [event for event in session.history if isinstance(event, CallAttemptFailedEvent)]
     results = [event for event in session.history if isinstance(event, ModelResultEvent)]
-    assert len(failures) == (0 if receipt else 1)
+    assert len(failures) == 1 and "invalid invocation" in failures[0].reason
     assert len(results) == 1 and provider.calls == 1
     assert results[0].outcome == ("succeeded" if receipt else "failed")
     assert session.quiescent
@@ -1440,3 +1452,290 @@ async def test_resume_arranges_missing_retry_without_bringing_forward_scheduled_
     assert arrangements[0].causation_id == call.attempt_failure.event_id
     assert len(provider.requests) == 2 and provider.requests[0] == provider.requests[1]
     assert settled.quiescent
+
+
+@pytest.mark.spec("RUN-003", "RUN-006", "RUN-007", "RUN-010", "RUN-013")
+@pytest.mark.diagram("harness/execution/call-execution.activity:effect")
+@pytest.mark.parametrize("kind", ["model", "tool"])
+@pytest.mark.parametrize("retry", [False, True])
+async def test_report_admitted_inside_wrapper_prevents_terminal_invocation(
+    make_runtime, kind, retry
+):
+    """Given a newly admitted report, when a wrapper continues, then reuse it without an effect."""
+    from duraagent.harness.domain import ModelReportedEvent, ResumeRequestedEvent
+
+    effects = []
+    visits = []
+
+    async def write(arguments, *, session_id, call_id):
+        effects.append((session_id, call_id))
+        raise TimeoutError("initial tool interruption")
+
+    async def report_first(session, call_id, point, call_next):
+        visits.append(call_id)
+        call = session.call(call_id)
+        if retry and call.attempt_failure is None:
+            return await call_next()
+        if kind == "model":
+            await runtime.submit_event(
+                ModelReportedEvent(
+                    session_id=session.session_id,
+                    report=ModelResponse(
+                        session_id=session.session_id, call_id=call_id, content="received"
+                    ),
+                )
+            )
+        else:
+            await runtime.submit_tool_result(
+                session_id=session.session_id, call_id=call_id, result=7
+            )
+        return await call_next()
+
+    contribution = CallContributions(wrappers=(report_first,))
+    wrapper = Extension(
+        id="receipt-wrapper",
+        version="1",
+        model_call=contribution if kind == "model" else CallContributions(),
+        tool_call=contribution if kind == "tool" else CallContributions(),
+    )
+    provider = MockModelProvider(
+        [model_result(tool=True), model_result()]
+        if kind == "tool"
+        else [TimeoutError("initial model interruption")]
+        if retry
+        else []
+    )
+    runtime, store = await make_runtime(
+        provider,
+        extensions=(tool_extension(handler=write), wrapper),
+        config=SessionChoices(max_operations_per_run=1 if kind == "model" else 3),
+    )
+    await runtime.submit_message(session_id="session", content="Work")
+    if retry:
+        with pytest.raises(TimeoutError, match="initial"):
+            await runtime.run(session_id="session")
+        await runtime.submit_event(ResumeRequestedEvent(session_id="session"))
+    await runtime.run(session_id="session")
+    settled = await runtime.restore(session_id="session")
+    assert settled.quiescent
+    assert len(provider.requests) == (2 if kind == "tool" else int(retry))
+    assert len(effects) == (int(retry) if kind == "tool" else 0)
+    assert len(visits) == 1 + int(retry) and len(set(visits)) == 1
+    assert sum(isinstance(event, CallAttemptFailedEvent) for event in settled.history) == int(retry)
+    result = next(
+        event
+        for event in settled.history
+        if isinstance(event, ModelResultEvent | ToolResultEvent) and event.call_id == visits[0]
+    )
+    assert result.outcome == "succeeded"
+    assert (result.content if kind == "model" else result.result) == (
+        "received" if kind == "model" else 7
+    )
+    assert (await store.read_turn(session_id="session")).operations == (
+        1 if kind == "model" else 2 if retry else 3
+    )
+
+
+@pytest.mark.spec("RUN-004", "RUN-006", "RUN-013", "EVT-004", "EXT-005")
+@pytest.mark.parametrize("kind", ["model", "tool"])
+async def test_definitive_wrapper_failure_without_output_is_a_failed_attempt(make_runtime, kind):
+    """Given no produced output, when execution wrapping fails, then retain failure and Final."""
+
+    async def broken(session, call_id, point, call_next):
+        raise ValueError("invalid execution wrapper")
+
+    async def unexpected(arguments, *, session_id, call_id):
+        raise AssertionError("The terminal handler must not execute")
+
+    contribution = CallContributions(wrappers=(broken,))
+    wrapper = Extension(
+        id="broken",
+        version="1",
+        model_call=contribution if kind == "model" else CallContributions(),
+        tool_call=contribution if kind == "tool" else CallContributions(),
+    )
+    provider = MockModelProvider([model_result(tool=True)] if kind == "tool" else [])
+    runtime, _ = await make_runtime(
+        provider, extensions=(tool_extension(handler=unexpected), wrapper)
+    )
+    await runtime.submit_message(session_id="session", content="Work")
+    with pytest.raises(ValueError, match="invalid execution wrapper"):
+        await runtime.run(session_id="session")
+    session = await runtime.restore(session_id="session")
+    failures = [event for event in session.history if isinstance(event, CallAttemptFailedEvent)]
+    assert len(failures) == 1 and failures[0].reason == "invalid execution wrapper"
+    result = next(
+        event
+        for event in session.history
+        if isinstance(event, ModelResultEvent | ToolResultEvent)
+        and event.call_id == failures[0].call_id
+    )
+    assert result.outcome == "failed"
+    assert len(provider.requests) == int(kind == "tool")
+
+
+@pytest.mark.spec("RUN-003", "RUN-005", "RUN-006", "RUN-010", "RUN-013")
+@pytest.mark.diagram("harness/execution/call-execution.activity:effect")
+@pytest.mark.parametrize("kind", ["model", "tool"])
+@pytest.mark.parametrize("failure", ["storage", "authority"])
+@pytest.mark.parametrize("swallow", [False, True])
+async def test_terminal_boundary_failure_is_not_an_executor_failure(
+    make_runtime, make_store, store_proxy, storage_clock, kind, failure, swallow
+):
+    """Given a failed entry check, when a wrapper continues, then reject it without an effect."""
+
+    class InterruptedStore(store_proxy):
+        armed = False
+
+        async def begin_operation(self, **kwargs):
+            if self.armed:
+                self.armed = False
+                raise OSError("invocation guard storage unavailable")
+            return await self.store.begin_operation(**kwargs)
+
+    store = InterruptedStore(make_store())
+    visits = []
+    effects = []
+
+    async def write(arguments, *, session_id, call_id):
+        effects.append(call_id)
+        return 7
+
+    async def interrupt(session, call_id, point, call_next):
+        if not visits:
+            if failure == "storage":
+                store.armed = True
+            else:
+                storage_clock.current += timedelta(seconds=61)
+        visits.append(call_id)
+        try:
+            return await call_next()
+        except (OSError, RunLeaseLostError):
+            if not swallow:
+                raise
+            return (
+                ModelResponse(
+                    session_id=session.session_id, call_id=call_id, content="invalid fallback"
+                )
+                if kind == "model"
+                else ToolResponse(session_id=session.session_id, call_id=call_id, result=8)
+            )
+
+    contribution = CallContributions(wrappers=(interrupt,))
+    wrapper = Extension(
+        id="interruption",
+        version="1",
+        model_call=contribution if kind == "model" else CallContributions(),
+        tool_call=contribution if kind == "tool" else CallContributions(),
+    )
+    provider = MockModelProvider(
+        [model_result(tool=True), model_result()] if kind == "tool" else [model_result()]
+    )
+    runtime, _ = await make_runtime(
+        provider, extensions=(tool_extension(handler=write), wrapper), store=store
+    )
+    await runtime.submit_message(session_id="session", content="Work")
+    with pytest.raises(OSError if failure == "storage" else RunLeaseLostError):
+        await runtime.run(session_id="session")
+    interrupted = await runtime.restore(session_id="session")
+    call = interrupted.call(visits[0])
+    assert call.start is not None and call.result is None and call.attempt_failure is None
+    assert len(provider.requests) == int(kind == "tool") and effects == []
+    before = await store.read_turn(session_id="session")
+    assert before.inflight_call_id == call.request.call_id
+    await runtime.run(session_id="session")
+    settled = await runtime.restore(session_id="session")
+    assert settled.quiescent and not any(
+        isinstance(event, CallAttemptFailedEvent) for event in settled.history
+    )
+    assert visits == [call.request.call_id, call.request.call_id]
+    assert len(provider.requests) == (2 if kind == "tool" else 1)
+    assert effects == ([call.request.call_id] if kind == "tool" else [])
+    assert (await store.read_turn(session_id="session")).operations == (
+        before.operations + int(kind == "tool")
+    )
+
+
+@pytest.mark.spec("EVT-003", "RUN-003", "RUN-007")
+@pytest.mark.diagram("harness/execution/call-execution.activity:receipt")
+@pytest.mark.parametrize("conflict", [False, True])
+@pytest.mark.parametrize("late", [False, True])
+async def test_report_admission_respects_previously_recorded_tool_output(
+    make_runtime, make_store, store_proxy, storage_clock, conflict, late
+):
+    """Given durable tool output, when a report arrives, then retain its value and receipt time."""
+
+    class InterruptedStore(store_proxy):
+        async def complete_tool_call(self, **kwargs):
+            await super().complete_tool_call(**kwargs)
+            raise asyncio.CancelledError
+
+    effects = []
+
+    async def write(arguments, *, session_id, call_id):
+        effects.append(call_id)
+        return 7
+
+    received_at = storage_clock.current
+    expires = received_at + timedelta(seconds=10)
+    extensions = (tool_extension(handler=write, expires_at=expires),)
+    runtime, store = await make_runtime(
+        MockModelProvider([model_result(tool=True)]),
+        extensions=extensions,
+        store=InterruptedStore(make_store()),
+    )
+    await runtime.submit_message(session_id="session", content="Work")
+    with pytest.raises(asyncio.CancelledError):
+        await runtime.run(session_id="session")
+    session = await runtime.restore(session_id="session")
+    call = session.active_call
+    if late:
+        storage_clock.current = expires + timedelta(seconds=1)
+    snapshot = await store.read_snapshot(session_id="session")
+    readiness = await store.pending_sessions()
+    if conflict:
+        with pytest.raises(ValueError, match="contradict"):
+            await runtime.submit_tool_result(
+                session_id="session", call_id=call.request.call_id, result=8
+            )
+        assert await store.read_snapshot(session_id="session") == snapshot
+        assert await store.pending_sessions() == readiness
+    else:
+        admission = await runtime.submit_tool_result(
+            session_id="session", call_id=call.request.call_id, result=7
+        )
+        assert admission.created and admission.item.report.received_at == received_at
+    resumed, _ = await make_runtime(MockModelProvider([model_result()]), extensions=extensions)
+    await resumed.run(session_id="session")
+    settled = await resumed.restore(session_id="session")
+    result = next(event for event in settled.history if isinstance(event, ToolResultEvent))
+    assert result.outcome == "succeeded" and result.result == 7
+    assert result.received_at == received_at
+    assert settled.quiescent and effects == [call.request.call_id]
+
+
+@pytest.mark.spec("RUN-003", "RUN-007")
+@pytest.mark.diagram("harness/execution/call-execution.activity:receipt")
+async def test_conflicting_local_output_cannot_poison_an_admitted_tool_report(make_runtime):
+    """Given a report, when local output conflicts, then reject it and recover the report."""
+    effects = []
+
+    async def write(arguments, *, session_id, call_id):
+        effects.append(call_id)
+        await runtime.submit_tool_result(session_id=session_id, call_id=call_id, result=7)
+        return 8
+
+    runtime, store = await make_runtime(
+        MockModelProvider([model_result(tool=True), model_result()]),
+        extensions=(tool_extension(handler=write),),
+    )
+    await runtime.submit_message(session_id="session", content="Work")
+    with pytest.raises(ValueError):
+        await runtime.run(session_id="session")
+    evidence = await store.read_tool_call(session_id="session", call_id=effects[0])
+    assert evidence.state != "completed"
+    await runtime.run(session_id="session")
+    settled = await runtime.restore(session_id="session")
+    result = next(event for event in settled.history if isinstance(event, ToolResultEvent))
+    assert result.outcome == "succeeded" and result.result == 7
+    assert settled.quiescent and len(effects) == 1
