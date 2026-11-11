@@ -1,3 +1,4 @@
+from contextlib import suppress
 from dataclasses import dataclass
 
 import pytest
@@ -5,6 +6,7 @@ import pytest
 from duraagent.harness.domain import (
     ContributedEvent,
     ModelCallRequestEvent,
+    ModelResultEvent,
     ModelSettings,
     Profile,
     SessionChoices,
@@ -40,8 +42,8 @@ class InterceptorStub:
         self.decide = decide
         self.phases = phases
 
-    async def intercept(self, context):
-        return self.decide(context)
+    async def intercept(self, session, call_id, point, *, report=None):
+        return self.decide(session, call_id, point, report)
 
 
 def policy_extension(policy):
@@ -52,9 +54,9 @@ def response(content="done"):
     return ModelResponse(session_id="template", call_id="template", content=content)
 
 
-@pytest.mark.spec("POL-002", "RUN-002", "RUN-004", "EXT-004")
+@pytest.mark.spec("EXT-009", "RUN-002", "RUN-004", "EXT-004")
 @pytest.mark.diagram(
-    "harness/domain/model.class:policy",
+    "harness/extensions/contracts.class:interception",
     "harness/execution/call-execution.activity:after",
     "harness/extensions/composition.activity:result",
 )
@@ -63,24 +65,26 @@ async def test_after_policy_cannot_retroactively_control_execution(make_runtime,
     """Given output, when after-policy is invalid, then the output remains recoverable."""
     failed_once = False
 
-    def decide(context):
+    def decide(session, call_id, point, report):
         nonlocal failed_once
         if failed_once:
             return Continue()
         failed_once = True
         if violation == "change-result":
-            object.__setattr__(context.result, "content", "Rewritten")
+            object.__setattr__(report, "content", "Rewritten")
             return Continue()
         if violation == "reject":
             return Reject(reason="Too late")
         if violation == "progress-event":
-            return Continue(events=(ModelCallRequestEvent(session_id=context.session_id),))
+            return Continue(events=(ModelCallRequestEvent(session_id=session.session_id),))
         from duraagent.harness.runtime import Await
 
         return Await(
             calls=(
-                context.derive(
-                    ModelCallRequestEvent(session_id=context.session_id, prompt="Too late"),
+                session.derive_call(
+                    call_id,
+                    ModelCallRequestEvent(session_id=session.session_id, prompt="Too late"),
+                    point=point.point,
                     key="late",
                 ),
             )
@@ -100,25 +104,87 @@ async def test_after_policy_cannot_retroactively_control_execution(make_runtime,
     assert (await runtime.restore(session_id="session")).history[-1].content == "Original"
 
 
-@pytest.mark.spec("MOD-002")
-@pytest.mark.diagram("harness/execution/call-execution.activity:policy")
-async def test_policy_cannot_mutate_the_prepared_model_input(make_runtime):
-    """Given bound input, when policy changes it, then Provider execution is prevented."""
+@pytest.mark.spec("MOD-002", "SES-003", "EXT-004")
+@pytest.mark.mechanism("ExecutionPoint")
+@pytest.mark.diagram("harness/execution/contracts.class:participants")
+@pytest.mark.diagram("harness/execution/call-execution.activity:before")
+async def test_policy_reads_an_isolated_session_before_terminal_input_projection(make_runtime):
+    """Given a before participant, when it tries to mutate choices, then fixed input survives."""
+    versions = []
 
-    def decide(context):
-        object.__setattr__(context.model_input, "system_prompt", "Rewritten")
+    def decide(session, call_id, point, report):
+        assert report is None and point.phase == "before"
+        assert session.call(call_id).start is None
+        versions.append(session)
+        with suppress(AttributeError, TypeError):
+            session.config.system_prompt = "Rewritten"
+        assert session.config.system_prompt == "Original"
         return Continue()
 
-    provider = MockModelProvider([])
+    provider = MockModelProvider([response()])
     runtime, _ = await make_runtime(
-        provider, extensions=(policy_extension(InterceptorStub(decide, phases=("before",))),)
+        provider,
+        config=SessionChoices(system_prompt="Original"),
+        extensions=(policy_extension(InterceptorStub(decide, phases=("before",))),),
     )
     await runtime.submit_message(session_id="session", content="Work")
-    with pytest.raises(ValueError):
+    await runtime.run(session_id="session")
+    assert provider.requests[0].system_prompt == "Original"
+    assert versions[0].active_call.status == "before"
+    assert (await runtime.restore(session_id="session")).calls == {}
+
+
+@pytest.mark.spec("MOD-002", "RUN-010", "EXT-005")
+@pytest.mark.mechanism("Provider")
+@pytest.mark.diagram("harness/execution/contracts.class:provider")
+@pytest.mark.parametrize("derive_in_provider", [False, True])
+async def test_terminal_provider_gets_prepared_input_and_cannot_derive_work(
+    make_runtime, derive_in_provider
+):
+    """Given a Provider, when invoked, then supply input and identity without derivation."""
+    from duraagent.harness.domain import CallOrigin, CallStartedEvent
+    from duraagent.harness.runtime import Await, ModelInput
+
+    invocations = []
+
+    class Provider:
+        async def complete(self, model_input, *, session_id, call_id):
+            assert isinstance(model_input, ModelInput)
+            history = await store.read_history(session_id=session_id)
+            assert any(
+                isinstance(entry.event, CallStartedEvent) and entry.event.call_id == call_id
+                for entry in history
+            )
+            invocations.append((model_input, session_id, call_id))
+            if derive_in_provider:
+                return Await(
+                    calls=(
+                        ModelCallRequestEvent(
+                            session_id=session_id,
+                            prompt="Local",
+                            origin=CallOrigin(
+                                call_id=call_id, status="executing", point="execution", key="work"
+                            ),
+                        ),
+                    )
+                )
+            return ModelResponse(session_id=session_id, call_id=call_id, content="done")
+
+    runtime, store = await make_runtime(Provider())
+    await runtime.submit_message(session_id="session", content="Original")
+    if derive_in_provider:
+        with pytest.raises((TypeError, ValueError)):
+            await runtime.run(session_id="session")
+    else:
         await runtime.run(session_id="session")
-    assert provider.requests == []
+    assert len(invocations) == 1
+    assert invocations[0][0].events[0].content == "Original"
     session = await runtime.restore(session_id="session")
-    assert next(iter(session.calls.values())).outcome == "failed"
+    requests = [event for event in session.history if isinstance(event, ModelCallRequestEvent)]
+    assert len(requests) == 1
+    assert invocations[0][1:] == ("session", requests[0].call_id)
+    if not derive_in_provider:
+        assert session.quiescent and session.calls == {}
 
 
 @pytest.mark.spec("PRO-002")
@@ -136,7 +202,9 @@ async def test_restore_keeps_creation_settings_and_rejects_changed_execution_bin
     assert (await resumed.create_session(session_id="new")).config == changed
     incompatible, _ = await make_runtime(
         MockModelProvider([]),
-        extensions=(policy_extension(InterceptorStub(lambda context: Continue())),),
+        extensions=(
+            policy_extension(InterceptorStub(lambda session, call_id, point, report: Continue())),
+        ),
     )
     with pytest.raises(ValueError):
         await incompatible.restore(session_id="session")
@@ -169,7 +237,9 @@ async def test_strict_creation_rejects_existence_before_execution_binding_mismat
     other, _ = await make_runtime(
         MockModelProvider([]),
         config=SessionChoices(system_prompt="Changed"),
-        extensions=(policy_extension(InterceptorStub(lambda context: Continue())),),
+        extensions=(
+            policy_extension(InterceptorStub(lambda session, call_id, point, report: Continue())),
+        ),
     )
     with pytest.raises(SessionAlreadyExistsError):
         await other.create_session(
@@ -190,7 +260,9 @@ async def test_inspection_observes_pending_or_committed_input_without_executing(
     await writer.submit_message(session_id="session", content="Work", event_id="input")
     reader, _ = await make_runtime(
         MockModelProvider([]),
-        extensions=(policy_extension(InterceptorStub(lambda context: Continue())),),
+        extensions=(
+            policy_extension(InterceptorStub(lambda session, call_id, point, report: Continue())),
+        ),
     )
     before = await store.read_snapshot(session_id="session")
     assert await store.acquire_run(session_id="session", owner="held", lease_seconds=60)
@@ -199,7 +271,7 @@ async def test_inspection_observes_pending_or_committed_input_without_executing(
         assert session.history == tuple(entry.event for entry in before.history)
         assert pending == before.pending_inputs
         assert [event.event_id for event in pending] == ["input"]
-        assert "input" not in {event.event_id for event in session.history}
+        assert "input" in {event.event_id for event in session.history}
         assert provider.requests == []
         assert await store.read_snapshot(session_id="session") == before
         assert not await store.acquire_run(session_id="session", owner="other", lease_seconds=60)
@@ -266,7 +338,7 @@ async def test_input_admission_is_durable_and_first_payload_wins(make_runtime):
     )
     assert first.created and (not duplicate.created)
     assert duplicate.item == first.item
-    assert not any(
+    assert any(
         isinstance(event, UserInputEvent)
         for event in (await runtime.restore(session_id="session")).history
     )
@@ -305,8 +377,9 @@ async def test_definitive_provider_failure_is_final_and_not_automatically_retrie
     with pytest.raises(RuntimeError, match="Unavailable"):
         await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
-    call = next(iter(session.calls.values()))
-    assert call.outcome == "failed" and "Unavailable" in call.result.error
+    result = next(event for event in session.history if isinstance(event, ModelResultEvent))
+    assert result.outcome == "failed" and "Unavailable" in result.error
+    assert session.calls == {} and session.quiescent
     assert await runtime.run(session_id="session") is None
     assert len(provider.requests) == 1
 

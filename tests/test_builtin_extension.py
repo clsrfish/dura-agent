@@ -2,9 +2,26 @@
 
 import pytest
 
-from duraagent.harness.domain import ModelCallRequestEvent, ToolCallRequestEvent
+from duraagent.harness.domain import (
+    CallStartedEvent,
+    ModelCallRequestEvent,
+    ModelResultEvent,
+    ModelToolCall,
+    Session,
+    SessionCreatedEvent,
+)
 from duraagent.harness.extensions.builtin import builtin
-from duraagent.harness.runtime import CallContext, Continue
+from duraagent.harness.runtime import Continue, ExecutionPoint
+
+
+def approval_point():
+    return ExecutionPoint(
+        origin_id="tool-approval",
+        origin_version="1",
+        hook="tool_call",
+        phase="before",
+        point="tool-approval",
+    )
 
 
 def test_builtin_binds_approval_configuration_and_external_inquiry():
@@ -42,11 +59,22 @@ async def test_inquiry_prepares_only_its_answer_constraints():
 @pytest.mark.parametrize("tool_name", ["inquire", "read"])
 async def test_approval_is_opt_in_and_does_not_intercept_its_inquiry(names, tool_name):
     (approval,) = builtin(require_approval=names).tool_call.interceptors
-    context = CallContext(
-        session_id="session",
-        request=ToolCallRequestEvent(session_id="session", name=tool_name, arguments={}),
+    session = Session(
+        (
+            SessionCreatedEvent(session_id="session"),
+            ModelCallRequestEvent(session_id="session", call_id="model"),
+            CallStartedEvent(session_id="session", call_id="model"),
+            ModelResultEvent(
+                session_id="session",
+                call_id="model",
+                content="",
+                tool_calls=(ModelToolCall(tool_call_id="proposal", name=tool_name, arguments={}),),
+            ),
+        )
     )
-    assert await approval.intercept(context) == Continue()
+    request = session.next_request()
+    session = session.accept(request)
+    assert await approval.intercept(session, request.call_id, approval_point()) == Continue()
 
 
 @pytest.mark.parametrize("names", [("inquire",), ("delete", "inquire"), ("",), (" ",), "delete"])
@@ -55,11 +83,9 @@ def test_builtin_rejects_recursive_or_invalid_approval_configuration(names):
         builtin(require_approval=names)
 
 
-async def test_tool_approval_rejects_model_context():
+async def test_tool_approval_rejects_model_call():
     (approval,) = builtin(require_approval=("delete",)).tool_call.interceptors
-    context = CallContext(
-        session_id="session",
-        request=ModelCallRequestEvent(session_id="session"),
-    )
+    request = ModelCallRequestEvent(session_id="session")
+    session = Session((SessionCreatedEvent(session_id="session"), request))
     with pytest.raises(ValueError, match="requires a Tool Call"):
-        await approval.intercept(context)
+        await approval.intercept(session, request.call_id, approval_point())

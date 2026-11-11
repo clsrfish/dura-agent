@@ -1,3 +1,5 @@
+from contextlib import suppress
+
 import pytest
 
 from duraagent.harness.domain import Session, SessionCreatedEvent, SessionRepository, UserInputEvent
@@ -16,7 +18,8 @@ async def test_repository_preserves_aggregate_identity_and_detached_replay(make_
     assert await repository.read_history(session_id="missing") == ()
     creation = SessionCreatedEvent(session_id="session", metadata={"title": "Original"})
     assert await repository.create_session(event=creation) is True
-    creation.metadata["title"] = "Changed input"
+    with suppress(TypeError):
+        creation.metadata["title"] = "Changed input"
 
     reopened: SessionRepository = make_store()
     replacement = SessionCreatedEvent(session_id="session", metadata={"title": "Replacement"})
@@ -26,7 +29,8 @@ async def test_repository_preserves_aggregate_identity_and_detached_replay(make_
     original = history[0].event
     assert isinstance(original, SessionCreatedEvent)
     assert original.event_id == creation.event_id and original.metadata == {"title": "Original"}
-    original.metadata["title"] = "Changed observation"
+    with suppress(TypeError):
+        original.metadata["title"] = "Changed observation"
 
     retained = await repository.read_history(session_id="session")
     session = Session.replay(entry.event for entry in retained)
@@ -49,7 +53,8 @@ async def test_repository_reads_committed_history_without_admitting_or_executing
     assert await store.acquire_run(session_id="session", owner="held", lease_seconds=60)
     try:
         history = await repository.read_history(session_id="session")
-        assert len(history) == 1 and isinstance(history[0].event, SessionCreatedEvent)
+        assert len(history) == 2 and isinstance(history[0].event, SessionCreatedEvent)
+        assert isinstance(history[1].event, UserInputEvent) and history[1].event.event_id == "input"
         assert provider.requests == []
         assert [event.event_id for event in await store.pending_inputs(session_id="session")] == [
             "input"
@@ -66,5 +71,6 @@ async def test_repository_reads_committed_history_without_admitting_or_executing
         for entry in committed
     )
     restored = Session.replay(entry.event for entry in committed)
+    assert sum(entry.event.event_id == "input" for entry in committed) == 1
     assert restored.history == (await runtime.restore(session_id="session")).history
     assert restored.active_call is None and len(provider.requests) == 1

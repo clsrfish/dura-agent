@@ -6,21 +6,21 @@ title Builtin inquiry and approval - ordinary derived Tool Calls
 autonumber
 hide footbox
 skinparam shadowing false
-participant "Runtime\noriginal tool T" as Context
+participant "SessionExecution\noriginal tool T" as Execution
 participant "Tool approval\nbuiltin before interceptor" as Approval
 participant "Inquiry tool\nordinary tool Q" as Inquiry
 actor "Host / user" as Human
 
 ' @contract approval EXT-007
-Context -> Approval : before: detached CallContext\nfixed input and point-local results
+Execution -> Approval : before: immutable Session, Call identity T,\nbound ExecutionPoint; query point-local results
 alt No approval needed
-  Approval --> Context : Continue
+  Approval --> Execution : Continue
 else Approval required and no result yet
-  Approval --> Context : Await inquiry request\nsource T / before / approval / stable key
+  Approval --> Execution : Await inquiry request\nsource T / before / approval / stable key
 ' @contract-end
 ' @contract derive DEP-003 EXT-007
-  Context -> Inquiry : accepted ordinary Tool request\nthen execution start
-  note over Context
+  Execution -> Inquiry : accepted ordinary Tool request\nthen execution start
+  note over Execution
     The request itself blocks T.
     No second wait record.
     Original tool T has not started yet.
@@ -29,14 +29,14 @@ else Approval required and no result yet
 ' @contract inquiry DEP-005 EXT-007
   Inquiry -> Human : display prompt using host executor
   Human --> Inquiry : typed answer
-  Inquiry --> Context : ordinary Tool response\nvalidate then accept Final result
+  Inquiry --> Execution : ordinary Tool response\nadmit receipt fact before activation;\naccept Final result after processing
 ' @contract-end
-' @contract resume POL-001 EXT-007
-  Context -> Approval : re-enter before chain\nsame inquiry identity and local result
+' @contract resume EXT-008 EXT-007
+  Execution -> Approval : re-enter before chain\nsame inquiry identity and local result
   alt Succeeded with boolean answer true
-    Approval --> Context : Continue through remaining Policy
+    Approval --> Execution : Continue through remaining Interceptor
   else Denied, failed or invalid answer
-    Approval --> Context : Reject original tool T
+    Approval --> Execution : Reject original tool T
   end
 end
 ' @contract-end

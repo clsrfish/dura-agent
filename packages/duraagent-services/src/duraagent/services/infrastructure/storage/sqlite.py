@@ -8,19 +8,17 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
-from duraagent.harness.codec import _decode, _encode, decode_event, encode_event
+from duraagent.harness.codec import decode_event, encode_event
 from duraagent.harness.domain import (
-    CallStartedEvent,
+    CallAttemptFailedEvent,
     ExternalInputEvent,
     ModelReportedEvent,
-    ModelResultEvent,
     ResumeRequestedEvent,
     Session,
     SessionCreatedEvent,
     ToolCallRequestEvent,
     ToolReportedEvent,
     ToolResponse,
-    ToolResultEvent,
     TurnLimitReachedEvent,
     UserInputEvent,
 )
@@ -36,13 +34,13 @@ from duraagent.harness.domain.events import CallRequestEvent, Event, FinalResult
 from duraagent.harness.domain.repositories import HistoryEntry
 from duraagent.harness.runtime._contracts import (
     Admission,
-    ExecutionNotFoundError,
     InputRejectedError,
     ModelResponse,
     ReceiptPendingError,
     Report,
     RunLeaseLostError,
     SessionSnapshot,
+    SessionVersionConflictError,
     StagedResult,
     ToolExecution,
     TurnState,
@@ -52,7 +50,13 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
     owner TEXT,
-    lease_until REAL
+    lease_until REAL,
+    ready INTEGER NOT NULL DEFAULT 0,
+    turn_id TEXT,
+    operations INTEGER NOT NULL DEFAULT 0,
+    inflight_call_id TEXT,
+    exhausted INTEGER NOT NULL DEFAULT 0,
+    idle INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS history (
     session_id TEXT NOT NULL REFERENCES sessions(session_id),
@@ -65,53 +69,26 @@ CREATE TABLE IF NOT EXISTS history (
 );
 CREATE TABLE IF NOT EXISTS inbox (
     session_id TEXT NOT NULL REFERENCES sessions(session_id),
-    kind TEXT NOT NULL,
     identity TEXT NOT NULL,
+    call_id TEXT,
     position INTEGER NOT NULL,
     data TEXT NOT NULL,
-    consumed INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (session_id, kind, identity),
-    UNIQUE (session_id, position)
-);
-CREATE TABLE IF NOT EXISTS results (
-    session_id TEXT NOT NULL REFERENCES sessions(session_id),
-    call_id TEXT NOT NULL,
-    result_id TEXT NOT NULL UNIQUE,
-    data TEXT NOT NULL,
-    PRIMARY KEY (session_id, call_id)
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'staged', 'consumed')),
+    PRIMARY KEY (session_id, identity),
+    UNIQUE (session_id, position),
+    UNIQUE (session_id, call_id)
 );
 CREATE TABLE IF NOT EXISTS executions (
     session_id TEXT NOT NULL REFERENCES sessions(session_id),
     call_id TEXT NOT NULL,
     owner TEXT NOT NULL,
     state TEXT NOT NULL,
-    start_index INTEGER NOT NULL,
     outcome TEXT,
     result TEXT,
     received_at TEXT,
     PRIMARY KEY (session_id, call_id)
 );
-CREATE TABLE IF NOT EXISTS readiness (
-    session_id TEXT PRIMARY KEY REFERENCES sessions(session_id),
-    ready INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS turns (
-    session_id TEXT PRIMARY KEY REFERENCES sessions(session_id),
-    turn_id TEXT NOT NULL,
-    operations INTEGER NOT NULL DEFAULT 0,
-    inflight_call_id TEXT,
-    exhausted INTEGER NOT NULL DEFAULT 0,
-    idle INTEGER NOT NULL DEFAULT 0
-);
 """
-
-
-def _dump(value: object) -> str:
-    return json.dumps(_encode(value), allow_nan=False)
-
-
-def _load(data: str) -> object:
-    return _decode(json.loads(data))
 
 
 class SqliteStore:
@@ -168,7 +145,14 @@ class SqliteStore:
         history = self._history(connection, session_id)
         if not history:
             raise LookupError(f"Unknown Session: {session_id}")
+        self._check_pending(history, self._pending_inputs(connection, session_id))
         return Session.replay(entry.event for entry in history)
+
+    @staticmethod
+    def _check_pending(history: tuple[HistoryEntry, ...], pending: tuple[Event, ...]) -> None:
+        facts = {entry.event.event_id: entry.event for entry in history}
+        if any(not json_equal(facts.get(event.event_id), event) for event in pending):
+            raise ValueError("Pending input does not match its committed Session fact")
 
     def _fence(
         self,
@@ -217,10 +201,12 @@ class SqliteStore:
     async def read_snapshot(self, *, session_id: str) -> SessionSnapshot:
         with closing(self._connect()) as connection:
             connection.execute("BEGIN")
-            return SessionSnapshot(
+            snapshot = SessionSnapshot(
                 history=self._history(connection, session_id),
                 pending_inputs=self._pending_inputs(connection, session_id),
             )
+            self._check_pending(snapshot.history, snapshot.pending_inputs)
+            return snapshot
 
     async def acquire_run(self, *, session_id: str, owner: str, lease_seconds: float) -> bool:
         nonblank(owner, "lease owner")
@@ -246,7 +232,8 @@ class SqliteStore:
     @staticmethod
     def _turn(connection: sqlite3.Connection, session_id: str) -> TurnState | None:
         row = connection.execute(
-            "SELECT turn_id, operations, inflight_call_id, exhausted FROM turns WHERE session_id=?",
+            "SELECT turn_id, operations, inflight_call_id, exhausted "
+            "FROM sessions WHERE session_id=?",
             (session_id,),
         ).fetchone()
         return (
@@ -256,7 +243,7 @@ class SqliteStore:
                 inflight_call_id=row["inflight_call_id"],
                 exhausted=bool(row["exhausted"]),
             )
-            if row is not None
+            if row is not None and row["turn_id"] is not None
             else None
         )
 
@@ -268,7 +255,7 @@ class SqliteStore:
         with self._transaction() as connection:
             self._fence(connection, session_id, owner)
             row = connection.execute(
-                "SELECT idle FROM turns WHERE session_id=?", (session_id,)
+                "SELECT idle FROM sessions WHERE session_id=?", (session_id,)
             ).fetchone()
             turn = self._turn(connection, session_id)
             fresh = (
@@ -280,12 +267,11 @@ class SqliteStore:
             if turn is None or fresh:
                 turn = TurnState(turn_id=new_id())
                 connection.execute(
-                    "INSERT INTO turns(session_id, turn_id) VALUES (?, ?) "
-                    "ON CONFLICT(session_id) DO UPDATE SET turn_id=excluded.turn_id, "
-                    "operations=0, inflight_call_id=NULL, exhausted=0, idle=0",
-                    (session_id, turn.turn_id),
+                    "UPDATE sessions SET turn_id=?, operations=0, inflight_call_id=NULL, "
+                    "exhausted=0, idle=0 WHERE session_id=?",
+                    (turn.turn_id, session_id),
                 )
-            connection.execute("UPDATE turns SET idle=0 WHERE session_id=?", (session_id,))
+            connection.execute("UPDATE sessions SET idle=0 WHERE session_id=?", (session_id,))
             return turn
 
     async def begin_operation(self, *, session_id: str, owner: str, call_id: str) -> None:
@@ -295,6 +281,19 @@ class SqliteStore:
             turn = self._turn(connection, session_id)
             if turn is None or turn.exhausted or call_id not in session.calls:
                 raise ValueError("An advancement requires an eligible turn and accepted Call")
+            call = session.call(call_id)
+            if call.attempt_failure is not None:
+                pending = self._pending_inputs(connection, session_id)
+                evidence = self._read_execution(connection, session_id, call_id)
+                report_available = any(
+                    isinstance(event, ModelReportedEvent | ToolReportedEvent)
+                    and event.report.call_id == call_id
+                    for event in pending
+                ) or (evidence is not None and evidence.state == "completed")
+                if not report_available and (
+                    call.retry is None or self.now() < call.retry.retry_at
+                ):
+                    raise ValueError("A failed attempt requires a due retry arrangement")
             if turn.inflight_call_id is not None:
                 if turn.inflight_call_id != call_id:
                     raise ValueError("Recover the current advancement before starting another")
@@ -302,7 +301,7 @@ class SqliteStore:
             if turn.operations >= session.config.max_operations_per_run:
                 raise ValueError("The turn budget is exhausted")
             connection.execute(
-                "UPDATE turns SET operations=operations+1, inflight_call_id=?, idle=0 "
+                "UPDATE sessions SET operations=operations+1, inflight_call_id=?, idle=0 "
                 "WHERE session_id=?",
                 (call_id, session_id),
             )
@@ -315,23 +314,20 @@ class SqliteStore:
             if turn is None or turn.inflight_call_id not in {None, call_id}:
                 raise ValueError("Advancement does not match the durable turn")
             connection.execute(
-                "UPDATE turns SET inflight_call_id=NULL WHERE session_id=?", (session_id,)
+                "UPDATE sessions SET inflight_call_id=NULL WHERE session_id=?", (session_id,)
             )
 
     async def mark_idle(self, *, session_id: str, owner: str) -> None:
         with self._transaction() as connection:
             self._fence(connection, session_id, owner)
             self._ready(connection, session_id, bool(self._pending_inputs(connection, session_id)))
-            connection.execute("UPDATE turns SET idle=1 WHERE session_id=?", (session_id,))
+            connection.execute("UPDATE sessions SET idle=1 WHERE session_id=?", (session_id,))
 
     async def pending_sessions(self) -> tuple[str, ...]:
         with closing(self._connect()) as connection:
             connection.execute("BEGIN")
             ready = []
-            for row in connection.execute(
-                "SELECT s.session_id, COALESCE(r.ready, 0) AS ready FROM sessions s "
-                "LEFT JOIN readiness r USING (session_id)"
-            ):
+            for row in connection.execute("SELECT session_id, ready FROM sessions"):
                 session_id = row["session_id"]
                 turn = self._turn(connection, session_id)
                 pending = self._pending_inputs(connection, session_id)
@@ -347,6 +343,12 @@ class SqliteStore:
                         and call.start.result_spec.expires_at is not None
                         and call.start.result_spec.expires_at <= self.now()
                         for call in session.calls.values()
+                    ) or any(
+                        not call.finished
+                        and not call.waiting
+                        and call.retry is not None
+                        and call.retry.retry_at <= self.now()
+                        for call in session.calls.values()
                     ):
                         ready.append(session_id)
             return tuple(ready)
@@ -354,7 +356,7 @@ class SqliteStore:
     @staticmethod
     def _pending_inputs(connection: sqlite3.Connection, session_id: str) -> tuple[Event, ...]:
         rows = connection.execute(
-            "SELECT data FROM inbox WHERE session_id=? AND consumed=0 ORDER BY position",
+            "SELECT data FROM inbox WHERE session_id=? AND state!='consumed' ORDER BY position",
             (session_id,),
         )
         return tuple(decode_event(row["data"]) for row in rows)
@@ -363,25 +365,42 @@ class SqliteStore:
         with closing(self._connect()) as connection:
             return self._pending_inputs(connection, session_id)
 
-    @staticmethod
-    def _insert_input(
-        connection: sqlite3.Connection, session_id: str, kind: str, identity: str, data: str
-    ) -> None:
-        position = connection.execute(
-            "SELECT COALESCE(MAX(position), -1)+1 FROM inbox WHERE session_id=?", (session_id,)
+    def _insert_input(self, connection: sqlite3.Connection, event: Event) -> None:
+        history_position = connection.execute(
+            "SELECT COALESCE(MAX(position), -1)+1 FROM history WHERE session_id=?",
+            (event.session_id,),
         ).fetchone()[0]
         connection.execute(
-            "INSERT INTO inbox(session_id, kind, identity, position, data) VALUES (?, ?, ?, ?, ?)",
-            (session_id, kind, identity, position, data),
+            "INSERT INTO history VALUES (?, ?, ?, ?, ?)",
+            (
+                event.session_id,
+                history_position,
+                event.event_id,
+                encode_event(event),
+                self.now().isoformat(),
+            ),
         )
-        SqliteStore._ready(connection, session_id, True)
+        position = connection.execute(
+            "SELECT COALESCE(MAX(position), -1)+1 FROM inbox WHERE session_id=?",
+            (event.session_id,),
+        ).fetchone()[0]
+        call_id = (
+            event.report.call_id
+            if isinstance(event, ModelReportedEvent | ToolReportedEvent)
+            else None
+        )
+        connection.execute(
+            "INSERT INTO inbox(session_id, identity, call_id, position, data) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (event.session_id, event.event_id, call_id, position, encode_event(event)),
+        )
+        SqliteStore._ready(connection, event.session_id, True)
 
     @staticmethod
     def _ready(connection: sqlite3.Connection, session_id: str, ready: bool) -> None:
         connection.execute(
-            "INSERT INTO readiness VALUES (?, ?) ON CONFLICT(session_id) "
-            "DO UPDATE SET ready=excluded.ready",
-            (session_id, int(ready)),
+            "UPDATE sessions SET ready=? WHERE session_id=?",
+            (int(ready), session_id),
         )
 
     async def enqueue(self, *, session_id: str, item: Event) -> Admission:
@@ -410,18 +429,11 @@ class SqliteStore:
             if existing is not None:
                 return Admission(created=False, item=decode_event(existing["data"]))
             session = self._session(connection, session_id)
-            session = session.accept(
-                *(
-                    event
-                    for event in self._pending_inputs(connection, session_id)
-                    if isinstance(event, UserInputEvent | ResumeRequestedEvent | ExternalInputEvent)
-                )
-            )
             try:
                 session.accept(item)
             except ValueError as error:
                 raise InputRejectedError(str(error)) from error
-            self._insert_input(connection, session_id, "event", item.event_id, encode_event(item))
+            self._insert_input(connection, item)
             return Admission(created=True, item=item)
 
     def _admit_report(
@@ -432,21 +444,16 @@ class SqliteStore:
         received_at: datetime,
     ) -> Admission:
         report = event.report
-        if (isinstance(report, ModelResponse) and not report.definitive) or (
-            isinstance(report, ToolResponse) and report.outcome == "unknown"
-        ):
-            raise InputRejectedError("Execution report is not definitive")
         rows = connection.execute(
-            "SELECT data FROM inbox WHERE session_id=? "
-            "AND (kind IN ('model','tool') OR identity=?)",
-            (session_id, event.event_id),
-        )
+            "SELECT data FROM inbox WHERE session_id=? AND (call_id=? OR identity=?)",
+            (session_id, report.call_id, event.event_id),
+        ).fetchall()
+        if len(rows) > 1:
+            raise InputRejectedError("Report identity and Call identify different inputs")
         for row in rows:
             accepted = decode_event(row["data"])
             if not isinstance(accepted, ModelReportedEvent | ToolReportedEvent):
                 raise InputRejectedError("Report identity is already occupied by another input")
-            if accepted.event_id != event.event_id and accepted.report.call_id != report.call_id:
-                continue
             proposed = report
             if isinstance(report, ToolResponse) and isinstance(accepted.report, ToolResponse):
                 proposed = replace(report, received_at=accepted.report.received_at)
@@ -455,61 +462,37 @@ class SqliteStore:
             return Admission(created=False, item=accepted)
         session = self._session(connection, session_id)
         call = session.calls.get(report.call_id)
-        if call is None or call.finished or call.waiting:
-            raise InputRejectedError("Report has no unfinished runnable Call")
-        if isinstance(event, ToolReportedEvent):
-            receipt = event.report
-            start = call.start
-            if not any(
-                isinstance(item, CallStartedEvent) and item.execution_id == receipt.execution_id
-                for item in session.history
-            ):
-                raise ExecutionNotFoundError("Unknown Call start")
-            if (
-                start is None
-                or start.result_spec is None
-                or start.execution_id != receipt.execution_id
-            ):
-                raise InputRejectedError("Receipt does not match its start")
-            if (
-                start.result_spec.expires_at is not None
-                and received_at >= start.result_spec.expires_at
-            ):
-                raise InputRejectedError("Receipt arrived at or after the start deadline")
-            accepted = replace(event, report=replace(receipt, received_at=received_at))
-            try:
-                session.accept_tool_response(accepted.report)
-            except ValueError as error:
-                raise InputRejectedError(str(error)) from error
-            kind = "tool"
-        else:
-            if call.request.kind != "model":
-                raise InputRejectedError("Model report belongs to a different Call family")
-            accepted = event
-            kind = "model"
-        self._insert_input(connection, session_id, kind, accepted.event_id, encode_event(accepted))
+        if call is None or call.finished:
+            raise InputRejectedError("Report has no unfinished Call")
+        accepted = (
+            replace(event, report=replace(event.report, received_at=received_at))
+            if isinstance(event, ToolReportedEvent)
+            else event
+        )
+        try:
+            session.accept(accepted)
+        except ValueError as error:
+            raise InputRejectedError(str(error)) from error
+        self._insert_input(connection, accepted)
         return Admission(created=True, item=accepted)
 
-    async def read_response(self, *, session_id: str, execution_id: str) -> ToolResponse | None:
+    async def read_response(self, *, session_id: str, call_id: str) -> ToolResponse | None:
         with closing(self._connect()) as connection:
-            rows = connection.execute(
-                "SELECT data FROM inbox WHERE session_id=? AND kind='tool'",
-                (session_id,),
-            )
-            for row in rows:
-                event = decode_event(row["data"])
-                if not isinstance(event, ToolReportedEvent):
-                    raise ValueError("Stored response is not a tool-report event")
-                if event.report.execution_id == execution_id:
-                    return event.report
-            return None
+            row = connection.execute(
+                "SELECT data FROM inbox WHERE session_id=? AND call_id=?", (session_id, call_id)
+            ).fetchone()
+            if row is None:
+                return None
+            event = decode_event(row["data"])
+            if not isinstance(event, ModelReportedEvent | ToolReportedEvent):
+                raise ValueError("Stored response is not a report event")
+            return event.report if isinstance(event, ToolReportedEvent) else None
 
     @staticmethod
-    def _has_pending_receipt(
-        connection: sqlite3.Connection, session_id: str, execution_id: str
-    ) -> bool:
+    def _has_pending_receipt(connection: sqlite3.Connection, session_id: str, call_id: str) -> bool:
         return any(
-            isinstance(event, ToolReportedEvent) and event.report.execution_id == execution_id
+            isinstance(event, ModelReportedEvent | ToolReportedEvent)
+            and event.report.call_id == call_id
             for event in SqliteStore._pending_inputs(connection, session_id)
         )
 
@@ -529,8 +512,6 @@ class SqliteStore:
             if call is None or call.finished or call.waiting:
                 raise ValueError("Report has no unfinished, unblocked owning Call")
             if isinstance(response, ModelResponse):
-                if call.request.kind != "model":
-                    raise ValueError("Report does not belong to runnable model work")
                 admission = self._admit_report(
                     connection,
                     session_id,
@@ -557,33 +538,30 @@ class SqliteStore:
                 )
             if not isinstance(admission.item, ModelReportedEvent | ToolReportedEvent):
                 raise ValueError("Report admission returned a non-report")
-            response = admission.item.report
-            existing = self._staged(connection, session_id, response.call_id)
-            if existing is not None:
-                if not json_equal(existing.response, response):
-                    raise ValueError("Conflicting execution report")
-                return existing
-            staged = StagedResult(result_id=admission.item.event_id, response=response)
             connection.execute(
-                "INSERT INTO results VALUES (?, ?, ?, ?)",
-                (session_id, response.call_id, staged.result_id, _dump(response)),
+                "UPDATE inbox SET state='staged' WHERE session_id=? AND identity=?",
+                (session_id, admission.item.event_id),
             )
-            return staged
+            return StagedResult(
+                result_id=admission.item.event_id,
+                response=admission.item.report,
+                created=admission.created,
+            )
 
     @staticmethod
     def _staged(
         connection: sqlite3.Connection, session_id: str, call_id: str
     ) -> StagedResult | None:
         row = connection.execute(
-            "SELECT result_id, data FROM results WHERE session_id=? AND call_id=?",
+            "SELECT identity, data FROM inbox WHERE session_id=? AND call_id=? AND state='staged'",
             (session_id, call_id),
         ).fetchone()
         if row is None:
             return None
-        response = _load(row["data"])
-        if not isinstance(response, ModelResponse | ToolResponse):
-            raise ValueError("Stored result is not an execution report")
-        return StagedResult(result_id=row["result_id"], response=response)
+        event = decode_event(row["data"])
+        if not isinstance(event, ModelReportedEvent | ToolReportedEvent):
+            raise ValueError("Staged input is not an execution report")
+        return StagedResult(result_id=row["identity"], response=event.report)
 
     async def staged_result(
         self, *, session_id: str, call_id: str, owner: str, lease_seconds: float
@@ -592,39 +570,17 @@ class SqliteStore:
             self._fence(connection, session_id, owner, lease_seconds)
             return self._staged(connection, session_id, call_id)
 
-    async def pending_result(
-        self, *, session_id: str, call_id: str, owner: str, lease_seconds: float
-    ) -> Report | None:
-        staged = await self.staged_result(
-            session_id=session_id, call_id=call_id, owner=owner, lease_seconds=lease_seconds
-        )
-        return staged.response if staged is not None else None
-
     @staticmethod
     def _matches_report(result: FinalResultEvent, report: Report) -> bool:
-        if isinstance(report, ModelResponse):
-            if not isinstance(result, ModelResultEvent):
-                return False
-            if not report.definitive:
-                return False
-            return all(
-                json_equal(getattr(result, name), getattr(report, name))
-                for name in ("session_id", "call_id", "outcome", "content", "error", "tool_calls")
-            )
-        if not isinstance(result, ToolResultEvent):
-            return False
-        if report.outcome == "unknown":
-            return False
-        return all(
-            json_equal(getattr(result, name), getattr(report, name))
-            for name in (
-                "session_id",
-                "call_id",
-                "outcome",
-                "result",
-                "execution_id",
-                "received_at",
-            )
+        return json_equal(
+            result,
+            replace(
+                report.final_result(),
+                event_id=result.event_id,
+                causation_id=result.causation_id,
+                correlation_id=result.correlation_id,
+                dependencies=result.dependencies,
+            ),
         )
 
     async def append(
@@ -636,18 +592,32 @@ class SqliteStore:
         expected_next_index: int,
         events: tuple[Event, ...],
         consume_result: str | None = None,
+        consume_inputs: tuple[str, ...] = (),
     ) -> None:
         events = tuple(revalidated(event) for event in events)
         with self._transaction() as connection:
             self._fence(connection, session_id, owner, lease_seconds)
             session = self._session(connection, session_id)
             if len(session.history) != expected_next_index:
-                raise ValueError("Session history changed before commitment")
-            accepted = session.accept(*events)
+                raise SessionVersionConflictError("Session history changed before commitment")
+            session.accept(*events)
+            for identity in consume_inputs:
+                row = connection.execute(
+                    "SELECT data FROM inbox WHERE session_id=? AND identity=? "
+                    "AND call_id IS NULL AND state='pending'",
+                    (session_id, identity),
+                ).fetchone()
+                if row is None:
+                    raise ValueError("Input disposition requires a pending ordinary input")
+                connection.execute(
+                    "UPDATE inbox SET state='consumed' WHERE session_id=? AND identity=?",
+                    (session_id, identity),
+                )
             consumed = None
             if consume_result is not None:
                 row = connection.execute(
-                    "SELECT call_id FROM results WHERE session_id=? AND result_id=?",
+                    "SELECT call_id FROM inbox "
+                    "WHERE session_id=? AND identity=? AND state='staged'",
                     (session_id, consume_result),
                 ).fetchone()
                 if row is None:
@@ -665,26 +635,16 @@ class SqliteStore:
                 ):
                     raise ValueError("Final commitment disagrees with the staged report")
             for offset, event in enumerate(events):
-                if isinstance(event, ToolResultEvent):
-                    start = accepted.calls[event.call_id].start
-                    if (
-                        start is not None
-                        and self._has_pending_receipt(connection, session_id, start.execution_id)
-                        and self._staged(connection, session_id, event.call_id) is None
-                    ):
-                        raise ReceiptPendingError("An admitted receipt must be staged first")
                 if isinstance(event, FinalResultEvent):
                     staged = self._staged(connection, session_id, event.call_id)
+                    if staged is None and self._has_pending_receipt(
+                        connection, session_id, event.call_id
+                    ):
+                        raise ReceiptPendingError("An admitted receipt must be staged first")
                     if staged is not None and staged.result_id != consume_result:
                         raise ValueError(
                             "Final result must acknowledge its staged report atomically"
                         )
-                admitted = connection.execute(
-                    "SELECT data FROM inbox WHERE session_id=? AND kind='event' AND identity=?",
-                    (session_id, event.event_id),
-                ).fetchone()
-                if admitted is not None and not json_equal(decode_event(admitted["data"]), event):
-                    raise ValueError("Commit changed admitted input")
                 connection.execute(
                     "INSERT INTO history VALUES (?, ?, ?, ?, ?)",
                     (
@@ -695,21 +655,18 @@ class SqliteStore:
                         self.now().isoformat(),
                     ),
                 )
-                connection.execute(
-                    "UPDATE inbox SET consumed=1 "
-                    "WHERE session_id=? AND kind='event' AND identity=?",
-                    (session_id, event.event_id),
-                )
             if consumed is not None:
-                connection.execute("DELETE FROM results WHERE result_id=?", (consumed.result_id,))
                 connection.execute(
-                    "UPDATE inbox SET consumed=1 WHERE session_id=? AND identity=?",
+                    "UPDATE inbox SET state='consumed' WHERE session_id=? AND identity=?",
                     (session_id, consumed.result_id),
                 )
             turn = self._turn(connection, session_id)
             if turn is not None:
                 if any(
-                    (isinstance(event, FinalResultEvent) and event.call_id == turn.inflight_call_id)
+                    (
+                        isinstance(event, FinalResultEvent | CallAttemptFailedEvent)
+                        and event.call_id == turn.inflight_call_id
+                    )
                     or (
                         isinstance(event, CallRequestEvent)
                         and event.origin is not None
@@ -719,7 +676,8 @@ class SqliteStore:
                     for event in events
                 ):
                     connection.execute(
-                        "UPDATE turns SET inflight_call_id=NULL WHERE session_id=?", (session_id,)
+                        "UPDATE sessions SET inflight_call_id=NULL WHERE session_id=?",
+                        (session_id,),
                     )
                 for event in events:
                     if isinstance(event, TurnLimitReachedEvent):
@@ -732,7 +690,7 @@ class SqliteStore:
                         ):
                             raise ValueError("Limit notification disagrees with durable turn")
                         connection.execute(
-                            "UPDATE turns SET exhausted=1 WHERE session_id=?", (session_id,)
+                            "UPDATE sessions SET exhausted=1 WHERE session_id=?", (session_id,)
                         )
             exhausted = any(isinstance(event, TurnLimitReachedEvent) for event in events)
             self._ready(
@@ -779,13 +737,10 @@ class SqliteStore:
                 or call.start is None
             ):
                 raise ValueError("Claim requires the exact runnable, started Tool Call")
-            start = call.start
-            if start is not None and self._has_pending_receipt(
-                connection, session_id, start.execution_id
-            ):
+            if self._has_pending_receipt(connection, session_id, request.call_id):
                 raise ReceiptPendingError("An admitted receipt supersedes tool execution")
             row = connection.execute(
-                "SELECT state, start_index FROM executions WHERE session_id=? AND call_id=?",
+                "SELECT state FROM executions WHERE session_id=? AND call_id=?",
                 (session_id, request.call_id),
             ).fetchone()
             if row is not None and row["state"] == "completed":
@@ -794,10 +749,10 @@ class SqliteStore:
                     raise ValueError("Missing completed execution")
                 return result
             connection.execute(
-                "INSERT INTO executions(session_id, call_id, owner, state, start_index) "
-                "VALUES (?, ?, ?, 'claimed', ?) ON CONFLICT(session_id, call_id) "
-                "DO UPDATE SET owner=excluded.owner, start_index=excluded.start_index",
-                (session_id, request.call_id, owner, len(session.history)),
+                "INSERT INTO executions(session_id, call_id, owner, state) "
+                "VALUES (?, ?, ?, 'claimed') ON CONFLICT(session_id, call_id) "
+                "DO UPDATE SET owner=excluded.owner",
+                (session_id, request.call_id, owner),
             )
             return ToolExecution(state="claimed")
 

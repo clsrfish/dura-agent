@@ -5,8 +5,10 @@ import sys
 from unittest.mock import Mock
 
 import pytest
+from aiohttp import ClientConnectionError
 
 from duraagent.clients.cli import console
+from duraagent.clients.cli.transport import ServiceError
 from duraagent.services.protocol import RequestError, RuntimeProtocol
 
 
@@ -69,6 +71,30 @@ async def test_blank_help_and_eof_do_not_call_the_core(capsys):
     assert "<runtime> <command>" in output.err
     assert "create" in output.out
     assert endpoint.mock_calls == []
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ServiceError("HTTP 500: Internal service failure"),
+        ClientConnectionError("Connection lost"),
+        OSError("Socket unavailable"),
+        TimeoutError(),
+    ],
+)
+async def test_transport_errors_leave_console_available_without_retry(failure, capsys):
+    endpoint = Mock(spec_set=RuntimeProtocol)
+    endpoint.send.side_effect = failure
+    endpoint.status.return_value = {"state": "idle"}
+    await console.run(
+        {"left": endpoint},
+        commands("left send same message", "left status same", "quit"),
+    )
+    output = capsys.readouterr()
+    assert f"error: {str(failure) or type(failure).__name__}" in output.err
+    assert json.loads(output.out) == {"state": "idle"}
+    endpoint.send.assert_awaited_once_with(session_id="same", content="message", input_id=None)
+    endpoint.status.assert_awaited_once_with(session_id="same")
 
 
 async def test_console_requires_a_host_endpoint():

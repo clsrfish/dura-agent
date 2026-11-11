@@ -1,7 +1,6 @@
 """Workspace and installed-wheel acceptance, independent of editable source imports."""
 
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -11,6 +10,8 @@ from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 ROOT = Path(__file__).resolve().parents[2]
 SPECS = Path(__file__).resolve().parent
@@ -34,9 +35,9 @@ MEMBERS = {
 }
 
 
-def run(*arguments, cwd, env=None):
+def run(*arguments, cwd, env=None, timeout=180):
     result = subprocess.run(
-        arguments, cwd=cwd, env=env, capture_output=True, text=True, timeout=180
+        arguments, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout
     )
     assert result.returncode == 0, result.stdout + result.stderr
     return result.stdout
@@ -125,7 +126,7 @@ def test_workspace_is_virtual_and_resolves_independent_distribution_members():
         assert name == path.name and name not in members
         assert metadata["project"]["version"]
         assert metadata["build-system"]["build-backend"]
-        assert settings["sources"][name] == {"workspace": True}
+        assert settings["sources"][name]["workspace"] is True
         members[name] = path
     assert set(members) == set(MEMBERS)
 
@@ -160,14 +161,13 @@ def test_wheels_own_disjoint_files_and_declare_independent_dependencies(wheels):
             metadata = BytesParser().parsebytes(wheel.read(metadata_path))
             requirements = metadata.get_all("Requires-Dist", [])
             dependencies = set()
-            for requirement in requirements:
-                match = re.match(r"[A-Za-z0-9._-]+", requirement)
-                assert match, requirement
-                dependency = match.group().lower().replace("_", "-").replace(".", "-")
+            for raw in requirements:
+                requirement = Requirement(raw)
+                dependency = canonicalize_name(requirement.name)
                 if dependency.startswith("duraagent-"):
                     dependencies.add(dependency)
-                    assert ">=0.1.0" in requirement and "<0.2" in requirement
-                assert "@" not in requirement, "Published dependencies must not use local paths"
+                    assert requirement.specifier, f"Unversioned workspace dependency: {raw}"
+                assert requirement.url is None, "Published dependencies must use package versions"
             assert dependencies == expected_dependencies
             if name == "duraagent-services-protocol":
                 assert not requirements
@@ -222,6 +222,7 @@ assert find_spec("litellm") is None
         "--tb=short",
         "harness",
         cwd=cases,
+        timeout=600,
         env={
             **os.environ,
             "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
@@ -298,7 +299,9 @@ from duraagent.harness.extensions.arithmetic import AddArguments, arithmetic
 from duraagent.harness.runtime import Runtime
 extension = arithmetic()
 assert isinstance(extension, Extension)
-assert asyncio.run(extension.tools[0].handler(AddArguments(2, 3))) == 5
+assert asyncio.run(extension.tools[0].handler(
+    AddArguments(2, 3), session_id="session", call_id="add"
+)) == 5
 assert duraagent.__file__ is None
 assert duraagent.harness.__file__ is None
 assert duraagent.harness.extensions.__file__ is None

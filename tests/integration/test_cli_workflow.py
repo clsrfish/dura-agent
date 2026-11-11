@@ -15,11 +15,11 @@ import pytest
 
 from duraagent.harness.domain import (
     ModelSettings,
+    ModelToolCall,
     ResumeRequestedEvent,
     Session,
     SessionChoices,
     ToolCallRequestEvent,
-    ToolProposal,
     ToolResultEvent,
 )
 from duraagent.harness.extensions.api import BoundTool, CallContributions, Extension, ToolDefinition
@@ -54,15 +54,13 @@ def offline(monkeypatch, tmp_path):
 def provider(monkeypatch):
     requests, responses = [], []
 
-    async def complete(self, context):
-        requests.append(context)
+    async def complete(self, model_input, *, session_id, call_id):
+        requests.append(model_input)
         assert responses, "Unexpected model invocation"
         result = responses.pop(0)
         if isinstance(result, Exception):
             raise result
-        return ModelResponse(
-            session_id=context.session_id, call_id=context.request.call_id, **result
-        )
+        return ModelResponse(session_id=session_id, call_id=call_id, **result)
 
     monkeypatch.setattr(CopilotProvider, "complete", complete)
     return requests, responses
@@ -129,8 +127,8 @@ def test_create_send_and_idempotent_resume_use_fixed_choices(invoke, store, prov
     assert invoke("resume", "demo", "--input-id", "resume-1")[0] == 0
     assert restored(store).history == original
     assert len(requests) == 1
-    assert requests[0].model_input.system_prompt == "Be brief"
-    assert requests[0].model_input.model == ModelSettings(name=MODEL, reasoning_effort="low")
+    assert requests[0].system_prompt == "Be brief"
+    assert requests[0].model == ModelSettings(name=MODEL, reasoning_effort="low")
     code, history, _ = invoke("history", "demo")
     assert code == 0 and len(history) == len(original)
     assert [entry["index"] for entry in history] == list(range(len(history)))
@@ -141,7 +139,7 @@ def test_create_send_and_idempotent_resume_use_fixed_choices(invoke, store, prov
 def test_missing_session_is_not_created_by_a_non_creation_request(invoke, store, command):
     trailing = {
         "send": ["message"],
-        "receipt": ["call", "start", '{"answer":true}'],
+        "receipt": ["call", '{"answer":true}'],
     }.get(command, [])
     code, report, error = invoke(command, "demo", *trailing)
     assert code == 1 and report is None and "Unknown Session" in error
@@ -176,16 +174,25 @@ class Approval:
     phases = ("before",)
     binding: ClassVar[dict[str, object]] = {}
 
-    async def intercept(self, context):
-        request = context.derive(
+    async def intercept(self, session, call_id, point, *, report=None):
+        request = session.derive_call(
+            call_id,
             ToolCallRequestEvent(
-                session_id=context.session_id,
+                session_id=session.session_id,
                 name="inquire",
                 arguments={"prompt": "Continue?"},
             ),
             key="approval",
+            point=point.point,
         )
-        inquiry = next((call for call in context.derived if call.request == request), None)
+        inquiry = next(
+            (
+                call
+                for call in session.call(call_id).received(point.point)
+                if call.request == request
+            ),
+            None,
+        )
         if inquiry is not None and inquiry.result is not None:
             return (
                 Continue()
@@ -216,11 +223,9 @@ def test_inquiry_receipts_preserve_protocol_and_resume(
         for call in report["active_calls"]
         if call["kind"] == "tool" and call["start"] is not None
     )
-    execution_id = inquiry["start"]["record"]["fields"]["execution_id"]
+    assert inquiry["start"]["record"]["fields"]["call_id"] == inquiry["call_id"]
     assert invoke(*flags, "resume", "demo")[1]["active_calls"] == report["active_calls"]
-    code, _, error = invoke(
-        *flags, "receipt", "demo", inquiry["call_id"], "absent", '{"answer":true}'
-    )
+    code, _, error = invoke(*flags, "receipt", "demo", "absent", '{"answer":true}')
     assert code == 1 and "[invalid_request]" in error
     responses.append({"content": "approved"})
     code, report, _ = invoke(
@@ -228,20 +233,22 @@ def test_inquiry_receipts_preserve_protocol_and_resume(
         "receipt",
         "demo",
         inquiry["call_id"],
-        execution_id,
         json.dumps({"answer": approved}),
     )
     assert code == (0 if approved else 1)
     assert report["state"] == ("idle" if approved else "failed")
     assert report["active_calls"] == [] and len(requests) == int(approved)
-    answer = restored(store).calls[inquiry["call_id"]].result
+    answer = next(
+        event
+        for event in restored(store).history
+        if isinstance(event, ToolResultEvent) and event.call_id == inquiry["call_id"]
+    )
     assert isinstance(answer, ToolResultEvent) and answer.result == {"answer": approved}
     retry = invoke(
         *flags,
         "receipt",
         "demo",
         inquiry["call_id"],
-        execution_id,
         json.dumps({"answer": approved}),
     )[1]
     assert retry["admission"]["created"] is False
@@ -292,7 +299,7 @@ def test_after_policy_recovery_reuses_known_staged_result(
         phases = ("after",)
         binding: ClassVar[dict[str, object]] = {}
 
-        async def intercept(self, context):
+        async def intercept(self, session, call_id, point, *, report=None):
             if self.broken:
                 raise ValueError("After policy failed")
             return Continue()
@@ -348,7 +355,7 @@ def arithmetic(handler):
 def tool_response():
     return {
         "content": "",
-        "tool_calls": (ToolProposal(proposal_id="one", name="add", arguments={"value": 4}),),
+        "tool_calls": (ModelToolCall(tool_call_id="one", name="add", arguments={"value": 4}),),
     }
 
 
@@ -357,7 +364,7 @@ def test_operation_bound_reports_idle_and_requires_fresh_input(
 ):
     effects = []
 
-    async def add(arguments):
+    async def add(arguments, *, session_id, call_id):
         effects.append(arguments.value)
         return arguments.value + 1
 
@@ -395,17 +402,17 @@ def test_lost_tool_reply_retries_the_same_execution_without_repeating_the_effect
     invoke, store, provider, install_extension
 ):
     effects = []
-    execution_ids = []
+    call_ids = []
 
-    async def uncertain(arguments):
+    async def uncertain(arguments, *, session_id, call_id):
         if not effects:
             effects.append(arguments.value)
             raise ConnectionError("Effect result was lost")
         return 5
 
-    async def record_execution(context, call_next):
-        execution_ids.append(context.execution_id)
-        return await call_next(context)
+    async def record_execution(session, call_id, point, call_next):
+        call_ids.append(call_id)
+        return await call_next()
 
     flags = install_extension(
         replace(
@@ -420,13 +427,13 @@ def test_lost_tool_reply_retries_the_same_execution_without_repeating_the_effect
     code, report, _ = invoke(*flags, "resume", "demo")
     assert code == 0 and report["latest_model_result"]["content"] == "5"
     assert effects == [4] and len(provider[0]) == 2
-    assert len(execution_ids) == 2 and len(set(execution_ids)) == 1
+    assert len(call_ids) == 2 and len(set(call_ids)) == 1
 
 
 @pytest.mark.parametrize("value", ["not-json", "NaN", "Infinity", "1e999", '{"a":1,"a":2}'])
 def test_invalid_json_fails_before_creating_a_store(invoke, store, value):
     with pytest.raises(SystemExit) as error:
-        invoke("receipt", "demo", "call", "start", value)
+        invoke("receipt", "demo", "call", value)
     assert error.value.code == 2 and not store.path.exists()
 
 

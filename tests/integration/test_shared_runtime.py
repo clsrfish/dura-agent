@@ -10,8 +10,9 @@ import duraagent.harness.extensions.arithmetic as arithmetic_extension
 from duraagent.clients import cli
 from duraagent.harness.domain import (
     ModelSettings,
+    ModelToolCall,
     SessionChoices,
-    ToolProposal,
+    ToolCallRequestEvent,
     ToolResultEvent,
     UserInputEvent,
 )
@@ -43,11 +44,11 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(
     effects = []
     add = arithmetic_extension.add
 
-    async def controlled_add(arguments):
+    async def controlled_add(arguments, *, session_id, call_id):
         effects.append((os.getpid(), asyncio.get_running_loop()))
         entered.set()
         await release.wait()
-        return await add(arguments)
+        return await add(arguments, session_id=session_id, call_id=call_id)
 
     monkeypatch.setattr(arithmetic_extension, "add", controlled_add)
     store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
@@ -60,7 +61,9 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(
                 call_id="template",
                 content="",
                 tool_calls=(
-                    ToolProposal(proposal_id="one", name="add", arguments={"left": 2, "right": 3}),
+                    ModelToolCall(
+                        tool_call_id="one", name="add", arguments={"left": 2, "right": 3}
+                    ),
                 ),
             ),
             ModelResponse(session_id="template", call_id="template", content="5"),
@@ -96,17 +99,16 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(
         for call in report["active_calls"]
         if call["kind"] == "tool" and call["start"] is not None
     )
-    execution_id = inquiry["start"]["record"]["fields"]["execution_id"]
+    call_id = inquiry["start"]["record"]["fields"]["call_id"]
     assert (await runtime.inspect(session_id="shared")).calls[
         inquiry["call_id"]
-    ].start.execution_id == execution_id
+    ].start.call_id == call_id
     assert effects == []
 
     api_run = asyncio.create_task(
         connection.submit_tool_result(
             session_id="shared",
             call_id=inquiry["call_id"],
-            execution_id=execution_id,
             result={"answer": True},
         )
     )
@@ -295,8 +297,8 @@ async def test_inquiry_routing_uses_target_runtime_not_session_id_alone(tmp_path
                     call_id="template",
                     content="",
                     tool_calls=(
-                        ToolProposal(
-                            proposal_id="same-proposal",
+                        ModelToolCall(
+                            tool_call_id="same-proposal",
                             name="add",
                             arguments={"left": 2, "right": 3},
                         ),
@@ -343,7 +345,6 @@ async def test_inquiry_routing_uses_target_runtime_not_session_id_alone(tmp_path
             "receipt",
             "same-session",
             inquiry["call_id"],
-            inquiry["start"]["record"]["fields"]["execution_id"],
             '{"answer":true}',
         ]
 
@@ -370,16 +371,19 @@ async def test_inquiry_routing_uses_target_runtime_not_session_id_alone(tmp_path
     await connections["right"].submit_tool_result(
         session_id="same-session",
         call_id=questions["right"]["call_id"],
-        execution_id=questions["right"]["start"]["record"]["fields"]["execution_id"],
         result={"answer": False},
     )
     for name, outcome in (("left", "succeeded"), ("right", "failed")):
         session = await runtimes[name].inspect(session_id="same-session")
+        requests = {
+            event.call_id: event
+            for event in session.history
+            if isinstance(event, ToolCallRequestEvent)
+        }
         result = next(
             event
             for event in session.history
-            if isinstance(event, ToolResultEvent)
-            and session.calls[event.call_id].request.name == "add"
+            if isinstance(event, ToolResultEvent) and requests[event.call_id].name == "add"
         )
         assert result.outcome == outcome
         assert session.active_call is None and len(providers[name].requests) == 2

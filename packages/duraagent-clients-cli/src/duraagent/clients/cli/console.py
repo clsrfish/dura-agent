@@ -8,8 +8,12 @@ import stat
 import sys
 from collections.abc import AsyncGenerator, AsyncIterable, Mapping
 
+from aiohttp import ClientError
+
 from duraagent.clients import cli
 from duraagent.services.protocol import RequestError, RuntimeProtocol
+
+from .transport import ServiceError
 
 
 async def terminal_commands() -> AsyncGenerator[str, None]:
@@ -76,5 +80,5 @@ async def run(connections: Mapping[str, RuntimeProtocol], commands: AsyncIterabl
             continue
         try:
             await cli.execute(args, connections[name])
-        except RequestError as error:
-            print(f"error: {error}", file=sys.stderr)
+        except (RequestError, ServiceError, ClientError, OSError) as error:
+            print(f"error: {str(error) or type(error).__name__}", file=sys.stderr)

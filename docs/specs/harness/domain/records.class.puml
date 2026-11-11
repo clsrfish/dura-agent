@@ -10,13 +10,17 @@ skinparam ranksep 40
 ' @models CallRequestEvent Call request
 ' @models ModelCallRequestEvent Call request
 ' @models ToolCallRequestEvent Call request
-' @models ToolProposal Tool proposal
+' @models ModelToolCall Model tool call
 ' @models ToolResponse Tool response
 ' @models CallStartedEvent Call start
 ' @models ToolResultSpec Call start
 ' @models FinalResultEvent Final result
 ' @models ModelResultEvent Final result
 ' @models ToolResultEvent Final result
+' @models ModelReportedEvent Input event
+' @models ToolReportedEvent Input event
+' @models CallAttemptFailedEvent Call attempt failure
+' @models CallRetryScheduledEvent Retry arrangement
 
 class Event <<event record>> {
   session_id: str
@@ -35,22 +39,21 @@ class ModelCallRequestEvent <<event record>> {
 class ToolCallRequestEvent <<event record>> {
   name: str
   arguments: dict[str, Json]
-  model_call_id: str?
-  proposal_id: str?
 }
-class ToolProposal <<model output value>> {
-  proposal_id: str
+class ModelToolCall <<model output value>> {
+  tool_call_id: str
   name: str
   arguments: dict[str, Json]
 }
 class ToolResponse <<executor input value>> {
-  execution_id: str
+  session_id: str
+  call_id: str
   outcome: str
   result: Json
   received_at: datetime?
+  final_result(): ToolResultEvent
 }
 class CallStartedEvent <<event record>> {
-  execution_id: str
   result_spec: ToolResultSpec?
 }
 class ToolResultSpec <<value object>> {
@@ -63,19 +66,49 @@ class FinalResultEvent <<event record>> {
 class ModelResultEvent <<event record>> {
   content: str?
   error: str?
-  tool_calls: tuple[ToolProposal, ...]
+  tool_calls: tuple[ModelToolCall, ...]
 }
 class ToolResultEvent <<event record>> {
   result: Json
-  model_call_id: str?
-  proposal_id: str?
-  execution_id: str?
   received_at: datetime?
+}
+class ModelReportedEvent <<received fact>> {
+  report: ModelResponse
+}
+class ToolReportedEvent <<received fact>> {
+  report: ToolResponse
+}
+class CallAttemptFailedEvent <<process fact>> {
+  reason: str
+}
+class CallRetryScheduledEvent <<process fact>> {
+  retry_at: datetime
 }
 
 ' @contract events EVT-001 SES-001 SES-002
 Session "1" *-- "1..*" Event : accepted history
 CallEvent --|> Event
+' @contract-end
+' @contract admission EVT-003 CAL-004
+ModelReportedEvent --|> Event
+ToolReportedEvent --|> Event
+ToolReportedEvent "1" *-- "1" ToolResponse
+note bottom of ModelReportedEvent
+  Receipt is a Session fact before after processing.
+  It does not set the Call's final result.
+  Inbox/staging track processing, not another event history.
+end note
+' @contract-end
+' @contract process EVT-004 EVT-005
+CallAttemptFailedEvent --|> CallEvent
+CallRetryScheduledEvent --|> CallEvent
+CallRetryScheduledEvent --> CallAttemptFailedEvent : causation_id
+note bottom of CallRetryScheduledEvent
+  Same Call, request and start; not a new lifecycle status.
+  A failure does not itself promise another invocation.
+  Retry arrangements are applied without re-running policy.
+  Complete history includes facts excluded from model input.
+end note
 ' @contract-end
 ' @contract request CAL-001 CAL-002
 CallRequestEvent --|> CallEvent
@@ -84,13 +117,13 @@ ToolCallRequestEvent --|> CallRequestEvent
 CallRequestEvent "1" *-- "0..1" CallOrigin
 ' @contract-end
 ' @contract proposal CAL-002 CAL-004
-ModelResultEvent "1" *-- "0..*" ToolProposal
-ToolProposal ..> ToolCallRequestEvent : result-point derivation
+ModelResultEvent "1" *-- "0..*" ModelToolCall
+ModelToolCall ..> ToolCallRequestEvent : result-point derivation
 ' @contract-end
 ' @contract start CAL-002 CAL-003
 CallStartedEvent --|> CallEvent
 CallStartedEvent "1" *-- "0..1" ToolResultSpec
-ToolResponse ..> CallStartedEvent : matches execution_id
+ToolResponse ..> CallStartedEvent : same Session and call_id
 ' @contract-end
 ' @contract final CAL-001 CAL-004
 FinalResultEvent --|> CallEvent
@@ -105,7 +138,9 @@ legend bottom
   Only ModelResultEvent owns tool_calls; ToolResultEvent owns tool-specific outcome fields.
   Model starts reject result_spec; Tool starts require it.
   Tool input belongs to ToolCallRequestEvent; tool version belongs to Session.binding.
-  ToolProposal and ToolResponse are boundary values, not additional lifecycle states.
+  ModelToolCall and ToolResponse are boundary values, not additional lifecycle states.
+  ModelToolCall.tool_call_id is scoped to its producing ModelCall.
+  CallOrigin preserves that source and key; results reference their accepted ToolCall.
   Session and CallOrigin are expanded in model.class.
 endlegend
 @enduml

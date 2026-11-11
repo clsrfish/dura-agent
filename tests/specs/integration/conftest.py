@@ -50,6 +50,27 @@ def make_store(tmp_path, storage_clock):
 
 
 @pytest.fixture
+def persist_history():
+    async def persist(store, history, *, owner="worker", lease_seconds=60):
+        session_id = history[0].session_id
+        await store.initialize()
+        assert await store.create_session(event=history[0])
+        assert await store.acquire_run(
+            session_id=session_id, owner=owner, lease_seconds=lease_seconds
+        )
+        if len(history) > 1:
+            await store.append(
+                session_id=session_id,
+                owner=owner,
+                lease_seconds=lease_seconds,
+                expected_next_index=1,
+                events=history[1:],
+            )
+
+    return persist
+
+
+@pytest.fixture
 def store_proxy():
     class StoreProxy:
         def __init__(self, store):

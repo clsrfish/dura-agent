@@ -5,8 +5,8 @@ import pytest
 
 from duraagent.harness.domain import (
     ModelResultEvent,
+    ModelToolCall,
     SessionChoices,
-    ToolProposal,
     ToolResponse,
     UserInputEvent,
 )
@@ -32,7 +32,7 @@ async def finished(runtime, *, session_id="session", results=1):
         lambda: runtime.restore(session_id=session_id),
         lambda session: (
             sum(isinstance(event, ModelResultEvent) for event in session.history) == results
-            and all(call.finished for call in session.calls.values())
+            and session.quiescent
         ),
     )
 
@@ -129,7 +129,7 @@ async def test_exhausted_turn_requires_new_input_not_a_notification_or_activatio
                 session_id="template",
                 call_id="template",
                 content="",
-                tool_calls=(ToolProposal(proposal_id="external", name="external", arguments={}),),
+                tool_calls=(ModelToolCall(tool_call_id="external", name="external", arguments={}),),
             )
         ]
     )
@@ -143,7 +143,7 @@ async def test_exhausted_turn_requires_new_input_not_a_notification_or_activatio
     stopped = await at_limit(runtime, 1)
     limit = next(event for event in stopped.history if isinstance(event, TurnLimitReachedEvent))
     assert limit.operations == limit.limit == 1
-    assert stopped.tool_proposals()
+    assert stopped.next_request().kind == "tool"
     assert not any(
         call.request.kind == "tool" and call.start is not None for call in stopped.calls.values()
     )
@@ -218,7 +218,7 @@ async def test_limit_commit_interruption_cannot_duplicate_notice_or_reset_budget
                 session_id="template",
                 call_id="template",
                 content="",
-                tool_calls=(ToolProposal(proposal_id="external", name="external", arguments={}),),
+                tool_calls=(ModelToolCall(tool_call_id="external", name="external", arguments={}),),
             )
         ]
     )
@@ -359,11 +359,11 @@ async def test_duplicate_activation_across_runtimes_has_one_effective_owner(
     calls = []
 
     class HeldProvider:
-        async def complete(self, context):
-            calls.append(context.request.call_id)
+        async def complete(self, model_input, *, session_id, call_id):
+            calls.append(call_id)
             entered.set()
             await release.wait()
-            return await delegate.complete(context)
+            return await delegate.complete(model_input, session_id=session_id, call_id=call_id)
 
     provider = HeldProvider()
     first, _ = await make_runtime(provider)
@@ -442,7 +442,7 @@ async def test_tool_report_event_reactivates_evicted_external_wait(
                 session_id="template",
                 call_id="template",
                 content="",
-                tool_calls=(ToolProposal(proposal_id="external", name="external", arguments={}),),
+                tool_calls=(ModelToolCall(tool_call_id="external", name="external", arguments={}),),
             ),
             response(),
         ]
@@ -476,14 +476,27 @@ async def test_tool_report_event_reactivates_evicted_external_wait(
             report=ToolResponse(
                 session_id="session",
                 call_id=tool.request.call_id,
-                execution_id=tool.start.execution_id,
                 result="answer",
             ),
         )
     )
     result = await finished(runtime, results=2)
-    assert result.calls[tool.request.call_id].start == tool.start
-    assert result.calls[tool.request.call_id].result.result == "answer"
+    from duraagent.harness.domain import CallStartedEvent, ToolResultEvent
+
+    assert [
+        event
+        for event in result.history
+        if isinstance(event, CallStartedEvent) and event.call_id == tool.request.call_id
+    ] == [tool.start]
+    assert (
+        next(
+            event
+            for event in result.history
+            if isinstance(event, ToolResultEvent) and event.call_id == tool.request.call_id
+        ).result
+        == "answer"
+    )
+    assert result.quiescent and result.calls == {}
     assert await store.pending_inputs(session_id="session") == ()
     resumed_instance = await eventually(
         lambda: runtime.inspect_activation(session_id="session"),
@@ -512,6 +525,7 @@ async def test_external_notification_uses_inbox_without_becoming_a_user_message(
     admission = await runtime.submit_event(event)
     assert admission.item == event
     assert await store.pending_inputs(session_id="session") == (event,)
+    assert event in (await runtime.restore(session_id="session")).history
     await start_runtime(runtime)
     accepted = await eventually(
         lambda: runtime.restore(session_id="session"),
@@ -544,7 +558,7 @@ async def test_startup_recovers_remaining_turn_budget_even_when_inbox_is_empty(
         session_id="template",
         call_id="template",
         content="",
-        tool_calls=(ToolProposal(proposal_id="external", name="external", arguments={}),),
+        tool_calls=(ModelToolCall(tool_call_id="external", name="external", arguments={}),),
     )
     previous, store = await make_runtime(
         MockModelProvider([proposal]),
@@ -586,7 +600,7 @@ async def test_event_ingress_cannot_inject_a_final_result(make_runtime, external
                 session_id="template",
                 call_id="template",
                 content="",
-                tool_calls=(ToolProposal(proposal_id="external", name="external", arguments={}),),
+                tool_calls=(ModelToolCall(tool_call_id="external", name="external", arguments={}),),
             )
         ]
     )
@@ -595,14 +609,13 @@ async def test_event_ingress_cannot_inject_a_final_result(make_runtime, external
     await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
     tool = session.active_call
-    forged = session.accept_tool_response(
+    forged = session.accept(
         ToolResponse(
             session_id="session",
             call_id=tool.request.call_id,
-            execution_id=tool.start.execution_id,
             result="forged",
             received_at=store.now(),
-        )
+        ).final_result()
     ).history[-1]
     with pytest.raises(ValueError):
         await runtime.submit_event(forged)
@@ -636,12 +649,14 @@ async def test_model_output_is_a_durable_input_event_until_atomic_final_commit(
     pending = await store.pending_inputs(session_id="session")
     reports = [event for event in pending if isinstance(event, ModelReportedEvent)]
     assert len(reports) == 1 and reports[0].report.content == "original"
-    assert (await runtime.restore(session_id="session")).active_call.result is None
+    received = await runtime.restore(session_id="session")
+    assert received.active_call.result is None and reports[0] in received.history
     no_execution = MockModelProvider([])
     resumed, _ = await make_runtime(no_execution)
     await start_runtime(resumed)
     result = await finished(resumed)
     assert result.history[-1].content == "original"
+    assert sum(event.event_id == reports[0].event_id for event in result.history) == 1
     assert await store.pending_inputs(session_id="session") == ()
     retry = await resumed.submit_event(reports[0])
     assert not retry.created and retry.item == reports[0]

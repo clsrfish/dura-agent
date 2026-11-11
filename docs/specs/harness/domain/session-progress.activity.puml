@@ -3,34 +3,31 @@ title Session.next_request() - select or propose the next Call request
 !pragma useVerticalIf on
 skinparam shadowing false
 
-' @contract session SES-001
+' @contract session SES-001 DEP-003 MOD-001
 start
-:Evaluate ""Session.next_request()"" using\n""Session.config"", ""Session.history"" and ""Session.calls"";
-' @contract-end
-' @contract return DEP-003 MOD-001
-:Read ""call.recipient"" through ""CallRequestEvent.origin"";
-if (""call.recipient"" is not null?) then (local)
-  :Expose the Call through the source's ""call.received(point)"";\nresult-point derivations inherit ""call.recipient"";
-else (conversation)
-  :Make ""call.result"" available to subsequent Model input\nwhen ""call.recipient"" is null;
-endif
-' @contract-end
-' @contract progress CAL-001 DEP-003
-:Read ""call.status"" and ""call.waiting"" from accepted facts;\ncompleted Calls retain ""call.result"";
+:Evaluate ""Session.next_request()"" from\n""Session.config"" and materialized current work in ""Session.calls"";
 note right
-  Before/executing work blocks its source until
-  addressed Calls and their Tool proposals settle.
-  Success and failure both complete derived work.
-  Completion alone does not grant Policy permission.
+  ""call.recipient"" is derived from ""CallRequestEvent.origin"".
+  A local result is visible through the source's ""call.received(point)"".
+  A null recipient makes ""call.result"" available to conversation input.
+  These are relationship queries, not result-delivery steps in next_request.
 end note
 ' @contract-end
 ' @contract select CAL-001 DEP-003
+note right
+  ""call.status"" and ""call.waiting"" derive from accepted facts.
+  Completed Calls retain ""call.result"" until the segment settles.
+  Before/executing work blocks its source until
+  addressed Calls and their Model tool calls settle.
+  Success and failure both complete derived work.
+  Completion alone does not start or complete the receiving Call.
+end note
 if (""Session.active_call"" exists\nand its ""call.waiting"" is false?) then (yes)
   :Return ""call.request"" unchanged;\n""call.status"" identifies the processing position;
 ' @contract-end
 ' @contract proposals CAL-002 DEP-002
-elseif (A completed Model's ""ModelResultEvent.tool_calls""\nhas a proposal not represented in ""Session.calls""?) then (yes)
-  :Use ""ModelCall.derive(tool_request, result, proposal_id)"";\nkey is ""ToolProposal.proposal_id"";
+elseif (A completed Model's ""ModelResultEvent.tool_calls""\nhas an item not represented in ""Session.calls""?) then (yes)
+  :Use ""ModelCall.derive(tool_request, result, tool_call_id)"";\nkey is ""ModelToolCall.tool_call_id"";
   :Return the proposed ToolCallRequestEvent;\nsource ""ModelCall.status"" stays completed;\nno ""Session.accept(events)"" occurs;
 ' @contract-end
 ' @contract blocked DEP-003
@@ -42,12 +39,15 @@ elseif (Latest ModelCall with ""ModelCall.recipient"" = null\nhas nonempty ""Mod
   :Return a new ModelCallRequestEvent with ""CallRequestEvent.origin"" = null;\nsubsequent Model input includes settled Tool results;
 ' @contract-end
 ' @contract input MOD-001
-elseif (""Session.history"" contains user input\nafter the last root Model Call request?) then (yes)
+elseif (Unserved admitted user input exists\nbeyond the last root Model Call request boundary?) then (yes)
   :Return a new ModelCallRequestEvent with ""CallRequestEvent.origin"" = null;
 ' @contract-end
 ' @contract continuing SES-001
 else (no next work)
   :Return null from ""Session.next_request()"";\nSession remains available for further input;
+' @contract-end
+' @contract quiescence SES-005
+  :Observe ""Session.quiescent"" and empty ""Session.calls"";\nfact application already retired the settled segment;\nretain all history and input boundaries;
 endif
 stop
 ' @contract-end

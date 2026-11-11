@@ -203,7 +203,6 @@ class HttpConnection:
         *,
         session_id: str,
         call_id: str,
-        execution_id: str,
         result: Json,
         outcome: Outcome = "succeeded",
     ) -> SessionView:
@@ -212,6 +211,6 @@ class HttpConnection:
             await self._request(
                 "POST",
                 self.session_url(session_id) + f"/calls/{_segment(call_id)}/receipts",
-                body={"execution_id": execution_id, "outcome": outcome, "result": result},
+                body={"outcome": outcome, "result": result},
             ),
         )

@@ -13,15 +13,14 @@ class SessionExecution <<internal execution>> {
   _advance(session, call: ModelCall | ToolCall, owner): bool
   _tool(session, call: ModelCall | ToolCall, owner): bool
   _before(session, call, owner): Session?
-  _context(session, call): CallContext
   _finalize(session, call, staged, owner): void
-  _commit(session, events, owner, consume_result?): Session
+  _commit(session, events, owner, consume_result?, consume_inputs?): Session
   _observe(entry): void
 }
 class RuntimeStore <<port>> {
-  read_history(session_id): ordered Event records
-  pending_inputs(session_id): Input event[*]
-  read_response(execution_id): ToolResponse?
+  read_history(session_id): tuple[HistoryEntry, ...]
+  pending_inputs(session_id): tuple[Event, ...]
+  read_response(session_id, call_id): ToolResponse?
   begin_turn(session_id): TurnState
   read_turn(session_id): TurnState?
   begin_operation(call_id): void
@@ -29,17 +28,28 @@ class RuntimeStore <<port>> {
   mark_idle(session_id): void
   stage_result(response: Report): StagedResult
   staged_result(call_id): StagedResult?
-  append(events: Event[*], consume_result?): void
+  append(events: tuple[Event, ...], consume_result?, consume_inputs?): void
+}
+class ModelInput <<execution value>> {
+  events: tuple[UserInputEvent | ModelResultEvent | ToolCallRequestEvent | ToolResultEvent, ...]
+  prompt: str?
+  system_prompt: str
+  model: ModelSettings
+  tools: tuple[ToolDefinition, ...]
+}
+class Provider <<port>> {
+  complete(model_input, session_id, call_id): ModelResponse
 }
 class TurnState <<durable value>> {
-  turn_id: identity
-  operations: charged attempt count
-  inflight_call_id: Call identity?
-  exhausted: boolean
+  turn_id: str
+  operations: int
+  inflight_call_id: str?
+  exhausted: bool
 }
 class StagedResult <<durable value>> {
-  result_id: input acknowledgement handle
+  result_id: str
   response: Report
+  created: bool
 }
 class Report <<type alias>> {
 }
@@ -49,12 +59,41 @@ class ToolExecutions <<port>> {
   complete_tool_call(request: ToolCallRequestEvent, outcome, result): ToolExecution
 }
 class ToolExecution <<durable evidence>> {
-  state: claimed | completed
-  outcome: reported outcome?
-  result: reported value
-  received_at: authoritative receipt time?
+  state: str
+  outcome: str?
+  result: Json
+  received_at: datetime?
+}
+class ExecutionPoint <<bound value>> {
+  origin_id: str
+  origin_version: str
+  hook: str
+  phase: str
+  point: str
 }
 
+' @contract input MOD-001 MOD-002
+SessionExecution --> ModelInput : constructs from Session facts\nwith prepare_model_input()
+' @contract-end
+' @contract provider MOD-002 RUN-010
+SessionExecution --> Provider : invoke after committed start
+Provider --> ModelInput : translate into external protocol
+note right of Provider
+  No Session, ExecutionPoint or derived-work return.
+  Model wrappers above this boundary may derive work.
+  Retries use the original request boundary and Session/Call identity.
+  Transient failures surface as ConnectionError or TimeoutError.
+end note
+' @contract-end
+' @contract participants EXT-004 EXT-005
+SessionExecution --> ExecutionPoint : binds metadata, not domain state
+note right of ExecutionPoint
+  Participants receive Session + call_id + this value.
+  After also receives the unaccepted Report.
+  No copied request, start, derived results or ModelInput.
+  No persistence port or execution authority.
+end note
+' @contract-end
 ' @contract turn RUN-006
 SessionExecution --> RuntimeStore : reserves and settles attempts
 RuntimeStore --> TurnState : preserves boundary across restart
@@ -63,6 +102,11 @@ RuntimeStore --> TurnState : preserves boundary across restart
 SessionExecution --> RuntimeStore : stages and atomically commits
 RuntimeStore --> StagedResult : retains until acknowledged
 StagedResult "1" *-- "1" Report : response
+note right of StagedResult
+  created is an observation hint, not persisted state.
+  Input dispositions acknowledge already committed facts.
+  Version conflicts reload facts and require a new decision.
+end note
 ' @contract-end
 ' @contract recovery RUN-003
 SessionExecution --> ToolExecutions : reads execution evidence
@@ -70,13 +114,16 @@ ToolExecutions --> ToolExecution : claims and records effects
 ' @contract-end
 
 legend bottom
-  SessionExecution is the actual internal class implementing turns and individual work advancement.
+  SessionExecution owns turns and individual work advancement.
   Recovery is evidence-based re-entry into run, _advance and _tool, not a separate recover method.
   Report is the type alias ModelResponse | ToolResponse, not an entity or accepted result.
   Runtime supplies restoration, ports, composition and execution authority.
+  prepare_model_input(request, session, tools) projects domain facts at the execution boundary.
+  Session and ModelCall do not depend on ModelInput; providers encode it for invocation.
   Operations show significant inputs; Session identity, fence and history checks still apply.
-  Session, ModelCall, ToolCall and Event are defined in domain/model.class.
-  CallContext, Composition and Interceptor are defined in extensions/contracts.class.
+  Session, ModelCall and ToolCall are defined in domain/model.class.
+  Event and its record types are defined in domain/records.class.
+  Composition and Interceptor are defined in extensions/contracts.class.
   TurnState, StagedResult and ToolExecution are execution metadata, not domain Events.
   A Report may establish a Final result only through domain validation and atomic commitment.
 endlegend

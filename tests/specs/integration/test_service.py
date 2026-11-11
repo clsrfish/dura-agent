@@ -11,7 +11,7 @@ from aiohttp.test_utils import TestServer
 
 from duraagent.clients.cli.transport import HttpConnection, ServiceError
 from duraagent.harness.codec import encode_event
-from duraagent.harness.domain import ToolProposal
+from duraagent.harness.domain import ModelToolCall
 from duraagent.harness.runtime import ModelResponse
 from duraagent.harness.testing import MockModelProvider
 from duraagent.services.protocol import RequestError
@@ -45,7 +45,7 @@ async def test_continuation_admits_resume_and_streams_one_new_limit_notification
                 session_id="template",
                 call_id="template",
                 content="",
-                tool_calls=(ToolProposal(proposal_id="external", name="external", arguments={}),),
+                tool_calls=(ModelToolCall(tool_call_id="external", name="external", arguments={}),),
             )
         ]
     )
@@ -115,7 +115,7 @@ async def test_service_startup_advances_durable_input_without_a_client_command(m
     async with asyncio.timeout(10):
         while True:
             session = await runtime.restore(session_id="session")
-            if session.calls and all(call.finished for call in session.calls.values()):
+            if session.quiescent and session.history[-1].content == "done":
                 break
             await asyncio.sleep(0.01)
     assert session.history[-1].content == "done"
@@ -184,6 +184,7 @@ async def test_rest_resources_preserve_harness_creation_admission_and_final_resu
         "UserInputEvent",
         "ModelCallRequestEvent",
         "CallStartedEvent",
+        "ModelReportedEvent",
         "ModelResultEvent",
     ]
     assert all(item["event"]["version"] == 1 for item in history)
@@ -199,7 +200,7 @@ async def test_rest_resources_preserve_harness_creation_admission_and_final_resu
 
 @pytest.mark.spec("SVC-001", "RUN-007")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:rest")
-async def test_external_tool_receipt_endpoint_preserves_execution_identity(
+async def test_external_tool_receipt_endpoint_preserves_call_identity(
     make_runtime, serve, external_tool
 ):
     """Given external work, when posting receipts, then only a matching start completes."""
@@ -209,7 +210,7 @@ async def test_external_tool_receipt_endpoint_preserves_execution_identity(
                 session_id="template",
                 call_id="template",
                 content="",
-                tool_calls=(ToolProposal(proposal_id="external", name="external", arguments={}),),
+                tool_calls=(ModelToolCall(tool_call_id="external", name="external", arguments={}),),
             ),
             response(),
         ]
@@ -222,9 +223,8 @@ async def test_external_tool_receipt_endpoint_preserves_execution_identity(
     route = f"{url}/v1/runtimes/main/sessions/session/calls/{pending.request.call_id}/receipts"
     async with ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as http:
         async with http.post(
-            route,
+            f"{url}/v1/runtimes/main/sessions/session/calls/unknown/receipts",
             json={
-                "execution_id": "wrong",
                 "outcome": "succeeded",
                 "result": "answer",
             },
@@ -234,14 +234,23 @@ async def test_external_tool_receipt_endpoint_preserves_execution_identity(
         async with http.post(
             route,
             json={
-                "execution_id": pending.start.execution_id,
                 "outcome": "succeeded",
                 "result": "answer",
             },
         ) as accepted:
             assert accepted.status == 200
     finished = await runtime.restore(session_id="session")
-    assert finished.calls[pending.request.call_id].result.result == "answer"
+    from duraagent.harness.domain import ToolResultEvent
+
+    assert (
+        next(
+            event
+            for event in finished.history
+            if isinstance(event, ToolResultEvent) and event.call_id == pending.request.call_id
+        ).result
+        == "answer"
+    )
+    assert finished.quiescent and finished.calls == {}
     assert len(provider.requests) == 2
 
 
@@ -383,8 +392,8 @@ async def test_client_deduplicates_history_and_live_overlap_without_losing_event
 
 @pytest.mark.spec("SVC-003", "RUN-009")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:stream")
-async def test_subscription_never_publishes_pending_input_as_accepted_history(make_runtime, serve):
-    """Given a lease-blocked input, when observing progress, then stream only committed Events."""
+async def test_subscription_publishes_admitted_facts_before_their_processing(make_runtime, serve):
+    """Given lease-blocked input, when admitted, then publish receipt without completion."""
     provider = MockModelProvider([response()])
     runtime, store = await make_runtime(provider)
     url = await serve({"main": runtime})
@@ -400,14 +409,16 @@ async def test_subscription_never_publishes_pending_input_as_accepted_history(ma
             assert await ws.receive_json(timeout=5) == {"type": "checkpoint", "cursor": 0}
             pending = await connection.send(session_id="session", content="work", input_id="input")
             assert pending["state"] == "pending" and provider.requests == []
-            with pytest.raises(TimeoutError):
-                await ws.receive_json(timeout=0.15)
-            await store.release_run(session_id="session", owner="held")
-            await connection.resume(session_id="session")
             event = await ws.receive_json(timeout=5)
             assert event["type"] == "event" and event["item"]["index"] == 1
             assert event["item"]["event"]["record"]["type"] == "UserInputEvent"
             assert event["item"]["event"]["record"]["fields"]["event_id"] == "input"
+            assert await ws.receive_json(timeout=5) == {"type": "checkpoint", "cursor": 1}
+            assert provider.requests == []
+            with pytest.raises(TimeoutError):
+                await ws.receive_json(timeout=0.15)
+            await store.release_run(session_id="session", owner="held")
+            await connection.resume(session_id="session")
     finally:
         await store.release_run(session_id="session", owner="held")
 
@@ -440,13 +451,11 @@ async def test_disconnect_does_not_cancel_shared_harness_execution(make_runtime,
     requests = []
 
     class Provider:
-        async def complete(self, context):
-            requests.append(context)
+        async def complete(self, model_input, *, session_id, call_id):
+            requests.append((model_input, session_id, call_id))
             entered.set()
             await release.wait()
-            return ModelResponse(
-                session_id=context.session_id, call_id=context.request.call_id, content="done"
-            )
+            return ModelResponse(session_id=session_id, call_id=call_id, content="done")
 
     runtime, _ = await make_runtime(Provider())
     connection = client(await serve({"main": runtime}))
@@ -488,6 +497,32 @@ async def test_internal_failure_is_logged_and_is_not_a_successful_response(
         await connection.send(session_id="session", content="work")
     assert "HTTP 500" in str(failure.value) and "private diagnostic" not in str(failure.value)
     assert "Service operation failed" in caplog.text and "private diagnostic" in caplog.text
+
+
+@pytest.mark.spec("EVT-004", "RUN-013", "SVC-003")
+@pytest.mark.terms("Call attempt failure")
+@pytest.mark.diagram("services/protocol/session-interaction.sequence:stream")
+async def test_request_failure_is_visible_in_history_and_live_events_without_completion(
+    make_runtime, serve
+):
+    """Given a request failure, when clients synchronize, then retain it without completion."""
+    provider = MockModelProvider([TimeoutError("Model request timed out")])
+    runtime, _ = await make_runtime(provider)
+    connection = client(await serve({"main": runtime}))
+    await connection.create(session_id="session", model="test")
+    before = await connection.history(session_id="session")
+    async with connection.events(session_id="session") as stream:
+        with pytest.raises(ServiceError):
+            await connection.send(session_id="session", content="Work")
+        history = await connection.history(session_id="session")
+        pushed = [await asyncio.wait_for(anext(stream), timeout=5) for _ in history[len(before) :]]
+    assert pushed == history[len(before) :]
+    facts = [item["event"]["record"] for item in history]
+    failures = [fact for fact in facts if fact["type"] == "CallAttemptFailedEvent"]
+    assert len(failures) == 1 and "timed out" in failures[0]["fields"]["reason"]
+    assert not any(fact["type"] == "ModelResultEvent" for fact in facts)
+    assert (await runtime.restore(session_id="session")).active_call.status == "executing"
+    assert len(provider.requests) == 1
 
 
 @pytest.mark.spec("SVC-005")

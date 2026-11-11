@@ -55,7 +55,6 @@ def parser() -> argparse.ArgumentParser:
     receipt = commands.add_parser("receipt", help="Submit a result for an external Call start")
     receipt.add_argument("session")
     receipt.add_argument("call_id")
-    receipt.add_argument("execution_id")
     receipt.add_argument(
         "result", type=_json_value, help='Tool result as JSON; inquiry uses {"answer": ...}'
     )
@@ -92,7 +91,6 @@ async def execute(args: argparse.Namespace, connection: RuntimeProtocol) -> int:
         report = await connection.submit_tool_result(
             session_id=args.session,
             call_id=args.call_id,
-            execution_id=args.execution_id,
             outcome=args.outcome,
             result=args.result,
         )

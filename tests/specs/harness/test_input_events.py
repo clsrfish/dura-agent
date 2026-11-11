@@ -31,7 +31,6 @@ def make_input_event():
                 report=ToolResponse(
                     session_id="session",
                     call_id="tool",
-                    execution_id="start",
                     result=7,
                 ),
             )
@@ -77,10 +76,11 @@ def test_limit_notification_roundtrips_without_completing_or_failing_a_call(tool
     assert recorded.calls[request.call_id].result is None
 
 
-@pytest.mark.spec("EVT-003", "CAL-004")
-def test_report_event_is_not_itself_a_final_result(tool_session):
-    """Given a report event, when applied directly, then reject bypassing result validation."""
-    from duraagent.harness.domain import ToolReportedEvent
+@pytest.mark.spec("EVT-003", "CAL-004", "SES-004")
+@pytest.mark.diagram("harness/domain/records.class:admission")
+def test_report_event_records_receipt_without_final_completion(tool_session, receipt_time):
+    """Given an admitted report, when replayed, then retain receipt without finalizing the Call."""
+    from duraagent.harness.domain import Session, ToolReportedEvent
 
     session, request, start = tool_session
     session = session.accept(start)
@@ -89,13 +89,55 @@ def test_report_event_is_not_itself_a_final_result(tool_session):
         report=ToolResponse(
             session_id="session",
             call_id=request.call_id,
-            execution_id=start.execution_id,
             result=7,
+            received_at=receipt_time,
         ),
     )
-    with pytest.raises(ValueError):
-        session.accept(event)
+    received = session.accept(event)
+    assert received.history == (*session.history, event)
+    assert received.call(request.call_id).status == "executing"
+    assert received.call(request.call_id).result is None
+    assert Session.replay(received.history).calls == received.calls
     assert session.calls[request.call_id].result is None
+    finished = received.accept(event.report.final_result())
+    assert finished.call(request.call_id).result.result == 7
+
+
+@pytest.mark.spec("EVT-003", "CAL-004", "DEP-003")
+@pytest.mark.diagram("harness/domain/records.class:admission")
+def test_report_receipt_does_not_require_derived_work_to_be_finished(
+    tool_session, start_model, finish_model, receipt_time
+):
+    """Given blocked work, when its report arrives, then record receipt without finalization."""
+    from duraagent.harness.domain import ModelCallRequestEvent, ToolReportedEvent
+
+    session, request, start = tool_session
+    session = session.accept(start)
+    local = session.derive_call(
+        request.call_id,
+        ModelCallRequestEvent(session_id="session", prompt="Inspect"),
+        point="execution",
+        key="inspect",
+    )
+    waiting = session.accept(local)
+    report = ToolReportedEvent(
+        session_id="session",
+        report=ToolResponse(
+            session_id="session",
+            call_id=request.call_id,
+            result=7,
+            received_at=receipt_time,
+        ),
+    )
+    received = waiting.accept(report)
+    assert received.call(request.call_id).waiting
+    assert received.call(request.call_id).result is None
+    with pytest.raises(ValueError):
+        received.accept(report.report.final_result())
+    ready = received.accept(start_model(local), finish_model(local))
+    completed = ready.accept(report.report.final_result())
+    assert completed.call(request.call_id).result.result == 7
+    assert sum(event.event_id == report.event_id for event in completed.history) == 1
 
 
 @pytest.mark.spec("EVT-002", "EVT-003")
@@ -114,10 +156,8 @@ def test_external_input_requires_named_source_and_persistable_payload(fault):
 
 @pytest.mark.spec("RUN-010", "CAL-005", "SES-004")
 @pytest.mark.diagram("harness/execution/call-execution.activity:delivery")
-def test_execution_identity_is_durable_and_distinct_from_processing_attempts(
-    make_session, tool_session
-):
-    """Given model and tool starts, when replayed, then retain distinct execution identities."""
+def test_call_identity_is_durable_and_distinct_from_processing_attempts(make_session, tool_session):
+    """Given model and tool starts, when replayed, then retain each Session-scoped Call identity."""
     from duraagent.harness.domain import CallStartedEvent, ModelCallRequestEvent, Session
 
     request = ModelCallRequestEvent(session_id="session")
@@ -125,9 +165,11 @@ def test_execution_identity_is_durable_and_distinct_from_processing_attempts(
     model = Session.replay(make_session(request, start).history)
     session, tool, tool_start = tool_session
     tool_state = Session.replay(session.accept(tool_start).history)
-    assert start.execution_id and tool_start.execution_id
-    assert model.calls[request.call_id].execution_id == start.execution_id
-    assert tool_state.calls[tool.call_id].execution_id == tool_start.execution_id
-    assert start.execution_id != tool_start.execution_id
+    assert start.call_id and tool_start.call_id
+    assert model.calls[request.call_id].start == start
+    assert tool_state.calls[tool.call_id].start == tool_start
+    assert start.call_id != tool_start.call_id
     another = CallStartedEvent(session_id="other", call_id=request.call_id)
-    assert another.execution_id != start.execution_id
+    assert another.call_id == start.call_id
+    assert another.session_id != start.session_id
+    assert another.event_id != start.event_id

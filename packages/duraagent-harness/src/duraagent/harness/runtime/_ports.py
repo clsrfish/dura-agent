@@ -44,7 +44,7 @@ class RuntimeStore(SessionRepository, Protocol):
 
     async def pending_inputs(self, *, session_id: str) -> tuple[Event, ...]: ...
 
-    async def read_response(self, *, session_id: str, execution_id: str) -> ToolResponse | None: ...
+    async def read_response(self, *, session_id: str, call_id: str) -> ToolResponse | None: ...
 
     async def acquire_run(self, *, session_id: str, owner: str, lease_seconds: float) -> bool: ...
 
@@ -53,10 +53,6 @@ class RuntimeStore(SessionRepository, Protocol):
     async def stage_result(
         self, *, session_id: str, owner: str, lease_seconds: float, response: Report
     ) -> StagedResult: ...
-
-    async def pending_result(
-        self, *, session_id: str, call_id: str, owner: str, lease_seconds: float
-    ) -> Report | None: ...
 
     async def staged_result(
         self, *, session_id: str, call_id: str, owner: str, lease_seconds: float
@@ -71,6 +67,7 @@ class RuntimeStore(SessionRepository, Protocol):
         expected_next_index: int,
         events: tuple[Event, ...],
         consume_result: str | None = None,
+        consume_inputs: tuple[str, ...] = (),
     ) -> None: ...
 
 

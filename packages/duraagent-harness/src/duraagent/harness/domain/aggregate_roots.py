@@ -9,23 +9,34 @@ from dataclasses import fields, replace
 from ._validation import Json, json_equal, nonblank, revalidated
 from .entities import ModelCall, ToolCall
 from .events import (
+    CallAttemptFailedEvent,
     CallEvent,
     CallRequestEvent,
+    CallRetryScheduledEvent,
     CallStartedEvent,
     ContributedEvent,
     Event,
     ExternalInputEvent,
     FinalResultEvent,
     ModelCallRequestEvent,
+    ModelReportedEvent,
     ModelResultEvent,
     ResumeRequestedEvent,
     SessionCreatedEvent,
     ToolCallRequestEvent,
+    ToolReportedEvent,
     ToolResultEvent,
     TurnLimitReachedEvent,
     UserInputEvent,
 )
-from .value_objects import CallOrigin, SessionBinding, SessionChoices, ToolProposal, ToolResponse
+from .value_objects import (
+    CallOrigin,
+    ModelResponse,
+    ModelToolCall,
+    SessionBinding,
+    SessionChoices,
+    ToolResponse,
+)
 
 _RECORDS = (
     SessionCreatedEvent,
@@ -39,6 +50,10 @@ _RECORDS = (
     ModelResultEvent,
     ToolResultEvent,
     ContributedEvent,
+    ModelReportedEvent,
+    ToolReportedEvent,
+    CallAttemptFailedEvent,
+    CallRetryScheduledEvent,
 )
 
 
@@ -47,6 +62,7 @@ class Session:
         self._history: tuple[Event, ...] = ()
         self._events: dict[str, Event] = {}
         self._requests: dict[str, CallRequestEvent] = {}
+        self._calls: dict[str, ModelCall | ToolCall] = {}
         for candidate in history:
             if type(candidate) not in _RECORDS:
                 raise ValueError("Only declared accepted Events can enter Session history")
@@ -90,34 +106,28 @@ class Session:
         return deepcopy(self._history)
 
     @property
+    def version(self) -> int:
+        return len(self._history)
+
+    @property
+    def quiescent(self) -> bool:
+        return self.next_request() is None
+
+    @property
     def calls(self) -> dict[str, ModelCall | ToolCall]:
-        return {identity: self.call(identity) for identity in self._requests}
+        return dict(self._calls)
 
     def call(self, call_id: str) -> ModelCall | ToolCall:
-        request = self._requests.get(call_id)
-        if isinstance(request, ModelCallRequestEvent):
-            return ModelCall(self, call_id)
-        if isinstance(request, ToolCallRequestEvent):
-            return ToolCall(self, call_id)
+        call = self._calls.get(call_id)
+        if call is not None:
+            return call
         raise ValueError(f"No accepted Call: {call_id}")
-
-    def _call_records(self, call_id: str) -> tuple[CallRequestEvent, tuple[CallEvent, ...]]:
-        request = self._requests.get(call_id)
-        if request is None:
-            raise ValueError(f"No accepted Call: {call_id}")
-        return deepcopy(request), deepcopy(
-            tuple(
-                event
-                for event in self._history
-                if isinstance(event, CallEvent) and event.call_id == call_id
-            )
-        )
 
     def derived_calls(self, call_id: str) -> tuple[ModelCall | ToolCall, ...]:
         self.call(call_id)
         return tuple(
             self.call(request.call_id)
-            for request in self._requests.values()
+            for request in (call.request for call in self._calls.values())
             if request.origin is not None and request.origin.call_id == call_id
         )
 
@@ -138,7 +148,7 @@ class Session:
         status = self.call(call_id).status
         return tuple(
             self.call(identity)
-            for identity in self._requests
+            for identity in self._calls
             if (recipient := self.call_recipient(identity)) is not None
             and recipient[:2] == (call_id, status)
             and (point is None or recipient[2] == point)
@@ -148,7 +158,7 @@ class Session:
         if self.call(call_id).finished:
             return False
         return any(
-            not call.finished or self._unaccepted_proposals(call)
+            not call.finished or self._unaccepted_tool_calls(call)
             for call in self.received_calls(call_id)
         )
 
@@ -189,64 +199,46 @@ class Session:
         unfinished = [call for call in self.calls.values() if not call.finished]
         return next((call for call in unfinished if not call.waiting), next(iter(unfinished), None))
 
-    @property
-    def model_pending(self) -> bool:
-        return isinstance(self.next_request(), ModelCallRequestEvent)
-
     def _complete(self, identity: str) -> bool:
         event = self._events.get(identity)
         return (
-            self.call(event.call_id).finished
+            (event.call_id not in self._calls or self.call(event.call_id).finished)
             if isinstance(event, CallRequestEvent)
             else event is not None
         )
 
-    def _unaccepted_proposals(self, call: ModelCall | ToolCall) -> tuple[ToolProposal, ...]:
+    def _unaccepted_tool_calls(self, call: ModelCall | ToolCall) -> tuple[ModelToolCall, ...]:
         if not isinstance(call, ModelCall):
             return ()
         result = call.result
         if result is None:
             return ()
         accepted = {
-            request.proposal_id
+            request.origin.key
             for request in self._requests.values()
             if isinstance(request, ToolCallRequestEvent)
-            and request.model_call_id == call.request.call_id
+            and request.origin is not None
+            and (request.origin.call_id, request.origin.status, request.origin.point)
+            == (call.request.call_id, "completed", "result")
         }
-        return tuple(
-            proposal for proposal in result.tool_calls if proposal.proposal_id not in accepted
-        )
-
-    def tool_proposals(self) -> tuple[ToolProposal, ...]:
-        return next(
-            (
-                call.result.tool_calls
-                for call in reversed(tuple(self.calls.values()))
-                if isinstance(call, ModelCall)
-                and call.result is not None
-                and call.recipient is None
-            ),
-            (),
-        )
+        return tuple(tool for tool in result.tool_calls if tool.tool_call_id not in accepted)
 
     def next_request(self) -> CallRequestEvent | None:
         active = self.active_call
         if active is not None and not active.waiting:
             return active.request
         for call in self.calls.values():
-            proposals = self._unaccepted_proposals(call)
-            if proposals:
-                proposal = proposals[0]
+            tool_calls = self._unaccepted_tool_calls(call)
+            if tool_calls:
+                tool = tool_calls[0]
                 return call.derive(
                     ToolCallRequestEvent(
                         session_id=self.session_id,
-                        model_call_id=call.request.call_id,
-                        proposal_id=proposal.proposal_id,
-                        name=proposal.name,
-                        arguments=proposal.arguments,
+                        name=tool.name,
+                        arguments=tool.arguments,
                     ),
                     point="result",
-                    key=proposal.proposal_id,
+                    key=tool.tool_call_id,
                 )
         if active is not None:
             return active.request
@@ -274,25 +266,11 @@ class Session:
     def accept(self, *events: Event) -> Session:
         return Session.replay((*self._history, *events))
 
-    def accept_tool_response(self, response: ToolResponse) -> Session:
-        response = revalidated(response)
-        if not isinstance(response, ToolResponse) or response.session_id != self.session_id:
-            raise ValueError("Response belongs to another Session")
-        request = self._requests.get(response.call_id)
-        if not isinstance(request, ToolCallRequestEvent):
-            raise ValueError("Response does not identify a Tool Call")
-        return self.accept(
-            ToolResultEvent(
-                session_id=self.session_id,
-                call_id=request.call_id,
-                model_call_id=request.model_call_id,
-                proposal_id=request.proposal_id,
-                execution_id=response.execution_id,
-                received_at=response.received_at,
-                outcome=response.outcome,
-                result=response.result,
-            )
-        )
+    def validate_report(self, report: ModelResponse | ToolResponse) -> None:
+        call = self.call(report.call_id)
+        if call.start is None:
+            raise ValueError("Report requires a started Call")
+        call._check_transition(report.final_result())
 
     def _apply(self, event: Event) -> None:
         if not self._history:
@@ -307,24 +285,22 @@ class Session:
                 raise ValueError("Causal prerequisites must already be complete")
             if isinstance(event, CallRequestEvent):
                 self._check_request(event)
+            elif isinstance(event, ModelReportedEvent | ToolReportedEvent):
+                self.validate_report(event.report)
             elif isinstance(event, CallEvent):
-                if event.call_id not in self._requests:
+                if event.call_id not in self._calls:
                     raise ValueError("Call record has no accepted request")
                 call = self.calls[event.call_id]
                 if isinstance(event, ContributedEvent):
                     if call.finished or event.hook != f"{call.request.kind}_call":
                         raise ValueError("Contribution has no open owning Call at its hook")
                 else:
-                    if isinstance(event, CallStartedEvent) and any(
-                        isinstance(prior, CallStartedEvent)
-                        and prior.execution_id == event.execution_id
-                        for prior in self._history
+                    if call.waiting and not isinstance(
+                        event, CallAttemptFailedEvent | CallRetryScheduledEvent
                     ):
-                        raise ValueError("Execution identity is already accepted")
-                    if call.waiting:
                         if not isinstance(event, FinalResultEvent) or event.outcome != "failed":
                             raise ValueError("Derived work has not completed")
-                        self._check_abandonable(call.request.call_id)
+                        self._failure_calls(call.request.call_id)
                     abandoned = False
                     recipient = call.recipient
                     if recipient is not None:
@@ -347,18 +323,63 @@ class Session:
         self._events[event.event_id] = event
         if isinstance(event, CallRequestEvent):
             self._requests[event.call_id] = event
+            if isinstance(event, ModelCallRequestEvent):
+                self._calls[event.call_id] = ModelCall(self, event)
+            elif isinstance(event, ToolCallRequestEvent):
+                self._calls[event.call_id] = ToolCall(self, event)
+        elif isinstance(event, CallEvent):
+            call = self.call(event.call_id)
+            if isinstance(event, CallStartedEvent):
+                self._calls[event.call_id] = replace(call, _start=event)
+            elif (isinstance(event, ModelResultEvent) and isinstance(call, ModelCall)) or (
+                isinstance(event, ToolResultEvent) and isinstance(call, ToolCall)
+            ):
+                self._calls[event.call_id] = replace(call, _result=event, _retry=None)
+            elif isinstance(event, CallAttemptFailedEvent):
+                self._calls[event.call_id] = replace(call, _attempt_failure=event, _retry=None)
+            elif isinstance(event, CallRetryScheduledEvent):
+                self._calls[event.call_id] = replace(call, _retry=event)
         self._history += (event,)
+        if self.quiescent:
+            self._calls.clear()
 
-    def _check_abandonable(self, call_id: str) -> None:
-        pending = [call_id]
-        while pending:
-            for call in self.received_calls(pending.pop()):
-                if self._unaccepted_proposals(call):
-                    raise ValueError("Source failure cannot discard unaccepted Tool proposals")
+    def _failure_calls(self, call_id: str) -> list[ModelCall | ToolCall]:
+        pending = [self.call(call_id)]
+        if pending[0].finished:
+            raise ValueError("A Final result cannot be replaced or reopened")
+        for source in pending:
+            for call in self.received_calls(source.request.call_id):
+                if self._unaccepted_tool_calls(call):
+                    raise ValueError("Source failure cannot discard unaccepted model tool calls")
                 if not call.finished:
                     if call.start is not None:
                         raise ValueError("Source failure must wait for started derived work")
-                    pending.append(call.request.call_id)
+                    pending.append(call)
+        return pending
+
+    def failure_results(self, call_id: str, reason: str) -> tuple[FinalResultEvent, ...]:
+        results: dict[str, FinalResultEvent] = {}
+        for call in self._failure_calls(call_id):
+            recipient = call.recipient
+            cause = results.get(recipient[0]) if recipient is not None else None
+            if isinstance(call, ModelCall):
+                result = ModelResultEvent(
+                    session_id=self.session_id,
+                    call_id=call.request.call_id,
+                    outcome="failed",
+                    error=reason,
+                    causation_id=cause.event_id if cause is not None else None,
+                )
+            else:
+                result = ToolResultEvent(
+                    session_id=self.session_id,
+                    call_id=call.request.call_id,
+                    outcome="failed",
+                    result=reason,
+                    causation_id=cause.event_id if cause is not None else None,
+                )
+            results[call.request.call_id] = result
+        return tuple(results.values())
 
     def _check_request(self, request: CallRequestEvent) -> None:
         if request.call_id in self._requests:
@@ -371,9 +392,9 @@ class Session:
             if any(not call.finished for call in self.calls.values()):
                 raise ValueError("Only one conversation Call may be unfinished")
             if isinstance(request, ModelCallRequestEvent) and any(
-                self._unaccepted_proposals(call) for call in self.calls.values()
+                self._unaccepted_tool_calls(call) for call in self.calls.values()
             ):
-                raise ValueError("Tool proposals must finish before conversation continuation")
+                raise ValueError("Model tool calls must finish before conversation continuation")
             if isinstance(request, ToolCallRequestEvent):
                 raise ValueError("Tool work requires an accepted derivation source")
 
@@ -381,7 +402,7 @@ class Session:
         origin = request.origin
         if origin is None or origin.call_id not in self._requests:
             raise ValueError("Unknown derivation source")
-        source = self.calls[origin.call_id]
+        source = self.call(origin.call_id)
         if request.session_id != self.session_id or origin.status != source.status:
             raise ValueError("Derivation source status or Session changed")
         if origin.status == "before":
@@ -389,28 +410,20 @@ class Session:
             if "before" not in rule.phases:
                 raise ValueError("Derivation point is not bound before execution")
         elif origin.status == "executing":
-            points = {
-                f"{extension.id}:{point}"
-                for extension in self.binding.extensions
-                for point in extension.points
-                if point.startswith(f"{source.request.kind}_call:")
-            }
-            if origin.point != "execution" and origin.point not in points:
+            if origin.point not in self.binding.execution_points(f"{source.request.kind}_call"):
                 raise ValueError("Unknown execution processing point")
         else:
             if origin.point != "result" or not isinstance(request, ToolCallRequestEvent):
-                raise ValueError("Completed result derivation requires its Tool proposal")
+                raise ValueError("Completed result derivation requires its model tool call")
             result = source.result if isinstance(source, ModelCall) else None
-            proposal = (
-                next((item for item in result.tool_calls if item.proposal_id == origin.key), None)
+            tool = (
+                next((item for item in result.tool_calls if item.tool_call_id == origin.key), None)
                 if result is not None
                 else None
             )
             if (
-                proposal is None
-                or request.model_call_id != origin.call_id
-                or request.proposal_id != origin.key
-                or proposal.name != request.name
-                or not json_equal(proposal.arguments, request.arguments)
+                tool is None
+                or tool.name != request.name
+                or not json_equal(tool.arguments, request.arguments)
             ):
-                raise ValueError("Tool request changed its model proposal")
+                raise ValueError("Tool request changed its model tool call")

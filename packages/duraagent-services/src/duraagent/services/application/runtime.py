@@ -23,7 +23,6 @@ from duraagent.harness.domain import (
 from duraagent.harness.domain._validation import nonblank
 from duraagent.harness.domain.events import Event, new_id
 from duraagent.harness.runtime import (
-    ExecutionNotFoundError,
     InputRejectedError,
     RunLeaseLostError,
     Runtime,
@@ -172,7 +171,6 @@ class RuntimeEndpoint:
         *,
         session_id: str,
         call_id: str,
-        execution_id: str,
         result: Json,
         outcome: Outcome = "succeeded",
     ) -> SessionView:
@@ -182,7 +180,6 @@ class RuntimeEndpoint:
                 report=ToolResponse(
                     session_id=session_id,
                     call_id=call_id,
-                    execution_id=execution_id,
                     result=result,
                     outcome=outcome,
                 ),
@@ -193,7 +190,7 @@ class RuntimeEndpoint:
     async def _admit(self, event: Event) -> Admission:
         try:
             return await self._runtime.submit_event(event)
-        except (InputRejectedError, ExecutionNotFoundError) as error:
+        except InputRejectedError as error:
             raise RequestError(code="invalid_request", message=str(error)) from error
 
     async def _advance(self, session_id: str, admission: Admission | None = None) -> SessionView:
@@ -217,7 +214,8 @@ class RuntimeEndpoint:
             (
                 event
                 for event in reversed(session.history)
-                if isinstance(event, ModelResultEvent) and calls[event.call_id].recipient is None
+                if isinstance(event, ModelResultEvent)
+                and session.call_recipient(event.call_id) is None
             ),
             None,
         )
@@ -257,7 +255,6 @@ class RuntimeEndpoint:
                     "kind": call.request.kind,
                     "status": call.status,
                     "waiting": call.waiting,
-                    "execution_id": call.execution_id,
                     "request": _event(call.request),
                     "start": _event(call.start) if call.start is not None else None,
                 }

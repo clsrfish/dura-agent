@@ -35,17 +35,17 @@ endif
 partition "Build bound entry points" {
 ' @contract execute EXT-004 EXT-005
 :Populate ""Composition.interceptors"" from ""CallContributions.interceptors"";\nretain ""Interceptor.id"", ""Interceptor.binding"" and ""Interceptor.phases"";
-:Populate ""Composition.wrappers"" from ""CallContributions.wrappers"";\nassign ""Composition.wrapper_points"";
+:Populate ""Composition.wrappers"" with ordered\n(processing point, wrapper) pairs from binding requirements;
 :Use ""Extension.run"" for the run entry in ""Composition.wrappers"";
 ' @contract-end
 ' @contract result EXT-004
-:Select after entries by ""Interceptor.phases"";\n""Interceptor.intercept(context)"" may only permit descriptive Events there;
+:Select after entries by ""Interceptor.phases"";\n""Interceptor.intercept(session, call_id, point, report)"" may only permit descriptive Events there;
 ' @contract-end
 ' @contract commit EXT-006
 :Use ""Extension.event_commit"" for observation wrappers;\nobservation-only contributions are absent from ""Composition.binding"";
 ' @contract-end
 ' @contract return EXT-005
-:Return ""Composition.tools"", ""Composition.interceptors"",\n""Composition.wrappers"" and ""Composition.binding"";\nfirst declared ""wrapper(context, continuation)"" is outermost;
+:Return ""Composition.tools"", ""Composition.interceptors"",\n""Composition.wrappers"" and ""Composition.binding"";\nfirst declared call wrapper is outermost;
 stop
 ' @contract-end
 }

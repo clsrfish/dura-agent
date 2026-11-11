@@ -56,7 +56,6 @@ class ActiveCallView(TypedDict):
     kind: str
     status: str
     waiting: bool
-    execution_id: str | None
     request: dict[str, Json]
     start: dict[str, Json] | None
 

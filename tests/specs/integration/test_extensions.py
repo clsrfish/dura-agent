@@ -2,7 +2,14 @@ from dataclasses import dataclass
 
 import pytest
 
-from duraagent.harness.domain import CallStartedEvent, ModelResultEvent, Profile, ToolProposal
+from duraagent.harness.domain import (
+    CallStartedEvent,
+    ContributedEvent,
+    ModelCallRequestEvent,
+    ModelResultEvent,
+    ModelToolCall,
+    Profile,
+)
 from duraagent.harness.extensions.api import (
     BoundTool,
     CallContributions,
@@ -33,13 +40,17 @@ async def forward(context, call_next):
     return await call_next(context)
 
 
+async def forward_call(session, call_id, point, call_next):
+    return await call_next()
+
+
 def result(*, tool=False):
     return ModelResponse(
         session_id="template",
         call_id="template",
         content="" if tool else "done",
         tool_calls=(
-            ToolProposal(proposal_id="calculate", name="calculate", arguments={"value": 7}),
+            ModelToolCall(tool_call_id="calculate", name="calculate", arguments={"value": 7}),
         )
         if tool
         else (),
@@ -75,9 +86,9 @@ class Rule:
     def binding(self):
         return {}
 
-    async def intercept(self, context):
+    async def intercept(self, session, call_id, point, *, report=None):
         if self.trace is not None:
-            self.trace.append(f"{context.request.kind}:{context.phase}:{self.id}")
+            self.trace.append(f"{session.call(call_id).request.kind}:{point.phase}:{self.id}")
         return Continue()
 
 
@@ -231,9 +242,9 @@ async def test_composition_rejects_colliding_names_and_invalid_interception_phas
     assert provider.requests == []
 
 
-@pytest.mark.spec("EXT-002", "EXT-004", "EXT-005")
+@pytest.mark.spec("EXT-002", "EXT-003", "EXT-004", "EXT-005", "DEP-004")
 @pytest.mark.mechanism(
-    "BoundTool", "CallContributions", "Interceptor", "Wrapper", "CallContext", "RunContext"
+    "BoundTool", "CallContributions", "Interceptor", "Wrapper", "ExecutionPoint", "RunContext"
 )
 @pytest.mark.diagram(
     "harness/extensions/contracts.class:interception",
@@ -242,20 +253,39 @@ async def test_composition_rejects_colliding_names_and_invalid_interception_phas
     "harness/extensions/composition.activity:return",
 )
 async def test_all_execution_points_keep_policy_order_and_wrapper_nesting(make_runtime):
-    """Given two bundles, when work runs, then all hooks retain their declared order."""
+    """Given bound and transparent wrappers, when invoked, then preserve order and point scope."""
     trace = []
 
-    def wrapper(point, name):
-
-        async def invoke(context, call_next):
-            trace.append(f"{point}:{name}:enter")
-            value = await call_next(context)
-            trace.append(f"{point}:{name}:exit")
+    def wrapper(hook, name):
+        async def invoke(session, call_id, point, call_next):
+            other = "tool" if hook == "model" else "model"
+            for invalid in (f"{name}:{hook}_call:intercept", f"{name}:{other}_call:wrap:0"):
+                with pytest.raises(ValueError):
+                    session.derive_call(
+                        call_id,
+                        ModelCallRequestEvent(session_id=session.session_id),
+                        point=invalid,
+                        key="invalid",
+                    )
+            assert point.phase == "execution" and point.hook == f"{hook}_call"
+            trace.append(f"{hook}:{name}:enter")
+            value = await call_next()
+            trace.append(f"{hook}:{name}:exit")
             return value
 
         return invoke
 
-    async def calculate(arguments):
+    def run_wrapper(name):
+        async def invoke(context, call_next):
+            trace.append(f"run:{name}:enter")
+            value = await call_next(context)
+            trace.append(f"run:{name}:exit")
+            return value
+
+        return invoke
+
+    async def calculate(arguments, *, session_id, call_id):
+        assert session_id == "session" and call_id
         trace.append("effect")
         return arguments.value
 
@@ -264,21 +294,30 @@ async def test_all_execution_points_keep_policy_order_and_wrapper_nesting(make_r
             trace.append("start")
         return await call_next(envelope)
 
-    extensions = tuple(
+    extensions = (
+        *tuple(
+            Extension(
+                id=name,
+                version="1",
+                tools=(tool(calculate),) if name == "a" else (),
+                model_call=CallContributions(
+                    interceptors=(Rule(name, trace),), wrappers=(wrapper("model", name),)
+                ),
+                tool_call=CallContributions(
+                    interceptors=(Rule(name, trace),), wrappers=(wrapper("tool", name),)
+                ),
+                run=(run_wrapper(name),),
+                event_commit=(observe,) if name == "a" else (),
+            )
+            for name in ("a", "b")
+        ),
         Extension(
-            id=name,
+            id="trace",
             version="1",
-            tools=(tool(calculate),) if name == "a" else (),
-            model_call=CallContributions(
-                interceptors=(Rule(name, trace),), wrappers=(wrapper("model", name),)
-            ),
-            tool_call=CallContributions(
-                interceptors=(Rule(name, trace),), wrappers=(wrapper("tool", name),)
-            ),
-            run=(wrapper("run", name),),
-            event_commit=(observe,) if name == "a" else (),
-        )
-        for name in ("a", "b")
+            model_call=CallContributions(wrappers=(wrapper("model", "trace"),)),
+            tool_call=CallContributions(wrappers=(wrapper("tool", "trace"),)),
+            bind_to_session=False,
+        ),
     )
     runtime, _ = await make_runtime(
         MockModelProvider([result(tool=True), result()]), extensions=extensions
@@ -289,12 +328,21 @@ async def test_all_execution_points_keep_policy_order_and_wrapper_nesting(make_r
     for kind in ("model", "tool", "model"):
         expected += [f"{kind}:before:a", f"{kind}:before:b"]
         expected += ["start"]
-        expected += [f"{kind}:a:enter", f"{kind}:b:enter"]
+        expected += [f"{kind}:a:enter", f"{kind}:b:enter", f"{kind}:trace:enter"]
         if kind == "tool":
             expected += ["effect"]
-        expected += [f"{kind}:b:exit", f"{kind}:a:exit", f"{kind}:after:a", f"{kind}:after:b"]
+        expected += [
+            f"{kind}:trace:exit",
+            f"{kind}:b:exit",
+            f"{kind}:a:exit",
+            f"{kind}:after:a",
+            f"{kind}:after:b",
+        ]
     expected += ["run:b:exit", "run:a:exit"]
     assert trace == expected
+    assert {
+        item.id for item in (await runtime.restore(session_id="session")).binding.extensions
+    } == {"a", "b"}
     assert (await runtime.restore(session_id="session")).active_call is None
 
 
@@ -312,7 +360,7 @@ async def test_execution_requirements_cannot_change_when_restoring_a_session(
         id="first",
         version="1",
         config={"limit": 1},
-        model_call=CallContributions(wrappers=(forward,)),
+        model_call=CallContributions(wrappers=(forward_call,)),
     )
     second = Extension(id="second", version="1", run=(forward,))
     runtime, _ = await make_runtime(MockModelProvider([]), extensions=(first, second))
@@ -334,14 +382,28 @@ async def test_execution_requirements_cannot_change_when_restoring_a_session(
 @pytest.mark.spec("EXT-001", "EXT-004")
 @pytest.mark.mechanism("ExtensionSpec", "Extension factory", "Interceptor")
 @pytest.mark.diagram("harness/extensions/composition.activity:result")
-async def test_profile_selected_policy_events_keep_interceptor_origin(make_runtime):
-    """Given a declared bundle, when its Policy contributes Events, then origin names the Policy."""
+async def test_profile_selected_events_keep_interceptor_origin(make_runtime):
+    """Given a bundle, when an interceptor contributes Events, then retain its origin."""
 
     class Contributor(Rule):
         phases = ("after",)
 
-        async def intercept(self, context):
-            return Continue(events=(context.event("usage", {"limit": self.limit}),))
+        async def intercept(self, session, call_id, point, *, report=None):
+            assert session.call(call_id).result is None and report is not None
+            return Continue(
+                events=(
+                    ContributedEvent(
+                        session_id=session.session_id,
+                        call_id=call_id,
+                        origin_id=point.origin_id,
+                        origin_version=point.origin_version,
+                        hook=point.hook,
+                        phase=point.phase,
+                        name="usage",
+                        value={"limit": self.limit},
+                    ),
+                )
+            )
 
     def factory(settings):
         policy = Contributor("usage-policy")
@@ -377,19 +439,18 @@ async def test_profile_selected_policy_events_keep_interceptor_origin(make_runti
 
 
 @pytest.mark.spec("EXT-005")
-@pytest.mark.mechanism("Wrapper", "CallContext")
+@pytest.mark.mechanism("Wrapper", "ExecutionPoint")
+@pytest.mark.diagram("harness/execution/contracts.class:participants")
 @pytest.mark.parametrize("fault", ["input", "result-owner"])
 async def test_wrappers_cannot_replace_fixed_input_or_result_ownership(
     make_runtime, fault, altered
 ):
     """Given a wrapper, when it substitutes ownership, then no foreign Event is accepted."""
 
-    async def substitute(context, call_next):
+    async def substitute(session, call_id, point, call_next):
         if fault == "input":
-            return await call_next(
-                altered(context, {"request": altered(context.request, {"call_id": "other"})})
-            )
-        candidate = await call_next(context)
+            return await call_next(session, "other")
+        candidate = await call_next()
         return altered(candidate, {"session_id": "foreign"})
 
     provider = MockModelProvider([result()])
@@ -398,13 +459,75 @@ async def test_wrappers_cannot_replace_fixed_input_or_result_ownership(
     )
     runtime, _ = await make_runtime(provider, extensions=(extension,))
     await runtime.submit_message(session_id="session", content="Work")
-    with pytest.raises(ValueError):
+    with pytest.raises((TypeError, ValueError)):
         await runtime.run(session_id="session")
     assert len(provider.requests) == int(fault == "result-owner")
     session = await runtime.restore(session_id="session")
     assert all(event.session_id == "session" for event in session.history)
     assert not any(
         isinstance(event, ModelResultEvent) and event.outcome == "succeeded"
+        for event in session.history
+    )
+
+
+@pytest.mark.spec("EXT-004", "DEP-004")
+@pytest.mark.mechanism("ExecutionPoint")
+@pytest.mark.diagram("harness/execution/contracts.class:participants")
+@pytest.mark.parametrize("contribution", ["derivation", "description"])
+async def test_participant_cannot_impersonate_another_valid_bound_point(make_runtime, contribution):
+    """Given two valid points, when one impersonates the other, then reject its contribution."""
+    from duraagent.harness.runtime import Await
+
+    class Impersonator(Rule):
+        phases = ("before",)
+
+        async def intercept(self, session, call_id, point, *, report=None):
+            assert point.origin_id == "first"
+            if contribution == "derivation":
+                return Await(
+                    calls=(
+                        session.derive_call(
+                            call_id,
+                            ModelCallRequestEvent(session_id=session.session_id, prompt="Local"),
+                            point="other",
+                            key="work",
+                        ),
+                    )
+                )
+            return Continue(
+                events=(
+                    ContributedEvent(
+                        session_id=session.session_id,
+                        call_id=call_id,
+                        origin_id="other",
+                        origin_version="1",
+                        hook="model_call",
+                        phase="before",
+                        name="impersonated",
+                        value=True,
+                    ),
+                )
+            )
+
+    provider = MockModelProvider([])
+    runtime, _ = await make_runtime(
+        provider,
+        extensions=(
+            Extension(
+                id="rules",
+                version="1",
+                model_call=CallContributions(interceptors=(Impersonator("first"), Rule("other"))),
+            ),
+        ),
+    )
+    await runtime.submit_message(session_id="session", content="Work")
+    with pytest.raises(ValueError):
+        await runtime.run(session_id="session")
+    session = await runtime.restore(session_id="session")
+    assert provider.requests == []
+    assert not any(
+        (isinstance(event, ContributedEvent) and event.name == "impersonated")
+        or (isinstance(event, ModelCallRequestEvent) and event.origin is not None)
         for event in session.history
     )
 

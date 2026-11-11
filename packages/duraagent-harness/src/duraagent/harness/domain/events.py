@@ -12,9 +12,9 @@ from ._validation import Json, aware_time, finite_json, nonblank
 from .value_objects import (
     CallOrigin,
     ModelResponse,
+    ModelToolCall,
     SessionBinding,
     SessionChoices,
-    ToolProposal,
     ToolResponse,
     ToolResultSpec,
 )
@@ -116,8 +116,6 @@ class ToolCallRequestEvent(CallRequestEvent):
     kind: ClassVar[str] = "tool"
     name: str
     arguments: dict[str, Json]
-    model_call_id: str | None = None
-    proposal_id: str | None = None
 
     def __post_init__(self):
         super().__post_init__()
@@ -125,25 +123,39 @@ class ToolCallRequestEvent(CallRequestEvent):
         if not isinstance(self.arguments, dict):
             raise ValueError("Tool arguments must be a JSON object")
         finite_json(self.arguments)
-        if (self.model_call_id is None) != (self.proposal_id is None):
-            raise ValueError("Incomplete proposal origin")
-        for identity in (self.model_call_id, self.proposal_id):
-            if identity is not None:
-                nonblank(identity, "proposal origin")
         object.__setattr__(self, "arguments", deepcopy(self.arguments))
 
 
 @dataclass(frozen=True, kw_only=True)
 class CallStartedEvent(CallEvent):
-    execution_id: str = field(default_factory=new_id)
     result_spec: ToolResultSpec | None = None
 
     def __post_init__(self):
         super().__post_init__()
-        nonblank(self.execution_id, "execution identity")
         if self.result_spec is not None and not isinstance(self.result_spec, ToolResultSpec):
             raise ValueError("Tool execution requires a result specification")
         object.__setattr__(self, "result_spec", deepcopy(self.result_spec))
+
+
+@dataclass(frozen=True, kw_only=True)
+class CallAttemptFailedEvent(CallEvent):
+    reason: str
+
+    def __post_init__(self):
+        super().__post_init__()
+        nonblank(self.reason, "attempt failure reason")
+
+
+@dataclass(frozen=True, kw_only=True)
+class CallRetryScheduledEvent(CallEvent):
+    retry_at: datetime
+
+    def __post_init__(self):
+        super().__post_init__()
+        nonblank(self.causation_id, "failed attempt identity")
+        if not isinstance(self.retry_at, datetime):
+            raise ValueError("Retry requires an aware timestamp")
+        aware_time(self.retry_at)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -160,7 +172,7 @@ class FinalResultEvent(CallEvent):
 class ModelResultEvent(FinalResultEvent):
     content: str | None = None
     error: str | None = None
-    tool_calls: tuple[ToolProposal, ...] = ()
+    tool_calls: tuple[ModelToolCall, ...] = ()
 
     def __post_init__(self):
         super().__post_init__()
@@ -173,27 +185,22 @@ class ModelResultEvent(FinalResultEvent):
             or (self.content is not None or self.tool_calls)
         ):
             raise ValueError("Failed model output requires an error and no output")
-        if any(not isinstance(proposal, ToolProposal) for proposal in self.tool_calls):
-            raise ValueError("Invalid tool proposal")
-        if len({proposal.proposal_id for proposal in self.tool_calls}) != len(self.tool_calls):
-            raise ValueError("Duplicate proposal identities within a model response")
+        if any(not isinstance(tool, ModelToolCall) for tool in self.tool_calls):
+            raise ValueError("Invalid model tool call")
+        if len({tool.tool_call_id for tool in self.tool_calls}) != len(self.tool_calls):
+            raise ValueError("Duplicate tool call identities within a model response")
         object.__setattr__(self, "tool_calls", deepcopy(tuple(self.tool_calls)))
 
 
 @dataclass(frozen=True, kw_only=True)
 class ToolResultEvent(FinalResultEvent):
     result: Json
-    model_call_id: str | None = None
-    proposal_id: str | None = None
-    execution_id: str | None = None
     received_at: datetime | None = None
 
     def __post_init__(self):
         super().__post_init__()
         finite_json(self.result)
         aware_time(self.received_at)
-        if (self.model_call_id is None) != (self.proposal_id is None):
-            raise ValueError("Incomplete tool result origin")
         object.__setattr__(self, "result", deepcopy(self.result))
 
 

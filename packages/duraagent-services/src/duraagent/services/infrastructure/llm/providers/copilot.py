@@ -13,15 +13,20 @@ from email.utils import parsedate_to_datetime
 from weakref import WeakKeyDictionary
 
 from duraagent.harness.domain import (
-    ModelCallRequestEvent,
     ModelResultEvent,
-    ToolProposal,
+    ModelToolCall,
+    ToolCallRequestEvent,
     ToolResultEvent,
     UserInputEvent,
 )
-from duraagent.harness.domain._validation import Json, finite_json, matches_schema, revalidated
+from duraagent.harness.domain._validation import (
+    Json,
+    finite_json,
+    matches_schema,
+    nonblank,
+    revalidated,
+)
 from duraagent.harness.runtime import ModelInput, ModelResponse
-from duraagent.harness.runtime._contracts import CallContext
 
 
 @dataclass
@@ -51,8 +56,8 @@ def _retry_delay(header: str | None) -> float:
     return max(1.0, delay)
 
 
-def _wire_id(model_call_id: str, proposal_id: str) -> str:
-    origin = json.dumps([model_call_id, proposal_id]).encode()
+def _wire_id(scope_id: str, call_id: str) -> str:
+    origin = json.dumps([scope_id, call_id]).encode()
     return "call_" + hashlib.sha256(origin).hexdigest()[:32]
 
 
@@ -62,6 +67,11 @@ def _json(value: Json) -> str:
 
 def _messages(value: ModelInput) -> list[dict[str, Json]]:
     messages: list[dict[str, Json]] = []
+    origins = {
+        event.call_id: event.origin
+        for event in value.events
+        if isinstance(event, ToolCallRequestEvent)
+    }
     if value.system_prompt:
         messages.append({"role": "system", "content": value.system_prompt})
     if value.prompt is not None:
@@ -79,23 +89,24 @@ def _messages(value: ModelInput) -> list[dict[str, Json]]:
             if event.tool_calls:
                 message["tool_calls"] = [
                     {
-                        "id": _wire_id(event.call_id, proposal.proposal_id),
+                        "id": _wire_id(event.call_id, tool.tool_call_id),
                         "type": "function",
                         "function": {
-                            "name": proposal.name,
-                            "arguments": _json(proposal.arguments),
+                            "name": tool.name,
+                            "arguments": _json(tool.arguments),
                         },
                     }
-                    for proposal in event.tool_calls
+                    for tool in event.tool_calls
                 ]
             messages.append(message)
         elif isinstance(event, ToolResultEvent):
-            if event.model_call_id is None or event.proposal_id is None:
-                raise ValueError("Conversation tool result lacks its proposal origin")
+            origin = origins.get(event.call_id)
+            if origin is None:
+                raise ValueError("Conversation tool result lacks its accepted request")
             messages.append(
                 {
                     "role": "tool",
-                    "tool_call_id": _wire_id(event.model_call_id, event.proposal_id),
+                    "tool_call_id": _wire_id(origin.call_id, origin.key),
                     "content": _json({"outcome": event.outcome, "result": event.result}),
                 }
             )
@@ -133,7 +144,7 @@ def _finish_reason(raw: object) -> str:
 
 
 def _response(
-    context: CallContext, value: ModelInput, response: object, reason: str
+    session_id: str, call_id: str, value: ModelInput, response: object, reason: str
 ) -> ModelResponse:
     from litellm.types.utils import Choices
     from litellm.types.utils import ModelResponse as LiteLLMResponse
@@ -153,12 +164,12 @@ def _response(
         if not isinstance(refusal, str) or not refusal.strip():
             raise ValueError("Copilot returned an invalid refusal")
         return ModelResponse(
-            session_id=context.session_id,
-            call_id=context.request.call_id,
+            session_id=session_id,
+            call_id=call_id,
             outcome="failed",
             error=refusal,
         )
-    proposals = []
+    tool_calls = []
     tools = {tool.name: tool for tool in value.tools}
     for call in message.tool_calls or ():
         if call.type != "function" or call.function.name not in tools:
@@ -170,47 +181,48 @@ def _response(
             raise ValueError("Copilot tool arguments must be a JSON object")
         finite_json(arguments)
         matches_schema(arguments, tools[call.function.name].input_schema)
-        proposals.append(
-            ToolProposal(
-                proposal_id=call.id,
+        tool_calls.append(
+            ModelToolCall(
+                tool_call_id=call.id,
                 name=call.function.name,
                 arguments=arguments,
             )
         )
-    if (reason == "tool_calls" and not proposals) or (reason in {"stop", "end_turn"} and proposals):
-        raise ValueError("Copilot finish reason disagrees with its tool proposals")
+    if (reason == "tool_calls" and not tool_calls) or (
+        reason in {"stop", "end_turn"} and tool_calls
+    ):
+        raise ValueError("Copilot finish reason disagrees with its tool calls")
     content = message.content
-    if content is None and (proposals or reason not in {"stop", "end_turn"}):
+    if content is None and (tool_calls or reason not in {"stop", "end_turn"}):
         content = ""
     if not isinstance(content, str):
-        raise ValueError("Copilot response lacks text or tool proposals")
+        raise ValueError("Copilot response lacks text or tool calls")
     return ModelResponse(
-        session_id=context.session_id,
-        call_id=context.request.call_id,
+        session_id=session_id,
+        call_id=call_id,
         content=content,
-        tool_calls=tuple(proposals),
+        tool_calls=tuple(tool_calls),
         stop_reason=reason,
     )
 
 
 class CopilotProvider:
-    """Single-completion Copilot adapter; tools and durable progress remain in Runtime."""
+    """Single-completion adapter; Harness execution owns tools and durable progress."""
 
     def __init__(self, *, timeout: float = 30.0):
         if type(timeout) not in {int, float} or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("Copilot timeout must be a positive finite number")
         self.timeout = timeout
 
-    async def complete(self, context: CallContext) -> ModelResponse:
-        if (
-            not isinstance(context.request, ModelCallRequestEvent)
-            or context.model_input is None
-            or context.request.session_id != context.session_id
-            or not context.execution_id
-        ):
-            raise ValueError("Copilot requires a model Call with prepared input")
-        value = revalidated(context.model_input)
-        if any(event.session_id != context.session_id for event in value.events):
+    async def complete(
+        self, model_input: ModelInput, *, session_id: str, call_id: str
+    ) -> ModelResponse:
+        nonblank(session_id, "Session identity")
+        nonblank(call_id, "Call identity")
+        if not isinstance(model_input, ModelInput):
+            raise ValueError("Copilot requires prepared ModelInput")
+        value = revalidated(model_input)
+        if any(event.session_id != session_id for event in value.events):
             raise ValueError("Copilot input belongs to another Session")
         model = value.model.name
         if (
@@ -236,7 +248,15 @@ class CopilotProvider:
             )
         messages = _messages(value)
         import litellm
-        from litellm.exceptions import RateLimitError
+        from litellm.exceptions import (
+            APIConnectionError,
+            InternalServerError,
+            RateLimitError,
+            ServiceUnavailableError,
+            Timeout,
+        )
+        from litellm.llms.github_copilot.authenticator import Authenticator
+        from litellm.llms.github_copilot.common_utils import get_copilot_default_headers
 
         # LiteLLM otherwise downgrades Copilot system messages to assistant messages.
         litellm.disable_copilot_system_to_assistant = True
@@ -270,7 +290,10 @@ class CopilotProvider:
                         caching=False,
                         drop_params=False,
                         logger_fn=capture,
-                        extra_headers={"Idempotency-Key": context.execution_id},
+                        extra_headers={
+                            **get_copilot_default_headers(Authenticator().get_api_key()),
+                            "Idempotency-Key": _wire_id(session_id, call_id),
+                        },
                     )
                 except RateLimitError as error:
                     delay = _retry_delay(
@@ -278,7 +301,11 @@ class CopilotProvider:
                         if error.response is not None
                         else None
                     )
-                    raise
+                    raise ConnectionError("Copilot request was rate limited") from error
+                except Timeout as error:
+                    raise TimeoutError("Copilot request timed out") from error
+                except (APIConnectionError, InternalServerError, ServiceUnavailableError) as error:
+                    raise ConnectionError("Copilot service is temporarily unavailable") from error
                 finally:
                     gate.next_request = loop.time() + delay
         if len(reasons) != 1:
@@ -286,4 +313,4 @@ class CopilotProvider:
         reason = reasons[0]
         if isinstance(reason, ValueError):
             raise reason
-        return _response(context, value, response, reason)
+        return _response(session_id, call_id, value, response, reason)

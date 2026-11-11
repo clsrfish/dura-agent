@@ -64,7 +64,8 @@ Service --> Client : ordered new Event frames\nafter N + checkpoints
 Client -> Client : rebuild local state; deduplicate overlap\napply each new Event in order
 note over Service, Runtime
   No historical Event push, including on reconnect.
-  No pending input publication.
+  Admitted input/report facts are visible before processing completes.
+  Processing metadata is not a fabricated completion Event.
   No tool execution during observation or history reads.
   Observation does not use best-effort callbacks.
 end note

@@ -15,7 +15,7 @@ class AddArguments:
     right: int
 
 
-async def add(arguments: AddArguments) -> int:
+async def add(arguments: AddArguments, *, session_id: str, call_id: str) -> int:
     return arguments.left + arguments.right
 
 

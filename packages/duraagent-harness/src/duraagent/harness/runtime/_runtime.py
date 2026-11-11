@@ -31,7 +31,7 @@ from ._contracts import (
     SessionBindingError,
     SessionNotFoundError,
 )
-from ._execution import SessionExecution, _invoke
+from ._execution import SessionExecution, _invoke, _observe_event
 from ._ports import RuntimeStore, ToolExecutions
 
 logger = logging.getLogger(__name__)
@@ -217,6 +217,12 @@ class Runtime:
     async def submit_event(self, event: Event) -> Admission:
         await self.restore(session_id=event.session_id)
         admission = await self.store.enqueue(session_id=event.session_id, item=event)
+        if admission.created:
+            history = await self.store.read_history(session_id=event.session_id)
+            await _observe_event(
+                self.composition,
+                next(entry for entry in history if entry.event.event_id == admission.item.event_id),
+            )
         await self.activate(session_id=event.session_id)
         return admission
 
@@ -225,7 +231,6 @@ class Runtime:
         *,
         session_id: str,
         call_id: str,
-        execution_id: str,
         result: Json,
         outcome: str = "succeeded",
     ) -> Admission:
@@ -236,7 +241,6 @@ class Runtime:
                 report=ToolResponse(
                     session_id=session_id,
                     call_id=call_id,
-                    execution_id=execution_id,
                     result=result,
                     outcome=outcome,
                 ),

@@ -12,9 +12,9 @@ from duraagent.harness.domain import (
     Event,
     ModelCallRequestEvent,
     ModelResultEvent,
+    ModelToolCall,
     Session,
     ToolCallRequestEvent,
-    ToolProposal,
     ToolResultEvent,
     UserInputEvent,
 )
@@ -28,7 +28,7 @@ class ExpectedCall:
     status: str = "before"
     waiting: bool = False
     recipient: tuple[str, str, str] | None = None
-    execution_id: str | None = None
+    start: CallStartedEvent | None = None
     result: ModelResultEvent | ToolResultEvent | None = None
 
 
@@ -52,7 +52,7 @@ class Sequence:
             assert call.status == expected.status
             assert call.waiting == expected.waiting
             assert call.recipient == expected.recipient
-            assert call.execution_id == expected.execution_id
+            assert call.start == expected.start
             assert call.result == expected.result
             assert call.finished == (expected.status == "completed")
             assert {child.request.call_id for child in call.derived} == {
@@ -94,6 +94,7 @@ class Sequence:
         updates: dict[str, ExpectedCall],
         *,
         pending: ToolCallRequestEvent | None = None,
+        quiescent: bool = False,
     ) -> None:
         if isinstance(event, ModelCallRequestEvent | ToolCallRequestEvent):
             origin = event.origin
@@ -106,8 +107,9 @@ class Sequence:
         advanced = previous.accept(event)
         self.check(previous)
         self.history = (*self.history, event)
-        self.calls = self.calls | updates
+        self.calls = {} if quiescent else self.calls | updates
         self.pending = pending
+        assert advanced.quiescent == quiescent
         self.check(advanced)
         restored = Session.replay(decode_event(encode_event(item)) for item in self.history)
         self.check(restored)
@@ -168,13 +170,16 @@ def branching_sequence(make_session):
         )
         if root_point == "execution":
             start = CallStartedEvent(
-                session_id="session", call_id="root", execution_id="execution-root"
+                session_id="session",
+                call_id="root",
             )
             sequence.accept(
                 start,
                 {
                     "root": replace(
-                        sequence.calls["root"], status="executing", execution_id=start.execution_id
+                        sequence.calls["root"],
+                        status="executing",
+                        start=start,
                     )
                 },
             )
@@ -204,7 +209,8 @@ def branching_sequence(make_session):
             )
             if name == "local" and local_point == "execution":
                 start = CallStartedEvent(
-                    session_id="session", call_id=name, execution_id="execution-local"
+                    session_id="session",
+                    call_id=name,
                 )
                 sequence.accept(
                     start,
@@ -212,7 +218,7 @@ def branching_sequence(make_session):
                         "local": replace(
                             sequence.calls[name],
                             status="executing",
-                            execution_id=start.execution_id,
+                            start=start,
                         )
                     },
                 )
@@ -237,7 +243,7 @@ def branching_sequence(make_session):
 @pytest.mark.diagram(
     "harness/domain/derivation.sequence:reuse",
     "harness/domain/derivation.sequence:acceptance",
-    "harness/domain/session-progress.activity:return",
+    "harness/domain/session-progress.activity:session",
     "harness/domain/session-progress.activity:proposals",
     "harness/domain/call.state:blocking",
     "harness/domain/call.state:final",
@@ -280,24 +286,18 @@ def test_nested_branch_sequences_preserve_domain_invariants(
         call_id="tool",
         name="read",
         arguments={"key": "a"},
-        model_call_id="local",
-        proposal_id="work",
         origin=CallOrigin(call_id="local", status="completed", point="result", key="work"),
     )
     start = CallStartedEvent(
         session_id="session",
         event_id="start-tool",
         call_id="tool",
-        execution_id="execution-tool",
         result_spec=ToolResultSpec(result_schema={"type": "string"}),
     )
     tool_result = ToolResultEvent(
         session_id="session",
         event_id="result-tool",
         call_id="tool",
-        model_call_id="local",
-        proposal_id="work",
-        execution_id=start.execution_id,
         received_at=receipt_time,
         result="Local tool output",
         outcome=outcomes[2],
@@ -310,6 +310,13 @@ def test_nested_branch_sequences_preserve_domain_invariants(
     remaining = {"probe", "peer", "tool"}
     for name in order:
         remaining.remove(name)
+        expected = sequence.calls[name]
+        if name != "tool" and results[name].outcome == "succeeded" and expected.start is None:
+            model_start = CallStartedEvent(session_id="session", call_id=name)
+            sequence.accept(
+                model_start,
+                {name: replace(expected, status="executing", start=model_start)},
+            )
         updates = {
             name: replace(sequence.calls[name], status="completed", result=results[name]),
             "root": replace(sequence.calls["root"], waiting=bool(remaining)),
@@ -324,10 +331,22 @@ def test_nested_branch_sequences_preserve_domain_invariants(
             sequence.reject(replace(start, event_id="repeated-start"))
 
         if name == "probe":
+            if sequence.calls["local"].start is None:
+                model_start = CallStartedEvent(session_id="session", call_id="local")
+                sequence.accept(
+                    model_start,
+                    {
+                        "local": replace(
+                            sequence.calls["local"], status="executing", start=model_start
+                        )
+                    },
+                )
             local_result = finish_model(
                 requests["local"],
                 event_id="result-local",
-                tool_calls=(ToolProposal(proposal_id="work", name="read", arguments={"key": "a"}),),
+                tool_calls=(
+                    ModelToolCall(tool_call_id="work", name="read", arguments={"key": "a"}),
+                ),
             )
             sequence.accept(
                 local_result,
@@ -349,28 +368,34 @@ def test_nested_branch_sequences_preserve_domain_invariants(
                     )
                 },
             )
-            sequence.reject(
-                replace(tool_result, outcome="succeeded", execution_id=None, received_at=None)
-            )
+            sequence.reject(replace(tool_result, outcome="succeeded", received_at=None))
             sequence.accept(
                 start,
                 {
                     "tool": replace(
                         sequence.calls["tool"],
                         status="executing",
-                        execution_id=start.execution_id,
+                        start=start,
                     )
                 },
             )
-            sequence.reject(replace(tool_result, execution_id="wrong-start"))
-            sequence.reject(replace(tool_result, proposal_id="wrong-proposal"))
+            sequence.reject(replace(tool_result, call_id="wrong-call"))
+            sequence.reject(replace(tool, event_id="changed-origin", arguments={"key": "other"}))
 
     assert not sequence.calls["root"].waiting
     assert sequence.session.next_request() == requests["root"]
+    assert prepare_model_input(requests["root"], sequence.session, ()).events == (message,)
+    for name in ("local", "peer", "probe"):
+        model_input = prepare_model_input(requests[name], sequence.session, ())
+        assert model_input.events == () and model_input.prompt == requests[name].prompt
+    if outcomes[3] == "succeeded" and sequence.calls["root"].start is None:
+        model_start = CallStartedEvent(session_id="session", call_id="root")
+        sequence.accept(
+            model_start,
+            {"root": replace(sequence.calls["root"], status="executing", start=model_start)},
+        )
     result = finish_model(requests["root"], event_id="result-root", outcome=outcomes[3])
-    sequence.accept(
-        result, {"root": replace(sequence.calls["root"], status="completed", result=result)}
-    )
+    sequence.accept(result, {}, quiescent=True)
     sequence.reject(
         replace(
             result,
@@ -382,8 +407,4 @@ def test_nested_branch_sequences_preserve_domain_invariants(
             ),
         )
     )
-    assert prepare_model_input(requests["root"], sequence.session, ()).events == (message,)
-    for name in ("local", "peer", "probe"):
-        model_input = prepare_model_input(requests[name], sequence.session, ())
-        assert model_input.events == () and model_input.prompt == requests[name].prompt
-    assert sequence.session.tool_proposals() == ()
+    assert sequence.session.calls == {} and result.tool_calls == ()

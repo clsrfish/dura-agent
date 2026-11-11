@@ -91,7 +91,7 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
         for call in waiting["active_calls"]
         if call["kind"] == "tool" and call["start"] is not None
     )
-    execution_id = inquiry["start"]["record"]["fields"]["execution_id"]
+    assert inquiry["start"]["record"]["fields"]["call_id"] == inquiry["call_id"]
     request = session().calls[inquiry["call_id"]].request
     assert request.name == "inquire" and request.origin.key == "approval"
     assert "add" in request.arguments["prompt"]
@@ -117,7 +117,6 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
         "receipt",
         "approval",
         inquiry["call_id"],
-        execution_id,
         json.dumps({"answer": json.loads(answer)}),
         factory="duraagent.harness.extensions.builtin:builtin",
         expected=1,
@@ -128,7 +127,6 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
         "receipt",
         "approval",
         inquiry["call_id"],
-        execution_id,
         json.dumps({"answer": json.loads(answer)}),
     )
     assert completed["state"] == "idle" and completed["active_calls"] == []
@@ -138,11 +136,15 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
         ["model", "tool", "model"] if approved else ["model", "model"]
     )
     assert calls[0]["pid"] != calls[-1]["pid"]
+    settled = session()
+    assert settled.quiescent and settled.calls == {}
+    requests = {
+        event.call_id: event for event in settled.history if isinstance(event, ToolCallRequestEvent)
+    }
     tool_results = [
         event
         for event in session().history
-        if isinstance(event, ToolResultEvent)
-        and session().calls[event.call_id].request.name == "add"
+        if isinstance(event, ToolResultEvent) and requests[event.call_id].name == "add"
     ]
     assert len(tool_results) == 1
     assert tool_results[0].outcome == ("succeeded" if approved else "failed")
@@ -161,7 +163,11 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
         isinstance(event, CallStartedEvent) and event.result_spec is not None
         for event in session().history
     ) == 1 + int(approved)
-    accepted_answer = session().calls[inquiry["call_id"]].result
+    accepted_answer = next(
+        event
+        for event in settled.history
+        if isinstance(event, ToolResultEvent) and event.call_id == inquiry["call_id"]
+    )
     assert accepted_answer.result == {"answer": json.loads(answer)}
 
     before = session().history
@@ -173,7 +179,6 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
         "receipt",
         "approval",
         inquiry["call_id"],
-        execution_id,
         json.dumps({"answer": json.loads(answer)}),
     )
     assert duplicate["admission"]["created"] is False
@@ -193,7 +198,6 @@ def test_approval_is_scoped_to_each_tool_call_not_the_whole_session(application)
         "receipt",
         "approval",
         first_question["call_id"],
-        first_question["start"]["record"]["fields"]["execution_id"],
         '{"answer":true}',
     )
     second = command("send", "approval", "Second addition", "--input-id", "second", expected=3)
@@ -208,7 +212,6 @@ def test_approval_is_scoped_to_each_tool_call_not_the_whole_session(application)
         "receipt",
         "approval",
         second_question["call_id"],
-        second_question["start"]["record"]["fields"]["execution_id"],
         '{"answer":true}',
     )
     history = session().history
@@ -224,5 +227,6 @@ def test_approval_is_scoped_to_each_tool_call_not_the_whole_session(application)
         if isinstance(event, ToolCallRequestEvent) and event.name == "add"
     ]
     assert len(requests) == 2 and requests[0].call_id != requests[1].call_id
-    assert requests[0].proposal_id == requests[1].proposal_id == "addition"
+    assert requests[0].origin.key == requests[1].origin.key == "addition"
+    assert requests[0].origin.call_id != requests[1].origin.call_id
     assert [item["kind"] for item in effects()].count("tool") == 2

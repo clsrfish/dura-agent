@@ -5,9 +5,9 @@ import pytest
 from duraagent.harness.domain import (
     CallStartedEvent,
     ModelCallRequestEvent,
+    ModelToolCall,
     Session,
     ToolCallRequestEvent,
-    ToolProposal,
     ToolResponse,
     ToolResultEvent,
 )
@@ -71,7 +71,7 @@ def test_invalid_derivation_cannot_enter_history(policy_session, fault):
 @pytest.mark.diagram("harness/domain/derivation.sequence:reuse")
 @pytest.mark.parametrize("completed", [False, True])
 def test_same_position_reuses_same_work_and_rejects_changed_input(
-    policy_session, finish_model, completed
+    policy_session, start_model, finish_model, completed
 ):
     """Given a recorded position, when re-entered, then reuse identity and reject different work."""
     session, source = policy_session
@@ -80,7 +80,7 @@ def test_same_position_reuses_same_work_and_rejects_changed_input(
     )
     session = session.accept(first)
     if completed:
-        session = session.accept(finish_model(first))
+        session = session.accept(start_model(first), finish_model(first))
     session = Session.replay(session.history)
     repeated = session.calls[source.call_id].derive(
         ModelCallRequestEvent(session_id="session", prompt="Check"), point="policy", key="check"
@@ -125,13 +125,12 @@ def test_local_keys_are_scoped_by_processing_point(make_session):
     "harness/domain/call.state:blocking",
     "harness/execution/call-execution.activity:blocking",
     "harness/domain/session-progress.activity:select",
-    "harness/domain/session-progress.activity:progress",
     "harness/domain/session-progress.activity:blocked",
 )
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("outcome", ["succeeded", "failed"])
 def test_requests_alone_block_source_until_all_results_exist(
-    policy_session, finish_model, reverse, outcome
+    policy_session, start_model, finish_model, reverse, outcome
 ):
     """Given two derived requests and no wait Event, when results arrive, then derive blocking."""
     session, source = policy_session
@@ -149,25 +148,28 @@ def test_requests_alone_block_source_until_all_results_exist(
     for index, request in enumerate(reversed(requests) if reverse else requests):
         with pytest.raises(ValueError):
             session.accept(finish_model(source))
-        session = Session.replay(session.accept(finish_model(request, outcome=outcome)).history)
+        session = Session.replay(
+            session.accept(start_model(request), finish_model(request, outcome=outcome)).history
+        )
         assert session.calls[source.call_id].waiting == (index == 0)
     assert session.calls[source.call_id].result is None
     assert session.calls[source.call_id].status == "before"
     assert session.active_call.request == source
-    assert session.accept(finish_model(source)).calls[source.call_id].status == "completed"
+    settled = session.accept(start_model(source), finish_model(source))
+    assert settled.quiescent and settled.calls == {}
 
 
 @pytest.mark.spec("DEP-002", "DEP-003", "DEP-004")
-@pytest.mark.diagram("harness/domain/session-progress.activity:return")
+@pytest.mark.diagram("harness/domain/session-progress.activity:session")
 def test_partial_registration_can_be_reconstructed_without_skipping_remaining_work(
-    policy_session, finish_model
+    policy_session, start_model, finish_model
 ):
     """Given one recorded request, when re-entered, then reuse it and register remaining work."""
     session, source = policy_session
     first = session.calls[source.call_id].derive(
         ModelCallRequestEvent(session_id="session", prompt="First"), point="policy", key="first"
     )
-    session = Session.replay(session.accept(first, finish_model(first)).history)
+    session = Session.replay(session.accept(first, start_model(first), finish_model(first)).history)
     repeated = session.calls[source.call_id].derive(
         ModelCallRequestEvent(session_id="session", prompt="First"), point="policy", key="first"
     )
@@ -198,7 +200,11 @@ def test_stale_before_derivation_is_rejected_after_source_advances(
         session = session.accept(finish_model(source))
     with pytest.raises(ValueError):
         session.accept(request)
-    assert session.calls[source.call_id].derived == ()
+    assert request not in session.history
+    if status == "executing":
+        assert session.calls[source.call_id].derived == ()
+    else:
+        assert session.calls == {}
 
 
 @pytest.mark.spec("DEP-002", "DEP-003", "DEP-004", "CAL-002", "CAL-005", "MOD-002")
@@ -207,25 +213,25 @@ def test_stale_before_derivation_is_rejected_after_source_advances(
     "harness/domain/session-progress.activity:proposals",
     "harness/domain/session-progress.activity:conversation",
 )
-def test_model_result_derives_multiple_tools_without_reopening_source(make_session, finish_model):
+def test_model_result_derives_multiple_tools_without_reopening_source(
+    make_session, start_model, finish_model
+):
     """Given completed model output, when its tools are accepted, then retain source completion."""
     model = ModelCallRequestEvent(session_id="session")
     proposals = tuple(
-        ToolProposal(proposal_id=key, name="read", arguments={"key": key}) for key in ("a", "b")
+        ModelToolCall(tool_call_id=key, name="read", arguments={"key": key}) for key in ("a", "b")
     )
     result = finish_model(model, tool_calls=proposals)
-    session = make_session(model, result)
+    session = make_session(model, start_model(model), result)
     for proposal in proposals:
         tool = session.calls[model.call_id].derive(
             ToolCallRequestEvent(
                 session_id="session",
                 name=proposal.name,
                 arguments=proposal.arguments,
-                model_call_id=model.call_id,
-                proposal_id=proposal.proposal_id,
             ),
             point="result",
-            key=proposal.proposal_id,
+            key=proposal.tool_call_id,
         )
         session = Session.replay(session.accept(tool).history)
         assert tool.origin.status == "completed"
@@ -239,15 +245,15 @@ def test_model_result_derives_multiple_tools_without_reopening_source(make_sessi
 
 @pytest.mark.spec("DEP-002", "DEP-003", "CAL-005", "MOD-001")
 @pytest.mark.diagram(
-    "harness/domain/session-progress.activity:return",
+    "harness/domain/session-progress.activity:session",
     "harness/domain/session-progress.activity:select",
     "harness/domain/derivation.sequence:acceptance",
     "harness/domain/derivation.sequence:result",
     "harness/domain/derivation.sequence:return",
 )
 @pytest.mark.parametrize("position", ["before", "executing"])
-def test_local_model_tool_proposals_inherit_the_processing_recipient(
-    policy_session, finish_model, position
+def test_local_model_model_tool_calls_inherit_the_processing_recipient(
+    policy_session, start_model, finish_model, position
 ):
     """Given local model proposals, when tools finish, then resume only the original recipient."""
     from duraagent.harness.domain import CallStartedEvent
@@ -266,10 +272,10 @@ def test_local_model_tool_proposals_inherit_the_processing_recipient(
     result = finish_model(
         model,
         tool_calls=(
-            ToolProposal(proposal_id="inspect-file", name="read", arguments={"path": "a"}),
+            ModelToolCall(tool_call_id="inspect-file", name="read", arguments={"path": "a"}),
         ),
     )
-    session = Session.replay(session.accept(result).history)
+    session = Session.replay(session.accept(start_model(model), result).history)
     assert session.calls[model.call_id].status == "completed"
     assert not session.calls[model.call_id].waiting
     assert session.calls[source.call_id].waiting
@@ -285,8 +291,6 @@ def test_local_model_tool_proposals_inherit_the_processing_recipient(
             ToolResultEvent(
                 session_id="session",
                 call_id=tool.call_id,
-                model_call_id=model.call_id,
-                proposal_id="inspect-file",
                 outcome="failed",
                 result="File unavailable",
             )
@@ -305,7 +309,7 @@ def test_local_model_tool_proposals_inherit_the_processing_recipient(
 )
 @pytest.mark.parametrize("kind", ["model", "tool"])
 def test_executing_tool_derives_work_without_another_start(
-    tool_session, finish_model, receipt_time, kind
+    tool_session, start_model, finish_model, receipt_time, kind
 ):
     """Given an assigned tool, when derived work completes, then retain execution and start."""
     session, source, start = tool_session
@@ -320,7 +324,7 @@ def test_executing_tool_derives_work_without_another_start(
     assert session.calls[source.call_id].status == "executing"
     assert session.calls[source.call_id].waiting
     if kind == "model":
-        session = session.accept(finish_model(request))
+        session = session.accept(start_model(request), finish_model(request))
     else:
         delivery = CallStartedEvent(
             session_id="session",
@@ -328,14 +332,13 @@ def test_executing_tool_derives_work_without_another_start(
             result_spec=ToolResultSpec(),
         )
         session = session.accept(delivery)
-        session = session.accept_tool_response(
+        session = session.accept(
             ToolResponse(
                 session_id="session",
                 call_id=request.call_id,
-                execution_id=delivery.execution_id,
                 result="inspected",
                 received_at=receipt_time,
-            )
+            ).final_result()
         )
     call = Session.replay(session.history).calls[source.call_id]
     assert not call.waiting and call.status == "executing"
@@ -350,12 +353,18 @@ def test_executing_tool_derives_work_without_another_start(
     "harness/domain/call.state:final",
     "harness/execution/call-execution.activity:delivery",
 )
-def test_completed_status_requires_a_final_result(make_session, finish_model):
+def test_completed_status_requires_a_final_result(policy_session, finish_model):
     """Given a started Call, when a result is accepted, then and only then it is completed."""
     from duraagent.harness.domain import CallStartedEvent
 
-    request = ModelCallRequestEvent(session_id="session")
-    session = make_session(request)
+    session, source = policy_session
+    request = session.derive_call(
+        source.call_id,
+        ModelCallRequestEvent(session_id="session", prompt="Inspect"),
+        point="policy",
+        key="inspect",
+    )
+    session = session.accept(request)
     assert session.calls[request.call_id].status == "before"
     session = session.accept(CallStartedEvent(session_id="session", call_id=request.call_id))
     assert session.calls[request.call_id].status == "executing"
@@ -368,7 +377,7 @@ def test_completed_status_requires_a_final_result(make_session, finish_model):
         session.accept(finish_model(request))
 
 
-@pytest.mark.spec("DEP-006", "POL-001", "SES-002", "SES-004")
+@pytest.mark.spec("DEP-006", "EXT-008", "SES-002", "SES-004")
 @pytest.mark.diagram("harness/execution/call-execution.activity:reject")
 def test_source_failure_abandons_only_undelivered_blocking_work(policy_session, finish_model):
     """Given queued blocking work, when its source fails, then only caused failure can settle it."""
@@ -388,8 +397,7 @@ def test_source_failure_abandons_only_undelivered_blocking_work(policy_session, 
         session.accept(source_failure, finish_model(request))
     with pytest.raises(ValueError):
         session.accept(source_failure, finish_model(request, outcome="failed"))
-    session = session.accept(
-        source_failure,
-        finish_model(request, outcome="failed", causation_id=source_failure.event_id),
-    )
-    assert all(call.result.outcome == "failed" for call in session.calls.values())
+    caused = finish_model(request, outcome="failed", causation_id=source_failure.event_id)
+    session = session.accept(source_failure, caused)
+    assert session.calls == {} and session.quiescent
+    assert session.history[-2:] == (source_failure, caused)

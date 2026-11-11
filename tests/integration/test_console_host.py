@@ -13,7 +13,7 @@ import pytest
 
 import duraagent.harness.extensions.arithmetic as arithmetic_extension
 from duraagent.clients.cli import console
-from duraagent.harness.domain import ToolProposal
+from duraagent.harness.domain import ModelToolCall
 from duraagent.harness.runtime import ModelResponse
 from duraagent.harness.testing import MockModelProvider
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
@@ -124,11 +124,11 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
         initialized.append(store.path)
         await initialize(store)
 
-    async def controlled_add(arguments):
+    async def controlled_add(arguments, *, session_id, call_id):
         effects.append((arguments.left, arguments.right))
         entered.set()
         await release.wait()
-        return await add(arguments)
+        return await add(arguments, session_id=session_id, call_id=call_id)
 
     monkeypatch.setattr(SqliteStore, "initialize", initialize_store)
     monkeypatch.setattr(arithmetic_extension, "add", controlled_add)
@@ -140,8 +140,8 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
                     call_id="template",
                     content="",
                     tool_calls=(
-                        ToolProposal(
-                            proposal_id="one",
+                        ModelToolCall(
+                            tool_call_id="one",
                             name="add",
                             arguments={"left": 2, "right": 3},
                         ),
@@ -192,7 +192,6 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
         connections["left"].submit_tool_result(
             session_id="same",
             call_id=left_inquiry["call_id"],
-            execution_id=left_inquiry["start"]["record"]["fields"]["execution_id"],
             result={"answer": True},
         )
     )
@@ -210,7 +209,6 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
         connections,
         commands(
             f"right receipt same {right_inquiry['call_id']} "
-            f"{right_inquiry['start']['record']['fields']['execution_id']} "
             """'{"answer":false}'""",
             "quit",
         ),
@@ -225,6 +223,34 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
     assert effects == [(2, 3)]
     assert len(initialized) == 2 and len(set(initialized)) == 2
     assert [len(provider.requests) for provider in providers] == [2, 2]
+
+
+async def test_provider_failure_over_http_keeps_console_and_host_available(
+    tmp_path, monkeypatch, capsys, network_hosts
+):
+    failure = RuntimeError("Provider rejected request")
+    provider = MockModelProvider([failure])
+    monkeypatch.setattr(shared_runtime, "CopilotProvider", lambda: provider)
+    connections = await network_hosts({"left": tmp_path})
+    await console.run(
+        connections,
+        commands(
+            "left create same --model github_copilot/model",
+            "left send same message --input-id first",
+            "left status same",
+            "quit",
+        ),
+    )
+    output = capsys.readouterr()
+    assert "error: HTTP 500: Internal service failure" in output.err
+    assert str(failure) not in output.err
+    decoder = json.JSONDecoder()
+    _, end = decoder.raw_decode(output.out.lstrip())
+    inspected = json.loads(output.out.lstrip()[end:])
+    assert inspected == await connections["left"].status(session_id="same")
+    assert inspected["latest_model_result"]["outcome"] == "failed"
+    assert inspected["latest_model_result"]["error"] == str(failure)
+    assert len(provider.requests) == 1
 
 
 @pytest.fixture

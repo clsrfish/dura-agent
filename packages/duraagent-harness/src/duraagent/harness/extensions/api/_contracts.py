@@ -9,7 +9,8 @@ from duraagent.harness.domain._validation import Json, finite_json, nonblank
 from duraagent.harness.domain.value_objects import ToolDefinition, ToolResultSpec
 
 if TYPE_CHECKING:
-    from duraagent.harness.runtime._contracts import CallContext, Decision
+    from duraagent.harness.domain import Session
+    from duraagent.harness.runtime._contracts import Decision, ExecutionPoint, Report
 
 
 class Interceptor(Protocol):
@@ -18,10 +19,16 @@ class Interceptor(Protocol):
     phases: tuple[str, ...]
     binding: dict[str, Json]
 
-    async def intercept(self, context: CallContext) -> Decision: ...
+    async def intercept(
+        self, session: Session, call_id: str, point: ExecutionPoint, *, report: Report | None = None
+    ) -> Decision: ...
 
 
-type Wrapper = Callable[[object, Callable[[object], Awaitable[object]]], Awaitable[object]]
+type Wrapper = Callable[..., Awaitable[object]]
+
+
+class ToolHandler[T](Protocol):
+    async def __call__(self, arguments: T, *, session_id: str, call_id: str) -> Json: ...
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -43,7 +50,7 @@ class ExtensionSpec:
 class BoundTool[T]:
     definition: ToolDefinition
     arguments_type: type[T]
-    handler: Callable[[T], Awaitable[Json]] | None = None
+    handler: ToolHandler[T] | None = None
     prepare: Callable[[T], Awaitable[ToolResultSpec]] | None = None
 
     def __post_init__(self):

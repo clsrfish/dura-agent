@@ -6,22 +6,17 @@ import pytest
 from duraagent.harness.domain import (
     ModelCallRequestEvent,
     ModelResultEvent,
+    ModelToolCall,
     ResumeRequestedEvent,
-    Session,
     SessionChoices,
-    SessionCreatedEvent,
-    ToolProposal,
 )
 from duraagent.harness.extensions.api import (
     CallContributions,
     Extension,
-    InterceptorBinding,
-    SessionBinding,
 )
 from duraagent.harness.extensions.arithmetic import arithmetic
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import Await, ModelResponse, create_runtime
-from duraagent.harness.runtime._execution import SessionExecution
 from duraagent.harness.testing import MockModelProvider
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 
@@ -31,7 +26,9 @@ def response(content="", *, tool=False):
         session_id="template",
         call_id="template",
         content=content,
-        tool_calls=(ToolProposal(proposal_id="add", name="add", arguments={"left": 2, "right": 3}),)
+        tool_calls=(
+            ModelToolCall(tool_call_id="add", name="add", arguments={"left": 2, "right": 3}),
+        )
         if tool
         else (),
     )
@@ -44,27 +41,31 @@ async def test_wrapper_points_keep_same_keys_and_results_independent_across_rest
     visits = []
 
     def wrapper(index):
-        async def execute(context, call_next):
-            if isinstance(context.request, ModelCallRequestEvent) and context.request.prompt:
-                return await call_next(context)
-            point = f"checks:{family}_call:wrap:{index}"
-            assert context.point == point
-            visits.append((point, tuple(call.request.origin.point for call in context.derived)))
-            if not context.derived:
+        async def execute(session, call_id, point, call_next):
+            call = session.call(call_id)
+            if isinstance(call.request, ModelCallRequestEvent) and call.request.prompt:
+                return await call_next()
+            name = f"checks:{family}_call:wrap:{index}"
+            assert point.point == name
+            derived = call.received(point.point)
+            visits.append((name, tuple(item.request.origin.point for item in derived)))
+            if not derived:
                 return Await(
                     calls=(
-                        context.derive(
+                        session.derive_call(
+                            call_id,
                             ModelCallRequestEvent(
-                                session_id=context.session_id, prompt=f"check-{index}"
+                                session_id=session.session_id, prompt=f"check-{index}"
                             ),
                             key="check",
+                            point=point.point,
                         ),
                     )
                 )
-            assert len(context.derived) == 1
-            assert context.derived[0].request.origin.point == point
-            assert context.derived[0].result.content == f"result-{index}"
-            return await call_next(context)
+            assert len(derived) == 1
+            assert derived[0].request.origin.point == name
+            assert derived[0].result.content == f"result-{index}"
+            return await call_next()
 
         return execute
 
@@ -99,12 +100,14 @@ async def test_wrapper_points_keep_same_keys_and_results_independent_across_rest
     assert session.next_request() is None
     assert len(provider.requests) == (3 if family == "model" else 4)
     derived = [
-        call
-        for call in session.calls.values()
-        if call.request.origin is not None and call.request.origin.status == "executing"
+        event
+        for event in session.history
+        if isinstance(event, ModelCallRequestEvent)
+        and event.origin is not None
+        and event.origin.status == "executing"
     ]
-    assert len(derived) == 2 and all(call.finished for call in derived)
-    assert {call.request.origin.point for call in derived} == {
+    assert len(derived) == 2 and session.calls == {} and session.quiescent
+    assert {request.origin.point for request in derived} == {
         f"checks:{family}_call:wrap:0",
         f"checks:{family}_call:wrap:1",
     }
@@ -112,10 +115,12 @@ async def test_wrapper_points_keep_same_keys_and_results_independent_across_rest
 
 
 async def test_wrapper_cannot_impersonate_another_bound_point(tmp_path):
-    async def impersonate(context, call_next):
-        request = context.derive(
-            ModelCallRequestEvent(session_id=context.session_id, prompt="Inspect"),
+    async def impersonate(session, call_id, point, call_next):
+        request = session.derive_call(
+            call_id,
+            ModelCallRequestEvent(session_id=session.session_id, prompt="Inspect"),
             key="check",
+            point=point.point,
         )
         return Await(
             calls=(
@@ -126,8 +131,8 @@ async def test_wrapper_cannot_impersonate_another_bound_point(tmp_path):
             )
         )
 
-    async def next_wrapper(context, call_next):
-        return await call_next(context)
+    async def next_wrapper(session, call_id, point, call_next):
+        return await call_next()
 
     extension = Extension(
         id="checks",
@@ -143,11 +148,14 @@ async def test_wrapper_cannot_impersonate_another_bound_point(tmp_path):
     )
     await runtime.initialize()
     await runtime.submit_message(session_id="session", content="Work")
-    with pytest.raises(ValueError, match="bound processing point"):
+    with pytest.raises(ValueError, match="bound processing coordinates"):
         await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
-    assert len(session.calls) == 1
-    assert next(iter(session.calls.values())).outcome == "failed"
+    assert session.calls == {}
+    assert (
+        next(event for event in session.history if isinstance(event, ModelResultEvent)).outcome
+        == "failed"
+    )
 
 
 async def test_approval_works_with_an_explicit_inquiry_capability_selection(tmp_path):
@@ -172,7 +180,6 @@ async def test_approval_works_with_an_explicit_inquiry_capability_selection(tmp_
     await runtime.submit_tool_result(
         session_id="session",
         call_id=inquiry.request.call_id,
-        execution_id=inquiry.start.execution_id,
         result={"answer": True},
     )
     await runtime.run(session_id="session")
@@ -183,59 +190,3 @@ async def test_approval_works_with_an_explicit_inquiry_capability_selection(tmp_
         getattr(event, "call_id", None) != inquiry.request.call_id
         for event in provider.requests[-1].events
     )
-
-
-def test_failure_plan_follows_recipients_through_completed_producers():
-    root = ModelCallRequestEvent(session_id="session")
-    session = Session.replay(
-        (
-            SessionCreatedEvent(
-                session_id="session",
-                binding=SessionBinding(
-                    interceptors=tuple(
-                        InterceptorBinding(
-                            hook=f"{kind}_call", id="policy", version="1", phases=("before",)
-                        )
-                        for kind in ("model", "tool")
-                    )
-                ),
-            ),
-            root,
-        )
-    )
-    local = session.call(root.call_id).derive(
-        ModelCallRequestEvent(session_id="session", prompt="Inspect"),
-        point="policy",
-        key="local",
-    )
-    local_result = ModelResultEvent(
-        session_id="session",
-        call_id=local.call_id,
-        content="",
-        tool_calls=(ToolProposal(proposal_id="read", name="read", arguments={}),),
-    )
-    session = session.accept(local, local_result)
-    tool = session.next_request()
-    session = session.accept(tool)
-    nested = session.call(tool.call_id).derive(
-        ModelCallRequestEvent(session_id="session", prompt="Check"),
-        point="policy",
-        key="nested",
-    )
-    session = session.accept(nested)
-    failures = SessionExecution._failures(session, root.call_id, "Rejected")
-    assert tuple(event.call_id for event in failures) == (
-        root.call_id,
-        tool.call_id,
-        nested.call_id,
-    )
-    assert failures[1].causation_id == failures[0].event_id
-    assert failures[2].causation_id == failures[1].event_id
-    history = session.history
-    with pytest.raises(ValueError, match="same batch"):
-        session.accept(*failures[:-1])
-    assert session.history == history
-    finished = session.accept(*failures)
-    assert all(call.finished for call in finished.calls.values())
-    assert finished.call(local.call_id).result == local_result
-    assert finished.call(tool.call_id).result.model_call_id == local.call_id

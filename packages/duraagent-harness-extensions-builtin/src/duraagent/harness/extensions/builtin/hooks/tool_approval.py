@@ -2,9 +2,9 @@
 
 import json
 
-from duraagent.harness.domain import ToolCallRequestEvent, ToolResultEvent
+from duraagent.harness.domain import Session, ToolCallRequestEvent, ToolResponse, ToolResultEvent
 from duraagent.harness.extensions.api import Json
-from duraagent.harness.runtime import Await, CallContext, Continue, Reject
+from duraagent.harness.runtime import Await, Continue, ExecutionPoint, ModelResponse, Reject
 
 
 class ToolApproval:
@@ -16,16 +16,25 @@ class ToolApproval:
         self._require_approval = require_approval
         self.binding: dict[str, Json] = {"require_approval": list(require_approval)}
 
-    async def intercept(self, context: CallContext) -> Continue | Reject | Await:
-        request = context.request
+    async def intercept(
+        self,
+        session: Session,
+        call_id: str,
+        point: ExecutionPoint,
+        *,
+        report: ModelResponse | ToolResponse | None = None,
+    ) -> Continue | Reject | Await:
+        call = session.call(call_id)
+        request = call.request
         if not isinstance(request, ToolCallRequestEvent):
             raise ValueError("Tool approval requires a Tool Call")
         if request.name not in self._require_approval:
             return Continue()
 
-        inquiry_request = context.derive(
+        inquiry_request = session.derive_call(
+            call_id,
             ToolCallRequestEvent(
-                session_id=context.session_id,
+                session_id=session.session_id,
                 name="inquire",
                 arguments={
                     "prompt": (
@@ -36,9 +45,14 @@ class ToolApproval:
                 },
             ),
             key="approval",
+            point=point.point,
         )
         inquiry = next(
-            (call for call in context.derived if call.request.call_id == inquiry_request.call_id),
+            (
+                item
+                for item in call.received(point.point)
+                if item.request.call_id == inquiry_request.call_id
+            ),
             None,
         )
         if inquiry is None or inquiry.result is None:

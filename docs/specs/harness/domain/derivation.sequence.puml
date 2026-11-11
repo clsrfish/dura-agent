@@ -12,9 +12,9 @@ end box
 
 ' @contract ownership CAL-001 SES-004
 Caller -> Session : ""Session.replay(history)""
-Session --> Caller : accepted aggregate snapshot
+Session --> Caller : immutable aggregate version with materialized current work
 Caller -> Session : ""Session.call(source_call_id)""
-Session --> Caller : source: ToolCall selected by accepted request;\nno aggregate reconstruction
+Session --> Caller : owned source: ToolCall in this version;\nno historical event-wrapper reconstruction
 ' @contract-end
 ' @contract proposal DEP-001 DEP-002
 Caller -> Source : ""ToolCall.derive(model_request, P, K)""
@@ -31,9 +31,9 @@ Caller -> Session : ""Session.accept(request_M)""
 Session --> Caller : new Session; source has ""ToolCall.waiting"" = true\nand unchanged ""ToolCall.status""
 ' @contract-end
 ' @contract result DEP-002 DEP-003
-Caller -> Session : ""Session.accept(model_final)"", with ""ModelResultEvent.tool_calls""
+Caller -> Session : ""Session.accept(model_start, model_final)"", with ""ModelResultEvent.tool_calls""
 Session --> Caller : model has ""ModelCall.status"" = completed;\nsource still has ""ToolCall.waiting"" = true
-Caller -> Model : ""ModelCall.derive(tool_request, result, proposal_id)""
+Caller -> Model : ""ModelCall.derive(tool_request, result, tool_call_id)""
 Model --> Caller : request T: ToolCallRequestEvent;\nT inherits ""ModelCall.recipient""
 Caller -> Session : ""Session.accept(request_T)""
 Session --> Caller : new ""Session.calls"" includes T;\nM stays completed, S stays waiting
@@ -47,7 +47,7 @@ Caller -> Session : ""Session.accept(tool_final)"" before delivery;\n""FinalResu
 Session --> Caller : new Session; source has ""ToolCall.waiting"" = false;\nmodel keeps ""ModelCall.status"" = completed
 Caller -> Source : ""ToolCall.received(P)""
 Source -> Session : ""Session.received_calls(source_call_id, P)""
-Session --> Source : owned Call views addressed to this processing point
+Session --> Source : current-work entities addressed to this processing point
 Source --> Caller : M and T with ""ModelCall.result"" and ""ToolCall.result"";\nboth addressed to (S, status, P)
 note over Session, Source
   These results do not start a conversation continuation.
@@ -66,10 +66,12 @@ Source --> Caller : original ""ModelCall.request"" M, not a new identity
 alt Started addressed work, including through queued intermediaries
   Caller -> Session : ""Session.accept(source_failure)""
   Session --> Caller : reject whole batch; ""Session.history"" unchanged
-else Unmaterialized local Model Tool proposals
+else Unmaterialized tool calls from local model output
   Caller -> Session : ""Session.accept(source_failure)""
   Session --> Caller : reject; first materialize ""ModelResultEvent.tool_calls""
 else Only registered, undispatched work remains
+  Caller -> Session : ""Session.failure_results(source_call_id, reason)""
+  Session --> Caller : proposed source and causal failures; history unchanged
   Caller -> Session : ""Session.accept(source_failure, caused_failures)""
   Session --> Caller : complete source and queued recipients atomically;\nomitted or wrongly caused closures reject the whole batch
 end
@@ -80,7 +82,8 @@ legend bottom
   Call lifelines denote logical identities across aggregate snapshots.
   Member definitions: domain/model.class and domain/records.class.
   Source is ToolCall and model is ModelCall.
-  Call views have no independent mutable state, inbox or repository.
+  Entity state is part of its immutable aggregate version, not a second event interpreter.
+  At whole-segment quiescence the entities retire; their facts remain in Session history.
   This example uses a ToolCall source; ModelCall sources follow the same Session routing rules.
 endlegend
 @enduml

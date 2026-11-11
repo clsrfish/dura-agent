@@ -12,7 +12,7 @@ if (""TurnState.exhausted""?) then (yes)
 endif
 ' @contract-end
 ' @contract inputs RUN-001 EVT-003
-:Read ""RuntimeStore.pending_inputs(session_id)"";\n""SessionExecution._commit(session, ordinary_inputs)"" before selecting work;
+:Read ""RuntimeStore.pending_inputs(session_id)"";\napply processing decisions and acknowledge ordinary inputs atomically;\ntheir facts are already in Session history, never append them twice;
 :Keep Report-carrying Input events for ""SessionExecution._advance(session, call)"";
 ' @contract-end
 ' @contract selection RUN-006
@@ -25,7 +25,7 @@ while (""TurnState.operations"" below the limit in ""Session.config""\nor ""Turn
     stop
   endif
   note right
-    SessionExecution._runnable is true for unstarted/local work.
+    SessionExecution._runnable checks budget, retry arrangement and evidence.
     External work needs RuntimeStore.read_response or a due
     deadline in CallStartedEvent.result_spec.
   end note
@@ -60,6 +60,7 @@ legend bottom
   Each guard reads the previous operation's result; it does not invoke that operation again.
   Domain Session progression decides which Call or proposal comes next.
   This flow owns the per-Session turn, not coordination between Sessions.
-  _advance and _tool handle Policy, invocation, commitment and evidence-based recovery.
+  Runtime idle may retain unfinished work; domain quiescence retires only settled segments.
+  _advance and _tool handle Interceptor, invocation, commitment and evidence-based recovery.
 endlegend
 @enduml

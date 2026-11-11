@@ -9,7 +9,7 @@ import pytest
 
 import duraagent.harness.extensions.arithmetic as arithmetic_extension
 from duraagent.harness.codec import encode_event
-from duraagent.harness.domain import ToolProposal, UserInputEvent
+from duraagent.harness.domain import ModelToolCall, UserInputEvent
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import (
     ModelResponse,
@@ -44,7 +44,7 @@ async def core(tmp_path):
         ("resume", {}),
         ("status", {}),
         ("history", {}),
-        ("submit_tool_result", {"call_id": "call", "execution_id": "start", "result": {}}),
+        ("submit_tool_result", {"call_id": "call", "result": {}}),
     ],
 )
 async def test_missing_session_has_one_protocol_code_on_every_operation(core, method, arguments):
@@ -71,13 +71,11 @@ async def test_missing_session_has_one_protocol_code_on_every_operation(core, me
         ("send", {"content": "work", "input_id": ""}),
         ("resume", {"input_id": ""}),
         ("submit_event", {"event": {}}),
-        ("submit_tool_result", {"call_id": "", "execution_id": "start", "result": "known"}),
-        ("submit_tool_result", {"call_id": "call", "execution_id": "", "result": "known"}),
+        ("submit_tool_result", {"call_id": "", "result": "known"}),
         (
             "submit_tool_result",
             {
                 "call_id": "call",
-                "execution_id": "start",
                 "result": float("inf"),
             },
         ),
@@ -152,7 +150,6 @@ async def test_ingress_does_not_reclassify_corrupt_stored_state(core, monkeypatc
         },
         "submit_tool_result": {
             "call_id": "call",
-            "execution_id": "start",
             "result": {"answer": True},
         },
     }[operation]
@@ -186,7 +183,7 @@ async def test_unknown_execution_has_an_explicit_code(core):
     await endpoint.create(session_id="session", model="github_copilot/model")
     with pytest.raises(RequestError) as caught:
         await endpoint.submit_tool_result(
-            session_id="session", call_id="call", execution_id="not-open", result={"answer": True}
+            session_id="session", call_id="call", result={"answer": True}
         )
     assert caught.value.code == "invalid_request"
     assert await store.pending_inputs(session_id="session") == ()
@@ -292,7 +289,9 @@ async def test_runtime_endpoint_returns_detached_json_data(tmp_path):
                 call_id="template",
                 content="",
                 tool_calls=(
-                    ToolProposal(proposal_id="one", name="add", arguments={"left": 2, "right": 3}),
+                    ModelToolCall(
+                        tool_call_id="one", name="add", arguments={"left": 2, "right": 3}
+                    ),
                 ),
             ),
         ]

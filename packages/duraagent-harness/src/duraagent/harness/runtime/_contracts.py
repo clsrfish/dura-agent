@@ -4,18 +4,13 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol
 
-from duraagent.harness.domain import (
-    CallStartedEvent,
-    ContributedEvent,
-    ModelCall,
-    ToolCall,
-    ToolResponse,
-)
+from duraagent.harness.domain import ToolResponse
 from duraagent.harness.domain._validation import Json, nonblank
 from duraagent.harness.domain.events import CallRequestEvent, Event, new_id
-from duraagent.harness.domain.model_input import ModelInput
 from duraagent.harness.domain.repositories import HistoryEntry
 from duraagent.harness.domain.value_objects import ModelResponse as ModelResponse
+
+from ._model_input import ModelInput
 
 type Report = ModelResponse | ToolResponse
 
@@ -53,40 +48,23 @@ type Decision = Continue | Reject | Await
 
 
 @dataclass(frozen=True, kw_only=True)
-class CallContext:
-    session_id: str
-    request: CallRequestEvent
-    derived: tuple[ModelCall | ToolCall, ...] = ()
-    start: CallStartedEvent | None = None
-    execution_id: str | None = None
-    model_input: ModelInput | None = None
-    result: Report | None = None
-    events: tuple[ContributedEvent, ...] = ()
-    origin_id: str | None = None
-    origin_version: str | None = None
-    phase: str = "before"
-    point: str = "execution"
-    _call: ModelCall | ToolCall | None = field(default=None, repr=False)
+class ExecutionPoint:
+    origin_id: str
+    origin_version: str
+    hook: str
+    phase: str
+    point: str
 
-    def derive(self, request: CallRequestEvent, *, key: str) -> CallRequestEvent:
-        if self._call is None or self.phase == "after":
-            raise ValueError("Derivation requires a bound before or execution point")
-        return self._call.derive(request, point=self.point, key=key)
-
-    def event(self, name: str, value: Json) -> ContributedEvent:
-        if self.origin_id is None or self.origin_version is None:
-            raise ValueError("Only a bound interceptor may propose contributed Events")
-        return ContributedEvent(
-            session_id=self.session_id,
-            call_id=self.request.call_id,
-            origin_id=self.origin_id,
-            origin_version=self.origin_version,
-            hook=f"{self.request.kind}_call",
-            phase=self.phase,
-            name=name,
-            value=value,
-            correlation_id=self.request.correlation_id,
-        )
+    def __post_init__(self):
+        nonblank(self.origin_id, "execution origin")
+        nonblank(self.origin_version, "execution origin version")
+        nonblank(self.point, "execution point")
+        if self.hook not in {"model_call", "tool_call"} or self.phase not in {
+            "before",
+            "execution",
+            "after",
+        }:
+            raise ValueError("Invalid execution point")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -111,6 +89,7 @@ class Admission:
 class StagedResult:
     result_id: str
     response: Report
+    created: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -154,10 +133,6 @@ class InputRejectedError(ValueError):
     """An input conflicts with the accepted execution contract."""
 
 
-class ExecutionNotFoundError(KeyError):
-    """A response references an execution absent from the target Session."""
-
-
 class RunLeaseLostError(RuntimeError):
     """Protected work no longer belongs to this execution attempt."""
 
@@ -166,5 +141,11 @@ class ReceiptPendingError(ValueError):
     """A concurrently admitted receipt must be processed before advancing this Call."""
 
 
+class SessionVersionConflictError(RuntimeError):
+    """Concurrent admission invalidated the candidate aggregate version."""
+
+
 class Provider(Protocol):
-    async def complete(self, context: CallContext) -> ModelResponse | Await: ...
+    async def complete(
+        self, model_input: ModelInput, *, session_id: str, call_id: str
+    ) -> ModelResponse: ...

@@ -10,6 +10,8 @@ skinparam ranksep 40
 ' @models ToolCall Tool Call
 ' @models CallOrigin Derivation
 ' @role Call
+' @role Current work
+' @role Quiescence
 
 class Profile <<value object>> {
   system_prompt: str
@@ -17,10 +19,13 @@ class Profile <<value object>> {
   tools: tuple[str, ...]?
 }
 class Session <<aggregate root>> {
+  session_id: str
+  version: int
   config: SessionChoices
   binding: SessionBinding
-  history: list[Event]
+  history: tuple[Event, ...]
   calls: dict[str, ModelCall | ToolCall]
+  quiescent: bool
   active_call: ModelCall | ToolCall?
   replay(history): Session
   call(call_id): ModelCall | ToolCall
@@ -29,8 +34,8 @@ class Session <<aggregate root>> {
   received_calls(call_id, point?): tuple[ModelCall | ToolCall, ...]
   call_waiting(call_id): bool
   derive_call(call_id, request, point, key): CallRequestEvent
+  failure_results(call_id, reason): tuple[FinalResultEvent, ...]
   accept(events): Session
-  accept_tool_response(response: ToolResponse): Session
   next_request(): CallRequestEvent?
 }
 class ModelCall <<entity>> {
@@ -38,10 +43,11 @@ class ModelCall <<entity>> {
   result: ModelResultEvent?
   {field} start: CallStartedEvent?
   status: str
+  attempt_failure: CallAttemptFailedEvent?
+  retry: CallRetryScheduledEvent?
   waiting: bool
   recipient: tuple[str, str, str]?
   derived: tuple[ModelCall | ToolCall, ...]
-  execution_id: str?
   derive(request, point, key): CallRequestEvent
   received(point): tuple[ModelCall | ToolCall, ...]
 }
@@ -50,10 +56,11 @@ class ToolCall <<entity>> {
   result: ToolResultEvent?
   {field} start: CallStartedEvent?
   status: str
+  attempt_failure: CallAttemptFailedEvent?
+  retry: CallRetryScheduledEvent?
   waiting: bool
   recipient: tuple[str, str, str]?
   derived: tuple[ModelCall | ToolCall, ...]
-  execution_id: str?
   derive(request, point, key): CallRequestEvent
   received(point): tuple[ModelCall | ToolCall, ...]
 }
@@ -67,6 +74,16 @@ class CallOrigin <<value object>> {
 ' @contract profile PRO-001 PRO-002
 Profile ..> Session : supplies initial choices
 ' @contract-end
+' @contract work SES-003 SES-004 SES-005
+Session --> ModelCall : materializes current segment
+Session --> ToolCall : retains completed work until quiescence
+note right of Session
+  Immutable version; nested values and relationships are isolated.
+  At quiescence, retire the current segment's entities together.
+  Preserve the full fact stream, identity uniqueness and input boundaries.
+  Runtime idle and a budget pause do not imply quiescence.
+end note
+' @contract-end
 ' @contract calls CAL-001
 Session "1" *-- "0..*" ModelCall : owns
 Session "1" *-- "0..*" ToolCall : owns
@@ -76,7 +93,6 @@ note bottom of ModelCall
 end note
 note bottom of ToolCall
   Validates tool identity, start and finality,
-  proposal origin, execution identity,
   receipt time, result schema and deadline.
 end note
 ' @contract-end
@@ -87,20 +103,14 @@ CallOrigin ..> ToolCall : source, not owner
 ' @contract blocking DEP-003
 Session ..> CallOrigin : reads source coordinates\nfor waiting and result routing
 ' @contract-end
-' @contract policy POL-001 POL-002
-' @role Policy
-note "Policy interprets local results before execution.\nAfter execution it may only contribute descriptive Events.\nIt is a rule, not a domain class." as PolicyRule
-PolicyRule ..> ModelCall
-PolicyRule ..> ToolCall
-' @contract-end
 
 legend bottom
   ModelCall and ToolCall own their lifecycle rules independently; neither has a Call base.
   Session owns both entities and decides derivation admission, waiting and result routing.
   CallOrigin is provenance carried by a request, not ownership or the source's live status.
-  Each entity reads accepted facts and delegates relationship queries to Session.
-  Neither entity constructs or replays Session.
+  Each entity holds request/start/result state and delegates relationships to its Session version.
+  Querying an entity does not reconstruct an event-fragment wrapper.
   Request, start, result and boundary-value types are expanded in records.class.
-  Class and member names match code; only relevant members are shown.
+  Types and members describe the target contract, not implementation compatibility.
 endlegend
 @enduml

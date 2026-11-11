@@ -5,28 +5,27 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
-from dataclasses import replace
 
 from duraagent.harness.domain import (
+    CallAttemptFailedEvent,
+    CallRetryScheduledEvent,
     CallStartedEvent,
     ContributedEvent,
     ExternalInputEvent,
     ModelCall,
     ModelCallRequestEvent,
     ModelReportedEvent,
-    ModelResultEvent,
     ResumeRequestedEvent,
     Session,
     ToolCall,
     ToolCallRequestEvent,
+    ToolReportedEvent,
     ToolResponse,
-    ToolResultEvent,
     TurnLimitReachedEvent,
     UserInputEvent,
 )
 from duraagent.harness.domain._validation import json_equal, matches_schema, revalidated
 from duraagent.harness.domain.events import CallRequestEvent, Event
-from duraagent.harness.domain.model_input import prepare_model_input
 from duraagent.harness.domain.repositories import HistoryEntry
 from duraagent.harness.domain.value_objects import ToolResultSpec
 from duraagent.harness.extensions.api._composition import Composition
@@ -35,95 +34,65 @@ from duraagent.harness.extensions.api._registry import typed_value
 
 from ._contracts import (
     Await,
-    CallContext,
     Continue,
     Decision,
+    ExecutionPoint,
     ModelResponse,
     Provider,
     ReceiptPendingError,
     Reject,
     Report,
     RunLeaseLostError,
+    SessionVersionConflictError,
     StagedResult,
 )
+from ._model_input import prepare_model_input
 from ._ports import RuntimeStore, ToolExecutions
 
 logger = logging.getLogger(__name__)
 
 
-def _same_context(left: object, right: object) -> bool:
-    if isinstance(left, CallContext) and isinstance(right, CallContext):
-        return (
-            all(
-                json_equal(getattr(left, field), getattr(right, field))
-                for field in (
-                    "session_id",
-                    "request",
-                    "start",
-                    "model_input",
-                    "result",
-                    "events",
-                    "origin_id",
-                    "origin_version",
-                    "phase",
-                    "point",
-                    "execution_id",
-                )
-            )
-            and left.derived == right.derived
-            and left._call == right._call
-        )
-    return left == right
-
-
 async def _invoke(
     context: object,
-    wrappers: tuple[Wrapper, ...] | list[Wrapper],
+    wrappers: list[tuple[str, Wrapper]],
     terminal: Callable[[object], Awaitable[object]],
-    *,
-    points: tuple[str, ...] | list[str] = (),
 ) -> object:
-    if isinstance(context, CallContext) and len(points) != len(wrappers):
-        raise ValueError("Every Call wrapper requires a bound processing point")
-
     async def step(index: int, current: object) -> object:
         current = deepcopy(current)
-        if isinstance(current, CallContext):
-            point = points[index] if index < len(wrappers) else "execution"
-            if current._call is None:
-                raise ValueError("Call invocation requires its accepted Call")
-            current = replace(current, point=point, derived=current._call.received(point))
         baseline = deepcopy(current)
-        forwarded: list[object] = []
         if index == len(wrappers):
             result = await terminal(current)
         else:
 
             async def call_next(proposed: object) -> object:
-                if not _same_context(proposed, baseline):
+                if not json_equal(proposed, baseline):
                     raise ValueError("Wrapper changed fixed invocation input")
                 result = await step(index + 1, proposed)
-                forwarded.append(result)
                 return result
 
-            result = await wrappers[index](current, call_next)
-        if not _same_context(current, baseline):
+            result = await wrappers[index][1](current, call_next)
+        if not json_equal(current, baseline):
             raise ValueError("Invocation changed fixed input")
-        if (
-            isinstance(result, Await)
-            and not any(result is value for value in forwarded)
-            and (
-                not isinstance(current, CallContext)
-                or any(
-                    request.origin is None or request.origin.point != current.point
-                    for request in result.calls
-                )
-            )
-        ):
-            raise ValueError("Execution derivation changed its bound processing point")
         return result
 
-    return await step(0, deepcopy(context))
+    return await step(0, context)
+
+
+async def _observe_event(composition: Composition, entry: HistoryEntry) -> None:
+    async def publish(index: int, envelope: object) -> object:
+        wrappers = composition.wrappers["event_commit"]
+        if index == len(wrappers):
+            return None
+
+        async def next_observer(current: object) -> object:
+            return await publish(index + 1, current)
+
+        return await wrappers[index][1](envelope, next_observer)
+
+    try:
+        await publish(0, deepcopy(entry))
+    except Exception:
+        logger.exception("Post-commit observer failed")
 
 
 class SessionExecution:
@@ -145,6 +114,14 @@ class SessionExecution:
         self.lease_seconds = lease_seconds
 
     async def run(self, session_id: str, owner: str) -> None:
+        while True:
+            try:
+                await self._run_turn(session_id, owner)
+                return
+            except SessionVersionConflictError:
+                logger.debug("Concurrent admission requires a fresh Session decision")
+
+    async def _run_turn(self, session_id: str, owner: str) -> None:
         session = await self._restore()
         previous = await self.store.read_turn(session_id=session_id)
         if (
@@ -175,8 +152,45 @@ class SessionExecution:
             for event in inputs
             if isinstance(event, UserInputEvent | ResumeRequestedEvent | ExternalInputEvent)
         )
-        if ordinary:
-            session = await self._commit(session, ordinary, owner)
+        if ordinary and turn.operations == 0:
+            retries = []
+            reported = {
+                event.report.call_id
+                for event in inputs
+                if isinstance(event, ModelReportedEvent | ToolReportedEvent)
+            }
+            if any(isinstance(event, ResumeRequestedEvent) for event in ordinary):
+                for call in session.calls.values():
+                    if (
+                        call.finished
+                        or call.attempt_failure is None
+                        or call.retry is not None
+                        or call.request.call_id in reported
+                    ):
+                        continue
+                    evidence = (
+                        await self.tool_executions.read_tool_call(
+                            session_id=session_id, call_id=call.request.call_id
+                        )
+                        if isinstance(call, ToolCall)
+                        else None
+                    )
+                    if evidence is not None and evidence.state == "completed":
+                        continue
+                    retries.append(
+                        CallRetryScheduledEvent(
+                            session_id=session_id,
+                            call_id=call.request.call_id,
+                            causation_id=call.attempt_failure.event_id,
+                            retry_at=self.store.now(),
+                        )
+                    )
+            session = await self._commit(
+                session,
+                tuple(retries),
+                owner,
+                consume_inputs=tuple(event.event_id for event in ordinary),
+            )
         while True:
             turn = await self.store.read_turn(session_id=session_id)
             if turn is None:
@@ -210,7 +224,7 @@ class SessionExecution:
             call = session.calls[request.call_id]
             if call.waiting:
                 break
-            if turn.inflight_call_id is None and not await self._runnable(call):
+            if not await self._runnable(call):
                 break
             await self.store.begin_operation(
                 session_id=session_id, owner=owner, call_id=request.call_id
@@ -225,6 +239,31 @@ class SessionExecution:
         await self.store.mark_idle(session_id=session_id, owner=owner)
 
     async def _runnable(self, call: ModelCall | ToolCall) -> bool:
+        if call.attempt_failure is not None:
+            inputs = await self.store.pending_inputs(session_id=call.request.session_id)
+            if (
+                any(
+                    isinstance(event, ModelReportedEvent)
+                    and event.report.call_id == call.request.call_id
+                    for event in inputs
+                )
+                or await self.store.read_response(
+                    session_id=call.request.session_id, call_id=call.request.call_id
+                )
+                is not None
+            ):
+                return True
+            evidence = (
+                await self.tool_executions.read_tool_call(
+                    session_id=call.request.session_id, call_id=call.request.call_id
+                )
+                if isinstance(call, ToolCall)
+                else None
+            )
+            if evidence is not None and evidence.state == "completed":
+                return True
+            if call.retry is None or self.store.now() < call.retry.retry_at:
+                return False
         start = call.start
         if start is None or not isinstance(call, ToolCall):
             return True
@@ -235,7 +274,7 @@ class SessionExecution:
         if tool is None or tool.handler is not None:
             return True
         return await self.store.read_response(
-            session_id=call.request.session_id, execution_id=start.execution_id
+            session_id=call.request.session_id, call_id=call.request.call_id
         ) is not None or (
             start.result_spec.expires_at is not None
             and self.store.now() >= start.result_spec.expires_at
@@ -279,45 +318,70 @@ class SessionExecution:
                 ),
                 None,
             )
-            context = self._context(session, call)
+            produced: ModelResponse | None = None
+            invoked = False
 
-            async def invoke(current: object) -> ModelResponse | Await:
-                if not isinstance(current, CallContext):
-                    raise TypeError("Model invocation requires a Call context")
-                return await self.provider.complete(current)
+            async def invoke() -> ModelResponse:
+                nonlocal produced, invoked
+                if invoked:
+                    raise ValueError("A model continuation cannot invoke its provider twice")
+                invoked = True
+                request = call.request
+                if not isinstance(request, ModelCallRequestEvent):
+                    raise TypeError("Model execution requires a model request")
+                model_input = prepare_model_input(
+                    request,
+                    session,
+                    tuple(tool.definition for tool in self.composition.tools.values()),
+                )
+                response = await self.provider.complete(
+                    model_input, session_id=session.session_id, call_id=call.request.call_id
+                )
+                if not isinstance(response, ModelResponse):
+                    raise TypeError("The terminal Provider must return a ModelResponse")
+                response = revalidated(response)
+                self._check_report_owner(response, call)
+                if not response.definitive:
+                    raise ValueError("Execution report is not definitive")
+                produced = deepcopy(response)
+                return response
 
             try:
                 report = (
                     supplied
                     if supplied is not None
-                    else await _invoke(
-                        context,
-                        self.composition.wrappers["model_call"],
-                        invoke,
-                        points=self.composition.wrapper_points["model_call"],
-                    )
+                    else await self._invoke_call(session, call, invoke)
                 )
                 if isinstance(report, Await):
-                    await self._accept_await(session, call, report, owner)
-                    return True
-                if not isinstance(report, ModelResponse):
-                    raise TypeError("Provider must return a ModelResponse")
-                report = revalidated(report)
-                self._check_report_owner(report, call)
-                if not report.definitive:
-                    raise ValueError("Execution report is not definitive")
-            except (ConnectionError, TimeoutError):
-                raise
+                    if invoked:
+                        raise ValueError(
+                            "A model wrapper cannot suspend after invoking its provider"
+                        )
+                    session.accept(*self._derived_additions(session, call, report))
+                else:
+                    if not isinstance(report, ModelResponse):
+                        raise TypeError("Provider must return a ModelResponse")
+                    report = revalidated(report)
+                    self._check_report_owner(report, call)
+                    if not report.definitive:
+                        raise ValueError("Execution report is not definitive")
             except Exception as error:
-                await self._fail(session, call, owner, str(error) or type(error).__name__)
+                if produced is not None:
+                    await self._receive(session, produced, owner)
+                elif isinstance(error, ConnectionError | TimeoutError):
+                    await self._attempt_failed(call, owner, error)
+                else:
+                    try:
+                        await self._fail(session, call, owner, str(error) or type(error).__name__)
+                    except ReceiptPendingError:
+                        logger.warning(
+                            "Model failure retained alongside a pending report", exc_info=True
+                        )
                 raise
-            staged = await self.store.stage_result(
-                session_id=session.session_id,
-                owner=owner,
-                lease_seconds=self.lease_seconds,
-                response=report,
-            )
-            await self._finalize(session, call, staged, owner)
+            if isinstance(report, Await):
+                await self._accept_await(session, call, report, owner)
+            else:
+                await self._stage(session, call, report, owner)
             return True
         try:
             return await self._tool(session, call, owner)
@@ -325,40 +389,60 @@ class SessionExecution:
             logger.debug("Concurrent receipt superseded the tool progression snapshot")
             return True
 
-    def _context(
+    async def _invoke_call(
         self,
         session: Session,
         call: ModelCall | ToolCall,
-        *,
-        origin_id: str | None = None,
-        origin_version: str | None = None,
-        phase: str = "before",
-        report: Report | None = None,
-    ) -> CallContext:
-        request = call.request
-        return CallContext(
-            session_id=session.session_id,
-            request=request,
-            derived=call.received(origin_id or "execution"),
-            execution_id=call.execution_id,
-            _call=call,
-            point=origin_id or "execution",
-            start=call.start,
-            model_input=prepare_model_input(
-                request, session, tuple(tool.definition for tool in self.composition.tools.values())
+        terminal: Callable[[], Awaitable[object]],
+    ) -> object:
+        hook = f"{call.request.kind}_call"
+        wrappers = self.composition.wrappers[hook]
+
+        async def step(index: int) -> object:
+            if index == len(wrappers):
+                return await terminal()
+            name, wrapper = wrappers[index]
+            origin_id, version = self.composition.wrapper_origins[name]
+            point = ExecutionPoint(
+                origin_id=origin_id,
+                origin_version=version,
+                hook=hook,
+                phase="execution",
+                point=name,
             )
-            if isinstance(request, ModelCallRequestEvent)
-            else None,
-            result=deepcopy(report),
-            origin_id=origin_id,
-            origin_version=origin_version,
-            phase=phase,
-            events=tuple(
-                event
-                for event in session.contributed_events
-                if event.call_id == request.call_id and event.origin_id == origin_id
-            ),
+            forwarded = []
+
+            async def call_next() -> object:
+                result = await step(index + 1)
+                forwarded.append(result)
+                return result
+
+            baseline = session.history, deepcopy(point)
+            result = await wrapper(session, call.request.call_id, point, call_next)
+            if not json_equal((session.history, point), baseline):
+                raise ValueError("Wrapper changed fixed invocation input")
+            if isinstance(result, Await) and not any(result is value for value in forwarded):
+                self._derived_additions(session, call, result, point)
+            return result
+
+        return await step(0)
+
+    async def _attempt_failed(
+        self, call: ModelCall | ToolCall, owner: str, error: Exception
+    ) -> None:
+        event = CallAttemptFailedEvent(
+            session_id=call.request.session_id,
+            call_id=call.request.call_id,
+            reason=str(error) or type(error).__name__,
         )
+        while True:
+            session = await self._restore()
+            try:
+                await self._commit(session, (event,), owner)
+                await self.store.mark_idle(session_id=session.session_id, owner=owner)
+                return
+            except SessionVersionConflictError:
+                logger.debug("Revalidating observed attempt failure after concurrent admission")
 
     async def _before(
         self, session: Session, call: ModelCall | ToolCall, owner: str
@@ -371,27 +455,28 @@ class SessionExecution:
                 if "before" not in interceptor.phases:
                     continue
                 current = working.calls[call.request.call_id]
-                context = self._context(
-                    working,
-                    current,
+                point = ExecutionPoint(
                     origin_id=interceptor.id,
                     origin_version=interceptor.version,
+                    hook=f"{current.request.kind}_call",
+                    phase="before",
+                    point=interceptor.id,
                 )
-                baseline = deepcopy(context)
-                decision = await interceptor.intercept(context)
-                if not _same_context(context, baseline):
-                    raise ValueError("Policy changed fixed execution input")
+                baseline = working.history, deepcopy(point)
+                decision = await interceptor.intercept(working, current.request.call_id, point)
+                if not json_equal((working.history, point), baseline):
+                    raise ValueError("Interceptor changed fixed execution input")
                 if not isinstance(decision, Continue | Reject | Await):
-                    raise TypeError("Policy returned an unsupported decision")
+                    raise TypeError("Interceptor returned an unsupported decision")
                 additions = list(decision.events)
-                self._check_contributions(additions, context, after=False)
+                self._check_contributions(additions, current, point)
                 if isinstance(decision, Await):
-                    additions.extend(self._derived_additions(working, current, decision, context))
+                    additions.extend(self._derived_additions(working, current, decision, point))
                 working = working.accept(*additions)
                 proposed.extend(additions)
                 if isinstance(decision, Reject):
                     proposed.extend(
-                        self._failures(working, current.request.call_id, decision.reason)
+                        working.failure_results(current.request.call_id, decision.reason)
                     )
                     break
                 if isinstance(decision, Await):
@@ -409,7 +494,7 @@ class SessionExecution:
         session: Session,
         call: ModelCall | ToolCall,
         decision: Await,
-        context: CallContext | None = None,
+        point: ExecutionPoint | None = None,
     ) -> tuple[CallRequestEvent, ...]:
         additions = []
         for request in decision.calls:
@@ -421,7 +506,7 @@ class SessionExecution:
                     call.request.call_id,
                     call.status,
                 )
-                or (context is not None and origin.point != context.point)
+                or (point is not None and origin.point != point.point)
             ):
                 raise ValueError("Derived request changed its bound processing coordinates")
             existing = session.calls.get(request.call_id)
@@ -441,21 +526,23 @@ class SessionExecution:
             await self._commit(session, additions, owner)
 
     @staticmethod
-    def _check_contributions(events: list[Event], context: CallContext, *, after: bool) -> None:
+    def _check_contributions(
+        events: list[Event], call: ModelCall | ToolCall, point: ExecutionPoint
+    ) -> None:
         for event in events:
-            if not isinstance(event, ContributedEvent) or (
-                after and type(event) is not ContributedEvent
-            ):
-                raise ValueError("Policy may contribute descriptive Events, not lifecycle commands")
+            if type(event) is not ContributedEvent:
+                raise ValueError(
+                    "Interceptor may contribute descriptive Events, not lifecycle commands"
+                )
             if (
-                event.session_id != context.session_id
-                or event.call_id != context.request.call_id
-                or event.origin_id != context.origin_id
-                or event.origin_version != context.origin_version
-                or event.hook != f"{context.request.kind}_call"
-                or event.phase != context.phase
+                event.session_id != call.request.session_id
+                or event.call_id != call.request.call_id
+                or event.origin_id != point.origin_id
+                or event.origin_version != point.origin_version
+                or event.hook != point.hook
+                or event.phase != point.phase
             ):
-                raise ValueError("Policy contribution changed its bound origin")
+                raise ValueError("Interceptor contribution changed its bound origin")
 
     @staticmethod
     def _check_report_owner(report: Report, call: ModelCall | ToolCall) -> None:
@@ -465,50 +552,28 @@ class SessionExecution:
             raise ValueError("Execution report has the wrong Call family")
         if isinstance(report, ToolResponse):
             start = call.start
-            if start is None or report.execution_id != start.execution_id:
-                raise ValueError("Execution report belongs to another execution")
-
-    @staticmethod
-    def _failures(session: Session, call_id: str, reason: str) -> tuple[Event, ...]:
-        events: list[Event] = []
-
-        def close(call: ModelCall | ToolCall, cause: str | None = None) -> None:
-            request = call.request
-            if isinstance(call, ModelCall):
-                result = ModelResultEvent(
-                    session_id=session.session_id,
-                    call_id=request.call_id,
-                    outcome="failed",
-                    error=reason,
-                    causation_id=cause,
-                )
-            elif isinstance(call, ToolCall):
-                request = call.request
-                result = ToolResultEvent(
-                    session_id=session.session_id,
-                    call_id=request.call_id,
-                    model_call_id=request.model_call_id,
-                    proposal_id=request.proposal_id,
-                    outcome="failed",
-                    result=reason,
-                    causation_id=cause,
-                )
-            else:
-                raise ValueError("Unknown Call family")
-            events.append(result)
-            for child in session.received_calls(request.call_id):
-                if not child.finished and child.start is None:
-                    close(child, result.event_id)
-
-        close(session.calls[call_id])
-        return tuple(events)
+            if start is None:
+                raise ValueError("Tool report requires an accepted start")
 
     async def _fail(
         self, session: Session, call: ModelCall | ToolCall, owner: str, reason: str
     ) -> Session:
-        return await self._commit(
-            session, self._failures(session, call.request.call_id, reason), owner
-        )
+        while True:
+            try:
+                facts = session.failure_results(call.request.call_id, reason)
+                current = session.call(call.request.call_id)
+                if current.start is not None:
+                    facts = (
+                        CallAttemptFailedEvent(
+                            session_id=session.session_id,
+                            call_id=call.request.call_id,
+                            reason=reason,
+                        ),
+                        *facts,
+                    )
+                return await self._commit(session, facts, owner)
+            except SessionVersionConflictError:
+                session = await self._restore()
 
     async def _tool(self, session: Session, call: ModelCall | ToolCall, owner: str) -> bool:
         if not isinstance(call, ToolCall):
@@ -543,7 +608,7 @@ class SessionExecution:
             raise ValueError("Missing accepted Tool execution start")
         result_spec = start.result_spec
         report = await self.store.read_response(
-            session_id=session.session_id, execution_id=start.execution_id
+            session_id=session.session_id, call_id=request.call_id
         )
         execution = await self.tool_executions.read_tool_call(
             session_id=session.session_id, call_id=request.call_id
@@ -564,13 +629,12 @@ class SessionExecution:
             report = ToolResponse(
                 session_id=session.session_id,
                 call_id=request.call_id,
-                execution_id=start.execution_id,
                 outcome=execution.outcome,
                 result=execution.result,
                 received_at=execution.received_at,
             )
         if report is not None:
-            await self._stage_tool(session, call, report, owner)
+            await self._stage(session, call, report, owner)
             return True
         deadline = result_spec.expires_at
         if deadline is not None and self.store.now() >= deadline:
@@ -588,30 +652,28 @@ class SessionExecution:
         produced: ToolResponse | None = None
         invoked = False
 
-        async def consume(context: object) -> ToolResponse:
+        async def consume() -> ToolResponse:
             nonlocal produced, invoked
             if invoked:
                 raise ValueError("A tool continuation cannot perform its effect twice")
             invoked = True
-            if not isinstance(context, CallContext) or tool.handler is None:
-                raise TypeError("Local consumption requires a handler and Call context")
-            value = await tool.handler(self._arguments(tool, request))
+            if tool.handler is None:
+                raise TypeError("Local consumption requires a handler")
+            value = await tool.handler(
+                self._arguments(tool, request),
+                session_id=session.session_id,
+                call_id=request.call_id,
+            )
             matches_schema(value, result_spec.result_schema)
             produced = ToolResponse(
                 session_id=session.session_id,
                 call_id=request.call_id,
-                execution_id=start.execution_id,
                 result=value,
             )
             return produced
 
         try:
-            outcome = await _invoke(
-                self._context(session, call),
-                self.composition.wrappers["tool_call"],
-                consume,
-                points=self.composition.wrapper_points["tool_call"],
-            )
+            outcome = await self._invoke_call(session, call, consume)
             if isinstance(outcome, Await):
                 if invoked:
                     raise ValueError("A consumer cannot suspend after invoking its effect")
@@ -635,6 +697,7 @@ class SessionExecution:
                     result=produced.result,
                 )
             elif isinstance(error, ConnectionError | TimeoutError):
+                await self._attempt_failed(call, owner, error)
                 raise
             elif invoked:
                 try:
@@ -654,7 +717,7 @@ class SessionExecution:
                 outcome=outcome.outcome,
                 result=outcome.result,
             )
-            await self._stage_tool(session, call, outcome, owner)
+            await self._stage(session, call, outcome, owner)
         return True
 
     @staticmethod
@@ -662,54 +725,57 @@ class SessionExecution:
         matches_schema(request.arguments, tool.definition.input_schema)
         return typed_value(tool.arguments_type, request.arguments)
 
-    async def _stage_tool(
-        self, session: Session, call: ModelCall | ToolCall, report: ToolResponse, owner: str
+    async def _stage(
+        self, session: Session, call: ModelCall | ToolCall, report: Report, owner: str
     ) -> None:
+        staged = await self._receive(session, report, owner)
+        session = await self._restore()
+        call = session.call(call.request.call_id)
+        await self._finalize(session, call, staged, owner)
+
+    async def _receive(self, session: Session, report: Report, owner: str) -> StagedResult:
         staged = await self.store.stage_result(
             session_id=session.session_id,
             owner=owner,
             lease_seconds=self.lease_seconds,
             response=report,
         )
-        await self._finalize(session, call, staged, owner)
+        if staged.created:
+            history = await self.store.read_history(session_id=session.session_id)
+            await self._observe(
+                next(entry for entry in history if entry.event.event_id == staged.result_id)
+            )
+        return staged
 
     async def _finalize(
         self, session: Session, call: ModelCall | ToolCall, staged: StagedResult, owner: str
     ) -> None:
         report = staged.response
-        if (isinstance(report, ModelResponse) and not report.definitive) or (
-            isinstance(report, ToolResponse) and report.outcome == "unknown"
-        ):
-            raise ValueError("Execution report is not definitive")
-        final = (
-            report.final_result()
-            if isinstance(report, ModelResponse)
-            else session.accept_tool_response(report).calls[report.call_id].result
-        )
-        if final is None:
-            raise ValueError("Definitive report did not produce a result")
+        final = report.final_result()
+        session.accept(final)
         contributions: list[Event] = []
         for interceptor in self.composition.interceptors[f"{call.request.kind}_call"]:
             if "after" not in interceptor.phases:
                 continue
             working = session.accept(*contributions)
-            context = self._context(
-                working,
-                call,
+            point = ExecutionPoint(
                 origin_id=interceptor.id,
                 origin_version=interceptor.version,
                 phase="after",
-                report=report,
+                hook=f"{call.request.kind}_call",
+                point=interceptor.id,
             )
-            baseline = deepcopy(context)
-            decision = await interceptor.intercept(context)
-            if not _same_context(context, baseline):
-                raise ValueError("After Policy changed the received result or fixed input")
+            supplied = deepcopy(report)
+            baseline = working.history, deepcopy(point), deepcopy(supplied)
+            decision = await interceptor.intercept(
+                working, call.request.call_id, point, report=supplied
+            )
+            if not json_equal((working.history, point, supplied), baseline):
+                raise ValueError("After Interceptor changed the received result or fixed input")
             if not isinstance(decision, Continue):
-                raise ValueError("After Policy may only contribute descriptive Events")
-            self._check_contributions(list(decision.events), context, after=True)
+                raise ValueError("After Interceptor may only contribute descriptive Events")
+            self._check_contributions(list(decision.events), call, point)
             contributions.extend(decision.events)
-        session.accept(*contributions, final)
         await self._commit(session, (*contributions, final), owner, consume_result=staged.result_id)
 
     async def _commit(
@@ -719,6 +785,7 @@ class SessionExecution:
         owner: str,
         *,
         consume_result: str | None = None,
+        consume_inputs: tuple[str, ...] = (),
     ) -> Session:
         prepared = session.accept(*events)
         try:
@@ -729,38 +796,28 @@ class SessionExecution:
                 expected_next_index=len(session.history),
                 events=events,
                 consume_result=consume_result,
+                consume_inputs=consume_inputs,
             )
-        except (RunLeaseLostError, ReceiptPendingError):
+        except (RunLeaseLostError, ReceiptPendingError, SessionVersionConflictError):
             raise
         except Exception:
-            history = await self.store.read_history(session_id=session.session_id)
-            if tuple(entry.event for entry in history) != prepared.history:
+            snapshot = await self.store.read_snapshot(session_id=session.session_id)
+            committed = tuple(entry.event for entry in snapshot.history)
+            pending = {event.event_id for event in snapshot.pending_inputs}
+            if (
+                committed[session.version : prepared.version] != events
+                or bool(pending.intersection(consume_inputs))
+                or (consume_result is not None and consume_result in pending)
+            ):
                 raise
             logger.warning(
                 "Commit acknowledgement failed; verified the complete durable transition",
                 exc_info=True,
             )
         history = await self.store.read_history(session_id=session.session_id)
-        for entry in history[len(session.history) :]:
+        for entry in history[session.version : prepared.version]:
             await self._observe(entry)
-        return prepared
+        return await self._restore()
 
     async def _observe(self, entry: HistoryEntry) -> None:
-        async def observed(context: object) -> None:
-            return None
-
-        # Observers cannot veto a commit, and their detached copies are deliberately disposable.
-        async def publish(index: int, envelope: object) -> object:
-            wrappers = self.composition.wrappers["event_commit"]
-            if index == len(wrappers):
-                return await observed(envelope)
-
-            async def next_observer(current: object) -> object:
-                return await publish(index + 1, current)
-
-            return await wrappers[index](envelope, next_observer)
-
-        try:
-            await publish(0, deepcopy(entry))
-        except Exception:
-            logger.exception("Post-commit observer failed")
+        await _observe_event(self.composition, entry)

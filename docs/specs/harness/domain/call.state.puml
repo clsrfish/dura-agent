@@ -16,13 +16,15 @@ state "Call status\ncompleted" as Completed
 ' @contract start CAL-003 CAL-005
 Before --> Executing : accept Call start\n[Model or Tool]
 ' @contract-end
-' @contract rejection POL-001 CAL-005
+' @contract rejection CAL-005
 Before --> Completed : reject with failed Final result\n[Session admits the whole transition]
 ' @contract-end
 ' @contract final CAL-001 CAL-004 CAL-005
-Before --> Completed : accept Model Final result
 Executing --> Completed : accept Final result
 Completed --> [*]
+' @contract-end
+' @contract process EVT-004 EVT-005
+Executing --> Executing : record known attempt failure\nor accepted retry arrangement
 ' @contract-end
 ' @contract blocking DEP-003
 ' @role Waiting for derived calls
@@ -45,15 +47,16 @@ legend bottom
   Failure also completes a derived Call.
   **Source failure**
   Started addressed work, including through queued intermediaries, must settle first.
-  Accepted local Model Tool proposals must be materialized before abandonment.
+  Accepted local model output's tool calls must be materialized before abandonment.
   Fail only undispatched work, with causal results in the same atomic batch.
   These guards belong to Session; rejection appends no Event.
   **Resumption**
-  Before: reassess the ordered chain with local results.
-  Executing: retain execution identity; do not repeat before Policy.
+  Before/executing: receiving points retain their source coordinates.
   Completed: result-derived work never reopens its source.
   Result-derived work inherits the source result's recipient.
   Every completed Call has a Final result; no resultless completion.
+  Success requires a start in both families; only rejection can finish before execution.
+  A process fact advances Session history even if Call status stays executing.
   Final result: success with value, or failure with reason.
   Durable execution handles interruption without a domain interruption state.
 endlegend

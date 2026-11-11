@@ -13,8 +13,9 @@ participant "SessionExecution\nlogical Session residency" as Instance
 == Every input is an event ==
 ' @contract admission EVT-003 RUN-001
 Source -> Ingress : Input event with stable event_id\nprompt / resume / report / external notification
-Ingress -> Store : validate and atomically admit event + readiness
-Store --> Ingress : durable admission (not Call completion)
+Ingress -> Store : validate ownership, authority and constraints\nwithout activating execution
+Ingress -> Store : atomically append admitted Event + pending disposition + readiness
+Store --> Ingress : committed receipt fact (not Call completion)
 Ingress --> Source : admission identity
 ' @contract-end
 ' @contract activation RUN-011
@@ -58,7 +59,7 @@ note over Loop, Instance
 end note
 alt Event arrives before retention expires
   Source -> Ingress : new prompt / explicit resume / other new Input event
-  Ingress -> Store : admit event + readiness
+  Ingress -> Store : append admitted fact + pending disposition + readiness
   Loop -> Instance : reuse residency; ""SessionExecution.run(session_id)""
 else Idle retention expires
   Loop -> Store : check newer arrivals under the activation fence
@@ -85,7 +86,8 @@ end
 ' @contract-end
 
 legend bottom
-  Domain history is event-sourced; input admission is not domain completion.
+  All admitted Session inputs enter the complete domain stream before activation.
+  Pending processing does not mean the received fact is absent from history.
   Reliable activation is not a best-effort event observer.
   At most one effective advancing owner per Session.
   Active / idle / absent describe runtime residency, not Session status.

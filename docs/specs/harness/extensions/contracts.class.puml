@@ -6,77 +6,66 @@ title Harness extension contracts - separate from the domain model
 
 ' @role Extension factory
 class ExtensionSpec <<declaration>> {
-  id: identity
-  version: version
-  config: configuration
+  id: str
+  version: str
+  config: dict[str, Json]
 }
 class ExtensionRegistry {
   register(identity, version, config_type, factory): void
   resolve(declaration: ExtensionSpec): Extension
-  resolve_all(declarations: ExtensionSpec[*]): Extension[*]
+  resolve_all(declarations: tuple[ExtensionSpec, ...]): tuple[Extension, ...]
 }
 class Extension <<bundle>> {
-  id: identity
-  version: version
-  config: effective configuration
-  tools: BoundTool[*]
+  id: str
+  version: str
+  config: dict[str, Json]
+  tools: tuple[BoundTool, ...]
   model_call: CallContributions
   tool_call: CallContributions
-  run: Wrapper[*]
-  event_commit: Wrapper[*]
-  bind_to_session: boolean
+  run: tuple[Wrapper, ...]
+  event_commit: tuple[Wrapper, ...]
+  bind_to_session: bool
 }
 class Composition {
-  tools: BoundTool[*]
-  interceptors: Interceptor[*] {ordered by hook}
-  wrappers: Wrapper[*] {ordered by point}
-  wrapper_points: identity[*] {distinct by point}
+  tools: dict[str, BoundTool]
+  interceptors: dict[str, list[Interceptor]]
+  wrappers: dict[str, list[tuple[str, Wrapper]]]
   binding: SessionBinding
-  __init__(extensions: Extension[*]): void
+  __init__(extensions: tuple[Extension, ...]): void
 }
 class SessionBinding <<execution requirements>> {
-  tools: tool requirements
-  interceptors: interceptor requirements
-  extensions: identity / version / configuration / points
+  tools: tuple[ToolDefinition, ...]
+  interceptors: tuple[InterceptorBinding, ...]
+  extensions: tuple[ExtensionRequirement, ...]
+  execution_points(hook): tuple[str, ...]
 }
 class BoundTool {
-  definition: tool definition
-  arguments_type: input type
-  handler: local callable?
-  prepare: Callable[..., Awaitable[ToolResultSpec]]?
+  definition: ToolDefinition
+  arguments_type: type[T]
+  handler: Callable[[T, session_id, call_id], Awaitable[Json]]?
+  prepare: Callable[[T], Awaitable[ToolResultSpec]]?
 }
 class CallContributions {
-  interceptors: Interceptor[*] {ordered}
-  wrappers: Wrapper[*] {ordered}
+  interceptors: tuple[Interceptor, ...]
+  wrappers: tuple[Wrapper, ...]
 }
 class Interceptor <<protocol>> {
-  id: identity
-  version: version
-  binding: configuration
-  phases: before / after
-  intercept(context: CallContext): permit | reject | derive
+  id: str
+  version: str
+  binding: dict[str, Json]
+  phases: tuple[str, ...]
+  intercept(session, call_id, point, report?): Decision
 }
 class Wrapper <<callable type alias>> {
 }
-class CallContext {
-  request: CallRequestEvent {fixed}
-  model_input: prepared model input?
-  derived: tuple[ModelCall | ToolCall, ...] {point-local views}
-  execution_id: identity?
-  {field} start: CallStartedEvent?
-  result: Report?
-  phase: before | after {interception}
-  point: bound processing point
-  derive(request: CallRequestEvent, key): CallRequestEvent
-}
 class RunContext {
-  session_id: identity
-  run_id: attempt identity
+  session_id: str
+  run_id: str
 }
 class HistoryEntry {
-  event: committed Event
+  event: Event
   index: int
-  recorded_at: recording time
+  recorded_at: datetime
 }
 
 ' @contract resolution EXT-001
@@ -91,13 +80,13 @@ Extension "1" *-- "2" CallContributions : model and tool points
 ' @contract binding EXT-003
 Composition --> SessionBinding : fixes execution\nrequirements
 ' @contract-end
-' @contract interception EXT-004
+' @contract interception EXT-004 EXT-008 EXT-009
 CallContributions "1" o-- "0..*" Interceptor : before / after
 ' @contract-end
 ' @contract wrapping EXT-005
 CallContributions "1" o-- "0..*" Wrapper : invocation
 Extension --> Wrapper : run wrapping
-Wrapper ..> CallContext : model or local tool
+Wrapper ..> Session : reads immutable version for model or local tool
 Wrapper ..> RunContext : leased execution attempt
 ' @contract-end
 ' @contract observation EXT-006
@@ -107,22 +96,26 @@ Wrapper ..> HistoryEntry : already committed Event
 ' @contract-end
 
 note bottom of Interceptor
-  Adapts a domain Policy; does not own Session state.
+  Implements an extension rule; does not own Session state.
   Harness execution accepts or rejects proposed contributions.
   Interceptor origin is not the bundle identity.
 end note
 note bottom of Wrapper
-  Detached inputs and process-local continuations.
-  No Session mutation or execution authority.
+  Read-only Session and bound ExecutionPoint.
+  Call continuation takes no replacement inputs.
+  No persistence or execution authority.
   Observers cannot undo committed Events.
 end note
 legend bottom
   ExtensionRegistry.register accepts a factory callable, not a separate factory class.
-  Wrapper is a callable type alias, invoked directly as wrapper(context, continuation).
+  Call Wrapper uses wrapper(session, call_id, point, continuation).
+  Its zero-argument continuation binds the next point internally.
   Composition is assembled by its constructor.
   Operations and attributes are reused in composition and execution views.
   After Interceptor.intercept may only permit with descriptive Event contributions.
-  CallContext.phase is an interception phase, not entity status; point identifies local derivation.
-  Contexts and envelopes are detached values, never Session mutation or lease capabilities.
+  ExecutionPoint is declared in execution/contracts.class; phase is not entity status.
+  Decision is Continue | Reject | Await; phases are before / after.
+  Composition pairs each wrapper with its processing point, retaining hook order.
+  RunContext and HistoryEntry do not duplicate Call state or carry authority.
 endlegend
 @enduml

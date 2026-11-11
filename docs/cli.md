@@ -1,34 +1,12 @@
 # Service and command-line client
 
-`duraagent.harness` is the infrastructure-independent Harness.
-`duraagent.services` composes the Harness with concrete infrastructure and exposes
-RESTful commands/queries plus WebSocket progress.
-Within the Service, `application` owns Harness-delegating use cases, `interfaces`
-owns REST/WebSocket transport, and `infrastructure` contains concrete adapters.
-The shared client contract lives in `duraagent.services.protocol`.
-The standalone Harness engine is `duraagent.harness.runtime`.
-Its public `Runtime` owns the environment, Session access, activation and execution
-authority. It delegates each leased turn to an internal `SessionExecution`, which
-handles single-Session progression, Call execution, result commitment and recovery.
-That component is not a second public engine or a client-facing API.
-`duraagent.clients.cli` contains the network CLI, console and Python connection.
-They ship as independent distributions in a uv workspace. The Harness is
-`duraagent-harness`, the host is `duraagent-services`, the client is
-`duraagent-clients-cli`, and both host and client depend on the lightweight
-`duraagent-services-protocol`. Installing the CLI does not install the Harness or host.
-The arithmetic extension ships separately as `duraagent-harness-extensions-arithmetic`.
-Inquiry and opt-in tool approval ship as `duraagent-harness-extensions-builtin`.
-`duraagent-clients-web` is an independently installable, dependency-free shell:
-it has no framework, entry point or protocol implementation yet. Future Web
-interaction uses `duraagent.services.protocol`, not Harness or Service internals.
-The shell commands are `dura-agent` and `dura-agent-service`.
+`dura-agent-service` hosts Harness instances behind REST and WebSocket.
+`dura-agent` is the separate network client; installing it does not install the
+Harness or host. Both use `duraagent-services-protocol`.
 
-The [normative specification](specs/ubiquitous-language.md#service-protocol) defines
-the wire contract. The [logical architecture](specs/architecture/layers.component.puml)
-shows ownership, [package composition](specs/architecture/packages.component.puml)
-shows distribution dependencies, and
-[Service interaction](specs/services/protocol/session-interaction.sequence.puml)
-shows the client protocol.
+This guide covers building, running and operating them. The
+[specification](specs/ubiquitous-language.md) owns behavioral and wire contracts;
+[package composition](specs/architecture/packages.component.puml) shows dependencies.
 
 ## Workspace and independent packages
 
@@ -46,7 +24,7 @@ and version, and a `src/duraagent/...` import tree:
 | `duraagent-harness-extensions-arithmetic` | `duraagent.harness.extensions.arithmetic` |
 | `duraagent-harness-extensions-builtin` | `duraagent.harness.extensions.builtin` |
 
-`uv sync --locked` installs the development group and all seven members as editable
+`uv sync --locked` installs the development group and workspace members as editable
 packages. Workspace source mappings resolve local development dependencies; the
 published wheels declare ordinary version constraints, not local paths.
 
@@ -62,26 +40,14 @@ dist PACKAGE_NAME`, or the equivalent `uv pip install` command. The CLI needs on
 the protocol distribution and its transport dependencies. Service Copilot support
 is the optional `duraagent-services[copilot]` extra.
 
-The shared `duraagent`, `harness`, `extensions`, `services` and `clients` parent
-paths are native PEP 420 namespaces. Do not add `__init__.py` or duplicate files
-at shared namespace roots. Each distribution owns a distinct type marker; extension
-and protocol distributions keep theirs inside their leaf packages.
-The Harness's extension API is `duraagent.harness.extensions.api`; execution callback
-types such as `CallContext` and `Decision` are exported by `duraagent.harness.runtime`.
-Concrete extensions import these public APIs, depend on the Harness distribution,
-and expose factories selected by the host. The arithmetic package provides
-`arithmetic()`. Compose it with `builtin(require_approval=("add",))` to require
-approval; `builtin()` alone provides inquiry without an approval rule.
+The Web distribution is an empty shell, without an entry point or protocol implementation.
+For embedding, compose `arithmetic()` with `builtin(require_approval=("add",))`
+to require approval; `builtin()` alone provides inquiry.
 If Session tool choices are explicit, include `inquire` as well as approved
-tools so the approval mechanism has its required capability.
-Recorded extension versions remain separate from distribution versions.
+tools. See the [builtin guide](../packages/duraagent-harness-extensions-builtin/README.md)
+for its configuration and host interaction.
 
-Package acceptance in `tests/specs/test_distribution.py` builds the wheels and
-installs them into isolated environments. It runs the same `tests/specs/harness/`
-contracts against the Harness wheel without installing the host or clients, and
-checks extension removal without damaging the Harness. Registry and test dependencies
-are constrained by `uv.lock`; these installs may populate uv's dependency cache.
-They do not access a model provider or publish any package.
+Check independent installation, the isolated Harness contracts and extension removal:
 
 ```bash
 uv run pytest tests/specs/test_distribution.py
@@ -167,7 +133,7 @@ automatically retries mutations after an ambiguous response.
 ## Inspection, waiting and recovery
 
 `status` reports choices, pending inputs, unfinished Calls with status, waiting
-state, execution identity, request and execution start, and the latest conversation
+state, Call identity, request and execution start, and the latest conversation
 Model result. Accepted history and pending inputs
 come from one coherent storage snapshot. The snapshot can become stale while
 travelling over the network, but cannot mix different commit points.
@@ -176,8 +142,8 @@ reader's execution capabilities to match the Session. The Service itself must
 be running; the Client does not open the database offline.
 
 Event records use encoding version `1`, type names ending in `Event`, and
-`event_id`. Use a fresh store directory for this development format; existing
-stores are not automatically migrated.
+`event_id`. The SQLite layout is also a development format: use a fresh store
+directory after layout changes; existing stores are not automatically migrated.
 
 `history` returns accepted Events with zero-based positions, recorded times and
 versioned record envelopes. A latest result may precede pending work.
@@ -185,17 +151,19 @@ versioned record envelopes. A latest result may precede pending work.
 deduplicates that resume input. A bounded turn ends with `TurnLimitReachedEvent`
 and becomes idle. Only a fresh input (resume, prompt, receipt or external Event)
 can start another turn; restarts, duplicate input and wake-up hints cannot bypass
-the bound. Recovery reuses durable reports or retries the same execution identity,
+the bound. Recovery reuses durable reports or retries the same Call identity,
 without reopening completed Calls or asking for manual outcome confirmation.
-External systems are expected to honor that idempotency identity. The Copilot
-adapter forwards it as `Idempotency-Key`; this does not prove provider-side
-deduplication. After a definitive failure, a new prompt can start new work.
+External systems are expected to honor `(session_id, call_id)` as the idempotency identity.
+The Copilot adapter deterministically encodes that pair as `Idempotency-Key`,
+preserving the authentication and Copilot request headers supplied by LiteLLM.
+This does not prove provider-side deduplication. After a definitive failure,
+a new prompt can start new work.
 
 ```bash
-uv run dura-agent receipt demo CALL_ID EXECUTION_ID '{"answer":true}'
+uv run dura-agent receipt demo CALL_ID '{"answer":true}'
 ```
 
-Use the inquiry Call's `call_id` and `execution_id` exposed by `status`, not the
+Use the inquiry Call's `call_id` exposed by `status`, not the
 start Event's `event_id`. The `request` supplies the prompt; `start.result_spec`
 supplies the result schema and deadline.
 Receipts must be finite JSON matching that result schema. Inquiry is an
@@ -229,36 +197,16 @@ async with connection.events(session_id="demo") as events:
         print(item["index"], item["event"])
 ```
 
-The connection uses only Service contracts. Each HTTP operation owns and closes
-its transport session; a subscription owns its socket until closed/cancelled.
-WebSocket authentication is the first frame, not a URL parameter. Entering
-`connection.events(...)` waits for the server's initial checkpoint, establishing
-the live subscription before the history query. The server pushes every newly
-committed Event after that boundary, never existing history, pending inputs or
-transient model tokens. Multiple clients can subscribe to the same Session
-independently; leaving one subscription does not stop another or the Session.
+Entering `connection.events(...)` authenticates and waits for subscription readiness.
+Query history inside that context, then merge live Events by position/Event identity
+as above. On a gap or disconnect, explicitly reconnect and repeat the sequence;
+there is no automatic reconnect or server-side catch-up. Query `status` separately
+for pending inputs. Leaving a subscription closes its socket, not the shared Session.
 
-The client owns its local read model and last applied position. Query history
-inside the subscription context on each connection, then merge buffered and live
-Events, deduplicating the overlap by position/Event identity as above. Rebuild
-the local projection from the fetched history before applying new Events.
-On a gap or disconnect, explicitly reconnect and repeat this catch-up sequence;
-the server does not replay missed Events or store client synchronization progress.
-Query `status` separately for non-event state such as pending inputs.
-No automatic reconnect or exactly-once delivery is promised.
-
-Expected rejections raise Service `RequestError` with a stable `code`.
-Invalid requests are HTTP 400; absent Runtime/Session 404; creation, binding,
-and execution conflicts 409; missing authority 401.
-Internal faults are logged by the host and surfaced as HTTP 500, not converted
-into successful Session data. A lost response may follow durable admission or
-an effect: inspect before retrying.
-
-The standalone host closes subscriptions on shutdown and drains HTTP handlers
-for up to 30 seconds. Interruption after that uses Harness recovery rules. Restarting
-the Service automatically activates eligible persisted work and recovers
-interrupted execution. It does not resume a turn that already stopped at its
-operation limit without a fresh input.
+The [Service protocol](specs/ubiquitous-language.md#service-protocol) defines frames,
+errors and shutdown behavior. An ambiguous response may follow durable admission
+or an effect: inspect before retrying. Restart recovers eligible work but does not
+bypass an exhausted turn without fresh input.
 
 ## Shared-process console example
 
@@ -277,13 +225,16 @@ left create demo --model github_copilot/<your-chat-model>
 right create demo --model github_copilot/<your-chat-model>
 left send demo "Use add to calculate 2 + 3" --input-id first
 right status demo
-left receipt demo <inquiry-call-id> <execution-id> '{"answer":true}'
+left receipt demo <inquiry-call-id> '{"answer":true}'
 left history demo
 quit
 ```
 
 The reusable `console.run(connections, commands)` selects a Service connection
-per command. `terminal_commands()` supplies cancellable POSIX pipe input or a
+per command. Request, service and connection errors are printed on stderr without
+closing the console or retrying the command. Inspect Session state before retrying
+a mutation whose outcome is uncertain. The Service logs the underlying exception.
+`terminal_commands()` supplies cancellable POSIX pipe input or a
 redirected file; other hosts can supply their own asynchronous command stream.
 The example chooses to close its owned Service when its console exits. This
 composition choice does not make ordinary Client connections own the Service.

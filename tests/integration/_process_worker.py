@@ -8,8 +8,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from duraagent.harness.domain import ModelResultEvent, ToolProposal, ToolResultEvent
-from duraagent.harness.extensions.api import BoundTool, CallContributions, Extension, ToolDefinition
+from duraagent.harness.domain import (
+    ModelCallRequestEvent,
+    ModelResultEvent,
+    ModelToolCall,
+    ToolResultEvent,
+)
+from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
 from duraagent.harness.runtime import ModelResponse, create_runtime
 from duraagent.services.testing import create_store
 
@@ -23,7 +28,6 @@ async def main():
     root = Path(sys.argv[1])
     pause_at = sys.argv[2]
     paused = False
-    execution_id = None
 
     def barrier(boundary):
         nonlocal paused
@@ -41,35 +45,31 @@ async def main():
             os.fsync(stream.fileno())
 
     class Provider:
-        async def complete(self, context):
-            record("model.jsonl", context.request.call_id)
-            done = any(isinstance(event, ToolResultEvent) for event in context.model_input.events)
+        async def complete(self, model_input, *, session_id, call_id):
+            record("model.jsonl", call_id)
+            done = any(isinstance(event, ToolResultEvent) for event in model_input.events)
             return ModelResponse(
-                session_id=context.session_id,
-                call_id=context.request.call_id,
+                session_id=session_id,
+                call_id=call_id,
                 content="done" if done else "",
                 tool_calls=()
                 if done
-                else (ToolProposal(proposal_id="write-1", name="write", arguments={"value": "a"}),),
+                else (
+                    ModelToolCall(tool_call_id="write-1", name="write", arguments={"value": "a"}),
+                ),
             )
 
-    async def write(arguments):
+    async def write(arguments, *, session_id, call_id):
         journal = root / "effects.jsonl"
         previous = (
             [json.loads(line) for line in journal.read_text().splitlines()]
             if journal.exists()
             else []
         )
-        assert execution_id is not None
-        if not any(item["execution_id"] == execution_id for item in previous):
-            record("effects.jsonl", {"execution_id": execution_id, "value": arguments.value})
+        if not any(item["call_id"] == call_id for item in previous):
+            record("effects.jsonl", {"call_id": call_id, "value": arguments.value})
             barrier("effect-applied")
         return 7
-
-    async def execute(context, call_next):
-        nonlocal execution_id
-        execution_id = context.execution_id
-        return await call_next(context)
 
     store = create_store(
         location=root / "storage",
@@ -109,7 +109,6 @@ async def main():
             Extension(
                 id="tools",
                 version="1",
-                tool_call=CallContributions(wrappers=(execute,)),
                 tools=(
                     BoundTool(
                         definition=ToolDefinition(
@@ -140,7 +139,7 @@ async def main():
                 "events": [event.event_id for event in session.history],
                 "active": session.active_call is not None,
                 "waiting": session.active_call is not None and session.active_call.waiting,
-                "model_pending": session.model_pending,
+                "model_pending": isinstance(session.next_request(), ModelCallRequestEvent),
                 "tool_results": [
                     {
                         "outcome": event.outcome,

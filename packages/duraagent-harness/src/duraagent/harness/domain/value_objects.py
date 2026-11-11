@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from ._validation import Json, aware_time, finite_json, json_equal, nonblank, valid_schema
 
 if TYPE_CHECKING:
-    from .events import ModelResultEvent
+    from .events import ModelResultEvent, ToolResultEvent
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -141,6 +141,11 @@ class ExtensionRequirement:
         object.__setattr__(self, "config", deepcopy(self.config))
         object.__setattr__(self, "points", tuple(self.points))
 
+    def execution_points(self, hook: str) -> tuple[str, ...]:
+        return tuple(
+            f"{self.id}:{point}" for point in self.points if point.startswith(f"{hook}:wrap:")
+        )
+
 
 @dataclass(frozen=True, kw_only=True)
 class SessionBinding:
@@ -171,6 +176,12 @@ class SessionBinding:
                 return rule
         raise ValueError(f"Interceptor {identity!r} is not bound to {hook}")
 
+    def execution_points(self, hook: str) -> tuple[str, ...]:
+        return (
+            "execution",
+            *(point for extension in self.extensions for point in extension.execution_points(hook)),
+        )
+
 
 @dataclass(frozen=True, kw_only=True)
 class ToolResultSpec:
@@ -184,13 +195,13 @@ class ToolResultSpec:
 
 
 @dataclass(frozen=True, kw_only=True)
-class ToolProposal:
-    proposal_id: str
+class ModelToolCall:
+    tool_call_id: str
     name: str
     arguments: dict[str, Json]
 
     def __post_init__(self):
-        nonblank(self.proposal_id, "proposal identity")
+        nonblank(self.tool_call_id, "model tool call identity")
         nonblank(self.name, "tool name")
         if not isinstance(self.arguments, dict):
             raise ValueError("Tool arguments must be a JSON object")
@@ -202,19 +213,31 @@ class ToolProposal:
 class ToolResponse:
     session_id: str
     call_id: str
-    execution_id: str
     result: Json
     outcome: str = "succeeded"
     received_at: datetime | None = None
 
     def __post_init__(self):
-        for name in ("session_id", "call_id", "execution_id"):
+        for name in ("session_id", "call_id"):
             nonblank(getattr(self, name), name)
         if self.outcome not in {"succeeded", "failed", "unknown"}:
             raise ValueError("Invalid tool report outcome")
         finite_json(self.result)
         aware_time(self.received_at)
         object.__setattr__(self, "result", deepcopy(self.result))
+
+    def final_result(self) -> ToolResultEvent:
+        from .events import ToolResultEvent
+
+        if self.received_at is None:
+            raise ValueError("Tool response requires an authoritative receipt time")
+        return ToolResultEvent(
+            session_id=self.session_id,
+            call_id=self.call_id,
+            outcome=self.outcome,
+            result=self.result,
+            received_at=self.received_at,
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -224,7 +247,7 @@ class ModelResponse:
     content: str | None = None
     outcome: str = "succeeded"
     error: str | None = None
-    tool_calls: tuple[ToolProposal, ...] = ()
+    tool_calls: tuple[ModelToolCall, ...] = ()
     stop_reason: str | None = None
 
     def __post_init__(self):

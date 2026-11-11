@@ -22,18 +22,18 @@ if (""RuntimeStore.staged_result(call_id)"" exists?) then (yes)
   :Reuse ""StagedResult.response"" and ""StagedResult.result_id"";
 else (no)
 ' @contract-end
-' @contract policy POL-001 MOD-002
+' @contract before EXT-008 MOD-002
   if (""call.status"" = before?) then (yes)
-    :Prepare ""CallContext.model_input"" and ""CallContext.derived""\nusing ""call.received(point)"";\ndecision := ""Interceptor.intercept(context)"" with ""CallContext.phase"" = before;
+    :Bind ""ExecutionPoint.phase"" = before;\ndecision := ""Interceptor.intercept(session, call_id, point)"";\nparticipants query ""call.received(point)"";
 ' @contract-end
-' @contract reject POL-001 DEP-006
+' @contract reject EXT-008 DEP-006
     if (decision = reject?) then (yes)
-      :Prepare source failure and causal failures of queued work\nusing ""Session.received_calls(call_id)"" recursively;
+      :Request the complete causal failure batch\nusing ""Session.failure_results(call_id, reason)"";
       :""SessionExecution._commit(session, failures_and_contributions)"";\n""Session.accept(events)"" enforces the complete failure transition;
       stop
     endif
 ' @contract-end
-' @contract derive POL-001 DEP-003 DEP-004
+' @contract derive EXT-008 DEP-003 DEP-004
     if (decision = derived requests?) then (yes)
       :""SessionExecution._commit(session, derived_requests)"";\n""CallRequestEvent.origin"" is immutable and ""call.waiting"" follows;
       stop
@@ -41,25 +41,23 @@ else (no)
   endif
 ' @contract-end
 ' @contract delivery MOD-001 CAL-003 CAL-005 RUN-003 RUN-010
-  if (call is ModelCall?) then (yes)
-    :Use ""CallContext.model_input"";
-  else (ToolCall)
+  if (call is ToolCall?) then (yes)
     :Prepare ""CallStartedEvent.result_spec"" only before execution;
   endif
   :""SessionExecution._commit(session, call_start)"" if not already executing;\nretain ""call.start"" on re-entry;
-  :Retain ""call.execution_id"" in ""CallContext.execution_id"";
+  :Pass the committed Session version, Call identity and bound ExecutionPoint;
 ' @contract-end
 ' @contract claim RUN-005 RUN-007
-  :Read ""RuntimeStore.pending_inputs(session_id)"";\nfor Tools also read ""RuntimeStore.read_response(execution_id)""\nand ""ToolExecutions.read_tool_call(call_id)"";
+  :Read ""RuntimeStore.pending_inputs(session_id)"";\nfor Tools also read ""RuntimeStore.read_response(call_id)""\nand ""ToolExecutions.read_tool_call(call_id)"";
   if (No Report and (model provider or ""BoundTool.handler"" available)?) then (yes)
     :For local Tools, ""ToolExecutions.claim_tool_call(request)""\nunder the supplied fence;
 ' @contract-end
 ' @contract effect RUN-003 RUN-010
-    :outcome := invoke the provider or tool handler through ""Composition.wrappers"";\nretain ""CallContext.execution_id"" and fixed input;
+    :Invoke ""Composition.wrappers"" with Session, call_id and ExecutionPoint;\nat the terminal model boundary project ModelInput;\ninvoke provider or fixed tool arguments with stable Session/Call identity;
 ' @contract-end
 ' @contract consumer-wait DEP-003 EXT-005
     if (outcome contains derived requests?) then (yes)
-      :""SessionExecution._commit(session, derived_requests)"";\nretain ""call.execution_id"" and executing ""call.status"";
+      :""SessionExecution._commit(session, derived_requests)"";\nretain ""call.request"" and executing ""call.status"";
       stop
     endif
 ' @contract-end
@@ -72,29 +70,36 @@ else (no)
   endif
 ' @contract-end
 ' @contract receipt CAL-003 RUN-007
-  if (Tool response available and (""ToolResponse.execution_id"" differs from ""call.execution_id""\nor the response violates ""CallStartedEvent.result_spec"")?) then (yes)
+  if (Tool response available and (""ToolResponse.session_id"" or ""ToolResponse.call_id"" differs\nfrom ""CallRequestEvent.session_id"" or ""CallRequestEvent.call_id""\nor the response violates ""CallStartedEvent.result_spec"")?) then (yes)
     :Reject without consuming ""call.start"";
+    stop
+  endif
+' @contract-end
+' @contract retry EVT-004 EVT-005 RUN-013
+  if (Known recoverable invocation failure?) then (yes)
+    :Commit CallAttemptFailedEvent without a Final result;\nexpose the failure and preserve the original request/start;
+    :If retry is decided, commit CallRetryScheduledEvent;\nwait for due time and recheck reports, budget and authority before retry;
     stop
   endif
 ' @contract-end
 ' @contract failure RUN-006
   if (Definitive execution error?) then (yes)
-    :""SessionExecution._commit(session, failed_result)"";\nexpose the failure;
+    :""SessionExecution._commit(session, Session.failure_results(call_id, reason))"";\nexpose the failure;
     stop
   endif
 ' @contract-end
 ' @contract report RUN-002 EVT-003
-  :""RuntimeStore.stage_result(report)"" admits the Report as an Input event\nand returns ""StagedResult.response"" with ""StagedResult.result_id"";
+  :""RuntimeStore.stage_result(report)"" records the report Event once\nwith pending disposition and readiness;\nreload the committed version containing the received fact;
 endif
 ' @contract-end
-' @contract after POL-002 RUN-002 RUN-004
-:Enter ""SessionExecution._finalize(session, call, staged)"";\nuse ""StagedResult.response"" as ""CallContext.result"";\n""Interceptor.intercept(context)"" with ""CallContext.phase"" = after\nmay only contribute descriptive Events;
+' @contract after EXT-009 RUN-002 RUN-004
+:Enter ""SessionExecution._finalize(session, call, staged)"";\n""Interceptor.intercept(session, call_id, point, report)"" receives\n""StagedResult.response"" separately; ""ExecutionPoint.phase"" = after;\nCall result is still absent;
 if (After processing or commitment fails?) then (yes)
   :Preserve ""StagedResult.response"" and expose the error;\n""SessionExecution._advance(session, call)"" must reuse recorded evidence;
   stop
 endif
 ' @contract-end
-' @contract final POL-002 RUN-002 DEP-003
+' @contract final EXT-009 RUN-002 DEP-003
 :""SessionExecution._commit(session, contributions_and_final, result_id)""\nvalidates with ""Session.accept(events)"" and atomically acknowledges ""StagedResult.result_id"";
 :""call.recipient"" determines local result access\nor the Session conversation;
 ' @contract-end

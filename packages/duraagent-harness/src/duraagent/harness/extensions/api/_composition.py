@@ -9,7 +9,7 @@ from duraagent.harness.domain.value_objects import (
     SessionBinding,
 )
 
-from ._contracts import BoundTool, Extension
+from ._contracts import BoundTool, Extension, Wrapper
 
 
 class Composition:
@@ -20,9 +20,11 @@ class Composition:
             raise ValueError("Duplicate extension identities")
         self.extensions = extensions
         self.tools: dict[str, BoundTool] = {}
+        self.wrapper_origins: dict[str, tuple[str, str]] = {}
         self.interceptors = {"model_call": [], "tool_call": []}
-        self.wrappers = {"model_call": [], "tool_call": [], "run": [], "event_commit": []}
-        self.wrapper_points: dict[str, list[str]] = {"model_call": [], "tool_call": []}
+        self.wrappers: dict[str, list[tuple[str, Wrapper]]] = {
+            hook: [] for hook in ("model_call", "tool_call", "run", "event_commit")
+        }
         bindings = []
         requirements = []
         for original in extensions:
@@ -49,25 +51,37 @@ class Composition:
                         raise ValueError("Duplicate interceptor identity within hook")
                     bindings.append(binding)
                     self.interceptors[hook].append(interceptor)
-                self.wrappers[hook].extend(contribution.wrappers)
                 if contribution.interceptors:
                     points.append(f"{hook}:intercept")
                 for index in range(len(contribution.wrappers)):
                     point = f"{hook}:wrap:{index}"
                     points.append(point)
-                    self.wrapper_points[hook].append(f"{extension.id}:{point}")
-            self.wrappers["run"].extend(extension.run)
-            self.wrappers["event_commit"].extend(extension.event_commit)
+            self.wrappers["run"].extend(("run", wrapper) for wrapper in extension.run)
+            self.wrappers["event_commit"].extend(
+                ("event_commit", wrapper) for wrapper in extension.event_commit
+            )
             points.extend("run" for _ in extension.run)
-            if points and extension.bind_to_session:
-                requirements.append(
-                    ExtensionRequirement(
-                        id=extension.id,
-                        version=extension.version,
-                        config=extension.config,
-                        points=tuple(points),
-                    )
+            if points:
+                requirement = ExtensionRequirement(
+                    id=extension.id,
+                    version=extension.version,
+                    config=extension.config,
+                    points=tuple(points),
                 )
+                for hook in ("model_call", "tool_call"):
+                    self.wrapper_origins.update(
+                        (point, (extension.id, extension.version))
+                        for point in requirement.execution_points(hook)
+                    )
+                    self.wrappers[hook].extend(
+                        zip(
+                            requirement.execution_points(hook),
+                            getattr(extension, hook).wrappers,
+                            strict=True,
+                        )
+                    )
+                if extension.bind_to_session:
+                    requirements.append(requirement)
         self.binding = SessionBinding(
             tools=tuple(tool.definition for tool in self.tools.values()),
             interceptors=tuple(bindings),

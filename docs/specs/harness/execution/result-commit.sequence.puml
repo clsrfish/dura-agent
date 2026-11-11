@@ -15,13 +15,14 @@ Execution -> Execution : ""SessionExecution._advance(session, call)""
 Execution -> Store : ""RuntimeStore.stage_result(report)""
 Store --> Execution : staged : StagedResult\n""StagedResult.response"" + ""StagedResult.result_id""
 ' @contract-end
-' @contract after POL-002 RUN-002
+' @contract after EXT-009 RUN-002
 note over Execution
   Continue within SessionExecution._finalize(session, call, staged).
-  CallContext.result = StagedResult.response;
-  CallContext.phase = after.
+  Reload the committed Session containing the report-received fact.
+  Call.result remains absent.
+  ExecutionPoint.phase = after; Report is supplied separately.
 end note
-Execution -> After : ""Interceptor.intercept(context)""
+Execution -> After : ""Interceptor.intercept(session, call_id, point, report)""
 After --> Execution : permit with descriptive Event contributions
 Execution -> Session : ""Session.accept(contributions_and_final)""
 Session --> Execution : prepared : Session; not yet durably committed
@@ -37,7 +38,8 @@ group One atomic durable transition
   Execution -> Store : ""RuntimeStore.append(events, result_id)""\nconsume ""StagedResult.result_id""
   note over Execution, Store
     All facts and acknowledgement commit together
-    under authority and the history-position check.
+    under authority and Session.version.
+    Reload and reevaluate on conflict; do not repeat known effects.
   end note
 end
 ' @contract-end
@@ -70,7 +72,7 @@ Execution -> Execution : return to run after completed advancement
 
 legend bottom
   Only the result-processing part of SessionExecution._advance is expanded here.
-  Invocation and report validation precede staging and are omitted from this interaction.
+  Admission validates ownership and constraints before recording the report fact.
   Member definitions: execution/contracts.class, domain/model.class,
   domain/records.class and extensions/contracts.class.
   The prepared domain value is not a storage write.

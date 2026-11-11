@@ -1,6 +1,8 @@
 from .aggregate_roots import Session
 from .entities import ModelCall, ToolCall
 from .events import (
+    CallAttemptFailedEvent,
+    CallRetryScheduledEvent,
     CallStartedEvent,
     ContributedEvent,
     Event,
@@ -20,14 +22,16 @@ from .repositories import SessionRepository
 from .value_objects import (
     CallOrigin,
     ModelSettings,
+    ModelToolCall,
     Profile,
     SessionChoices,
-    ToolProposal,
     ToolResponse,
 )
 
 __all__ = [
+    "CallAttemptFailedEvent",
     "CallOrigin",
+    "CallRetryScheduledEvent",
     "CallStartedEvent",
     "ContributedEvent",
     "Event",
@@ -37,6 +41,7 @@ __all__ = [
     "ModelReportedEvent",
     "ModelResultEvent",
     "ModelSettings",
+    "ModelToolCall",
     "Profile",
     "ResumeRequestedEvent",
     "Session",
@@ -45,7 +50,6 @@ __all__ = [
     "SessionRepository",
     "ToolCall",
     "ToolCallRequestEvent",
-    "ToolProposal",
     "ToolReportedEvent",
     "ToolResponse",
     "ToolResultEvent",

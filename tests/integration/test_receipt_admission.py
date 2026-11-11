@@ -7,7 +7,7 @@ import pytest
 
 import duraagent.harness.extensions.arithmetic as arithmetic_extension
 from duraagent.clients.cli import console
-from duraagent.harness.domain import ToolProposal, ToolReportedEvent, ToolResponse
+from duraagent.harness.domain import ModelToolCall, ToolReportedEvent, ToolResponse, UserInputEvent
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import ModelResponse, create_runtime
 from duraagent.harness.runtime._contracts import Admission
@@ -22,9 +22,9 @@ async def waiting(tmp_path, monkeypatch):
     effects = []
     add = arithmetic_extension.add
 
-    async def counted_add(arguments):
+    async def counted_add(arguments, *, session_id, call_id):
         effects.append((arguments.left, arguments.right))
-        return await add(arguments)
+        return await add(arguments, session_id=session_id, call_id=call_id)
 
     monkeypatch.setattr(arithmetic_extension, "add", counted_add)
     store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
@@ -35,7 +35,9 @@ async def waiting(tmp_path, monkeypatch):
                 call_id="template",
                 content="",
                 tool_calls=(
-                    ToolProposal(proposal_id="one", name="add", arguments={"left": 2, "right": 3}),
+                    ModelToolCall(
+                        tool_call_id="one", name="add", arguments={"left": 2, "right": 3}
+                    ),
                 ),
             ),
             ModelResponse(session_id="template", call_id="template", content="finished"),
@@ -73,7 +75,6 @@ def report(inquiry, value):
         report=ToolResponse(
             session_id="session",
             call_id=inquiry.request.call_id,
-            execution_id=inquiry.start.execution_id,
             result={"answer": value},
         ),
     )
@@ -126,7 +127,7 @@ async def test_concurrent_receipts_deduplicate_equal_results_and_reject_conflict
 
 async def test_console_remains_connected_after_receipt_conflict(waiting, capsys):
     runtime, store, provider, effects, inquiry = waiting
-    prefix = f"shared receipt session {inquiry.request.call_id} {inquiry.start.execution_id}"
+    prefix = f"shared receipt session {inquiry.request.call_id}"
 
     async def commands():
         yield prefix + """ '{"answer":true}'"""
@@ -151,7 +152,7 @@ async def test_console_remains_connected_after_receipt_conflict(waiting, capsys)
     "changes",
     [
         {"call_id": "wrong-call"},
-        {"execution_id": "wrong-start"},
+        {"call_id": "start-event"},
         {"result": {}},
         {"result": {"answer": True, "extra": 1}},
         {"outcome": "unknown"},
@@ -161,11 +162,28 @@ async def test_invalid_receipt_is_rejected_without_changing_history_or_queue(wai
     runtime, store, _, effects, inquiry = waiting
     before = await store.read_history(session_id="session")
     incoming = report(inquiry, True)
+    if changes == {"call_id": "start-event"}:
+        changes = {"call_id": inquiry.start.event_id}
     incoming = replace(incoming, report=replace(incoming.report, **changes))
     with pytest.raises((ValueError, KeyError)):
         await runtime.submit_event(incoming)
     assert await store.read_history(session_id="session") == before
     assert await store.pending_inputs(session_id="session") == ()
+    assert effects == []
+
+
+@pytest.mark.parametrize("report_first", [False, True])
+async def test_receipt_retry_cannot_use_another_inputs_identity(waiting, report_first):
+    _, store, _, effects, inquiry = waiting
+    receipt = report(inquiry, True)
+    message = UserInputEvent(session_id="session", content="Next")
+    items = (receipt, message) if report_first else (message, receipt)
+    for item in items:
+        await store.enqueue(session_id="session", item=item)
+    before = await store.read_snapshot(session_id="session")
+    with pytest.raises(ValueError):
+        await store.enqueue(session_id="session", item=replace(receipt, event_id=message.event_id))
+    assert await store.read_snapshot(session_id="session") == before
     assert effects == []
 
 
@@ -177,7 +195,6 @@ async def test_receipt_for_another_session_is_not_admitted(waiting):
         await endpoint.submit_tool_result(
             session_id="other",
             call_id=inquiry.request.call_id,
-            execution_id=inquiry.start.execution_id,
             result={"answer": True},
         )
     assert caught.value.code == "invalid_request"

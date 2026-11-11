@@ -10,7 +10,7 @@ import httpx
 from _service_harness import main
 
 import duraagent.harness.extensions.arithmetic as arithmetic_extension
-from duraagent.harness.domain import ToolProposal, ToolResultEvent
+from duraagent.harness.domain import ModelToolCall, ToolResultEvent
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import ModelResponse
 from duraagent.services.infrastructure.llm.providers.copilot import CopilotProvider
@@ -27,31 +27,33 @@ def run() -> int:
         with journal.open("a") as output:
             output.write(json.dumps({"kind": kind, "pid": os.getpid(), **values}) + "\n")
 
-    async def complete(self, context):
-        record("model", call_id=context.request.call_id)
-        last = context.model_input.events[-1]
+    async def complete(self, model_input, *, session_id, call_id):
+        record("model", call_id=call_id)
+        last = model_input.events[-1]
         if isinstance(last, ToolResultEvent):
             return ModelResponse(
-                session_id=context.session_id,
-                call_id=context.request.call_id,
+                session_id=session_id,
+                call_id=call_id,
                 content=str(last.result)
                 if last.outcome == "succeeded"
                 else f"Denied: {last.result}",
             )
         return ModelResponse(
-            session_id=context.session_id,
-            call_id=context.request.call_id,
+            session_id=session_id,
+            call_id=call_id,
             content="",
             tool_calls=(
-                ToolProposal(proposal_id="addition", name="add", arguments={"left": 2, "right": 3}),
+                ModelToolCall(
+                    tool_call_id="addition", name="add", arguments={"left": 2, "right": 3}
+                ),
             ),
         )
 
     original_add = arithmetic_extension.add
 
-    async def add(arguments):
+    async def add(arguments, *, session_id, call_id):
         record("tool", left=arguments.left, right=arguments.right)
-        return await original_add(arguments)
+        return await original_add(arguments, session_id=session_id, call_id=call_id)
 
     def no_network(*args, **kwargs):
         raise AssertionError("Approval example acceptance must not access the network")

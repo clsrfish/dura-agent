@@ -1,5 +1,5 @@
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import ClassVar
 
@@ -10,9 +10,10 @@ from duraagent.harness.domain import (
     ContributedEvent,
     ModelCallRequestEvent,
     ModelResultEvent,
+    ModelToolCall,
     SessionChoices,
     ToolCallRequestEvent,
-    ToolProposal,
+    ToolReportedEvent,
     ToolResponse,
     ToolResultEvent,
 )
@@ -68,13 +69,27 @@ def model_result(*, tool=False, stop_reason=None):
         call_id="template",
         content="" if tool else "done",
         stop_reason=stop_reason,
-        tool_calls=(ToolProposal(proposal_id="write-1", name="write", arguments={"value": "a"}),)
+        tool_calls=(ModelToolCall(tool_call_id="write-1", name="write", arguments={"value": "a"}),)
         if tool
         else (),
     )
 
 
-@pytest.mark.spec("RUN-002", "RUN-003", "POL-002", "SES-004")
+class Gate:
+    id = "gate"
+    version = "1"
+    phases = ("before",)
+    binding: ClassVar[dict[str, object]] = {}
+
+    def __init__(self):
+        self.calls = []
+
+    async def intercept(self, session, call_id, point, *, report=None):
+        self.calls.append(call_id)
+        return Continue()
+
+
+@pytest.mark.spec("RUN-002", "RUN-003", "EXT-009", "SES-004")
 @pytest.mark.mechanism("SessionExecution", "RuntimeStore", "StagedResult", "Report")
 @pytest.mark.diagram(
     "harness/execution/contracts.class:commit",
@@ -115,17 +130,7 @@ async def test_final_commit_is_atomic_and_staged_model_output_is_reused(
     store = InterruptedStore(make_store())
     after_results = []
     published = []
-    before_calls = []
-
-    class Gate:
-        id = "gate"
-        version = "1"
-        phases = ("before",)
-        binding: ClassVar[dict[str, object]] = {}
-
-        async def intercept(self, context):
-            before_calls.append(context.request.call_id)
-            return Continue()
+    gate = Gate()
 
     class Settlement:
         id = "settlement"
@@ -136,10 +141,24 @@ async def test_final_commit_is_atomic_and_staged_model_output_is_reused(
         def binding(self):
             return {}
 
-        async def intercept(self, context):
+        async def intercept(self, session, call_id, point, *, report=None):
             assert store.staged
-            after_results.append(context.result)
-            return Continue(events=(context.event("settled", {"units": 1}),))
+            assert session.call(call_id).result is None
+            after_results.append(report)
+            return Continue(
+                events=(
+                    ContributedEvent(
+                        session_id=session.session_id,
+                        call_id=call_id,
+                        origin_id=point.origin_id,
+                        origin_version=point.origin_version,
+                        hook=point.hook,
+                        phase=point.phase,
+                        name="settled",
+                        value={"units": 1},
+                    ),
+                )
+            )
 
     async def observe(envelope, call_next):
         published.append(envelope.event.event_id)
@@ -149,7 +168,7 @@ async def test_final_commit_is_atomic_and_staged_model_output_is_reused(
         Extension(
             id="settlement",
             version="1",
-            model_call=CallContributions(interceptors=(Gate(), Settlement())),
+            model_call=CallContributions(interceptors=(gate, Settlement())),
         ),
         Extension(id="observe", version="1", bind_to_session=False, event_commit=(observe,)),
     )
@@ -183,7 +202,7 @@ async def test_final_commit_is_atomic_and_staged_model_output_is_reused(
     assert finished.active_call is None
     await resumed.run(session_id="session")
     assert (await resumed.restore(session_id="session")).history == finished.history
-    assert len(before_calls) == 1
+    assert len(gate.calls) == 1
 
 
 @pytest.mark.spec("RUN-003", "RUN-004", "RUN-010", "CAL-005")
@@ -215,21 +234,21 @@ async def test_interrupted_tool_effect_recovers_from_evidence_without_domain_con
     invocations = []
     external_results = {}
 
-    async def identify(context, call_next):
-        assert context.execution_id == context.start.execution_id
-        invocations.append(context.execution_id)
-        return await call_next(context)
+    async def identify(session, call_id, point, call_next):
+        assert call_id == session.call(call_id).start.call_id
+        invocations.append(call_id)
+        return await call_next()
 
-    async def write(arguments):
+    async def write(arguments, *, session_id, call_id):
         history = await store.read_history(session_id="session")
         assert isinstance(history[-1].event, CallStartedEvent)
-        execution_id = invocations[-1]
-        if execution_id not in external_results:
+        assert call_id == invocations[-1]
+        if call_id not in external_results:
             effects.append(arguments.value)
-            external_results[execution_id] = 7
+            external_results[call_id] = 7
             if not result_recorded:
                 raise asyncio.CancelledError
-        return external_results[execution_id]
+        return external_results[call_id]
 
     extensions = (
         tool_extension(handler=write),
@@ -245,8 +264,8 @@ async def test_interrupted_tool_effect_recovers_from_evidence_without_domain_con
     resumed, _ = await make_runtime(provider, extensions=extensions)
     await resumed.run(session_id="session")
     finished = await resumed.restore(session_id="session")
-    completed_tool = next(call for call in finished.calls.values() if call.request.kind == "tool")
-    assert completed_tool.result.result == 7
+    completed_tool = next(event for event in finished.history if isinstance(event, ToolResultEvent))
+    assert completed_tool.result == 7
     assert effects == ["a"] and len(provider.requests) == 1
     assert len(set(invocations)) == 1
     assert len(invocations) == (1 if result_recorded else 2)
@@ -274,21 +293,12 @@ async def test_other_worker_cannot_advance_a_leased_session(make_runtime):
 @pytest.mark.spec("RUN-005")
 @pytest.mark.diagram("harness/execution/call-execution.activity:claim")
 async def test_expired_owner_cannot_append_or_claim_after_takeover(
-    make_store, tool_session, storage_clock
+    make_store, tool_session, storage_clock, persist_history
 ):
     """Given lease takeover, when the former owner writes or claims, then fencing rejects it."""
     session, request, dispatch = tool_session
     store = make_store("fencing")
-    await store.initialize()
-    await store.create_session(event=session.history[0])
-    assert await store.acquire_run(session_id="session", owner="old", lease_seconds=10)
-    await store.append(
-        session_id="session",
-        owner="old",
-        lease_seconds=10,
-        expected_next_index=1,
-        events=session.history[1:],
-    )
+    await persist_history(store, session.history, owner="old", lease_seconds=10)
     storage_clock.current += timedelta(seconds=11)
     assert await store.acquire_run(session_id="session", owner="new", lease_seconds=10)
     before = await store.read_history(session_id="session")
@@ -323,7 +333,7 @@ async def test_operation_bound_splits_an_interaction_without_losing_work(make_ru
 
     effects = []
 
-    async def write(arguments):
+    async def write(arguments, *, session_id, call_id):
         effects.append(arguments.value)
         return 7
 
@@ -337,18 +347,27 @@ async def test_operation_bound_splits_an_interaction_without_losing_work(make_ru
     await runtime.run(session_id="session")
     assert len(provider.requests) == 1 and effects == []
     stopped = await runtime.restore(session_id="session")
-    assert stopped.tool_proposals()
+    assert isinstance(stopped.next_request(), ToolCallRequestEvent)
     await runtime.run(session_id="session")
     assert (await runtime.restore(session_id="session")).history == stopped.history
     await runtime.submit_event(ResumeRequestedEvent(session_id="session"))
     await runtime.run(session_id="session")
     assert effects == ["a"] and len(provider.requests) == 1
-    assert (await runtime.restore(session_id="session")).model_pending
+    assert isinstance(
+        (await runtime.restore(session_id="session")).next_request(), ModelCallRequestEvent
+    )
     await runtime.submit_event(ResumeRequestedEvent(session_id="session"))
     await runtime.run(session_id="session")
     assert len(provider.requests) == 2 and effects == ["a"]
     finished = await runtime.restore(session_id="session")
-    assert len(finished.calls) == 3 and finished.next_request() is None
+    assert finished.calls == {} and finished.quiescent and finished.next_request() is None
+    assert (
+        sum(
+            isinstance(event, ModelCallRequestEvent | ToolCallRequestEvent)
+            for event in finished.history
+        )
+        == 3
+    )
     assert sum(isinstance(event, TurnLimitReachedEvent) for event in finished.history) == 3
     assert all(
         not isinstance(event, (ResumeRequestedEvent, TurnLimitReachedEvent))
@@ -378,7 +397,6 @@ async def test_reply_receipt_time_not_resume_time_decides_expiry(
     reply = dict(
         session_id="session",
         call_id=dispatch.call_id,
-        execution_id=dispatch.execution_id,
         result=7,
     )
     if arrives_late:
@@ -396,7 +414,11 @@ async def test_reply_receipt_time_not_resume_time_decides_expiry(
     resumed, _ = await make_runtime(MockModelProvider([model_result()]), extensions=extensions)
     await resumed.run(session_id="session")
     session = await resumed.restore(session_id="session")
-    result = session.calls[dispatch.call_id].result
+    result = next(
+        event
+        for event in session.history
+        if isinstance(event, ToolResultEvent) and event.call_id == dispatch.call_id
+    )
     assert result.outcome == ("failed" if arrives_late else "succeeded")
     if not arrives_late:
         assert result.result == 7
@@ -405,7 +427,7 @@ async def test_reply_receipt_time_not_resume_time_decides_expiry(
 
 @pytest.mark.spec("RUN-007")
 @pytest.mark.diagram("harness/execution/call-execution.activity:receipt")
-@pytest.mark.parametrize("fault", ["wrong-receipt", "wrong-call", "wrong-schema"])
+@pytest.mark.parametrize("fault", ["start-event", "wrong-call", "wrong-schema"])
 async def test_invalid_reply_does_not_consume_the_live_dispatch(make_runtime, storage_clock, fault):
     """Given a pending dispatch, when a reply is invalid, then a valid reply remains possible."""
     expires = storage_clock.current + timedelta(seconds=10)
@@ -419,24 +441,55 @@ async def test_invalid_reply_does_not_consume_the_live_dispatch(make_runtime, st
     fields = dict(
         session_id="session",
         call_id=dispatch.call_id,
-        execution_id=dispatch.execution_id,
         result=7,
     )
     changed = {
-        "wrong-receipt": {"execution_id": "wrong"},
+        "start-event": {"call_id": dispatch.event_id},
         "wrong-call": {"call_id": "wrong"},
         "wrong-schema": {"result": "not integer"},
     }[fault]
-    with pytest.raises(LookupError if fault == "wrong-receipt" else ValueError):
+    snapshot = await store.read_snapshot(session_id="session")
+    activation = await runtime.inspect_activation(session_id="session")
+    readiness = await store.pending_sessions()
+    with pytest.raises(ValueError):
         await runtime.submit_tool_result(**fields | changed)
-    assert (
-        await store.read_response(session_id="session", execution_id=dispatch.execution_id) is None
-    )
+    assert await store.read_snapshot(session_id="session") == snapshot
+    assert await runtime.inspect_activation(session_id="session") == activation
+    assert await store.pending_sessions() == readiness
+    assert await store.read_response(session_id="session", call_id=dispatch.call_id) is None
     assert (await runtime.submit_tool_result(**fields)).created
     assert not any(
         isinstance(event, ToolResultEvent)
         for event in (await runtime.restore(session_id="session")).history
     )
+
+
+@pytest.mark.spec("RUN-007", "RUN-010", "CAL-003")
+async def test_receipt_lookup_preserves_session_scope_for_equal_call_ids(
+    make_store, tool_session, persist_history
+):
+    """Given equal Call IDs across Sessions, when receipts arrive, then keep reports separate."""
+    session, request, start = tool_session
+    store = make_store()
+    for identity in ("left", "right"):
+        history = tuple(replace(event, session_id=identity) for event in (*session.history, start))
+        await persist_history(store, history)
+    reports = {}
+    for identity, value in (("left", 7), ("right", 8)):
+        assert await store.read_response(session_id=identity, call_id=request.call_id) is None
+        admitted = await store.enqueue(
+            session_id=identity,
+            item=ToolReportedEvent(
+                session_id=identity,
+                report=ToolResponse(session_id=identity, call_id=request.call_id, result=value),
+            ),
+        )
+        reports[identity] = admitted.item.report
+    for identity, report in reports.items():
+        assert await store.read_response(session_id=identity, call_id=request.call_id) == report
+        assert await store.read_response(session_id=identity, call_id=start.event_id) is None
+        await store.release_run(session_id=identity, owner="worker")
+    assert reports["left"].result != reports["right"].result
 
 
 @pytest.mark.spec("RUN-007")
@@ -459,7 +512,6 @@ async def test_consumer_timestamp_cannot_override_store_receipt_time(
     forged = ToolResponse(
         session_id="session",
         call_id=dispatch.call_id,
-        execution_id=dispatch.execution_id,
         outcome="succeeded",
         result=7,
         received_at=original_time if arrives_late else expires + timedelta(days=1),
@@ -469,10 +521,7 @@ async def test_consumer_timestamp_cannot_override_store_receipt_time(
         storage_clock.current = expires
         with pytest.raises(ValueError):
             await store.enqueue(session_id="session", item=event)
-        assert (
-            await store.read_response(session_id="session", execution_id=dispatch.execution_id)
-            is None
-        )
+        assert await store.read_response(session_id="session", call_id=dispatch.call_id) is None
     else:
         accepted = await store.enqueue(session_id="session", item=event)
         assert accepted.item.report.received_at == original_time
@@ -480,23 +529,21 @@ async def test_consumer_timestamp_cannot_override_store_receipt_time(
 
 @pytest.mark.spec("RUN-002")
 async def test_rejected_acknowledgement_rolls_back_events_and_preserves_staged_output(
-    make_store, make_session, finish_model, altered
+    make_store, make_session, start_model, finish_model, altered, persist_history
 ):
     """Given staged output, when final content disagrees, then the entire commit rolls back."""
     request = ModelCallRequestEvent(session_id="session")
-    session = make_session(request)
+    session = make_session(request, start_model(request))
     store = make_store("atomic")
-    await store.initialize()
-    await store.create_session(event=session.history[0])
-    assert await store.acquire_run(session_id="session", owner="worker", lease_seconds=60)
-    await store.append(
-        session_id="session",
-        owner="worker",
-        lease_seconds=60,
-        expected_next_index=1,
-        events=(request,),
+    await persist_history(store, session.history)
+    result = altered(
+        finish_model(request),
+        {
+            "causation_id": request.event_id,
+            "correlation_id": "trace",
+            "dependencies": (session.history[0].event_id,),
+        },
     )
-    result = finish_model(request)
     response = ModelResponse(session_id="session", call_id=request.call_id, content=result.content)
     staged = await store.stage_result(
         session_id="session", owner="worker", lease_seconds=60, response=response
@@ -517,22 +564,22 @@ async def test_rejected_acknowledgement_rolls_back_events_and_preserves_staged_o
             session_id="session",
             owner="worker",
             lease_seconds=60,
-            expected_next_index=2,
+            expected_next_index=len(before),
             events=(event, altered(result, {"content": "Replacement"})),
             consume_result=staged.result_id,
         )
     assert await store.read_history(session_id="session") == before
     assert (
-        await store.pending_result(
+        await store.staged_result(
             session_id="session", call_id=request.call_id, owner="worker", lease_seconds=60
         )
-        == response
+        == staged
     )
     await store.append(
         session_id="session",
         owner="worker",
         lease_seconds=60,
-        expected_next_index=2,
+        expected_next_index=len(before),
         events=(event, result),
         consume_result=staged.result_id,
     )
@@ -541,7 +588,7 @@ async def test_rejected_acknowledgement_rolls_back_events_and_preserves_staged_o
         result,
     ]
     assert (
-        await store.pending_result(
+        await store.staged_result(
             session_id="session", call_id=request.call_id, owner="worker", lease_seconds=60
         )
         is None
@@ -555,16 +602,16 @@ async def test_interrupted_model_without_staged_output_can_resume_the_same_call(
     """Given an interrupted model without output, when resumed, then reuse the original request."""
     identifiers = []
 
-    async def identify(context, call_next):
-        identifiers.append(context.execution_id)
-        return await call_next(context)
+    async def identify(session, call_id, point, call_next):
+        identifiers.append(call_id)
+        return await call_next()
 
     extensions = (
         Extension(id="identity", version="1", model_call=CallContributions(wrappers=(identify,))),
     )
 
     class InterruptedProvider:
-        async def complete(self, context):
+        async def complete(self, model_input, *, session_id, call_id):
             raise asyncio.CancelledError
 
     runtime, _ = await make_runtime(InterruptedProvider(), extensions=extensions)
@@ -577,15 +624,17 @@ async def test_interrupted_model_without_staged_output_can_resume_the_same_call(
     resumed, _ = await make_runtime(provider, extensions=extensions)
     await resumed.run(session_id="session")
     finished = await resumed.restore(session_id="session")
-    assert len(finished.calls) == 1
-    assert finished.calls[original.call_id].request == original
-    assert finished.calls[original.call_id].outcome == "succeeded"
+    assert finished.calls == {} and finished.quiescent
+    assert original in finished.history
+    result = next(event for event in finished.history if isinstance(event, ModelResultEvent))
+    assert result.call_id == original.call_id and result.outcome == "succeeded"
     assert len(provider.requests) == 1
     assert len(identifiers) == 2 and identifiers[0] == identifiers[1]
-    assert finished.calls[original.call_id].execution_id == identifiers[0]
+    starts = [event for event in finished.history if isinstance(event, CallStartedEvent)]
+    assert len(starts) == 1 and starts[0].call_id == identifiers[0]
 
 
-@pytest.mark.spec("RUN-003", "RUN-005", "RUN-007", "POL-001")
+@pytest.mark.spec("RUN-003", "RUN-005", "RUN-007", "EXT-008")
 @pytest.mark.diagram(
     "harness/execution/execution-recovery.activity:unstarted",
     "harness/execution/call-execution.activity:claim",
@@ -598,21 +647,11 @@ async def test_recovery_distinguishes_unstarted_work_from_a_started_external_cal
 ):
     """Given no effect yet, when recovered, then only eligible local work executes once."""
     effects = []
-    before_calls = []
+    gate = Gate()
 
-    async def write(arguments):
+    async def write(arguments, *, session_id, call_id):
         effects.append(arguments.value)
         return 7
-
-    class Gate:
-        id = "gate"
-        version = "1"
-        phases = ("before",)
-        binding: ClassVar[dict[str, object]] = {}
-
-        async def intercept(self, context):
-            before_calls.append(context.request.call_id)
-            return Continue()
 
     class InterruptedStore(store_proxy):
         async def append(self, **kwargs):
@@ -629,7 +668,7 @@ async def test_recovery_distinguishes_unstarted_work_from_a_started_external_cal
 
     extensions = (
         tool_extension(handler=None if phase == "external" else write),
-        Extension(id="gate", version="1", tool_call=CallContributions(interceptors=(Gate(),))),
+        Extension(id="gate", version="1", tool_call=CallContributions(interceptors=(gate,))),
     )
     initial = MockModelProvider([model_result(tool=True)])
     runtime, _ = await make_runtime(
@@ -652,18 +691,23 @@ async def test_recovery_distinguishes_unstarted_work_from_a_started_external_cal
         pending = await resumed.restore(session_id="session")
         assert pending.history == before.history
         assert provider.requests == [] and effects == []
-        start = pending.active_call.start
         await resumed.submit_tool_result(
             session_id="session",
             call_id=call_id,
-            execution_id=start.execution_id,
             result=7,
         )
         await resumed.run(session_id="session")
     finished = await resumed.restore(session_id="session")
-    assert finished.calls[call_id].result.result == 7
+    assert (
+        next(
+            event
+            for event in finished.history
+            if isinstance(event, ToolResultEvent) and event.call_id == call_id
+        ).result
+        == 7
+    )
     assert effects == ([] if phase == "external" else ["a"])
-    assert len(before_calls) == (2 if phase == "unassigned" else 1)
+    assert len(gate.calls) == (2 if phase == "unassigned" else 1)
     assert (
         len(
             [
@@ -679,7 +723,7 @@ async def test_recovery_distinguishes_unstarted_work_from_a_started_external_cal
 
 @pytest.mark.spec("CAL-003", "DEP-002", "DEP-003", "RUN-003", "RUN-006", "EXT-005")
 @pytest.mark.terms("Derivation", "Call start", "Waiting for derived calls")
-@pytest.mark.mechanism("Wrapper", "CallContext")
+@pytest.mark.mechanism("Wrapper", "ExecutionPoint")
 @pytest.mark.diagram(
     "harness/execution/call-execution.activity:consumer-wait",
     "harness/domain/call.state:blocking",
@@ -693,31 +737,25 @@ async def test_execution_derivation_survives_restart_without_restarting_or_reaut
     from duraagent.harness.runtime import Await
 
     effects = []
-    execution_ids = []
-    before_calls = []
+    call_ids = []
+    gate = Gate()
 
-    class Gate:
-        id = "gate"
-        version = "1"
-        phases = ("before",)
-        binding: ClassVar[dict[str, object]] = {}
-
-        async def intercept(self, context):
-            before_calls.append(context.request.call_id)
-            return Continue()
-
-    async def write(arguments):
+    async def write(arguments, *, session_id, call_id):
         effects.append(arguments.value)
         return 7
 
-    async def inspect_first(context, call_next):
-        execution_ids.append(context.start.execution_id)
-        if not context.derived:
-            child = ModelCallRequestEvent(session_id=context.session_id, prompt="Inspect first")
-            return Await(calls=(context.derive(child, key="inspect"),))
-        assert len(context.derived) == 1 and context.derived[0].finished
-        assert context.derived[0].result.content == "Inspected"
-        return await call_next(context)
+    async def inspect_first(session, call_id, point, call_next):
+        call = session.call(call_id)
+        call_ids.append(call.start.call_id)
+        received = call.received(point.point)
+        if not received:
+            child = ModelCallRequestEvent(session_id=session.session_id, prompt="Inspect first")
+            return Await(
+                calls=(session.derive_call(call_id, child, point=point.point, key="inspect"),)
+            )
+        assert len(received) == 1 and received[0].finished
+        assert received[0].result.content == "Inspected"
+        return await call_next()
 
     extensions = (
         tool_extension(handler=write),
@@ -725,7 +763,7 @@ async def test_execution_derivation_survives_restart_without_restarting_or_reaut
             id="consumer",
             version="1",
             tool_call=CallContributions(
-                interceptors=(Gate(),),
+                interceptors=(gate,),
                 wrappers=(inspect_first,),
             ),
         ),
@@ -736,7 +774,7 @@ async def test_execution_derivation_survives_restart_without_restarting_or_reaut
     )
     await runtime.submit_message(session_id="session", content="Write after inspection")
     await runtime.run(session_id="session")
-    assert effects == [] and len(execution_ids) == len(before_calls) == 1
+    assert effects == [] and len(call_ids) == len(gate.calls) == 1
     suspended = await runtime.restore(session_id="session")
     parent = next(call for call in suspended.calls.values() if call.request.kind == "tool")
     assert parent.waiting and parent.status == "executing"
@@ -750,13 +788,11 @@ async def test_execution_derivation_survives_restart_without_restarting_or_reaut
     for _ in range(3):
         await resumed.submit_event(ResumeRequestedEvent(session_id="session"))
         await resumed.run(session_id="session")
-        if all(
-            call.finished for call in (await resumed.restore(session_id="session")).calls.values()
-        ):
+        if (await resumed.restore(session_id="session")).quiescent:
             break
     finished = await resumed.restore(session_id="session")
-    assert effects == ["a"] and len(before_calls) == 1
-    assert execution_ids == [execution_ids[0], execution_ids[0]]
+    assert effects == ["a"] and len(gate.calls) == 1
+    assert call_ids == [call_ids[0], call_ids[0]]
     assert (
         len(
             [
@@ -767,7 +803,14 @@ async def test_execution_derivation_survives_restart_without_restarting_or_reaut
         )
         == 1
     )
-    assert finished.calls[parent.request.call_id].result.result == 7
+    assert (
+        next(
+            event
+            for event in finished.history
+            if isinstance(event, ToolResultEvent) and event.call_id == parent.request.call_id
+        ).result
+        == 7
+    )
     assert finished.active_call is None
 
 
@@ -777,12 +820,12 @@ async def test_wrapper_failure_cannot_discard_known_effect_evidence(make_runtime
     """Given known output and invalid wrapping, when resumed, then reuse durable evidence."""
     effects = []
 
-    async def write(arguments):
+    async def write(arguments, *, session_id, call_id):
         effects.append(arguments.value)
         return 7
 
-    async def substitute(context, call_next):
-        receipt = await call_next(context)
+    async def substitute(session, call_id, point, call_next):
+        receipt = await call_next()
         if failure is not ValueError:
             raise failure("Wrapper lost its reply after receiving the effect result")
         return altered(receipt, {"session_id": "foreign"})
@@ -802,7 +845,14 @@ async def test_wrapper_failure_cannot_discard_known_effect_evidence(make_runtime
     await runtime.run(session_id="session")
     assert effects == ["a"]
     finished = await runtime.restore(session_id="session")
-    assert finished.calls[call.request.call_id].result.result == 7
+    assert (
+        next(
+            event
+            for event in finished.history
+            if isinstance(event, ToolResultEvent) and event.call_id == call.request.call_id
+        ).result
+        == 7
+    )
     assert finished.active_call is None
 
 
@@ -811,7 +861,7 @@ async def test_invalid_local_result_is_a_definitive_execution_failure(make_runti
     """Given invalid local output, when recovered, then preserve failure without repeating work."""
     effects = []
 
-    async def write(arguments):
+    async def write(arguments, *, session_id, call_id):
         effects.append(arguments.value)
         return "not an integer"
 
@@ -846,7 +896,7 @@ async def test_local_durable_report_time_survives_interrupted_delivery(
             await super().complete_tool_call(**kwargs)
             raise asyncio.CancelledError
 
-    async def write(arguments):
+    async def write(arguments, *, session_id, call_id):
         effects.append(arguments.value)
         storage_clock.current = expires if late else expires - timedelta(seconds=1)
         return 7
@@ -864,7 +914,7 @@ async def test_local_durable_report_time_survives_interrupted_delivery(
     resumed, _ = await make_runtime(MockModelProvider([model_result()]), extensions=extensions)
     await resumed.run(session_id="session")
     session = await resumed.restore(session_id="session")
-    result = next(call.result for call in session.calls.values() if call.request.kind == "tool")
+    result = next(event for event in session.history if isinstance(event, ToolResultEvent))
     assert result.outcome == ("failed" if late else "succeeded")
     if not late:
         assert result.received_at == expires - timedelta(seconds=1)
@@ -883,20 +933,22 @@ async def test_completed_derivation_resumes_the_same_idempotent_execution_after_
     visits = []
     external_results = {}
 
-    async def write(arguments):
-        execution_id = visits[-1]
-        if execution_id not in external_results:
+    async def write(arguments, *, session_id, call_id):
+        assert call_id == visits[-1]
+        if call_id not in external_results:
             effects.append(arguments.value)
-            external_results[execution_id] = 7
+            external_results[call_id] = 7
             raise asyncio.CancelledError
-        return external_results[execution_id]
+        return external_results[call_id]
 
-    async def inspect_first(context, call_next):
-        visits.append(context.execution_id)
-        if not context.derived:
-            child = ModelCallRequestEvent(session_id=context.session_id, prompt="Inspect")
-            return Await(calls=(context.derive(child, key="inspect"),))
-        return await call_next(context)
+    async def inspect_first(session, call_id, point, call_next):
+        visits.append(call_id)
+        if not session.call(call_id).received(point.point):
+            child = ModelCallRequestEvent(session_id=session.session_id, prompt="Inspect")
+            return Await(
+                calls=(session.derive_call(call_id, child, point=point.point, key="inspect"),)
+            )
+        return await call_next()
 
     extensions = (
         tool_extension(handler=write),
@@ -942,7 +994,7 @@ async def test_receipt_arriving_after_a_read_miss_prevents_expiry_or_execution(
     expires = storage_clock.current + timedelta(seconds=10)
     effects = []
 
-    async def write(arguments):
+    async def write(arguments, *, session_id, call_id):
         effects.append(arguments.value)
         return 7
 
@@ -962,7 +1014,7 @@ async def test_receipt_arriving_after_a_read_miss_prevents_expiry_or_execution(
                     entry.event
                     for entry in history
                     if isinstance(entry.event, CallStartedEvent)
-                    and entry.event.execution_id == kwargs["execution_id"]
+                    and entry.event.call_id == kwargs["call_id"]
                 )
                 if race == "claimed":
                     request = next(
@@ -981,7 +1033,6 @@ async def test_receipt_arriving_after_a_read_miss_prevents_expiry_or_execution(
                         report=ToolResponse(
                             session_id=kwargs["session_id"],
                             call_id=start.call_id,
-                            execution_id=start.execution_id,
                             result=7,
                         ),
                     ),
@@ -1000,8 +1051,8 @@ async def test_receipt_arriving_after_a_read_miss_prevents_expiry_or_execution(
     await runtime.submit_message(session_id="session", content="Write")
     await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
-    tool = next(call for call in session.calls.values() if call.request.kind == "tool")
-    assert tool.outcome == "succeeded" and tool.result.result == 7
+    tool = next(event for event in session.history if isinstance(event, ToolResultEvent))
+    assert tool.outcome == "succeeded" and tool.result == 7
     assert effects == [] and session.active_call is None
 
 
@@ -1010,23 +1061,14 @@ async def test_receipt_arriving_after_a_read_miss_prevents_expiry_or_execution(
     "harness/execution/call-execution.activity:receipt",
     "harness/execution/call-execution.activity:after",
 )
-async def test_final_acknowledgement_cannot_rewrite_the_authoritative_receipt_time(
-    make_store, tool_session, storage_clock, altered
+@pytest.mark.parametrize("changed_field", ["received_at", "result", "outcome"])
+async def test_final_acknowledgement_preserves_the_staged_tool_report(
+    make_store, tool_session, storage_clock, altered, changed_field, persist_history
 ):
-    """Given a receipt, when acknowledging a changed timestamp, then reject all writes."""
+    """Given a receipt, when acknowledging changed report data, then reject all writes."""
     session, request, start = tool_session
     store = make_store()
-    await store.initialize()
-    await store.create_session(event=session.history[0])
-    assert await store.acquire_run(session_id="session", owner="worker", lease_seconds=60)
-    events = (*session.history[1:], start)
-    await store.append(
-        session_id="session",
-        owner="worker",
-        lease_seconds=60,
-        expected_next_index=1,
-        events=events,
-    )
+    await persist_history(store, (*session.history, start))
     session = session.accept(start)
     staged = await store.stage_result(
         session_id="session",
@@ -1035,12 +1077,16 @@ async def test_final_acknowledgement_cannot_rewrite_the_authoritative_receipt_ti
         response=ToolResponse(
             session_id="session",
             call_id=request.call_id,
-            execution_id=start.execution_id,
             result=7,
         ),
     )
-    final = session.accept_tool_response(staged.response).calls[request.call_id].result
-    changed = altered(final, {"received_at": storage_clock.current - timedelta(seconds=1)})
+    final = session.accept(staged.response.final_result()).calls[request.call_id].result
+    changes = {
+        "received_at": storage_clock.current - timedelta(seconds=1),
+        "result": 8,
+        "outcome": "failed",
+    }
+    changed = altered(final, {changed_field: changes[changed_field]})
     before = await store.read_history(session_id="session")
     with pytest.raises(ValueError):
         await store.append(
@@ -1059,14 +1105,13 @@ async def test_concurrent_receipt_does_not_hide_a_consumer_exception(make_runtim
     """Given a report, when consumption raises, then expose the error and retain evidence."""
     visits = []
 
-    async def broken(arguments):
+    async def broken(arguments, *, session_id, call_id):
         visits.append(arguments.value)
         session = await runtime.restore(session_id="session")
         call = session.active_call
         await runtime.submit_tool_result(
             session_id="session",
             call_id=call.request.call_id,
-            execution_id=call.start.execution_id,
             result=7,
         )
         raise RuntimeError("consumer failed after a concurrent receipt")
@@ -1080,6 +1125,318 @@ async def test_concurrent_receipt_does_not_hide_a_consumer_exception(make_runtim
         await runtime.run(session_id="session")
     await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
-    tool = next(call for call in session.calls.values() if call.request.kind == "tool")
-    assert tool.outcome == "succeeded" and tool.result.result == 7
+    tool = next(event for event in session.history if isinstance(event, ToolResultEvent))
+    assert tool.outcome == "succeeded" and tool.result == 7
     assert visits == ["a"] and session.active_call is None
+
+
+@pytest.mark.spec("EVT-004", "EVT-005", "RUN-013", "RUN-010", "RUN-003", "MOD-002")
+@pytest.mark.terms("Call attempt failure", "Retry arrangement")
+@pytest.mark.diagram(
+    "harness/execution/call-execution.activity:retry",
+    "harness/execution/execution-recovery.activity:retry",
+    "harness/execution/execution-recovery.activity:retry-invocation",
+)
+@pytest.mark.parametrize("receipt_wins", [False, True])
+async def test_retry_restores_intent_identity_and_input_without_repeating_known_output(
+    make_runtime, storage_clock, receipt_wins
+):
+    """Given retry intent, when restarted, then wait until due or reuse an earlier report."""
+    from duraagent.harness.domain import (
+        CallAttemptFailedEvent,
+        CallRetryScheduledEvent,
+        ModelReportedEvent,
+    )
+
+    invocations = []
+
+    class Provider:
+        async def complete(self, model_input, *, session_id, call_id):
+            invocations.append((model_input, session_id, call_id))
+            if len(invocations) == 1:
+                raise TimeoutError("Model request timed out")
+            return ModelResponse(session_id=session_id, call_id=call_id, content="recovered")
+
+    provider = Provider()
+    runtime, store = await make_runtime(provider)
+    await runtime.submit_message(session_id="session", content="Original")
+    with pytest.raises(TimeoutError, match="timed out"):
+        await runtime.run(session_id="session")
+    failed = await runtime.restore(session_id="session")
+    failures = [event for event in failed.history if isinstance(event, CallAttemptFailedEvent)]
+    assert len(failures) == 1 and "timed out" in failures[0].reason
+    call = failed.active_call
+    assert call.status == "executing" and call.result is None
+    assert call.attempt_failure == failures[0]
+    retry = CallRetryScheduledEvent(
+        session_id="session",
+        call_id=call.request.call_id,
+        causation_id=failures[0].event_id,
+        retry_at=storage_clock.current + timedelta(seconds=10),
+    )
+    assert await store.acquire_run(session_id="session", owner="scheduler", lease_seconds=60)
+    try:
+        await store.append(
+            session_id="session",
+            owner="scheduler",
+            lease_seconds=60,
+            expected_next_index=failed.version,
+            events=(retry,),
+        )
+    finally:
+        await store.release_run(session_id="session", owner="scheduler")
+    resumed, _ = await make_runtime(provider)
+    restored = await resumed.restore(session_id="session")
+    assert restored.call(call.request.call_id).retry == retry and not restored.quiescent
+    await resumed.run(session_id="session")
+    assert len(invocations) == 1
+    if receipt_wins:
+        await resumed.submit_event(
+            ModelReportedEvent(
+                session_id="session",
+                report=ModelResponse(
+                    session_id="session", call_id=call.request.call_id, content="recovered"
+                ),
+            )
+        )
+    else:
+        storage_clock.current = retry.retry_at
+    await resumed.run(session_id="session")
+    settled = await resumed.restore(session_id="session")
+    assert settled.quiescent and settled.calls == {}
+    assert len(invocations) == (1 if receipt_wins else 2)
+    assert all(invocation == invocations[0] for invocation in invocations)
+    assert [event for event in settled.history if isinstance(event, CallStartedEvent)] == [
+        call.start
+    ]
+    results = [event for event in settled.history if isinstance(event, ModelResultEvent)]
+    assert len(results) == 1 and results[0].content == "recovered"
+    assert failures[0] in settled.history and retry in settled.history
+
+
+@pytest.mark.spec("EVT-004", "RUN-013", "RUN-006")
+async def test_failure_fact_persistence_error_is_not_an_execution_result(
+    make_runtime, make_store, store_proxy
+):
+    """Given unavailable history, when recording failure, then preserve unfinished work."""
+    from duraagent.harness.domain import CallAttemptFailedEvent
+
+    class FailedFactStore(store_proxy):
+        async def append(self, **kwargs):
+            if any(isinstance(event, CallAttemptFailedEvent) for event in kwargs["events"]):
+                raise OSError("history unavailable")
+            return await super().append(**kwargs)
+
+    provider = MockModelProvider([TimeoutError("request timed out")])
+    runtime, _ = await make_runtime(provider, store=FailedFactStore(make_store()))
+    await runtime.submit_message(session_id="session", content="Work")
+    with pytest.raises(OSError, match="history unavailable"):
+        await runtime.run(session_id="session")
+    session = await runtime.restore(session_id="session")
+    assert session.active_call.status == "executing" and session.active_call.result is None
+    assert not any(isinstance(event, ModelResultEvent) for event in session.history)
+    assert len(provider.requests) == 1
+
+
+@pytest.mark.spec("RUN-003", "RUN-004", "EXT-005", "EXT-009")
+@pytest.mark.parametrize("failure", [ValueError, ConnectionError, TimeoutError, "derive"])
+async def test_model_wrapper_failure_preserves_known_output(make_runtime, failure):
+    """Given provider output, when its wrapper fails, then recover without repeating it."""
+    from duraagent.harness.domain import CallAttemptFailedEvent, ModelReportedEvent
+    from duraagent.harness.runtime import Await
+
+    visits = []
+
+    async def broken(session, call_id, point, call_next):
+        visits.append(call_id)
+        await call_next()
+        if failure == "derive":
+            return Await(
+                calls=(
+                    session.derive_call(
+                        call_id,
+                        ModelCallRequestEvent(session_id="session", prompt="Too late"),
+                        point=point.point,
+                        key="late",
+                    ),
+                )
+            )
+        raise failure("wrapper failed")
+
+    provider = MockModelProvider([model_result()])
+    extensions = (
+        Extension(id="wrapper", version="1", model_call=CallContributions(wrappers=(broken,))),
+    )
+    runtime, _ = await make_runtime(provider, extensions=extensions)
+    await runtime.submit_message(session_id="session", content="Work")
+    with pytest.raises(ValueError if failure == "derive" else failure):
+        await runtime.run(session_id="session")
+    session = await runtime.restore(session_id="session")
+    assert session.active_call.result is None
+    assert sum(isinstance(event, ModelReportedEvent) for event in session.history) == 1
+    assert not any(isinstance(event, CallAttemptFailedEvent) for event in session.history)
+    resumed, _ = await make_runtime(provider, extensions=extensions)
+    await resumed.run(session_id="session")
+    settled = await resumed.restore(session_id="session")
+    assert settled.quiescent and len(visits) == len(provider.requests) == 1
+    results = [event for event in settled.history if isinstance(event, ModelResultEvent)]
+    assert len(results) == 1 and results[0].content == "done"
+
+
+@pytest.mark.spec("RUN-002", "RUN-003", "EXT-005")
+async def test_model_derivation_persistence_error_does_not_finalize_source(
+    make_runtime, make_store, store_proxy
+):
+    """Given proposed local work, when its commit fails, then retain the executing source."""
+    from duraagent.harness.domain import CallAttemptFailedEvent
+    from duraagent.harness.runtime import Await
+
+    class InterruptedStore(store_proxy):
+        interrupted = False
+
+        async def append(self, **kwargs):
+            if not self.interrupted and any(
+                isinstance(event, ModelCallRequestEvent) and event.origin is not None
+                for event in kwargs["events"]
+            ):
+                self.interrupted = True
+                raise OSError("derived history unavailable")
+            return await super().append(**kwargs)
+
+    async def inspect_first(session, call_id, point, call_next):
+        call = session.call(call_id)
+        if call.request.prompt is None and not call.received(point.point):
+            return Await(
+                calls=(
+                    session.derive_call(
+                        call_id,
+                        ModelCallRequestEvent(session_id="session", prompt="Inspect"),
+                        point=point.point,
+                        key="inspect",
+                    ),
+                )
+            )
+        return await call_next()
+
+    provider = MockModelProvider([model_result(), model_result()])
+    runtime, _ = await make_runtime(
+        provider,
+        store=InterruptedStore(make_store()),
+        extensions=(
+            Extension(
+                id="inspection",
+                version="1",
+                model_call=CallContributions(wrappers=(inspect_first,)),
+            ),
+        ),
+    )
+    await runtime.submit_message(session_id="session", content="Work")
+    with pytest.raises(OSError, match="derived history unavailable"):
+        await runtime.run(session_id="session")
+    session = await runtime.restore(session_id="session")
+    original = session.active_call
+    assert original.status == "executing" and not provider.requests
+    assert not any(
+        isinstance(event, (CallAttemptFailedEvent, ModelResultEvent)) for event in session.history
+    )
+    await runtime.run(session_id="session")
+    settled = await runtime.restore(session_id="session")
+    assert settled.quiescent and len(provider.requests) == 2
+    assert (
+        sum(
+            isinstance(event, CallStartedEvent) and event.call_id == original.request.call_id
+            for event in settled.history
+        )
+        == 1
+    )
+
+
+@pytest.mark.spec("RUN-004", "RUN-007", "EVT-004")
+@pytest.mark.parametrize("receipt", [False, True])
+async def test_definitive_model_failure_records_attempt_unless_report_wins(make_runtime, receipt):
+    """Given an invocation error, when a valid report races it, then preserve that report."""
+    from duraagent.harness.domain import CallAttemptFailedEvent, ModelReportedEvent
+
+    class Provider:
+        calls = 0
+
+        async def complete(self, model_input, *, session_id, call_id):
+            self.calls += 1
+            if receipt:
+                await runtime.submit_event(
+                    ModelReportedEvent(
+                        session_id=session_id,
+                        report=ModelResponse(
+                            session_id=session_id, call_id=call_id, content="received"
+                        ),
+                    )
+                )
+            raise ValueError("invalid invocation")
+
+    provider = Provider()
+    runtime, _ = await make_runtime(provider)
+    await runtime.submit_message(session_id="session", content="Work")
+    with pytest.raises(ValueError, match="invalid invocation"):
+        await runtime.run(session_id="session")
+    session = await runtime.restore(session_id="session")
+    if receipt:
+        assert session.active_call.result is None
+        await runtime.run(session_id="session")
+        session = await runtime.restore(session_id="session")
+    failures = [event for event in session.history if isinstance(event, CallAttemptFailedEvent)]
+    results = [event for event in session.history if isinstance(event, ModelResultEvent)]
+    assert len(failures) == (0 if receipt else 1)
+    assert len(results) == 1 and provider.calls == 1
+    assert results[0].outcome == ("succeeded" if receipt else "failed")
+    assert session.quiescent
+
+
+@pytest.mark.spec("RUN-013", "EVT-005", "RUN-010")
+@pytest.mark.parametrize("scheduled", [False, True])
+async def test_resume_arranges_missing_retry_without_bringing_forward_scheduled_work(
+    make_runtime, storage_clock, scheduled
+):
+    """Given a failed attempt, when explicitly resumed, then record only a missing arrangement."""
+    from duraagent.harness.domain import CallRetryScheduledEvent, ResumeRequestedEvent
+
+    provider = MockModelProvider([TimeoutError("timed out"), model_result()])
+    runtime, store = await make_runtime(provider)
+    await runtime.submit_message(session_id="session", content="Work")
+    with pytest.raises(TimeoutError):
+        await runtime.run(session_id="session")
+    failed = await runtime.restore(session_id="session")
+    call = failed.active_call
+    if scheduled:
+        retry = CallRetryScheduledEvent(
+            session_id="session",
+            call_id=call.request.call_id,
+            causation_id=call.attempt_failure.event_id,
+            retry_at=storage_clock.current + timedelta(seconds=10),
+        )
+        assert await store.acquire_run(session_id="session", owner="scheduler", lease_seconds=60)
+        try:
+            await store.append(
+                session_id="session",
+                owner="scheduler",
+                lease_seconds=60,
+                expected_next_index=failed.version,
+                events=(retry,),
+            )
+        finally:
+            await store.release_run(session_id="session", owner="scheduler")
+    await runtime.run(session_id="session")
+    assert len(provider.requests) == 1
+    await runtime.submit_event(ResumeRequestedEvent(session_id="session"))
+    await runtime.run(session_id="session")
+    if scheduled:
+        assert len(provider.requests) == 1
+        storage_clock.current = retry.retry_at
+        await runtime.run(session_id="session")
+    settled = await runtime.restore(session_id="session")
+    arrangements = [
+        event for event in settled.history if isinstance(event, CallRetryScheduledEvent)
+    ]
+    assert len(arrangements) == 1
+    assert arrangements[0].causation_id == call.attempt_failure.event_id
+    assert len(provider.requests) == 2 and provider.requests[0] == provider.requests[1]
+    assert settled.quiescent

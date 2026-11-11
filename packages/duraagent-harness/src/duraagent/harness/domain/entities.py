@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from ._validation import matches_schema
+from ._validation import json_equal, matches_schema
 from .events import (
+    CallAttemptFailedEvent,
     CallEvent,
     CallRequestEvent,
+    CallRetryScheduledEvent,
     CallStartedEvent,
     FinalResultEvent,
     ModelCallRequestEvent,
@@ -22,29 +24,37 @@ if TYPE_CHECKING:
     from .aggregate_roots import Session
 
 
-@dataclass(frozen=True, init=False, eq=False)
+def _check_attempt(
+    event: CallAttemptFailedEvent | CallRetryScheduledEvent,
+    start: CallStartedEvent | None,
+    failure: CallAttemptFailedEvent | None,
+    retry: CallRetryScheduledEvent | None,
+) -> None:
+    if start is None:
+        raise ValueError("Attempt facts require a started Call")
+    if isinstance(event, CallRetryScheduledEvent):
+        if failure is None or event.causation_id != failure.event_id:
+            raise ValueError("Retry must refer to this Call's latest failed attempt")
+        if retry is not None:
+            raise ValueError("The failed attempt already has a retry arrangement")
+
+
+@dataclass(frozen=True, eq=False)
 class ModelCall:
-    _session: Session
+    _session: Session = field(repr=False)
     _request: ModelCallRequestEvent
-    _events: tuple[CallEvent, ...]
-
-    def __init__(self, session: Session, call_id: str):
-        request, events = session._call_records(call_id)
-        if not isinstance(request, ModelCallRequestEvent):
-            raise ValueError("Request has the wrong Call family")
-        object.__setattr__(self, "_session", session)
-        object.__setattr__(self, "_request", request)
-        object.__setattr__(self, "_events", events)
-
-    @property
-    def _call_id(self) -> str:
-        return self._request.call_id
+    _start: CallStartedEvent | None = None
+    _result: ModelResultEvent | None = None
+    _attempt_failure: CallAttemptFailedEvent | None = None
+    _retry: CallRetryScheduledEvent | None = None
 
     def __eq__(self, other: object) -> bool:
         return (
             isinstance(other, ModelCall)
-            and self.request == other.request
-            and self._events == other._events
+            and json_equal(
+                (self.request, self.start, self.result, self.attempt_failure, self.retry),
+                (other.request, other.start, other.result, other.attempt_failure, other.retry),
+            )
             and self.derived == other.derived
         )
 
@@ -54,18 +64,23 @@ class ModelCall:
 
     @property
     def derived(self) -> tuple[ModelCall | ToolCall, ...]:
-        return self._session.derived_calls(self._call_id)
+        return self._session.derived_calls(self._request.call_id)
 
     @property
     def recipient(self) -> tuple[str, str, str] | None:
-        return self._session.call_recipient(self._call_id)
+        return self._session.call_recipient(self._request.call_id)
 
     @property
     def result(self) -> ModelResultEvent | None:
-        return next(
-            (deepcopy(event) for event in self._events if isinstance(event, ModelResultEvent)),
-            None,
-        )
+        return deepcopy(self._result)
+
+    @property
+    def attempt_failure(self) -> CallAttemptFailedEvent | None:
+        return deepcopy(self._attempt_failure)
+
+    @property
+    def retry(self) -> CallRetryScheduledEvent | None:
+        return deepcopy(self._retry)
 
     @property
     def finished(self) -> bool:
@@ -78,29 +93,21 @@ class ModelCall:
 
     @property
     def start(self) -> CallStartedEvent | None:
-        return next(
-            (deepcopy(event) for event in self._events if isinstance(event, CallStartedEvent)),
-            None,
-        )
+        return deepcopy(self._start)
 
     @property
     def status(self) -> str:
         return "completed" if self.finished else "executing" if self.start else "before"
 
     @property
-    def execution_id(self) -> str | None:
-        start = self.start
-        return start.execution_id if start is not None else None
-
-    @property
     def waiting(self) -> bool:
-        return self._session.call_waiting(self._call_id)
+        return self._session.call_waiting(self._request.call_id)
 
     def received(self, point: str) -> tuple[ModelCall | ToolCall, ...]:
-        return self._session.received_calls(self._call_id, point)
+        return self._session.received_calls(self._request.call_id, point)
 
     def derive(self, request: CallRequestEvent, *, point: str, key: str) -> CallRequestEvent:
-        return self._session.derive_call(self._call_id, request, point=point, key=key)
+        return self._session.derive_call(self._request.call_id, request, point=point, key=key)
 
     def _check_transition(self, event: CallEvent, *, abandoned: bool = False) -> None:
         request = self.request
@@ -108,7 +115,9 @@ class ModelCall:
             raise ValueError("Call record belongs to a different Call")
         if self.finished:
             raise ValueError("A Final result cannot be replaced or reopened")
-        if isinstance(event, CallStartedEvent):
+        if isinstance(event, CallAttemptFailedEvent | CallRetryScheduledEvent):
+            _check_attempt(event, self.start, self.attempt_failure, self.retry)
+        elif isinstance(event, CallStartedEvent):
             if self.start is not None:
                 raise ValueError("A Call can only start once")
             if event.result_spec is not None:
@@ -116,35 +125,30 @@ class ModelCall:
         elif isinstance(event, FinalResultEvent):
             if not isinstance(event, ModelResultEvent):
                 raise ValueError("Result has the wrong Call family")
+            if event.outcome == "succeeded" and self.start is None:
+                raise ValueError("Unstarted work cannot succeed")
             if abandoned and (self.start is not None or event.outcome != "failed"):
                 raise ValueError("Abandonment may only fail queued, undelivered work")
         else:
             raise ValueError("Unknown Call transition")
 
 
-@dataclass(frozen=True, init=False, eq=False)
+@dataclass(frozen=True, eq=False)
 class ToolCall:
-    _session: Session
+    _session: Session = field(repr=False)
     _request: ToolCallRequestEvent
-    _events: tuple[CallEvent, ...]
-
-    def __init__(self, session: Session, call_id: str):
-        request, events = session._call_records(call_id)
-        if not isinstance(request, ToolCallRequestEvent):
-            raise ValueError("Request has the wrong Call family")
-        object.__setattr__(self, "_session", session)
-        object.__setattr__(self, "_request", request)
-        object.__setattr__(self, "_events", events)
-
-    @property
-    def _call_id(self) -> str:
-        return self._request.call_id
+    _start: CallStartedEvent | None = None
+    _result: ToolResultEvent | None = None
+    _attempt_failure: CallAttemptFailedEvent | None = None
+    _retry: CallRetryScheduledEvent | None = None
 
     def __eq__(self, other: object) -> bool:
         return (
             isinstance(other, ToolCall)
-            and self.request == other.request
-            and self._events == other._events
+            and json_equal(
+                (self.request, self.start, self.result, self.attempt_failure, self.retry),
+                (other.request, other.start, other.result, other.attempt_failure, other.retry),
+            )
             and self.derived == other.derived
         )
 
@@ -154,18 +158,23 @@ class ToolCall:
 
     @property
     def derived(self) -> tuple[ModelCall | ToolCall, ...]:
-        return self._session.derived_calls(self._call_id)
+        return self._session.derived_calls(self._request.call_id)
 
     @property
     def recipient(self) -> tuple[str, str, str] | None:
-        return self._session.call_recipient(self._call_id)
+        return self._session.call_recipient(self._request.call_id)
 
     @property
     def result(self) -> ToolResultEvent | None:
-        return next(
-            (deepcopy(event) for event in self._events if isinstance(event, ToolResultEvent)),
-            None,
-        )
+        return deepcopy(self._result)
+
+    @property
+    def attempt_failure(self) -> CallAttemptFailedEvent | None:
+        return deepcopy(self._attempt_failure)
+
+    @property
+    def retry(self) -> CallRetryScheduledEvent | None:
+        return deepcopy(self._retry)
 
     @property
     def finished(self) -> bool:
@@ -178,29 +187,21 @@ class ToolCall:
 
     @property
     def start(self) -> CallStartedEvent | None:
-        return next(
-            (deepcopy(event) for event in self._events if isinstance(event, CallStartedEvent)),
-            None,
-        )
+        return deepcopy(self._start)
 
     @property
     def status(self) -> str:
         return "completed" if self.finished else "executing" if self.start else "before"
 
     @property
-    def execution_id(self) -> str | None:
-        start = self.start
-        return start.execution_id if start is not None else None
-
-    @property
     def waiting(self) -> bool:
-        return self._session.call_waiting(self._call_id)
+        return self._session.call_waiting(self._request.call_id)
 
     def received(self, point: str) -> tuple[ModelCall | ToolCall, ...]:
-        return self._session.received_calls(self._call_id, point)
+        return self._session.received_calls(self._request.call_id, point)
 
     def derive(self, request: CallRequestEvent, *, point: str, key: str) -> CallRequestEvent:
-        return self._session.derive_call(self._call_id, request, point=point, key=key)
+        return self._session.derive_call(self._request.call_id, request, point=point, key=key)
 
     def _check_transition(self, event: CallEvent, *, abandoned: bool = False) -> None:
         request = self.request
@@ -208,6 +209,9 @@ class ToolCall:
             raise ValueError("Call record belongs to a different Call")
         if self.finished:
             raise ValueError("A Final result cannot be replaced or reopened")
+        if isinstance(event, CallAttemptFailedEvent | CallRetryScheduledEvent):
+            _check_attempt(event, self.start, self.attempt_failure, self.retry)
+            return
         if isinstance(event, CallStartedEvent):
             if self.start is not None:
                 raise ValueError("A Call can only start once")
@@ -221,19 +225,14 @@ class ToolCall:
         if abandoned and (self.start is not None or event.outcome != "failed"):
             raise ValueError("Abandonment may only fail queued, undelivered work")
         result = event
-        if (result.model_call_id, result.proposal_id) != (
-            request.model_call_id,
-            request.proposal_id,
-        ):
-            raise ValueError("Tool result changed its proposal origin")
         start = self.start
         if result.outcome == "succeeded" and start is None:
             raise ValueError("Unstarted work cannot succeed")
-        if start is None and result.execution_id is not None:
-            raise ValueError("Result refers to an unknown execution")
-        if start is not None and (result.outcome == "succeeded" or result.execution_id is not None):
-            if result.execution_id != start.execution_id or result.received_at is None:
-                raise ValueError("Tool result requires its execution identity and receipt time")
+        if start is None and result.received_at is not None:
+            raise ValueError("Unstarted work cannot receive a tool response")
+        if start is not None and (result.outcome == "succeeded" or result.received_at is not None):
+            if result.received_at is None:
+                raise ValueError("Tool result requires its receipt time")
             if start.result_spec is None:
                 raise ValueError("Tool execution has no result specification")
             deadline = start.result_spec.expires_at

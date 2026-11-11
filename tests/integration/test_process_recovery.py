@@ -68,7 +68,7 @@ def assert_completed(state, root):
     assert state["tool_results"] == [{"outcome": "succeeded", "result": 7}]
     effects = records(root, "effects.jsonl")
     assert len(effects) == 1 and effects[0]["value"] == "a"
-    assert effects[0]["execution_id"]
+    assert effects[0]["call_id"]
     invocations = records(root, "model.jsonl")
     assert len(invocations) == len(set(invocations)) == 2
 

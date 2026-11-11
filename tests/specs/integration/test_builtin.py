@@ -5,7 +5,7 @@ from typing import ClassVar
 
 import pytest
 
-from duraagent.harness.domain import ToolProposal
+from duraagent.harness.domain import ModelToolCall, ToolCallRequestEvent, ToolResultEvent
 from duraagent.harness.extensions.api import BoundTool, CallContributions, Extension, ToolDefinition
 from duraagent.harness.runtime import Continue, ModelResponse
 from duraagent.harness.testing import MockModelProvider
@@ -16,7 +16,7 @@ class DeleteArguments:
     path: str
 
 
-@pytest.mark.spec("ARC-005", "EXT-007", "DEP-003", "DEP-005", "POL-001", "CAL-005")
+@pytest.mark.spec("ARC-005", "EXT-007", "DEP-003", "DEP-005", "EXT-008", "CAL-005")
 @pytest.mark.architecture("Builtin extension")
 @pytest.mark.builtin("Inquiry tool", "Tool approval")
 @pytest.mark.diagram(
@@ -50,18 +50,18 @@ async def test_approval_derives_one_inquiry_and_interprets_its_result_after_rest
     effects = []
     remaining_checks = []
 
-    class RemainingPolicy:
+    class RemainingInterceptor:
         id = "remaining"
         version = "1"
         phases = ("before",)
         binding: ClassVar[dict] = {}
 
-        async def intercept(self, context):
-            if context.request.name == "delete":
-                remaining_checks.append(context.request.call_id)
+        async def intercept(self, session, call_id, point, *, report=None):
+            if session.call(call_id).request.name == "delete":
+                remaining_checks.append(call_id)
             return Continue()
 
-    async def delete(arguments):
+    async def delete(arguments, *, session_id, call_id):
         effects.append(arguments.path)
         return "deleted"
 
@@ -90,7 +90,7 @@ async def test_approval_derives_one_inquiry_and_interprets_its_result_after_rest
         Extension(
             id="remaining",
             version="1",
-            tool_call=CallContributions(interceptors=(RemainingPolicy(),)),
+            tool_call=CallContributions(interceptors=(RemainingInterceptor(),)),
         ),
     )
     first = MockModelProvider(
@@ -100,7 +100,9 @@ async def test_approval_derives_one_inquiry_and_interprets_its_result_after_rest
                 call_id="template",
                 content="",
                 tool_calls=(
-                    ToolProposal(proposal_id="delete-one", name="delete", arguments={"path": "a"}),
+                    ModelToolCall(
+                        tool_call_id="delete-one", name="delete", arguments={"path": "a"}
+                    ),
                 ),
             )
         ]
@@ -133,7 +135,6 @@ async def test_approval_derives_one_inquiry_and_interprets_its_result_after_rest
     await resumed.submit_tool_result(
         session_id="session",
         call_id=inquiry.request.call_id,
-        execution_id=inquiry.start.execution_id,
         outcome="failed" if reply == "inquiry-failed" else "succeeded",
         result="No answer"
         if reply == "inquiry-failed"
@@ -154,22 +155,26 @@ async def test_approval_derives_one_inquiry_and_interprets_its_result_after_rest
     finished = await resumed.restore(session_id="session")
     assert effects == (["a"] if reply == "allow" else [])
     assert remaining_checks == ([original.request.call_id] if reply == "allow" else [])
-    assert finished.calls[original.request.call_id].outcome == (
+    results = {
+        event.call_id: event for event in finished.history if isinstance(event, ToolResultEvent)
+    }
+    assert results[original.request.call_id].outcome == (
         "succeeded" if reply == "allow" else "failed"
     )
-    assert finished.calls[inquiry.request.call_id].outcome == (
+    assert results[inquiry.request.call_id].outcome == (
         "failed" if reply == "inquiry-failed" else "succeeded"
     )
     assert (
         len(
             [
-                call
-                for call in finished.calls.values()
-                if getattr(call.request, "name", "") == "inquire"
+                event
+                for event in finished.history
+                if isinstance(event, ToolCallRequestEvent) and event.name == "inquire"
             ]
         )
         == 1
     )
+    assert finished.quiescent and finished.calls == {}
     assert len(provider.requests) == 1
     assert not any(
         getattr(event, "call_id", None) == inquiry.request.call_id
@@ -181,7 +186,7 @@ async def test_approval_derives_one_inquiry_and_interprets_its_result_after_rest
 @pytest.mark.builtin("Inquiry tool")
 @pytest.mark.diagram("extensions/builtin/tool-approval.sequence:inquiry")
 @pytest.mark.parametrize(
-    "fault", ["session", "call", "start", "schema", "missing-answer", "extra-field"]
+    "fault", ["session", "call", "start-event", "schema", "missing-answer", "extra-field"]
 )
 async def test_model_proposed_inquiry_uses_receipts_and_returns_to_conversation(
     make_runtime, fault
@@ -196,8 +201,8 @@ async def test_model_proposed_inquiry_uses_receipts_and_returns_to_conversation(
                 call_id="template",
                 content="",
                 tool_calls=(
-                    ToolProposal(
-                        proposal_id="ask-one", name="inquire", arguments={"prompt": "Which file?"}
+                    ModelToolCall(
+                        tool_call_id="ask-one", name="inquire", arguments={"prompt": "Which file?"}
                     ),
                 ),
             ),
@@ -212,7 +217,6 @@ async def test_model_proposed_inquiry_uses_receipts_and_returns_to_conversation(
     fields = dict(
         session_id="session",
         call_id=inquiry.request.call_id,
-        execution_id=inquiry.start.execution_id,
         result={"answer": "a.txt"},
     )
     invalid = dict(fields)
@@ -220,7 +224,7 @@ async def test_model_proposed_inquiry_uses_receipts_and_returns_to_conversation(
         {
             "session": "session_id",
             "call": "call_id",
-            "start": "execution_id",
+            "start-event": "call_id",
             "schema": "result",
             "missing-answer": "result",
             "extra-field": "result",
@@ -230,6 +234,8 @@ async def test_model_proposed_inquiry_uses_receipts_and_returns_to_conversation(
         if fault == "missing-answer"
         else {"answer": "a.txt", "unexpected": True}
         if fault == "extra-field"
+        else inquiry.start.event_id
+        if fault == "start-event"
         else "wrong"
     )
     with pytest.raises((ValueError, KeyError)):
@@ -241,7 +247,11 @@ async def test_model_proposed_inquiry_uses_receipts_and_returns_to_conversation(
         await runtime.submit_tool_result(**{**fields, "result": {"answer": "different.txt"}})
     await runtime.run(session_id="session")
     finished = await runtime.restore(session_id="session")
-    result = finished.calls[inquiry.request.call_id].result
+    result = next(
+        event
+        for event in finished.history
+        if isinstance(event, ToolResultEvent) and event.call_id == inquiry.request.call_id
+    )
     assert result.result == {"answer": "a.txt"}
     assert result in provider.requests[-1].events
     assert len(provider.requests) == 2

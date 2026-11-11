@@ -40,6 +40,16 @@ def make_session():
 
 
 @pytest.fixture
+def start_model():
+    from duraagent.harness.domain import CallStartedEvent
+
+    def start(request):
+        return CallStartedEvent(session_id=request.session_id, call_id=request.call_id)
+
+    return start
+
+
+@pytest.fixture
 def finish_model():
     from duraagent.harness.domain import ModelResultEvent
 
@@ -56,11 +66,11 @@ def finish_model():
 
 
 @pytest.fixture
-def tool_session(make_session, finish_model):
+def tool_session(make_session, start_model, finish_model):
     from duraagent.harness.domain import (
         CallStartedEvent,
         ModelCallRequestEvent,
-        ToolProposal,
+        ModelToolCall,
         UserInputEvent,
     )
     from duraagent.harness.runtime import ToolResultSpec
@@ -69,10 +79,11 @@ def tool_session(make_session, finish_model):
     session = make_session(
         UserInputEvent(session_id="session", content="Read the value"),
         model,
+        start_model(model),
         finish_model(
             model,
             content="",
-            tool_calls=(ToolProposal(proposal_id="read-1", name="read", arguments={"key": "a"}),),
+            tool_calls=(ModelToolCall(tool_call_id="read-1", name="read", arguments={"key": "a"}),),
         ),
     )
     request = session.next_request()

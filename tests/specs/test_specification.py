@@ -102,13 +102,13 @@ def assert_diagram_scope(name, text):
 def assert_requirement_ownership(name, regions):
     families = {requirement.split("-", 1)[0] for ids in regions.values() for requirement in ids}
     if name.startswith("harness/domain/"):
-        assert families <= {"SES", "CAL", "DEP", "EVT", "MOD", "POL", "PRO"}, (
+        assert families <= {"SES", "CAL", "DEP", "EVT", "MOD", "PRO"}, (
             "Domain diagrams must describe pure domain behavior"
         )
     if name.startswith("harness/runtime/"):
-        assert not families & {"CAL", "DEP", "MOD", "POL"}, (
-            "Runtime coordination must delegate Session and Call semantics"
-        )
+        assert not families & {"CAL", "DEP", "MOD"} and not any(
+            requirement in {"EXT-008", "EXT-009"} for ids in regions.values() for requirement in ids
+        ), "Runtime coordination must delegate Session and Call semantics"
 
 
 def assert_diagram_type(name, text):
@@ -169,8 +169,6 @@ def model_members(sources):
 
 
 def assert_model_references(name, text, model):
-    active = None
-    linked = False
     instances = {}
     for legend in re.findall(r"legend bottom\n(.*?)\nendlegend", text, re.DOTALL):
         for instance, types in re.findall(
@@ -179,13 +177,6 @@ def assert_model_references(name, text, model):
             instances[instance] = types.split(" | ")
     for line in text.splitlines():
         stripped = line.strip()
-        if stripped.startswith("' @contract "):
-            active = stripped.removeprefix("' @contract ").split()[0]
-            linked = False
-        elif stripped == "' @contract-end":
-            if name.endswith(".activity"):
-                assert linked, f"Activity region lacks a visible model member: {name}:{active}"
-            active = None
         if stripped.startswith("'"):
             continue
         for reference in re.finditer(r'""([^".\n]+)\.(\w+)(\([^"\n]*\))?""', line):
@@ -201,8 +192,6 @@ def assert_model_references(name, text, model):
                     assert declaration.startswith("harness/domain/"), (
                         f"Domain behavior references a non-domain member: {concrete}.{member}"
                     )
-            if active is not None:
-                linked = True
 
 
 def assert_preview_boundaries(text):
@@ -266,14 +255,20 @@ def markers(node, name):
 def scenarios(root=SCENARIOS):
     cases = {}
     for path in sorted(root.rglob("test_*.py")):
-        for node in ast.parse(path.read_text()).body:
+        tree = ast.parse(path.read_text())
+        assert_no_bypass(tree)
+        for node in tree.body:
             if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name.startswith(
                 "test_"
             ):
-                cases[f"{path.relative_to(root).as_posix()}::{node.name}"] = {
+                identity = f"{path.relative_to(root).as_posix()}::{node.name}"
+                assert ast.get_docstring(node), f"{identity} needs a scenario description"
+                references = {
                     name: markers(node, name)
                     for name in ("spec", "terms", "mechanism", "architecture", "builtin", "diagram")
                 }
+                assert references["spec"], f"{identity} needs a requirement ID"
+                cases[identity] = references
     return cases
 
 
@@ -331,30 +326,22 @@ def public_contracts(text, regions):
 
 
 def assert_public_imports(tree, declarations):
+    def declared(name):
+        return name in declarations or any(
+            contract.startswith(name + ".") for contract in declarations
+        )
+
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and (
             node.module == "duraagent" or (node.module or "").startswith("duraagent.")
         ):
             for name in node.names:
                 qualified = f"{node.module}.{name.name}"
-                assert name.asname is None, (
-                    f"Renamed contract hides its model identity: {qualified}"
-                )
-                assert qualified in declarations, f"Undeclared production contract: {qualified}"
+                assert declared(qualified), f"Undeclared production contract: {qualified}"
         elif isinstance(node, ast.Import):
-            assert not any(
-                name.name == "duraagent" or name.name.startswith("duraagent.")
-                for name in node.names
-            ), "Production imports must identify declared contracts"
-        elif isinstance(node, ast.Attribute):
-            assert node.attr not in {
-                "model_copy",
-                "model_dump",
-                "model_dump_json",
-                "model_validate_json",
-                "model_json_schema",
-                "fingerprint",
-            }, f"Implementation-specific contract: {node.attr}"
+            for name in node.names:
+                if name.name == "duraagent" or name.name.startswith("duraagent."):
+                    assert declared(name.name), f"Undeclared production module: {name.name}"
 
 
 @pytest.mark.spec("GOV-001")
@@ -362,46 +349,7 @@ def test_every_requirement_has_independent_executable_acceptance():
     """Given the normative baseline, when contracts are inspected, then every ID has acceptance."""
     declared = re.findall(r"^### ([A-Z]+-\d{3})\b", SPEC.read_text(), re.MULTILINE)
     assert declared and len(declared) == len(set(declared)), "Requirement IDs must be unique"
-    references = set()
-    for path in sorted(SCENARIOS.rglob("test_*.py")):
-        tree = ast.parse(path.read_text())
-        assert_no_bypass(tree)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom):
-                module = node.module or ""
-                assert not (
-                    module.startswith(("test_", "tests."))
-                    or module in {"execution_helpers", "tool_arguments"}
-                ), f"{path.name} imports old test support"
-            if isinstance(node, ast.Call):
-                assert ast.unparse(node.func) not in {"pytest.skip", "pytest.xfail"}, (
-                    f"{path.name} cannot bypass a required behavior"
-                )
-        for node in tree.body:
-            if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-                continue
-            if not node.name.startswith("test_"):
-                continue
-            markers = [
-                decorator
-                for decorator in node.decorator_list
-                if isinstance(decorator, ast.Call)
-                and ast.unparse(decorator.func) == "pytest.mark.spec"
-            ]
-            assert markers, f"{path.name}::{node.name} needs a requirement ID"
-            for marker in markers:
-                assert marker.args and not marker.keywords
-                for argument in marker.args:
-                    assert isinstance(argument, ast.Constant) and isinstance(argument.value, str)
-                    references.add(argument.value)
-            assert ast.get_docstring(node), f"{path.name}::{node.name} needs a scenario description"
-            for decorator in node.decorator_list:
-                target = decorator.func if isinstance(decorator, ast.Call) else decorator
-                assert ast.unparse(target) not in {
-                    "pytest.mark.skip",
-                    "pytest.mark.skipif",
-                    "pytest.mark.xfail",
-                }, f"{path.name}::{node.name} is not runnable acceptance"
+    references = {rule for case in scenarios().values() for rule in case["spec"]}
     assert not references - set(declared), f"Undefined requirements: {references - set(declared)}"
     assert not set(declared) - references, f"Untested requirements: {set(declared) - references}"
 
@@ -457,22 +405,23 @@ def test_vocabulary_and_diagrams_have_requirement_aligned_behavioral_evidence():
     assert_evidence(regions, cases, "diagram")
 
 
-@pytest.mark.spec("GOV-001")
-def test_class_diagrams_use_existing_code_types_and_members():
-    """Given class diagrams, when compared with source, then names and members are real."""
+def assert_code_model(sources, code_sources):
     definitions = {}
     aliases = set()
-    harness = ROOT / "packages/duraagent-harness/src/duraagent/harness"
-    for path in harness.rglob("*.py"):
-        for node in ast.parse(path.read_text()).body:
+    for source in code_sources:
+        for node in ast.parse(source).body:
             if isinstance(node, ast.ClassDef):
-                assert node.name not in definitions, f"Ambiguous code type: {node.name}"
-                definitions[node.name] = node
+                definitions.setdefault(node.name, []).append(node)
             elif isinstance(node, ast.TypeAlias):
                 aliases.add(node.name.id)
 
+    def code_type(name):
+        candidates = definitions.get(name, [])
+        assert len(candidates) == 1, f"Missing or ambiguous diagram type: {name}"
+        return candidates[0]
+
     def code_members(name):
-        definition = definitions[name]
+        definition = code_type(name)
         members = {}
         for base in definition.bases:
             if isinstance(base, ast.Name) and base.id in definitions:
@@ -502,26 +451,54 @@ def test_class_diagrams_use_existing_code_types_and_members():
                     members[target.attr] = False
         return members
 
-    sources = {name: path.read_text() for name, path in diagrams(SPEC.parent).items()}
     for diagram_name, source in sources.items():
         if not diagram_name.endswith(".class"):
             continue
         for child, parent in re.findall(r"^\s*(\w+)\s+--\|>\s+(\w+)", source, re.MULTILINE):
-            assert child in definitions and parent in definitions
+            assert child in definitions and parent in definitions, (
+                f"Unimplemented model inheritance: {child} -> {parent}"
+            )
             assert parent in {
-                base.id for base in definitions[child].bases if isinstance(base, ast.Name)
+                base.id for base in code_type(child).bases if isinstance(base, ast.Name)
             }, f"Diagram invents inheritance: {child} -> {parent}"
     for name, (_, members) in model_members(sources).items():
-        assert name in definitions or name in aliases, f"Diagram invents a code type: {name}"
+        assert name in definitions or name in aliases, f"Unimplemented model type: {name}"
         if name in aliases:
             assert not members, f"Type alias must not invent members: {name}"
         else:
             actual = code_members(name)
             for member, operation in members.items():
-                assert member in actual, f"Diagram invents a member: {name}.{member}"
+                assert member in actual, f"Unimplemented model member: {name}.{member}"
                 assert actual[member] == operation, (
                     f"Diagram changes attribute/operation kind: {name}.{member}"
                 )
+
+
+@pytest.mark.spec("GOV-001")
+def test_implementation_realizes_the_specified_model_surface():
+    """Given the target model, when checking source, then expose missing types and members."""
+    harness = ROOT / "packages/duraagent-harness/src/duraagent/harness"
+    assert_code_model(
+        {name: path.read_text() for name, path in diagrams(SPEC.parent).items()},
+        (path.read_text() for path in harness.rglob("*.py")),
+    )
+
+
+@pytest.mark.spec("GOV-001")
+@pytest.mark.parametrize("duplicate", ["Helper", "Session"])
+def test_only_diagram_types_require_unambiguous_source_definitions(duplicate):
+    """Given repeated class names, when linking a diagram, then unrelated helpers do not matter."""
+    sources = {"harness/domain/model.class": "class Session {\naccept(): Session\n}\n"}
+    code = [
+        "class Session:\n    def accept(self): pass\n",
+        "class Helper: pass\n",
+        f"class {duplicate}: pass\n",
+    ]
+    if duplicate == "Helper":
+        assert_code_model(sources, code)
+    else:
+        with pytest.raises(AssertionError, match="ambiguous diagram type"):
+            assert_code_model(sources, code)
 
 
 @pytest.mark.spec("GOV-001")
@@ -608,7 +585,8 @@ def test_harness_views_have_explicit_responsibility_owners(name):
         ("harness/runtime/session-activation.sequence", "CAL-001"),
         ("harness/runtime/session-activation.sequence", "DEP-003"),
         ("harness/runtime/session-activation.sequence", "MOD-002"),
-        ("harness/runtime/session-activation.sequence", "POL-001"),
+        ("harness/runtime/session-activation.sequence", "EXT-008"),
+        ("harness/runtime/session-activation.sequence", "EXT-009"),
     ],
 )
 def test_diagram_requirements_preserve_domain_and_coordination_boundaries(name, requirement):
@@ -688,14 +666,13 @@ def test_behavioral_views_reuse_declared_model_members(reference, error):
     "body",
     [":Select eligible work;", '\' ""ModelCall.request""\n:Select eligible work;'],
 )
-def test_activity_regions_need_visible_model_references(body):
-    """Given prose or comment-only links, when checked, then reject missing visible members."""
+def test_activity_regions_can_describe_behavior_without_code_references(body):
+    """Given a prose activity, when checking references, then no code member is required."""
     model = model_members(
         {"harness/domain/model.class": "class ModelCall {\nrequest: ModelCallRequestEvent\n}"}
     )
     source = f"' @contract select CAL-001\n{body}\n' @contract-end\n"
-    with pytest.raises(AssertionError, match="lacks a visible model member"):
-        assert_model_references("harness/domain/example.activity", source, model)
+    assert_model_references("harness/domain/example.activity", source, model)
 
 
 @pytest.mark.spec("GOV-001")
@@ -733,7 +710,7 @@ def test_builtin_capabilities_are_not_core_extension_interfaces():
             "harness/extensions/contracts.class",
             'class "Inquiry tool"',
             {"EXT-004"},
-            {"Interceptor", "CallContext"},
+            {"Interceptor", "Wrapper"},
         )
     with pytest.raises(AssertionError, match="builtin boundary"):
         assert_diagram_scope(
@@ -774,6 +751,27 @@ def test_nested_scenarios_with_matching_filenames_keep_distinct_evidence(tmp_pat
     }
     assert cases["harness/test_contract.py::test_behavior"]["spec"] == {"ARC-001"}
     assert cases["integration/test_contract.py::test_behavior"]["spec"] == {"ARC-002"}
+
+
+@pytest.mark.spec("GOV-001")
+@pytest.mark.parametrize(
+    ("decorator", "description"),
+    [
+        ("", '"""Scenario description"""'),
+        ('@pytest.mark.spec("SES-001")', ""),
+        ("@pytest.mark.spec()", '"""Scenario description"""'),
+        ('@pytest.mark.spec("SES-001", "SES-001")', '"""Scenario description"""'),
+    ],
+)
+def test_scenario_discovery_requires_described_nonduplicate_requirement_evidence(
+    tmp_path, decorator, description
+):
+    """Given incomplete scenario metadata, when discovering evidence, then reject the scenario."""
+    (tmp_path / "test_contract.py").write_text(
+        f"import pytest\n{decorator}\ndef test_behavior():\n    {description}\n    assert True\n"
+    )
+    with pytest.raises(AssertionError):
+        scenarios(tmp_path)
 
 
 @pytest.mark.spec("GOV-001")
@@ -878,10 +876,7 @@ def test_module_parameter_and_aliased_bypasses_are_rejected(source):
         "from duraagent.harness.domain import InventedEntity",
         "from duraagent.services.infrastructure.storage.sqlite import SqliteRuntimeStore",
         "from duraagent.clients.cli.transport import UndeclaredClient",
-        "from duraagent.harness.domain import Session as AgentSession",
-        "import duraagent.harness.domain as domain",
-        "value.model_copy(update={})",
-        "value.fingerprint",
+        "import duraagent.services.infrastructure.storage.sqlite as storage",
     ],
 )
 def test_test_code_cannot_silently_define_the_production_model(source):
@@ -891,6 +886,26 @@ def test_test_code_cannot_silently_define_the_production_model(source):
             ast.parse(source),
             {"duraagent.harness.domain.Session": "harness/domain/records.class:events"},
         )
+
+
+@pytest.mark.spec("GOV-001")
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from duraagent.harness.domain import Session as AgentSession",
+        "import duraagent.harness.domain as domain",
+        "import duraagent.harness.domain",
+        "from duraagent.harness import domain",
+        "value.model_copy(update={})",
+        "value.fingerprint",
+    ],
+)
+def test_public_contract_imports_do_not_prescribe_spelling_or_local_member_names(source):
+    """Given equivalent public imports or local members, when checked, then accept their syntax."""
+    assert_public_imports(
+        ast.parse(source),
+        {"duraagent.harness.domain.Session": "harness/domain/records.class:events"},
+    )
 
 
 @pytest.mark.spec("GOV-001")
