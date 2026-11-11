@@ -1021,12 +1021,17 @@ or Session. Harness execution validates results and owns commitment. A wrapper i
 replayed durable state and MUST NOT be relied on for exactly-once execution.
 Model and tool execution handlers/wrappers may request derived work as specified
 by DEP-003. A wrapper's derived-work decision MUST NOT also contribute
-Interceptor Events. Harness execution records requests with their source processing coordinates and
+Interceptor Events. The entire proposed request batch MUST satisfy Session
+acceptance; a rejected batch is an execution-wrapper failure under RUN-013,
+distinct from a storage failure while persisting valid requests.
+Harness execution records requests with their source processing coordinates and
 supplies local results and the same Call identity on re-entry. Blocking is
 derived from those requests, not a stored wrapper stack or separate wait record.
 After invoking its terminal effect, a wrapper MUST NOT suspend for new derived
 work. If it raises after producing output, that output remains recoverable rather
 than becoming a fabricated execution failure or being discarded.
+Later mutation of wrapper-visible report payloads, including nested JSON, MUST NOT
+alter the valid output retained for recovery.
 Participants receive no storage port or authority credential. Producing a candidate
 Session by calling a pure domain operation does not authorize committing it.
 Trusted participants can inspect global Session facts; recipient-scoped result

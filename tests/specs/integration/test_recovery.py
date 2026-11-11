@@ -33,11 +33,11 @@ class ValueArguments:
     value: str
 
 
-def tool_extension(*, handler=None, expires_at=None):
+def tool_extension(*, handler=None, expires_at=None, result_schema=None):
 
     async def prepare(arguments):
         return ToolResultSpec(
-            result_schema={"type": "integer"},
+            result_schema={"type": "integer"} if result_schema is None else result_schema,
             expires_at=expires_at,
         )
 
@@ -818,42 +818,60 @@ async def test_execution_derivation_survives_restart_without_restarting_or_reaut
 @pytest.mark.spec("RUN-003", "RUN-004", "EXT-005")
 @pytest.mark.diagram("harness/execution/call-execution.activity:known-output")
 @pytest.mark.parametrize("failure", [ValueError, ConnectionError, TimeoutError])
-async def test_wrapper_failure_cannot_discard_known_effect_evidence(make_runtime, altered, failure):
-    """Given known output and invalid wrapping, when resumed, then reuse durable evidence."""
+@pytest.mark.parametrize("nested", [False, True])
+async def test_wrapper_failure_cannot_discard_known_effect_evidence(
+    make_runtime, altered, failure, nested
+):
+    """Given known output, when wrapping corrupts or fails, then restart reuses that output."""
     effects = []
 
     async def write(arguments, *, session_id, call_id):
         effects.append(arguments.value)
-        return 7
+        return {"values": [7]} if nested else 7
 
     async def substitute(session, call_id, point, call_next):
         receipt = await call_next()
+        if nested:
+            receipt.result["values"][0] = "corrupted"
         if failure is not ValueError:
             raise failure("Wrapper lost its reply after receiving the effect result")
         return altered(receipt, {"session_id": "foreign"})
 
     extensions = (
-        tool_extension(handler=write),
+        tool_extension(
+            handler=write,
+            result_schema={
+                "type": "object",
+                "properties": {"values": {"type": "array", "items": {"type": "integer"}}},
+                "required": ["values"],
+                "additionalProperties": False,
+            }
+            if nested
+            else None,
+        ),
         Extension(id="wrapper", version="1", tool_call=CallContributions(wrappers=(substitute,))),
     )
-    runtime, _ = await make_runtime(
-        MockModelProvider([model_result(tool=True), model_result()]), extensions=extensions
-    )
+    provider = MockModelProvider([model_result(tool=True), model_result()])
+    runtime, store = await make_runtime(provider, extensions=extensions)
     await runtime.submit_message(session_id="session", content="Write")
     with pytest.raises(failure):
         await runtime.run(session_id="session")
     call = (await runtime.restore(session_id="session")).active_call
-    assert call.result is None and effects == ["a"]
-    await runtime.run(session_id="session")
+    assert call.result is None and call.attempt_failure is None and effects == ["a"]
+    expected = {"values": [7]} if nested else 7
+    evidence = await store.read_tool_call(session_id="session", call_id=call.request.call_id)
+    assert evidence.state == "completed" and evidence.result == expected
+    resumed, _ = await make_runtime(provider, extensions=extensions)
+    await resumed.run(session_id="session")
     assert effects == ["a"]
-    finished = await runtime.restore(session_id="session")
+    finished = await resumed.restore(session_id="session")
     assert (
         next(
             event
             for event in finished.history
             if isinstance(event, ToolResultEvent) and event.call_id == call.request.call_id
         ).result
-        == 7
+        == expected
     )
     assert finished.active_call is None
 
@@ -1292,9 +1310,11 @@ async def test_model_wrapper_failure_preserves_known_output(make_runtime, failur
     assert len(results) == 1 and results[0].content == "done"
 
 
-@pytest.mark.spec("RUN-002", "RUN-003", "EXT-005")
-async def test_model_derivation_persistence_error_does_not_finalize_source(
-    make_runtime, make_store, store_proxy
+@pytest.mark.spec("RUN-002", "RUN-003", "RUN-013", "EXT-005")
+@pytest.mark.diagram("harness/execution/call-execution.activity:consumer-wait")
+@pytest.mark.parametrize("kind", ["model", "tool"])
+async def test_derivation_persistence_error_does_not_finalize_source(
+    make_runtime, make_store, store_proxy, kind
 ):
     """Given proposed local work, when its commit fails, then retain the executing source."""
     from duraagent.harness.domain import CallAttemptFailedEvent
@@ -1314,7 +1334,7 @@ async def test_model_derivation_persistence_error_does_not_finalize_source(
 
     async def inspect_first(session, call_id, point, call_next):
         call = session.call(call_id)
-        if call.request.prompt is None and not call.received(point.point):
+        if (kind == "tool" or call.request.prompt is None) and not call.received(point.point):
             return Await(
                 calls=(
                     session.derive_call(
@@ -1327,15 +1347,26 @@ async def test_model_derivation_persistence_error_does_not_finalize_source(
             )
         return await call_next()
 
-    provider = MockModelProvider([model_result(), model_result()])
-    runtime, _ = await make_runtime(
+    effects = []
+
+    async def write(arguments, *, session_id, call_id):
+        effects.append(call_id)
+        return 7
+
+    provider = MockModelProvider(
+        ([model_result(tool=True)] if kind == "tool" else []) + [model_result(), model_result()]
+    )
+    contribution = CallContributions(wrappers=(inspect_first,))
+    runtime, store = await make_runtime(
         provider,
         store=InterruptedStore(make_store()),
         extensions=(
+            tool_extension(handler=write),
             Extension(
                 id="inspection",
                 version="1",
-                model_call=CallContributions(wrappers=(inspect_first,)),
+                model_call=contribution if kind == "model" else CallContributions(),
+                tool_call=contribution if kind == "tool" else CallContributions(),
             ),
         ),
     )
@@ -1344,13 +1375,19 @@ async def test_model_derivation_persistence_error_does_not_finalize_source(
         await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
     original = session.active_call
-    assert original.status == "executing" and not provider.requests
+    assert original.status == "executing" and len(provider.requests) == int(kind == "tool")
+    assert (
+        await store.read_turn(session_id="session")
+    ).inflight_call_id == original.request.call_id
     assert not any(
-        isinstance(event, (CallAttemptFailedEvent, ModelResultEvent)) for event in session.history
+        isinstance(event, (CallAttemptFailedEvent, ModelResultEvent, ToolResultEvent))
+        and event.call_id == original.request.call_id
+        for event in session.history
     )
     await runtime.run(session_id="session")
     settled = await runtime.restore(session_id="session")
-    assert settled.quiescent and len(provider.requests) == 2
+    assert settled.quiescent and len(provider.requests) == 2 + int(kind == "tool")
+    assert effects == ([original.request.call_id] if kind == "tool" else [])
     assert (
         sum(
             isinstance(event, CallStartedEvent) and event.call_id == original.request.call_id
@@ -1539,7 +1576,9 @@ async def test_report_admitted_inside_wrapper_prevents_terminal_invocation(
 @pytest.mark.spec("RUN-004", "RUN-006", "RUN-013", "EVT-004", "EXT-005")
 @pytest.mark.diagram("harness/execution/call-execution.activity:consumer-wait")
 @pytest.mark.parametrize("kind", ["model", "tool"])
-@pytest.mark.parametrize("failure", ["exception", "contributed-await"])
+@pytest.mark.parametrize(
+    "failure", ["exception", "contributed-await", "duplicate-event", "duplicate-call"]
+)
 async def test_definitive_wrapper_failure_without_output_is_a_failed_attempt(
     make_runtime, kind, failure
 ):
@@ -1547,6 +1586,16 @@ async def test_definitive_wrapper_failure_without_output_is_a_failed_attempt(
     from duraagent.harness.runtime import Await
 
     async def broken(session, call_id, point, call_next):
+        if failure in {"duplicate-event", "duplicate-call"}:
+            proposal = ModelCallRequestEvent(session_id=session.session_id, prompt="Inspect")
+            first = session.derive_call(call_id, proposal, point=point.point, key="first")
+            second = session.derive_call(call_id, proposal, point=point.point, key="second")
+            second = (
+                replace(second, call_id="another-derived-call")
+                if failure == "duplicate-event"
+                else replace(second, event_id="another-derived-event")
+            )
+            return Await(calls=(first, second))
         if failure == "contributed-await":
             return Await(
                 calls=(
@@ -1582,8 +1631,10 @@ async def test_definitive_wrapper_failure_without_output_is_a_failed_attempt(
         model_call=contribution if kind == "model" else CallContributions(),
         tool_call=contribution if kind == "tool" else CallContributions(),
     )
-    provider = MockModelProvider([model_result(tool=True)] if kind == "tool" else [])
-    runtime, _ = await make_runtime(
+    provider = MockModelProvider(
+        [model_result(tool=True), model_result()] if kind == "tool" else []
+    )
+    runtime, store = await make_runtime(
         provider, extensions=(tool_extension(handler=unexpected), wrapper)
     )
     await runtime.submit_message(session_id="session", content="Work")
@@ -1602,6 +1653,12 @@ async def test_definitive_wrapper_failure_without_output_is_a_failed_attempt(
     assert len(provider.requests) == int(kind == "tool")
     assert sum(isinstance(event, ModelCallRequestEvent) for event in session.history) == 1
     assert not any(isinstance(event, ContributedEvent) for event in session.history)
+    assert (await store.read_turn(session_id="session")).inflight_call_id is None
+    await runtime.run(session_id="session")
+    settled = await runtime.restore(session_id="session")
+    assert settled.quiescent
+    assert sum(isinstance(event, CallAttemptFailedEvent) for event in settled.history) == 1
+    assert len(provider.requests) == (2 if kind == "tool" else 0)
 
 
 @pytest.mark.spec("RUN-003", "RUN-005", "RUN-006", "RUN-010", "RUN-013")

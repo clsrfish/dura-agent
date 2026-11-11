@@ -69,17 +69,17 @@ else (no)
 ' @contract-end
 ' @contract known-output RUN-003 RUN-004 EXT-005
     if (Wrapper fails after valid output was produced?) then (yes)
-      :Preserve the model Report or ToolExecution evidence;\nexpose the wrapper error without discarding known output;
+      :Preserve the valid model Report or ToolExecution evidence\nindependently of later wrapper-visible payload mutation;\nexpose the wrapper error without discarding known output;
       stop
     endif
 ' @contract-end
 ' @contract consumer-wait DEP-003 EXT-005 RUN-013
     if (outcome contains derived requests?) then (yes)
-      if (Decision also contains Interceptor Events?) then (yes)
+      if (Invalid processing coordinates, Interceptor Events,\nor full batch rejected by ""Session.accept(derived_requests)""?) then (yes)
         :""SessionExecution._commit(session, failure_fact_and_causal_results)"";\nexpose the invalid decision without accepting its contributions or requests;
         stop
       endif
-      :""SessionExecution._commit(session, derived_requests)"";\nretain ""call.request"" and executing ""call.status"";
+      :""SessionExecution._commit(session, derived_requests)"";\nretain ""call.request"" and executing ""call.status"";\nexpose storage failure without recording an execution failure;
       stop
     endif
 ' @contract-end

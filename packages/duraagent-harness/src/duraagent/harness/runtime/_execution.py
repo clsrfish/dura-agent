@@ -707,12 +707,13 @@ class SessionExecution:
                 call_id=request.call_id,
             )
             matches_schema(value, result_spec.result_schema)
-            produced = ToolResponse(
+            response = ToolResponse(
                 session_id=session.session_id,
                 call_id=request.call_id,
                 result=value,
             )
-            return produced
+            produced = deepcopy(response)
+            return response
 
         try:
             outcome = await self._invoke_call(session, call, consume)
@@ -721,7 +722,7 @@ class SessionExecution:
             if isinstance(outcome, Await):
                 if invoked:
                     raise ValueError("A consumer cannot suspend after invoking its effect")
-                self._derived_additions(session, call, outcome)
+                session.accept(*self._derived_additions(session, call, outcome))
             else:
                 if not isinstance(outcome, ToolResponse):
                     raise TypeError("Tool consumers must return a ToolResponse or derived requests")
