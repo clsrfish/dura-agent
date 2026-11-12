@@ -3,8 +3,10 @@ import pytest
 from duraagent.harness.domain import ModelSettings, Profile, SessionChoices
 from duraagent.harness.extensions.api import SessionBinding, ToolDefinition
 
+pytestmark = pytest.mark.acceptance
 
-@pytest.mark.spec("PRO-001")
+
+@pytest.mark.requirement("PRO-001")
 @pytest.mark.terms("Profile")
 @pytest.mark.diagram("harness/domain/model.class:profile")
 def test_profile_is_a_standalone_configuration_template():
@@ -20,14 +22,14 @@ def test_profile_is_a_standalone_configuration_template():
     assert profile.tools == ("read", "search")
 
 
-@pytest.mark.spec("PRO-001")
+@pytest.mark.requirement("PRO-001")
 def test_profile_rejects_duplicate_tool_choices():
     """Given repeated tool choices, when defining a Profile, then the choice is rejected."""
     with pytest.raises(ValueError):
         Profile(name="reviewer", system_prompt="Review", tools=("read", "read"))
 
 
-@pytest.mark.spec("PRO-002")
+@pytest.mark.requirement("PRO-002")
 @pytest.mark.parametrize("value", [True, 1.0, "1"])
 def test_execution_binding_preserves_json_type_distinctions(value):
     """Given an execution setting, when its JSON type changes, then bindings are incompatible."""
@@ -45,7 +47,7 @@ def test_execution_binding_preserves_json_type_distinctions(value):
     assert not binding(1).matches(binding(value))
 
 
-@pytest.mark.spec("PRO-002")
+@pytest.mark.requirement("PRO-002")
 def test_metadata_is_not_execution_configuration(make_session):
     """Given equal execution choices, when annotation changes, then bindings still match."""
     binding = SessionBinding()

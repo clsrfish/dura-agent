@@ -19,8 +19,10 @@ from duraagent.harness.domain import (
 from duraagent.harness.extensions.api import InterceptorBinding, SessionBinding, ToolDefinition
 from duraagent.harness.runtime import ModelInput, prepare_model_input
 
+pytestmark = pytest.mark.acceptance
 
-@pytest.mark.spec("MOD-001", "MOD-002", "DEP-002", "DEP-003")
+
+@pytest.mark.requirement("MOD-001", "MOD-002", "DEP-002", "DEP-003")
 @pytest.mark.terms("Model Call", "Derivation")
 @pytest.mark.mechanism("ModelInput")
 @pytest.mark.diagram(
@@ -84,7 +86,7 @@ def test_conversation_input_excludes_processing_local_output(
     assert source.call_id not in session.calls
 
 
-@pytest.mark.spec("MOD-001")
+@pytest.mark.requirement("MOD-001")
 def test_processing_local_model_requires_an_explicit_prompt(policy_session):
     """Given local model work without a task, when preparing input, then reject it."""
     session, source = policy_session
@@ -96,11 +98,9 @@ def test_processing_local_model_requires_an_explicit_prompt(policy_session):
         prepare_model_input(child, session, ())
 
 
-@pytest.mark.spec("CAL-002", "MOD-002")
+@pytest.mark.requirement("CAL-002", "MOD-002")
 @pytest.mark.parametrize("changes", [{"prompt": "Different work"}, {"event_id": "another-request"}])
-def test_model_preparation_cannot_substitute_a_committed_derived_request(
-    policy_session, changes, altered
-):
+def test_model_preparation_cannot_substitute_a_committed_derived_request(policy_session, changes):
     """Given derived work, when its request is substituted, then preparation rejects it."""
     session, source = policy_session
     child = session.calls[source.call_id].derive(
@@ -110,11 +110,11 @@ def test_model_preparation_cannot_substitute_a_committed_derived_request(
     )
     session = session.accept(child)
     with pytest.raises(ValueError):
-        prepare_model_input(altered(child, changes), session, ())
+        prepare_model_input(replace(child, **changes), session, ())
     assert prepare_model_input(child, session, ()).prompt == "Original work"
 
 
-@pytest.mark.spec("MOD-002")
+@pytest.mark.requirement("MOD-002")
 @pytest.mark.parametrize(
     "fault",
     [
@@ -196,7 +196,7 @@ def test_model_input_requires_a_complete_unambiguous_conversation(finish_model, 
     assert ModelInput(events=(proposed, tool, receipt)).events == (proposed, tool, receipt)
 
 
-@pytest.mark.spec("MOD-002")
+@pytest.mark.requirement("MOD-002")
 @pytest.mark.diagram("harness/execution/call-execution.activity:before")
 def test_derived_result_and_later_input_do_not_change_fixed_model_input(
     policy_session, start_model, finish_model
@@ -220,7 +220,7 @@ def test_derived_result_and_later_input_do_not_change_fixed_model_input(
     assert not session.calls[parent.call_id].waiting
 
 
-@pytest.mark.spec("PRO-002", "MOD-001")
+@pytest.mark.requirement("PRO-002", "MOD-001")
 @pytest.mark.parametrize("choices", [None, (), ("search",), ("search", "read")])
 def test_model_catalog_respects_recorded_tool_choices(make_session, choices):
     """Given recorded tool choices, when preparing input, then only that ordered catalog is used."""

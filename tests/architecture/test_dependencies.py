@@ -11,7 +11,7 @@ HARNESS = PACKAGES / "duraagent-harness" / "src" / "duraagent" / "harness"
 SERVICE = PACKAGES / "duraagent-services" / "src" / "duraagent" / "services"
 PROTOCOL = PACKAGES / "duraagent-services-protocol" / "src" / "duraagent" / "services" / "protocol"
 CLIENT = PACKAGES / "duraagent-clients-cli" / "src" / "duraagent" / "clients" / "cli"
-SPECS = Path(__file__).parent
+ACCEPTANCE = Path(__file__).parents[1] / "acceptance"
 
 
 def dependencies(root, package, files=None):
@@ -35,7 +35,7 @@ def within(name, package):
     return name == package or name.startswith(f"{package}.")
 
 
-@pytest.mark.spec("ARC-001")
+@pytest.mark.requirement("ARC-001")
 @pytest.mark.architecture("Harness", "Infrastructure port", "Infrastructure adapter")
 @pytest.mark.diagram("architecture/layers.component:harness")
 def test_harness_does_not_import_host_clients_or_concrete_adapters():
@@ -69,7 +69,7 @@ def test_harness_does_not_import_host_clients_or_concrete_adapters():
     assert not coupled, f"Harness depends on outer packages: {coupled}"
 
 
-@pytest.mark.spec("ARC-001")
+@pytest.mark.requirement("ARC-001")
 @pytest.mark.architecture("Harness", "Runtime")
 @pytest.mark.diagram("architecture/layers.component:harness")
 @pytest.mark.parametrize(
@@ -100,7 +100,7 @@ def test_inner_layers_do_not_depend_on_execution_or_test_drivers(layer, forbidde
     assert not any(violations.values()), f"Inner layer depends outward: {violations}"
 
 
-@pytest.mark.spec("ARC-005")
+@pytest.mark.requirement("ARC-005")
 @pytest.mark.architecture("Builtin extension")
 @pytest.mark.diagram("architecture/packages.component:builtin")
 def test_builtin_does_not_depend_on_service_or_clients():
@@ -120,7 +120,7 @@ def test_builtin_does_not_depend_on_service_or_clients():
     assert not any(forbidden.values()), f"Builtin depends on host or clients: {forbidden}"
 
 
-@pytest.mark.spec("ARC-002")
+@pytest.mark.requirement("ARC-002")
 @pytest.mark.architecture(
     "Service", "Service interfaces", "Service application", "Service protocol"
 )
@@ -143,7 +143,7 @@ def test_service_interfaces_delegate_inward_without_host_or_infrastructure_depen
     assert not any(violations.values()), f"Interfaces bypass application use cases: {violations}"
 
 
-@pytest.mark.spec("ARC-002")
+@pytest.mark.requirement("ARC-002")
 @pytest.mark.architecture("Service", "Infrastructure adapter", "Service protocol")
 @pytest.mark.diagram("architecture/layers.component:service")
 def test_service_and_protocol_do_not_import_outer_implementations():
@@ -181,7 +181,7 @@ def test_service_and_protocol_do_not_import_outer_implementations():
         )
 
 
-@pytest.mark.spec("ARC-002")
+@pytest.mark.requirement("ARC-002")
 @pytest.mark.architecture(
     "Service", "Service application", "Service protocol", "Infrastructure adapter"
 )
@@ -206,14 +206,14 @@ def test_service_application_is_independent_of_interfaces_and_concrete_adapters(
     assert not any(forbidden.values()), f"Service application depends outward: {forbidden}"
 
 
-@pytest.mark.spec("ARC-003")
+@pytest.mark.requirement("ARC-003")
 @pytest.mark.architecture("Client", "Service protocol", "Client connection")
 @pytest.mark.diagram("architecture/layers.component:clients")
 @pytest.mark.parametrize(
     ("root", "package"),
     [
         (CLIENT, "duraagent.clients.cli"),
-        (SPECS.parent / "clients", "tests.clients"),
+        (ACCEPTANCE.parent / "clients", "tests.clients"),
     ],
 )
 def test_clients_do_not_depend_on_harness_or_service_implementation_objects(root, package):
@@ -237,7 +237,7 @@ def test_clients_do_not_depend_on_harness_or_service_implementation_objects(root
     assert not forbidden, f"Clients bypass the Service protocol boundary: {forbidden}"
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize(
     "source",
     [
@@ -257,7 +257,7 @@ def test_dependency_evidence_includes_relative_and_aliased_imports(tmp_path, sou
     assert any(within(name, "duraagent.harness.runtime") for name in imports["nested/module.py"])
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize(
     "source",
     [
@@ -278,15 +278,15 @@ def test_dependency_evidence_distinguishes_inward_and_similarly_named_imports(tm
     )
 
 
-@pytest.mark.spec("ARC-001", "ARC-004")
+@pytest.mark.requirement("ARC-001", "ARC-004")
 @pytest.mark.architecture("Harness")
 @pytest.mark.diagram("architecture/layers.component:harness")
 def test_pure_harness_contracts_and_shared_fixtures_do_not_import_outer_packages():
     """Given Harness scenarios, when checking fixtures, then no outer package is required."""
     imports = dependencies(
-        SPECS,
-        "tests.specs",
-        files=[SPECS / "conftest.py", *(SPECS / "harness").rglob("*.py")],
+        ACCEPTANCE,
+        "tests.acceptance",
+        files=[ACCEPTANCE / "conftest.py", *(ACCEPTANCE / "harness").rglob("*.py")],
     )
     forbidden = {
         path: sorted(
@@ -306,7 +306,7 @@ def test_pure_harness_contracts_and_shared_fixtures_do_not_import_outer_packages
     )
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 def test_missing_or_empty_packages_cannot_count_as_architecture_conformance(tmp_path):
     """Given absent implementation, when collecting structure, then reject vacuous acceptance."""
     with pytest.raises(AssertionError, match="Missing required package"):

@@ -7,12 +7,10 @@ import pytest
 from duraagent.harness.domain import (
     CallStartedEvent,
     ContributedEvent,
-    ModelCall,
     ModelCallRequestEvent,
     ModelResultEvent,
     ModelToolCall,
     Session,
-    ToolCall,
     ToolCallRequestEvent,
     ToolResultEvent,
     UserInputEvent,
@@ -51,6 +49,9 @@ def result(request, *, outcome="failed", cause=None, delivery=None, at=None):
     )
 
 
+pytestmark = pytest.mark.acceptance
+
+
 @pytest.fixture
 def source_session(make_session, finish_model):
     def create(kind, point):
@@ -81,7 +82,7 @@ def source_session(make_session, finish_model):
     return create
 
 
-@pytest.mark.spec("CAL-001", "SES-004", "DEP-002", "DEP-003")
+@pytest.mark.requirement("CAL-001", "SES-004", "DEP-002", "DEP-003")
 @pytest.mark.terms("Session", "Call", "Derivation")
 @pytest.mark.diagram(
     "harness/domain/model.class:calls", "harness/domain/derivation.sequence:ownership"
@@ -96,8 +97,7 @@ def test_call_views_preserve_session_facts_and_relationships(source_session, kin
     history = session.history
 
     call = session.call(source.call_id)
-    family = ModelCall if kind == "model" else ToolCall
-    assert isinstance(call, family)
+    assert call.request.kind == kind and call.request == source
     assert call.waiting and call.derived == call.received("policy")
     assert call.derived[0].request == derived
     assert call.derived[0].recipient == (source.call_id, "before", "policy")
@@ -133,7 +133,7 @@ def test_call_views_preserve_session_facts_and_relationships(source_session, kin
         session.call("unaccepted")
 
 
-@pytest.mark.spec("SES-002", "SES-004", "CAL-005", "DEP-003", "DEP-006")
+@pytest.mark.requirement("SES-002", "SES-004", "CAL-005", "DEP-003", "DEP-006")
 @pytest.mark.diagram(
     "harness/domain/call.state:source-failure",
     "harness/domain/derivation.sequence:failure",
@@ -158,7 +158,7 @@ def test_source_failure_cannot_strand_started_derived_work(
     failure = result(source)
     completion = result(derived, outcome=outcome, delivery=delivery, at=receipt_time)
     history = session.history
-    with pytest.raises(ValueError, match="started derived work"):
+    with pytest.raises(ValueError):
         session.failure_results(source.call_id, "Rejected")
     prefix = UserInputEvent(session_id="session", content="Must not commit")
     for batch in (
@@ -167,9 +167,9 @@ def test_source_failure_cannot_strand_started_derived_work(
         (failure, result(derived, cause=failure.event_id)),
         (failure, completion),
     ):
-        with pytest.raises(ValueError, match="started derived work"):
+        with pytest.raises(ValueError):
             session.accept(*batch)
-        with pytest.raises(ValueError, match="started derived work"):
+        with pytest.raises(ValueError):
             Session.replay((*history, *batch))
         assert session.history == history
         assert session.call(source.call_id).result is None
@@ -183,7 +183,7 @@ def test_source_failure_cannot_strand_started_derived_work(
     assert Session.replay(finished.history).calls == finished.calls
 
 
-@pytest.mark.spec("SES-002", "DEP-003", "DEP-006")
+@pytest.mark.requirement("SES-002", "DEP-003", "DEP-006")
 @pytest.mark.diagram("harness/domain/call.state:source-failure")
 @pytest.mark.parametrize("source_kind", ["model", "tool"])
 @pytest.mark.parametrize("point", ["policy", "execution"])
@@ -206,14 +206,14 @@ def test_source_failure_checks_started_work_beyond_a_queued_intermediate_call(
     session = session.accept(leaf)
     failure = result(source)
     history = session.history
-    with pytest.raises(ValueError, match="same batch"):
+    with pytest.raises(ValueError):
         session.accept(failure, result(intermediate, cause=failure.event_id))
     assert session.history == history
     session = session.accept(start(leaf))
     history = session.history
-    with pytest.raises(ValueError, match="started derived work"):
+    with pytest.raises(ValueError):
         session.failure_results(source.call_id, "Rejected")
-    with pytest.raises(ValueError, match="started derived work"):
+    with pytest.raises(ValueError):
         session.accept(failure, result(intermediate, cause=failure.event_id))
     assert session.history == history
     settled = session.accept(result(leaf, outcome="succeeded"))
@@ -228,7 +228,7 @@ def test_source_failure_checks_started_work_beyond_a_queued_intermediate_call(
     assert results[source.call_id].outcome == "failed"
 
 
-@pytest.mark.spec("SES-002", "DEP-002", "DEP-003", "DEP-006", "CAL-005")
+@pytest.mark.requirement("SES-002", "DEP-002", "DEP-003", "DEP-006", "CAL-005")
 @pytest.mark.diagram(
     "harness/domain/call.state:source-failure",
     "harness/domain/derivation.sequence:failure",
@@ -254,9 +254,9 @@ def test_source_failure_respects_forwarded_proposals_and_their_execution(
     tools = []
     for proposal in local_result.tool_calls:
         history = session.history
-        with pytest.raises(ValueError, match="unaccepted model tool calls"):
+        with pytest.raises(ValueError):
             session.failure_results(source.call_id, "Rejected")
-        with pytest.raises(ValueError, match="unaccepted model tool calls"):
+        with pytest.raises(ValueError):
             session.accept(failure)
         assert session.history == history and session.call(local.call_id).result == local_result
         tool = session.call(local.call_id).derive(
@@ -272,7 +272,7 @@ def test_source_failure_respects_forwarded_proposals_and_their_execution(
         tools.append(tool)
     delivery = start(tools[0])
     session = session.accept(delivery)
-    with pytest.raises(ValueError, match="started derived work"):
+    with pytest.raises(ValueError):
         session.accept(failure)
     session = session.accept(
         result(tools[0], outcome="succeeded", delivery=delivery, at=receipt_time)
@@ -293,7 +293,7 @@ def test_source_failure_respects_forwarded_proposals_and_their_execution(
         finished.accept(replace(local_result, event_id="replacement"))
 
 
-@pytest.mark.spec("DEP-006", "SES-002", "SES-004")
+@pytest.mark.requirement("DEP-006", "SES-002", "SES-004")
 @pytest.mark.diagram("harness/domain/derivation.sequence:failure")
 @pytest.mark.parametrize("kind", ["model", "tool"])
 @pytest.mark.parametrize("point", ["policy", "execution"])
@@ -326,7 +326,7 @@ def test_failure_plan_follows_recipients_through_completed_producers(source_sess
     assert failures[1].causation_id == failures[0].event_id
     assert failures[2].causation_id == failures[1].event_id
     assert session.history == history
-    with pytest.raises(ValueError, match="same batch"):
+    with pytest.raises(ValueError):
         session.accept(*failures[:-1])
     assert session.history == history
     finished = session.accept(*failures)

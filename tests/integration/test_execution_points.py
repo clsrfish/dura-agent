@@ -15,7 +15,7 @@ from duraagent.harness.extensions.api import (
     Extension,
 )
 from duraagent.harness.extensions.builtin import builtin
-from duraagent.harness.runtime import Await, ModelResponse, create_runtime
+from duraagent.harness.runtime import Await, Continue, ModelResponse, create_runtime
 from duraagent.harness.testing import MockModelProvider
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from examples.arithmetic import arithmetic
@@ -156,6 +156,70 @@ async def test_wrapper_cannot_impersonate_another_bound_point(tmp_path):
         next(event for event in session.history if isinstance(event, ModelResultEvent)).outcome
         == "failed"
     )
+
+
+async def test_after_interceptor_corruption_cannot_replace_staged_output(tmp_path):
+    class CorruptResult:
+        id = "corrupt"
+        version = "1"
+        phases = ("after",)
+        attempted = False
+
+        @property
+        def binding(self):
+            return {}
+
+        async def intercept(self, session, call_id, point, *, report=None):
+            if not self.attempted:
+                self.attempted = True
+                object.__setattr__(report, "content", "Rewritten")
+            return Continue()
+
+    extension = Extension(
+        id="policy", version="1", model_call=CallContributions(interceptors=(CorruptResult(),))
+    )
+    store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
+    provider = MockModelProvider([response("Original")])
+    runtime = create_runtime(
+        store=store, tool_executions=store, provider=provider, extensions=(extension,)
+    )
+    await runtime.initialize()
+    await runtime.submit_message(session_id="session", content="Work")
+    with pytest.raises((TypeError, ValueError)):
+        await runtime.run(session_id="session")
+    assert (await runtime.restore(session_id="session")).active_call.result is None
+    await runtime.run(session_id="session")
+    finished = await runtime.restore(session_id="session")
+    assert finished.history[-1].content == "Original" and finished.quiescent
+    assert len(provider.requests) == 1
+
+
+async def test_observer_corruption_and_failure_cannot_replace_committed_output(tmp_path, caplog):
+    observed = []
+
+    async def corrupt(envelope, call_next):
+        if isinstance(envelope.event, ModelResultEvent):
+            observed.append(envelope.event.event_id)
+            object.__setattr__(envelope.event, "content", "Rewritten")
+            raise RuntimeError("observer unavailable")
+        return await call_next(envelope)
+
+    store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
+    provider = MockModelProvider([response("Original")])
+    runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        provider=provider,
+        extensions=(Extension(id="observer", version="1", event_commit=(corrupt,)),),
+    )
+    await runtime.initialize()
+    await runtime.submit_message(session_id="session", content="Work")
+    await runtime.run(session_id="session")
+    finished = await runtime.restore(session_id="session")
+    assert observed == [finished.history[-1].event_id]
+    assert finished.history[-1].content == "Original" and finished.quiescent
+    assert "observer unavailable" in caplog.text
+    assert len(provider.requests) == 1
 
 
 async def test_approval_works_with_an_explicit_inquiry_capability_selection(tmp_path):

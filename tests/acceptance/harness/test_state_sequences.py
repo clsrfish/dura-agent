@@ -151,6 +151,9 @@ class Sequence:
             self.check(self.session)
 
 
+pytestmark = pytest.mark.acceptance
+
+
 @pytest.fixture
 def branching_sequence(make_session):
     def create(root_point, local_point):
@@ -227,7 +230,7 @@ def branching_sequence(make_session):
     return create
 
 
-@pytest.mark.spec(
+@pytest.mark.requirement(
     "SES-002",
     "SES-004",
     "DEP-001",

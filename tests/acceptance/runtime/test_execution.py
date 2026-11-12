@@ -1,5 +1,5 @@
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pytest
 
@@ -54,13 +54,16 @@ def response(content="done"):
     return ModelResponse(session_id="template", call_id="template", content=content)
 
 
-@pytest.mark.spec("EXT-009", "RUN-002", "RUN-004", "EXT-004")
+pytestmark = pytest.mark.acceptance
+
+
+@pytest.mark.requirement("EXT-009", "RUN-002", "RUN-004", "EXT-004")
 @pytest.mark.diagram(
     "harness/extensions/contracts.class:interception",
     "harness/execution/call-execution.activity:after",
     "harness/extensions/composition.activity:result",
 )
-@pytest.mark.parametrize("violation", ["reject", "derive", "change-result", "progress-event"])
+@pytest.mark.parametrize("violation", ["reject", "derive", "progress-event"])
 async def test_after_policy_cannot_retroactively_control_execution(make_runtime, violation):
     """Given output, when after-policy is invalid, then the output remains recoverable."""
     failed_once = False
@@ -70,9 +73,6 @@ async def test_after_policy_cannot_retroactively_control_execution(make_runtime,
         if failed_once:
             return Continue()
         failed_once = True
-        if violation == "change-result":
-            object.__setattr__(report, "content", "Rewritten")
-            return Continue()
         if violation == "reject":
             return Reject(reason="Too late")
         if violation == "progress-event":
@@ -104,7 +104,36 @@ async def test_after_policy_cannot_retroactively_control_execution(make_runtime,
     assert (await runtime.restore(session_id="session")).history[-1].content == "Original"
 
 
-@pytest.mark.spec("MOD-002", "SES-003", "EXT-004")
+@pytest.mark.requirement("EXT-009", "RUN-002", "RUN-004")
+async def test_after_policy_cannot_change_produced_output(make_runtime):
+    """Given produced output, when a policy edits its view, then only original output commits."""
+    reports = []
+
+    def decide(session, call_id, point, report):
+        reports.append(report.content)
+        with suppress(AttributeError, TypeError):
+            report.content = "Rewritten"
+        return Continue()
+
+    provider = MockModelProvider([response("Original")])
+    extension = policy_extension(InterceptorStub(decide, phases=("after",)))
+    runtime, _ = await make_runtime(provider, extensions=(extension,))
+    await runtime.submit_message(session_id="session", content="Work")
+    try:
+        await runtime.run(session_id="session")
+    except ValueError:
+        assert (await runtime.restore(session_id="session")).active_call.result is None
+        extension = policy_extension(InterceptorStub(lambda *args: Continue(), phases=("after",)))
+        recovered, _ = await make_runtime(provider, extensions=(extension,))
+        await recovered.run(session_id="session")
+        runtime = recovered
+    finished = await runtime.restore(session_id="session")
+    assert reports == ["Original"]
+    assert len(provider.requests) == 1
+    assert finished.history[-1].content == "Original" and finished.quiescent
+
+
+@pytest.mark.requirement("MOD-002", "SES-003", "EXT-004")
 @pytest.mark.mechanism("ExecutionPoint")
 @pytest.mark.diagram("harness/execution/contracts.class:participants")
 @pytest.mark.diagram("harness/execution/call-execution.activity:before")
@@ -134,7 +163,7 @@ async def test_policy_reads_an_isolated_session_before_terminal_input_projection
     assert (await runtime.restore(session_id="session")).calls == {}
 
 
-@pytest.mark.spec("MOD-002", "RUN-010", "EXT-005")
+@pytest.mark.requirement("MOD-002", "RUN-010", "EXT-005")
 @pytest.mark.mechanism("Provider")
 @pytest.mark.diagram("harness/execution/contracts.class:provider")
 @pytest.mark.parametrize("derive_in_provider", [False, True])
@@ -187,7 +216,7 @@ async def test_terminal_provider_gets_prepared_input_and_cannot_derive_work(
         assert session.quiescent and session.calls == {}
 
 
-@pytest.mark.spec("PRO-002")
+@pytest.mark.requirement("PRO-002")
 @pytest.mark.terms("Profile", "Session")
 @pytest.mark.diagram("harness/domain/model.class:profile")
 async def test_restore_keeps_creation_settings_and_rejects_changed_execution_binding(make_runtime):
@@ -210,7 +239,7 @@ async def test_restore_keeps_creation_settings_and_rejects_changed_execution_bin
         await incompatible.restore(session_id="session")
 
 
-@pytest.mark.spec("RUN-008")
+@pytest.mark.requirement("RUN-008")
 @pytest.mark.diagram("harness/runtime/session-access.sequence:creation")
 async def test_storage_creation_reports_one_winner_without_replacing_initial_choices(
     make_store, make_session
@@ -228,7 +257,7 @@ async def test_storage_creation_reports_one_winner_without_replacing_initial_cho
     )
 
 
-@pytest.mark.spec("RUN-008", "PRO-002")
+@pytest.mark.requirement("RUN-008", "PRO-002")
 @pytest.mark.diagram("harness/runtime/session-access.sequence:creation")
 async def test_strict_creation_rejects_existence_before_execution_binding_mismatch(make_runtime):
     """Given a stored Session, when a differently bound creator requests it, then reject reuse."""
@@ -251,7 +280,7 @@ async def test_strict_creation_rejects_existence_before_execution_binding_mismat
     ).history == created.history
 
 
-@pytest.mark.spec("RUN-009")
+@pytest.mark.requirement("RUN-009")
 @pytest.mark.diagram("harness/runtime/session-access.sequence:inspection")
 async def test_inspection_observes_pending_or_committed_input_without_executing(make_runtime):
     """Given queued input and an owner, when an incompatible reader inspects, then only read."""
@@ -285,12 +314,10 @@ async def test_inspection_observes_pending_or_committed_input_without_executing(
     assert len(provider.requests) == 1
 
 
-@pytest.mark.spec("PRO-001", "PRO-002")
+@pytest.mark.requirement("PRO-001", "PRO-002")
 @pytest.mark.terms("Profile", "Session")
 @pytest.mark.diagram("harness/domain/model.class:profile")
-async def test_profile_choices_initialize_sessions_without_owning_their_lifetime(
-    make_store, altered
-):
+async def test_profile_choices_initialize_sessions_without_owning_their_lifetime(make_store):
     """Given a reusable Profile, when its choices change, then existing Sessions keep theirs."""
     profile = Profile(
         name="assistant",
@@ -309,7 +336,7 @@ async def test_profile_choices_initialize_sessions_without_owning_their_lifetime
     assert first.config == second.config
     assert first.config.system_prompt == profile.system_prompt
     assert first.config.model == profile.model
-    changed = altered(profile, {"system_prompt": "New instructions"})
+    changed = replace(profile, system_prompt="New instructions")
     replacement_provider = MockModelProvider([response()])
     replacement = create_runtime_for_profile(
         store=store, tool_executions=store, provider=replacement_provider, profile=changed
@@ -327,7 +354,7 @@ async def test_profile_choices_initialize_sessions_without_owning_their_lifetime
     assert (await original.restore(session_id="second")).calls == {}
 
 
-@pytest.mark.spec("RUN-001")
+@pytest.mark.requirement("RUN-001")
 @pytest.mark.diagram("harness/runtime/session-activation.sequence:admission")
 async def test_input_admission_is_durable_and_first_payload_wins(make_runtime):
     """Given accepted input, when retried and processed after restart, then it executes once."""
@@ -356,7 +383,7 @@ async def test_input_admission_is_durable_and_first_payload_wins(make_runtime):
     )
 
 
-@pytest.mark.spec("EVT-001", "RUN-001")
+@pytest.mark.requirement("EVT-001", "RUN-001")
 async def test_blank_input_identity_is_rejected_instead_of_allocating_a_replacement(make_runtime):
     """Given an explicitly blank identity, when admitting input, then no replacement is invented."""
     provider = MockModelProvider([])
@@ -367,7 +394,7 @@ async def test_blank_input_identity_is_rejected_instead_of_allocating_a_replacem
     assert provider.requests == []
 
 
-@pytest.mark.spec("RUN-006")
+@pytest.mark.requirement("RUN-006")
 @pytest.mark.diagram("harness/execution/call-execution.activity:failure")
 async def test_definitive_provider_failure_is_final_and_not_automatically_retried(make_runtime):
     """Given a definitive provider error, when a run fails, then later runs do not repeat it."""
@@ -384,7 +411,7 @@ async def test_definitive_provider_failure_is_final_and_not_automatically_retrie
     assert len(provider.requests) == 1
 
 
-@pytest.mark.spec("PRO-001", "PRO-002", "MOD-001")
+@pytest.mark.requirement("PRO-001", "PRO-002", "MOD-001")
 async def test_profile_tool_choices_change_new_sessions_but_not_restored_sessions(make_store):
     """Given changed Profile tool choices, when restored, then the original catalog stays fixed."""
 

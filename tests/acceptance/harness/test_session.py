@@ -1,4 +1,5 @@
 from contextlib import suppress
+from dataclasses import replace
 
 import pytest
 
@@ -18,8 +19,10 @@ from duraagent.harness.domain import (
 from duraagent.harness.extensions.api import SessionBinding, ToolDefinition
 from duraagent.harness.runtime import prepare_model_input
 
+pytestmark = pytest.mark.acceptance
 
-@pytest.mark.spec("SES-001")
+
+@pytest.mark.requirement("SES-001")
 @pytest.mark.parametrize("history", [(), (UserInputEvent(session_id="s", content="hello"),)])
 def test_session_cannot_exist_without_its_creation_event(history):
     """Given no creation event, when a Session is constructed, then construction fails."""
@@ -27,7 +30,7 @@ def test_session_cannot_exist_without_its_creation_event(history):
         Session.replay(history)
 
 
-@pytest.mark.spec("SES-001")
+@pytest.mark.requirement("SES-001")
 @pytest.mark.terms("Session")
 @pytest.mark.diagram("harness/domain/records.class:events")
 def test_creation_owns_configuration_and_cannot_be_replaced(make_session):
@@ -48,7 +51,7 @@ def test_creation_owns_configuration_and_cannot_be_replaced(make_session):
         )
 
 
-@pytest.mark.spec("EVT-001", "SES-002")
+@pytest.mark.requirement("EVT-001", "SES-002")
 @pytest.mark.terms("Event")
 @pytest.mark.diagram("harness/domain/records.class:events")
 @pytest.mark.parametrize("fault", ["foreign-owner", "duplicate-identity", "future-dependency"])
@@ -74,79 +77,73 @@ def test_invalid_batch_cannot_partially_advance_a_session(make_session, fault):
     assert session.calls == {} and session.next_request() is None
 
 
-@pytest.mark.spec("EVT-002", "SES-001")
+@pytest.mark.requirement("EVT-002", "SES-001")
 @pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
-def test_creation_revalidates_copied_metadata_before_accepting_history(number, altered):
-    """Given mutated creation metadata, when replay begins, then nonfinite data is rejected."""
-    creation = SessionCreatedEvent(
-        session_id="session",
-        config=SessionChoices(max_operations_per_run=4),
-        metadata={"nested": [0]},
-    )
-    creation = altered(creation, {"metadata": {"nested": [0, number]}})
+def test_creation_rejects_nonfinite_metadata(number):
+    """Given nonfinite creation metadata, when opening a Session, then reject the input."""
     with pytest.raises(ValueError):
-        Session.replay((creation,))
+        Session.replay(
+            (SessionCreatedEvent(session_id="session", metadata={"nested": [0, number]}),)
+        )
 
 
-@pytest.mark.spec("EVT-002", "SES-002", "SES-004")
+@pytest.mark.requirement("EVT-002", "SES-002", "SES-004")
 @pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
 @pytest.mark.parametrize("kind", ["extension", "model-output"])
-def test_transitions_revalidate_copied_payloads_before_accepting_events(
-    policy_session, start_model, number, kind, altered
+def test_invalid_candidate_payload_cannot_advance_a_session(
+    policy_session, start_model, number, kind
 ):
-    """Given mutated candidate data, when applied or replayed, then no invalid event is accepted."""
+    """Given nonfinite input, when submitting it, then reject it without changing accepted work."""
     session, request = policy_session
-    if kind == "extension":
-        event = ContributedEvent(
-            session_id="session",
-            call_id=request.call_id,
-            origin_id="policy",
-            origin_version="1",
-            hook="model_call",
-            phase="before",
-            name="observation",
-            value={"nested": [0]},
-        )
-        event = altered(event, {"value": {"nested": [0, number]}})
-    else:
+    if kind == "model-output":
         session = session.accept(start_model(request))
-        event = ModelResultEvent(
-            session_id="session",
-            call_id=request.call_id,
-            content="",
-            tool_calls=(
-                ModelToolCall(tool_call_id="read", name="read", arguments={"nested": [0]}),
-            ),
-        )
-        proposal = altered(event.tool_calls[0], {"arguments": {"nested": [0, number]}})
-        event = altered(event, {"tool_calls": (proposal,)})
     before = session.history
     with pytest.raises(ValueError):
+        if kind == "extension":
+            event = ContributedEvent(
+                session_id="session",
+                call_id=request.call_id,
+                origin_id="policy",
+                origin_version="1",
+                hook="model_call",
+                phase="before",
+                name="observation",
+                value={"nested": [0, number]},
+            )
+        else:
+            event = ModelResultEvent(
+                session_id="session",
+                call_id=request.call_id,
+                content="",
+                tool_calls=(
+                    ModelToolCall(
+                        tool_call_id="read", name="read", arguments={"nested": [0, number]}
+                    ),
+                ),
+            )
         session.accept(event)
-    with pytest.raises(ValueError):
-        Session.replay((*before, event))
     assert session.history == before
     assert session.calls[request.call_id].result is None
+    assert Session.replay(before).history == before
 
 
-@pytest.mark.spec("CAL-004", "SES-002", "SES-004")
-def test_transitions_revalidate_copied_model_outcomes(
-    make_session, start_model, finish_model, altered
-):
-    """Given an inconsistent copied result, when applied or replayed, then it cannot finish."""
+@pytest.mark.requirement("CAL-004", "SES-002", "SES-004")
+def test_invalid_model_outcome_cannot_finish_work(make_session, start_model, finish_model):
+    """Given incomplete success output, when submitted, then work stays pending for valid output."""
     request = ModelCallRequestEvent(session_id="session")
     session = make_session(request, start_model(request))
-    invalid = altered(finish_model(request), {"content": None})
     before = session.history
     with pytest.raises(ValueError):
-        session.accept(invalid)
-    with pytest.raises(ValueError):
-        Session.replay((*before, invalid))
+        session.accept(ModelResultEvent(session_id="session", call_id=request.call_id))
     assert session.history == before
     assert session.calls[request.call_id].result is None
+    final = finish_model(request)
+    completed = session.accept(final)
+    assert completed.history == (*before, final)
+    assert completed.quiescent
 
 
-@pytest.mark.spec("SES-003")
+@pytest.mark.requirement("SES-003")
 def test_input_and_query_mutation_cannot_change_existing_or_prepared_sessions(make_session):
     """Given nested values, when callers mutate them, then both Session versions stay intact."""
     metadata = {"labels": ["original"]}
@@ -170,7 +167,7 @@ def test_input_and_query_mutation_cannot_change_existing_or_prepared_sessions(ma
     assert session.binding.tools[0].input_schema == {"enum": ["a"]}
 
 
-@pytest.mark.spec("SES-003")
+@pytest.mark.requirement("SES-003")
 @pytest.mark.parametrize("view", ["history", "call", "model-result"])
 def test_tool_input_views_cannot_rewrite_committed_work(tool_session, view):
     """Given recorded tool input, when a public view is edited, then the original work is intact."""
@@ -188,7 +185,7 @@ def test_tool_input_views_cannot_rewrite_committed_work(tool_session, view):
     assert session.calls[request.call_id].request.arguments == {"key": "a"}
 
 
-@pytest.mark.spec("SES-004")
+@pytest.mark.requirement("SES-004")
 def test_every_serialized_conversation_prefix_replays_to_the_same_domain_state(
     make_session, start_model, finish_model
 ):
@@ -254,7 +251,7 @@ def test_every_serialized_conversation_prefix_replays_to_the_same_domain_state(
     assert incremental.active_call is None and incremental.next_request() is None
 
 
-@pytest.mark.spec("SES-001", "CAL-001", "CAL-002", "MOD-001")
+@pytest.mark.requirement("SES-001", "CAL-001", "CAL-002", "MOD-001")
 @pytest.mark.terms("Session", "Model tool call", "Call request", "Model Call")
 @pytest.mark.diagram(
     "harness/domain/session-progress.activity:session",
@@ -311,7 +308,7 @@ def test_session_completes_proposed_tools_before_model_continuation_and_accepts_
     assert continued.next_request().kind == "model"
 
 
-@pytest.mark.spec("CAL-001", "CAL-002", "MOD-002")
+@pytest.mark.requirement("CAL-001", "CAL-002", "MOD-002")
 @pytest.mark.terms("Model tool call", "Call request")
 @pytest.mark.diagram(
     "harness/domain/records.class:proposal",
@@ -319,7 +316,7 @@ def test_session_completes_proposed_tools_before_model_continuation_and_accepts_
     "harness/domain/session-progress.activity:proposals",
 )
 def test_tool_call_identity_is_scoped_to_its_model_response(
-    make_session, start_model, finish_model, altered
+    make_session, start_model, finish_model
 ):
     """Given reused proposal IDs, when responses differ, then their Calls stay distinct."""
     session = make_session(UserInputEvent(session_id="session", content="Read twice"))
@@ -334,7 +331,7 @@ def test_tool_call_identity_is_scoped_to_its_model_response(
         assert requested.arguments == {"key": str(index)}
         if calls:
             with pytest.raises(ValueError):
-                session.accept(altered(requested, {"call_id": calls[0].call_id}))
+                session.accept(replace(requested, call_id=calls[0].call_id))
         session = session.accept(requested)
         session = session.accept(
             ToolResultEvent(
@@ -346,7 +343,7 @@ def test_tool_call_identity_is_scoped_to_its_model_response(
         )
         with pytest.raises(ValueError):
             session.accept(
-                altered(requested, {"event_id": f"duplicate-{index}", "call_id": f"extra-{index}"})
+                replace(requested, event_id=f"duplicate-{index}", call_id=f"extra-{index}")
             )
         calls.append(requested)
     assert calls[0].call_id != calls[1].call_id
@@ -356,7 +353,7 @@ def test_tool_call_identity_is_scoped_to_its_model_response(
     assert len([event for event in prepared.events if isinstance(event, ToolResultEvent)]) == 2
 
 
-@pytest.mark.spec("CAL-002", "MOD-002")
+@pytest.mark.requirement("CAL-002", "MOD-002")
 @pytest.mark.diagram("harness/domain/session-progress.activity:proposals")
 def test_root_model_request_cannot_skip_unaccepted_model_tool_calls(tool_session):
     """Given outstanding proposals, when starting another model Call, then reject lost tool work."""
@@ -367,7 +364,7 @@ def test_root_model_request_cannot_skip_unaccepted_model_tool_calls(tool_session
     assert isinstance(proposed.next_request(), ToolCallRequestEvent)
 
 
-@pytest.mark.spec("SES-003", "SES-004", "SES-005", "CAL-001")
+@pytest.mark.requirement("SES-003", "SES-004", "SES-005", "CAL-001")
 @pytest.mark.terms("Current work", "Quiescence")
 @pytest.mark.diagram(
     "harness/domain/model.class:work", "harness/domain/session-progress.activity:quiescence"
@@ -405,7 +402,7 @@ def test_quiescence_retires_entities_but_preserves_facts_and_identity(
     )
 
 
-@pytest.mark.spec("SES-003", "SES-004", "SES-005", "DEP-003")
+@pytest.mark.requirement("SES-003", "SES-004", "SES-005", "DEP-003")
 @pytest.mark.terms("Current work", "Quiescence")
 @pytest.mark.diagram("harness/domain/model.class:work")
 def test_completed_local_work_remains_until_the_receiving_segment_settles(
@@ -437,7 +434,7 @@ def test_completed_local_work_remains_until_the_receiving_segment_settles(
     assert settled.calls == {} and settled.quiescent
 
 
-@pytest.mark.spec("CAL-003", "CAL-005")
+@pytest.mark.requirement("CAL-003", "CAL-005")
 def test_success_cannot_skip_model_execution_start(make_session, finish_model):
     """Given an unstarted model Call, when success is claimed, then require a start fact."""
     request = ModelCallRequestEvent(session_id="session")

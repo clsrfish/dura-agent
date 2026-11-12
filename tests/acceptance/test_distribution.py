@@ -1,4 +1,4 @@
-"""Workspace and installed-wheel acceptance, independent of editable source imports."""
+"""Installed-wheel acceptance, independent of editable source imports."""
 
 import os
 import shutil
@@ -14,7 +14,7 @@ from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
 ROOT = Path(__file__).resolve().parents[2]
-SPECS = Path(__file__).resolve().parent
+ACCEPTANCE = Path(__file__).resolve().parent
 MEMBERS = {
     "duraagent-harness": ("duraagent/harness", set()),
     "duraagent-services-protocol": ("duraagent/services/protocol", set()),
@@ -37,6 +37,9 @@ def run(*arguments, cwd, env=None, timeout=180):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     return result.stdout
+
+
+pytestmark = pytest.mark.acceptance
 
 
 @pytest.fixture(scope="session")
@@ -105,29 +108,7 @@ def inspect(environment, source):
     return run(str(environment), "-I", "-c", source, cwd=environment.parent)
 
 
-@pytest.mark.spec("ARC-004")
-@pytest.mark.diagram("architecture/packages.component:dependencies")
-def test_workspace_is_virtual_and_resolves_independent_distribution_members():
-    """Given the uv workspace, when resolving members, then each has independent metadata."""
-    manifest = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    settings = manifest["tool"]["uv"]
-    assert settings["package"] is False
-    workspace = settings["workspace"]
-    paths = {path for pattern in workspace["members"] for path in ROOT.glob(pattern)}
-    excluded = {path for pattern in workspace.get("exclude", []) for path in ROOT.glob(pattern)}
-    members = {}
-    for path in paths - excluded:
-        metadata = tomllib.loads((path / "pyproject.toml").read_text())
-        name = metadata["project"]["name"]
-        assert name == path.name and name not in members
-        assert metadata["project"]["version"]
-        assert metadata["build-system"]["build-backend"]
-        assert settings["sources"][name]["workspace"] is True
-        members[name] = path
-    assert set(members) == set(MEMBERS)
-
-
-@pytest.mark.spec("ARC-001", "ARC-002", "ARC-003", "ARC-004")
+@pytest.mark.requirement("ARC-001", "ARC-002", "ARC-003", "ARC-004")
 @pytest.mark.architecture("Harness", "Service", "Service protocol", "Client")
 @pytest.mark.diagram("architecture/packages.component:dependencies")
 def test_wheels_own_disjoint_files_and_declare_independent_dependencies(wheels):
@@ -171,13 +152,13 @@ def test_wheels_own_disjoint_files_and_declare_independent_dependencies(wheels):
     assert "duraagent/harness/extensions/api/__init__.py" in owners
 
 
-@pytest.mark.spec("ARC-001", "ARC-004")
+@pytest.mark.requirement("ARC-001", "ARC-004")
 @pytest.mark.architecture("Harness")
 @pytest.mark.diagram("architecture/packages.component:dependencies")
-def test_harness_wheel_passes_its_pure_contracts_without_service_or_clients(
+def test_harness_wheel_meets_acceptance_criteria_without_service_or_clients(
     wheels, environment, tmp_path
 ):
-    """Given only the Harness wheel, when running pure contracts outside the repo, then all pass."""
+    """Given only the Harness wheel, when used outside the repo, then all Harness criteria pass."""
     install(environment, wheels, "duraagent-harness", "pytest")
     inspect(
         environment,
@@ -197,11 +178,11 @@ assert find_spec("aiohttp") is None
 assert find_spec("litellm") is None
 """,
     )
-    cases = tmp_path / "harness-specs"
+    cases = tmp_path / "harness-acceptance"
     shutil.copytree(
-        SPECS / "harness", cases / "harness", ignore=shutil.ignore_patterns("__pycache__")
+        ACCEPTANCE / "harness", cases / "harness", ignore=shutil.ignore_patterns("__pycache__")
     )
-    shutil.copy2(SPECS / "conftest.py", cases / "conftest.py")
+    shutil.copy2(ACCEPTANCE / "conftest.py", cases / "conftest.py")
     markers = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["pytest"]["ini_options"][
         "markers"
     ]
@@ -228,7 +209,7 @@ assert find_spec("litellm") is None
     )
 
 
-@pytest.mark.spec("ARC-002", "ARC-003", "ARC-004")
+@pytest.mark.requirement("ARC-002", "ARC-003", "ARC-004")
 @pytest.mark.architecture("Service", "Service protocol", "Client")
 @pytest.mark.diagram("architecture/packages.component:dependencies")
 def test_protocol_and_cli_install_without_harness_or_server(wheels, environment):
@@ -283,7 +264,7 @@ assert find_spec("duraagent.harness.extensions.builtin") is None
     run(str(environment), "-I", "-m", "duraagent.services", "--help", cwd=environment.parent)
 
 
-@pytest.mark.spec("ARC-001", "ARC-004", "ARC-005")
+@pytest.mark.requirement("ARC-001", "ARC-004", "ARC-005")
 @pytest.mark.architecture("Harness", "Concrete extension", "Builtin extension")
 @pytest.mark.diagram("architecture/packages.component:dependencies")
 def test_builtin_installs_without_service_and_can_be_removed_independently(wheels, environment):

@@ -6,8 +6,10 @@ from duraagent.harness.domain import Session, SessionCreatedEvent, SessionReposi
 from duraagent.harness.runtime import ModelResponse
 from duraagent.harness.testing import MockModelProvider
 
+pytestmark = pytest.mark.acceptance
 
-@pytest.mark.spec("ARC-001", "RUN-008", "SES-004", "SES-003")
+
+@pytest.mark.requirement("ARC-001", "RUN-008", "SES-004", "SES-003")
 @pytest.mark.architecture("Session repository")
 @pytest.mark.diagram("architecture/layers.component:repository")
 async def test_repository_preserves_aggregate_identity_and_detached_replay(make_store):
@@ -39,7 +41,7 @@ async def test_repository_preserves_aggregate_identity_and_detached_replay(make_
     assert session.calls == {}
 
 
-@pytest.mark.spec("ARC-001", "RUN-001", "SES-004")
+@pytest.mark.requirement("ARC-001", "RUN-001", "SES-004")
 @pytest.mark.architecture("Session repository")
 @pytest.mark.diagram("architecture/layers.component:repository")
 async def test_repository_reads_committed_history_without_admitting_or_executing_work(make_runtime):

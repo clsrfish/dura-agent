@@ -55,6 +55,9 @@ async def at_limit(runtime, count):
     return session
 
 
+pytestmark = pytest.mark.acceptance
+
+
 @pytest.fixture
 async def start_runtime():
     started = []
@@ -69,7 +72,7 @@ async def start_runtime():
         await runtime.close()
 
 
-@pytest.mark.spec("EVT-003", "RUN-001", "RUN-011")
+@pytest.mark.requirement("EVT-003", "RUN-001", "RUN-011")
 @pytest.mark.terms("Input event")
 @pytest.mark.diagram(
     "harness/runtime/session-activation.sequence:admission",
@@ -102,7 +105,7 @@ async def test_event_admission_automatically_progresses_within_turn_budget(
     assert len(provider.requests) == 1
 
 
-@pytest.mark.spec("RUN-006", "RUN-011", "RUN-012", "EVT-003")
+@pytest.mark.requirement("RUN-006", "RUN-011", "RUN-012", "EVT-003")
 @pytest.mark.mechanism("SessionExecution", "RuntimeStore", "TurnState")
 @pytest.mark.diagram(
     "harness/execution/contracts.class:turn",
@@ -193,7 +196,7 @@ async def test_exhausted_turn_requires_new_input_not_a_notification_or_activatio
     assert (await runtime.restore(session_id="session")).history == continued.history
 
 
-@pytest.mark.spec("RUN-006", "RUN-011", "SES-004")
+@pytest.mark.requirement("RUN-006", "RUN-011", "SES-004")
 @pytest.mark.diagram("harness/runtime/session-activation.sequence:limit")
 @pytest.mark.parametrize("interruption", ["before", "after"])
 async def test_limit_commit_interruption_cannot_duplicate_notice_or_reset_budget(
@@ -254,7 +257,7 @@ async def test_limit_commit_interruption_cannot_duplicate_notice_or_reset_budget
     assert any(call.start is not None for call in continued.calls.values())
 
 
-@pytest.mark.spec("RUN-001", "RUN-011", "RUN-012", "SES-004")
+@pytest.mark.requirement("RUN-001", "RUN-011", "RUN-012", "SES-004")
 @pytest.mark.diagram(
     "harness/runtime/session-activation.sequence:restart",
     "harness/execution/execution-recovery.activity:replay",
@@ -290,7 +293,7 @@ async def test_lost_admission_ack_cannot_lose_automatic_activation(
     assert len(provider.requests) == 1
 
 
-@pytest.mark.spec("RUN-002", "RUN-006", "RUN-011", "EVT-003")
+@pytest.mark.requirement("RUN-002", "RUN-006", "RUN-011", "EVT-003")
 @pytest.mark.diagram(
     "harness/runtime/session-activation.sequence:processing",
     "harness/runtime/session-activation.sequence:limit",
@@ -348,7 +351,7 @@ async def test_arrival_racing_with_turn_limit_preserves_next_turn_eligibility(
     )
 
 
-@pytest.mark.spec("RUN-005", "RUN-011")
+@pytest.mark.requirement("RUN-005", "RUN-011")
 @pytest.mark.diagram("harness/runtime/session-activation.sequence:lease")
 async def test_duplicate_activation_across_runtimes_has_one_effective_owner(
     make_runtime, start_runtime
@@ -384,7 +387,7 @@ async def test_duplicate_activation_across_runtimes_has_one_effective_owner(
     assert len(calls) == 1 and len(delegate.requests) == 1
 
 
-@pytest.mark.spec("RUN-011", "RUN-012")
+@pytest.mark.requirement("RUN-011", "RUN-012")
 @pytest.mark.diagram(
     "harness/runtime/session-activation.sequence:idle",
     "harness/runtime/session-activation.sequence:idle-retention",
@@ -428,7 +431,7 @@ async def test_idle_instance_is_reused_or_restored_without_losing_arriving_input
     assert len(provider.requests) == 2
 
 
-@pytest.mark.spec("EVT-003", "RUN-006", "RUN-007", "RUN-011", "RUN-012")
+@pytest.mark.requirement("EVT-003", "RUN-006", "RUN-007", "RUN-011", "RUN-012")
 @pytest.mark.diagram("harness/runtime/session-activation.sequence:idle")
 async def test_tool_report_event_reactivates_evicted_external_wait(
     make_runtime, start_runtime, storage_clock, external_tool
@@ -505,7 +508,7 @@ async def test_tool_report_event_reactivates_evicted_external_wait(
     assert resumed_instance.activation_id != original_instance.activation_id
 
 
-@pytest.mark.spec("EVT-003", "RUN-001", "RUN-011")
+@pytest.mark.requirement("EVT-003", "RUN-001", "RUN-011")
 async def test_external_notification_uses_inbox_without_becoming_a_user_message(
     make_runtime, start_runtime
 ):
@@ -535,7 +538,7 @@ async def test_external_notification_uses_inbox_without_becoming_a_user_message(
     assert provider.requests == []
 
 
-@pytest.mark.spec("RUN-003", "RUN-006", "RUN-011")
+@pytest.mark.requirement("RUN-003", "RUN-006", "RUN-011")
 @pytest.mark.diagram(
     "harness/runtime/session-activation.sequence:activation",
     "harness/execution/session-execution.activity:progress",
@@ -591,7 +594,7 @@ async def test_startup_recovers_remaining_turn_budget_even_when_inbox_is_empty(
     assert notifications[0].operations == notifications[0].limit == 2
 
 
-@pytest.mark.spec("EVT-003", "RUN-001")
+@pytest.mark.requirement("EVT-003", "RUN-001")
 async def test_event_ingress_cannot_inject_a_final_result(make_runtime, external_tool):
     """Given a caller-supplied domain completion, when submitted as input, then reject injection."""
     provider = MockModelProvider(
@@ -623,7 +626,7 @@ async def test_event_ingress_cannot_inject_a_final_result(make_runtime, external
     assert await store.pending_inputs(session_id="session") == ()
 
 
-@pytest.mark.spec("EVT-003", "RUN-002", "RUN-003", "RUN-011")
+@pytest.mark.requirement("EVT-003", "RUN-002", "RUN-003", "RUN-011")
 @pytest.mark.diagram(
     "harness/execution/call-execution.activity:report",
     "harness/runtime/session-activation.sequence:processing",
@@ -663,7 +666,7 @@ async def test_model_output_is_a_durable_input_event_until_atomic_final_commit(
     assert len(provider.requests) == 1 and no_execution.requests == []
 
 
-@pytest.mark.spec("RUN-006", "RUN-011")
+@pytest.mark.requirement("RUN-006", "RUN-011")
 async def test_background_failure_is_visible_without_stopping_other_sessions(
     make_runtime, start_runtime, caplog
 ):

@@ -1,4 +1,4 @@
-"""Target derivation contracts; missing production APIs are ordinary failures."""
+"""Derived work preserves its identity, recipient and blocking behavior."""
 
 import pytest
 
@@ -14,8 +14,10 @@ from duraagent.harness.domain import (
 from duraagent.harness.extensions.api import InterceptorBinding, SessionBinding
 from duraagent.harness.runtime import ToolResultSpec
 
+pytestmark = pytest.mark.acceptance
 
-@pytest.mark.spec("DEP-001", "DEP-002", "CAL-002")
+
+@pytest.mark.requirement("DEP-001", "DEP-002", "CAL-002")
 @pytest.mark.terms("Derivation")
 @pytest.mark.diagram(
     "harness/domain/model.class:derivation",
@@ -42,7 +44,7 @@ def test_derivation_attaches_source_without_changing_requested_work(policy_sessi
         assert request.name == proposal.name and request.arguments == proposal.arguments
 
 
-@pytest.mark.spec("DEP-001", "DEP-004")
+@pytest.mark.requirement("DEP-001", "DEP-004")
 @pytest.mark.parametrize("fault", ["unknown", "foreign", "self", "blank-key", "unknown-point"])
 def test_invalid_derivation_cannot_enter_history(policy_session, fault):
     """Given an invalid source or position, when accepting a request, then reject it."""
@@ -67,7 +69,7 @@ def test_invalid_derivation_cannot_enter_history(policy_session, fault):
     assert len(session.calls) == 1
 
 
-@pytest.mark.spec("DEP-002", "CAL-002", "SES-004")
+@pytest.mark.requirement("DEP-002", "CAL-002", "SES-004")
 @pytest.mark.diagram("harness/domain/derivation.sequence:reuse")
 @pytest.mark.parametrize("completed", [False, True])
 def test_same_position_reuses_same_work_and_rejects_changed_input(
@@ -95,7 +97,7 @@ def test_same_position_reuses_same_work_and_rejects_changed_input(
         )
 
 
-@pytest.mark.spec("DEP-002")
+@pytest.mark.requirement("DEP-002")
 def test_local_keys_are_scoped_by_processing_point(make_session):
     """Given two bound points, when both use the same local key, then keep distinct requests."""
     source = ModelCallRequestEvent(session_id="session")
@@ -118,7 +120,7 @@ def test_local_keys_are_scoped_by_processing_point(make_session):
     assert len({call.request.origin.point for call in session.calls[source.call_id].derived}) == 2
 
 
-@pytest.mark.spec("DEP-003", "CAL-005", "SES-004")
+@pytest.mark.requirement("DEP-003", "CAL-005", "SES-004")
 @pytest.mark.terms("Waiting for derived calls", "Final result", "Call status")
 @pytest.mark.diagram(
     "harness/domain/model.class:blocking",
@@ -159,7 +161,7 @@ def test_requests_alone_block_source_until_all_results_exist(
     assert settled.quiescent and settled.calls == {}
 
 
-@pytest.mark.spec("DEP-002", "DEP-003", "DEP-004")
+@pytest.mark.requirement("DEP-002", "DEP-003", "DEP-004")
 @pytest.mark.diagram("harness/domain/session-progress.activity:session")
 def test_partial_registration_can_be_reconstructed_without_skipping_remaining_work(
     policy_session, start_model, finish_model
@@ -183,7 +185,7 @@ def test_partial_registration_can_be_reconstructed_without_skipping_remaining_wo
     assert len(session.calls) == 3
 
 
-@pytest.mark.spec("DEP-004", "CAL-005")
+@pytest.mark.requirement("DEP-004", "CAL-005")
 @pytest.mark.parametrize("status", ["executing", "completed"])
 def test_stale_before_derivation_is_rejected_after_source_advances(
     policy_session, finish_model, status
@@ -207,7 +209,7 @@ def test_stale_before_derivation_is_rejected_after_source_advances(
         assert session.calls == {}
 
 
-@pytest.mark.spec("DEP-002", "DEP-003", "DEP-004", "CAL-002", "CAL-005", "MOD-002")
+@pytest.mark.requirement("DEP-002", "DEP-003", "DEP-004", "CAL-002", "CAL-005", "MOD-002")
 @pytest.mark.diagram(
     "harness/domain/call.state:result-derivation",
     "harness/domain/session-progress.activity:proposals",
@@ -243,7 +245,7 @@ def test_model_result_derives_multiple_tools_without_reopening_source(
     assert len(session.calls[model.call_id].derived) == 2
 
 
-@pytest.mark.spec("DEP-002", "DEP-003", "CAL-005", "MOD-001")
+@pytest.mark.requirement("DEP-002", "DEP-003", "CAL-005", "MOD-001")
 @pytest.mark.diagram(
     "harness/domain/session-progress.activity:session",
     "harness/domain/session-progress.activity:select",
@@ -302,7 +304,7 @@ def test_local_model_model_tool_calls_inherit_the_processing_recipient(
     assert session.next_request() == source
 
 
-@pytest.mark.spec("CAL-003", "DEP-002", "DEP-003", "CAL-005")
+@pytest.mark.requirement("CAL-003", "DEP-002", "DEP-003", "CAL-005")
 @pytest.mark.diagram(
     "harness/execution/call-execution.activity:consumer-wait",
     "harness/domain/call.state:start",
@@ -347,7 +349,7 @@ def test_executing_tool_derives_work_without_another_start(
         session.accept(start)
 
 
-@pytest.mark.spec("CAL-001", "CAL-004", "CAL-005")
+@pytest.mark.requirement("CAL-001", "CAL-004", "CAL-005")
 @pytest.mark.diagram(
     "harness/domain/call.state:request",
     "harness/domain/call.state:final",
@@ -377,7 +379,7 @@ def test_completed_status_requires_a_final_result(policy_session, finish_model):
         session.accept(finish_model(request))
 
 
-@pytest.mark.spec("DEP-006", "EXT-008", "SES-002", "SES-004")
+@pytest.mark.requirement("DEP-006", "EXT-008", "SES-002", "SES-004")
 @pytest.mark.diagram("harness/execution/call-execution.activity:reject")
 def test_source_failure_abandons_only_undelivered_blocking_work(policy_session, finish_model):
     """Given queued blocking work, when its source fails, then only caused failure can settle it."""
@@ -388,9 +390,9 @@ def test_source_failure_abandons_only_undelivered_blocking_work(policy_session, 
     session = session.accept(request)
     source_failure = finish_model(source, outcome="failed", content="Rejected")
     history = session.history
-    with pytest.raises(ValueError, match="same batch"):
+    with pytest.raises(ValueError):
         session.accept(source_failure)
-    with pytest.raises(ValueError, match="same batch"):
+    with pytest.raises(ValueError):
         Session.replay((*history, source_failure))
     assert session.history == history
     with pytest.raises(ValueError):

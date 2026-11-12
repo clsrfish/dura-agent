@@ -40,12 +40,13 @@ pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "--strict-markers"
 markers = [
-    "spec(*requirement_ids): executable Harness behavior, architecture or governance contract",
+    "acceptance: observable behavior satisfying documented delivery criteria through public APIs",
+    "requirement(*ids): trace a test or structural check to documented requirements",
     "terms(*names): domain vocabulary exercised by a behavior scenario",
     "diagram(*regions): diagram contract regions exercised by a behavior scenario",
     "mechanism(*names): execution or extension contracts exercised by a behavior scenario",
     "builtin(*names): concrete builtin capability vocabulary exercised by a behavior scenario",
-    "architecture(*names): product boundary vocabulary exercised by a conformance scenario",
+    "architecture(*names): product boundary vocabulary covered by a test or dependency check",
 ]
 
 [tool.ruff]

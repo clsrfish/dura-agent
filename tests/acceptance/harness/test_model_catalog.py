@@ -22,7 +22,10 @@ def descriptor(**fields):
     )
 
 
-@pytest.mark.spec("MOD-003")
+pytestmark = pytest.mark.acceptance
+
+
+@pytest.mark.requirement("MOD-003")
 @pytest.mark.mechanism("ModelDescriptor")
 @pytest.mark.diagram("harness/execution/contracts.class:catalog")
 def test_model_identity_separates_instance_vendor_and_model_without_separator_collisions():
@@ -43,7 +46,7 @@ def test_model_identity_separates_instance_vendor_and_model_without_separator_co
     assert descriptor().name != descriptor(model_id="another-model").name
 
 
-@pytest.mark.spec("MOD-003")
+@pytest.mark.requirement("MOD-003")
 @pytest.mark.mechanism("ModelDescriptor")
 @pytest.mark.parametrize("field", ["provider_id", "provider_type", "vendor", "model_id"])
 @pytest.mark.parametrize("value", ["", " ", None, 7])
@@ -53,7 +56,7 @@ def test_model_coordinates_require_nonblank_text(field, value):
         descriptor(**{field: value})
 
 
-@pytest.mark.spec("MOD-003")
+@pytest.mark.requirement("MOD-003")
 @pytest.mark.mechanism("Provider", "ModelDescriptor")
 @pytest.mark.diagram("harness/execution/contracts.class:catalog")
 def test_runtime_discovers_current_models_without_storage_or_completion():
@@ -74,7 +77,7 @@ def test_runtime_discovers_current_models_without_storage_or_completion():
     assert provider.requests == []
 
 
-@pytest.mark.spec("MOD-003")
+@pytest.mark.requirement("MOD-003")
 @pytest.mark.parametrize("catalog", [(descriptor(), descriptor()), ("not a descriptor",)])
 def test_runtime_rejects_malformed_or_duplicate_catalogs(catalog):
     """Given invalid discovery output, when queried, then fail rather than select an entry."""
@@ -87,7 +90,7 @@ def test_runtime_rejects_malformed_or_duplicate_catalogs(catalog):
         asyncio.run(runtime.models())
 
 
-@pytest.mark.spec("MOD-003")
+@pytest.mark.requirement("MOD-003")
 def test_discovery_failure_is_not_an_empty_catalog():
     """Given a provider discovery failure, when queried, then retain the explicit failure."""
     failure = ConnectionError("Catalog unavailable")

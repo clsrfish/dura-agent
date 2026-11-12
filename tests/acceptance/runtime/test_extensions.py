@@ -1,4 +1,5 @@
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, replace
 
 import pytest
 
@@ -92,7 +93,10 @@ class Rule:
         return Continue()
 
 
-@pytest.mark.spec("EXT-001")
+pytestmark = pytest.mark.acceptance
+
+
+@pytest.mark.requirement("EXT-001")
 @pytest.mark.mechanism("ExtensionSpec", "ExtensionRegistry", "Extension factory")
 @pytest.mark.diagram(
     "harness/extensions/contracts.class:resolution",
@@ -126,7 +130,7 @@ def test_extension_selection_and_configuration_fail_before_factory_execution(fau
     assert len(built) == 1 and built[0].limit == 3
 
 
-@pytest.mark.spec("EXT-001")
+@pytest.mark.requirement("EXT-001")
 @pytest.mark.mechanism("ExtensionRegistry", "Extension factory")
 @pytest.mark.parametrize(
     "fault", ["duplicate-registration", "duplicate-selection", "identity", "type"]
@@ -153,7 +157,7 @@ def test_extension_resolution_rejects_ambiguous_or_misrepresented_bundles(fault)
             registry.resolve(declaration)
 
 
-@pytest.mark.spec("EXT-001")
+@pytest.mark.requirement("EXT-001")
 def test_extension_defaults_are_validated_before_the_factory_runs():
     """Given an invalid typed default, when resolving configuration, then reject before factory."""
 
@@ -174,7 +178,7 @@ def test_extension_defaults_are_validated_before_the_factory_runs():
     assert built == []
 
 
-@pytest.mark.spec("EXT-002", "EXT-003")
+@pytest.mark.requirement("EXT-002", "EXT-003")
 @pytest.mark.mechanism("Extension", "BoundTool", "CallContributions", "Composition")
 @pytest.mark.diagram(
     "harness/extensions/contracts.class:contributions",
@@ -203,7 +207,7 @@ def test_extension_contributions_must_be_supported_and_durably_bound(fault):
             Extension(id="feature", version="1", **fields)
 
 
-@pytest.mark.spec("EXT-002")
+@pytest.mark.requirement("EXT-002")
 @pytest.mark.mechanism("Composition", "CallContributions", "BoundTool")
 @pytest.mark.diagram("harness/extensions/composition.activity:validate")
 @pytest.mark.parametrize(
@@ -211,12 +215,12 @@ def test_extension_contributions_must_be_supported_and_durably_bound(fault):
     ["bundle", "tool", "interceptor", "callback", "empty-phase", "phase", "duplicate-phase"],
 )
 async def test_composition_rejects_colliding_names_and_invalid_interception_phases(
-    make_runtime, altered, fault
+    make_runtime, fault
 ):
     """Given conflicting contributions, when composed, then execution cannot start."""
     first, second = (Rule("same"), Rule("same"))
     if fault == "callback":
-        first = altered(first, {"intercept": None})
+        first.intercept = None
     if "phase" in fault:
         first.phases = {
             "empty-phase": (),
@@ -246,7 +250,7 @@ async def test_composition_rejects_colliding_names_and_invalid_interception_phas
     assert provider.requests == []
 
 
-@pytest.mark.spec("EXT-002", "EXT-003", "EXT-004", "EXT-005", "DEP-004")
+@pytest.mark.requirement("EXT-002", "EXT-003", "EXT-004", "EXT-005", "DEP-004")
 @pytest.mark.mechanism(
     "BoundTool", "CallContributions", "Interceptor", "Wrapper", "ExecutionPoint", "RunContext"
 )
@@ -350,15 +354,13 @@ async def test_all_execution_points_keep_policy_order_and_wrapper_nesting(make_r
     assert (await runtime.restore(session_id="session")).active_call is None
 
 
-@pytest.mark.spec("EXT-003")
+@pytest.mark.requirement("EXT-003")
 @pytest.mark.mechanism("Extension", "Composition", "SessionBinding")
 @pytest.mark.diagram(
     "harness/extensions/contracts.class:binding", "harness/extensions/composition.activity:bind"
 )
 @pytest.mark.parametrize("change", ["identity", "version", "configuration", "point", "order"])
-async def test_execution_requirements_cannot_change_when_restoring_a_session(
-    make_runtime, change, altered
-):
+async def test_execution_requirements_cannot_change_when_restoring_a_session(make_runtime, change):
     """Given fixed execution requirements, when a bundle changes, then restoration rejects it."""
     first = Extension(
         id="first",
@@ -370,10 +372,10 @@ async def test_execution_requirements_cannot_change_when_restoring_a_session(
     runtime, _ = await make_runtime(MockModelProvider([]), extensions=(first, second))
     original = await runtime.create_session(session_id="session")
     changed = {
-        "identity": altered(first, {"id": "different"}),
-        "version": altered(first, {"version": "2"}),
-        "configuration": altered(first, {"config": {"limit": True}}),
-        "point": altered(first, {"model_call": CallContributions(), "tool_call": first.model_call}),
+        "identity": replace(first, id="different"),
+        "version": replace(first, version="2"),
+        "configuration": replace(first, config={"limit": True}),
+        "point": replace(first, model_call=CallContributions(), tool_call=first.model_call),
         "order": first,
     }[change]
     extensions = (second, changed) if change == "order" else (changed, second)
@@ -383,7 +385,7 @@ async def test_execution_requirements_cannot_change_when_restoring_a_session(
     assert (await runtime.restore(session_id="session")).history == original.history
 
 
-@pytest.mark.spec("EXT-001", "EXT-004")
+@pytest.mark.requirement("EXT-001", "EXT-004")
 @pytest.mark.mechanism("ExtensionSpec", "Extension factory", "Interceptor")
 @pytest.mark.diagram("harness/extensions/composition.activity:result")
 async def test_profile_selected_events_keep_interceptor_origin(make_runtime):
@@ -442,20 +444,18 @@ async def test_profile_selected_events_keep_interceptor_origin(make_runtime):
     assert session.history[-2] == event and isinstance(session.history[-1], ModelResultEvent)
 
 
-@pytest.mark.spec("EXT-005")
+@pytest.mark.requirement("EXT-005")
 @pytest.mark.mechanism("Wrapper", "ExecutionPoint")
 @pytest.mark.diagram("harness/execution/contracts.class:participants")
 @pytest.mark.parametrize("fault", ["input", "result-owner"])
-async def test_wrappers_cannot_replace_fixed_input_or_result_ownership(
-    make_runtime, fault, altered
-):
+async def test_wrappers_cannot_replace_fixed_input_or_result_ownership(make_runtime, fault):
     """Given a wrapper, when it substitutes ownership, then no foreign Event is accepted."""
 
     async def substitute(session, call_id, point, call_next):
         if fault == "input":
             return await call_next(session, "other")
         candidate = await call_next()
-        return altered(candidate, {"session_id": "foreign"})
+        return replace(candidate, session_id="foreign")
 
     provider = MockModelProvider([result()])
     extension = Extension(
@@ -474,7 +474,7 @@ async def test_wrappers_cannot_replace_fixed_input_or_result_ownership(
     )
 
 
-@pytest.mark.spec("EXT-004", "DEP-004")
+@pytest.mark.requirement("EXT-004", "DEP-004")
 @pytest.mark.mechanism("ExecutionPoint")
 @pytest.mark.diagram("harness/execution/contracts.class:participants")
 @pytest.mark.parametrize("contribution", ["derivation", "description"])
@@ -536,7 +536,7 @@ async def test_participant_cannot_impersonate_another_valid_bound_point(make_run
     )
 
 
-@pytest.mark.spec("EXT-003", "EXT-006")
+@pytest.mark.requirement("EXT-003", "EXT-006")
 @pytest.mark.mechanism("EventObserver", "HistoryEntry", "SessionBinding")
 @pytest.mark.diagram(
     "harness/extensions/contracts.class:observation",
@@ -552,7 +552,8 @@ async def test_observer_failure_is_reported_without_rewriting_events_or_replayin
     async def fail(envelope, call_next):
         observed.append(envelope.event.event_id)
         if isinstance(envelope.event, ModelResultEvent):
-            object.__setattr__(envelope.event, "content", "Observer rewrite")
+            with suppress(AttributeError, TypeError):
+                envelope.event.content = "Observer rewrite"
         raise RuntimeError("observer unavailable")
 
     runtime, _ = await make_runtime(

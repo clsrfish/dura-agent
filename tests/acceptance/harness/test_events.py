@@ -13,8 +13,10 @@ from duraagent.harness.domain import (
     UserInputEvent,
 )
 
+pytestmark = pytest.mark.acceptance
 
-@pytest.mark.spec("EVT-001")
+
+@pytest.mark.requirement("EVT-001")
 def test_event_roundtrip_preserves_owner_identity_and_distinct_causal_roles():
     """Given an owned event, when serialized alone, then every causal role survives."""
     event = UserInputEvent(
@@ -25,26 +27,23 @@ def test_event_roundtrip_preserves_owner_identity_and_distinct_causal_roles():
         correlation_id="interaction",
     )
     restored = decode_event(encode_event(event))
-    assert isinstance(restored, Event)
-    encoded = json.loads(encode_event(event))
-    assert encoded["version"] == 1
-    assert encoded["record"]["type"] == "UserInputEvent"
-    assert encoded["record"]["fields"]["event_id"] == "message"
-    assert {
-        "session_id",
-        "event_id",
-        "causation_id",
-        "correlation_id",
-        "content",
-    } <= set(encoded["record"]["fields"])
     assert restored == event
-    assert (restored.causation_id, restored.correlation_id) == (
+    assert (
+        restored.session_id,
+        restored.event_id,
+        restored.content,
+        restored.causation_id,
+        restored.correlation_id,
+    ) == (
+        "s",
+        "message",
+        "work",
         "cause",
         "interaction",
     )
 
 
-@pytest.mark.spec("EVT-001", "DEP-002", "SES-004")
+@pytest.mark.requirement("EVT-001", "DEP-002", "SES-004")
 def test_derived_request_codec_preserves_immutable_processing_coordinates(policy_session):
     """Given derived work, when encoded and replayed, then retain its exact source coordinates."""
     from duraagent.harness.domain import Session
@@ -62,17 +61,17 @@ def test_derived_request_codec_preserves_immutable_processing_coordinates(policy
     assert replayed.calls[request.call_id].request.origin == request.origin
 
 
-@pytest.mark.spec("EVT-001")
+@pytest.mark.requirement("EVT-001")
 @pytest.mark.parametrize("version", [0, 2, 3, True, "1", None])
 def test_event_encoding_requires_its_declared_format_version(version):
     """Given an unsupported encoding version, when decoding, then reject without migration."""
     data = json.loads(encode_event(UserInputEvent(session_id="s", content="work")))
     data["version"] = version
-    with pytest.raises(ValueError, match="Unsupported Event encoding"):
+    with pytest.raises(ValueError):
         decode_event(json.dumps(data))
 
 
-@pytest.mark.spec("EVT-001")
+@pytest.mark.requirement("EVT-001")
 @pytest.mark.parametrize("field", ["session_id", "event_id", "call_id"])
 @pytest.mark.parametrize("value", [None, ""])
 def test_call_event_requires_its_business_identity(field, value):
@@ -83,7 +82,7 @@ def test_call_event_requires_its_business_identity(field, value):
         ModelResultEvent(**fields)
 
 
-@pytest.mark.spec("EVT-002")
+@pytest.mark.requirement("EVT-002")
 @pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
 @pytest.mark.parametrize("location", ["proposal", "extension", "receipt"])
 def test_nonfinite_json_is_rejected_before_it_can_become_a_event(number, location):
@@ -111,14 +110,14 @@ def test_nonfinite_json_is_rejected_before_it_can_become_a_event(number, locatio
             )
 
 
-@pytest.mark.spec("EVT-002")
+@pytest.mark.requirement("EVT-002")
 def test_model_cannot_propose_an_unidentifiable_tool_call():
     """Given model output, when a proposed tool lacks identity, then output is invalid."""
     with pytest.raises(ValueError):
         ModelToolCall(tool_call_id="", name="read", arguments={})
 
 
-@pytest.mark.spec("CAL-004")
+@pytest.mark.requirement("CAL-004")
 @pytest.mark.parametrize(
     "fields",
     [
@@ -135,7 +134,7 @@ def test_model_outcomes_cannot_express_contradictory_events(fields):
         ModelResultEvent(session_id="s", call_id="call", **fields)
 
 
-@pytest.mark.spec("CAL-004")
+@pytest.mark.requirement("CAL-004")
 @pytest.mark.terms("Model Call")
 @pytest.mark.diagram("harness/domain/records.class:proposal")
 def test_successful_model_output_may_request_tools_without_text():
@@ -152,7 +151,7 @@ def test_successful_model_output_may_request_tools_without_text():
     assert result.tool_calls[0].tool_call_id == "read"
 
 
-@pytest.mark.spec("CAL-002", "CAL-004")
+@pytest.mark.requirement("CAL-002", "CAL-004")
 @pytest.mark.terms("Model tool call")
 @pytest.mark.diagram("harness/domain/records.class:proposal")
 def test_one_model_response_cannot_reuse_a_tool_call_identity():
@@ -165,7 +164,7 @@ def test_one_model_response_cannot_reuse_a_tool_call_identity():
         ModelResultEvent(session_id="session", call_id="model", content="", tool_calls=proposals)
 
 
-@pytest.mark.spec("EVT-004", "SES-002", "SES-004", "MOD-001")
+@pytest.mark.requirement("EVT-004", "SES-002", "SES-004", "MOD-001")
 @pytest.mark.terms("Event", "Call attempt failure")
 @pytest.mark.diagram("harness/domain/records.class:process", "harness/domain/call.state:process")
 def test_attempt_failure_extends_history_without_completing_or_polluting_input(
@@ -197,7 +196,7 @@ def test_attempt_failure_extends_history_without_completing_or_polluting_input(
     assert replayed.version == advanced.version and replayed.calls == advanced.calls
 
 
-@pytest.mark.spec("EVT-005", "SES-004")
+@pytest.mark.requirement("EVT-005", "SES-004")
 @pytest.mark.terms("Retry arrangement")
 @pytest.mark.diagram(
     "harness/domain/records.class:process",
@@ -237,7 +236,7 @@ def test_retry_arrangement_replays_without_policy_or_lifecycle_changes(
     assert retry in failed_again.history
 
 
-@pytest.mark.spec("EVT-004", "EVT-005", "SES-002")
+@pytest.mark.requirement("EVT-004", "EVT-005", "SES-002")
 @pytest.mark.parametrize(
     "fault",
     ["unstarted", "completed", "unknown-call", "wrong-cause", "missing-failure", "duplicate"],
@@ -284,7 +283,7 @@ def test_process_facts_cannot_invent_execution_or_retry_intent(
     assert session.history == history
 
 
-@pytest.mark.spec("EVT-004", "EVT-005")
+@pytest.mark.requirement("EVT-004", "EVT-005")
 @pytest.mark.parametrize("fault", ["blank-reason", "naive-time", "unknown-event"])
 def test_process_records_require_defined_meaning_and_valid_values(
     make_session, start_model, receipt_time, fault

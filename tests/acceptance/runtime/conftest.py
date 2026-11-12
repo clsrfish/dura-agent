@@ -1,16 +1,20 @@
-"""SQLite and network fixtures for cross-package integration acceptance."""
+"""Concrete storage and network fixtures for Runtime and Service acceptance."""
 
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
 import pytest
+from aiohttp.test_utils import TestServer
+
+from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
+from duraagent.harness.runtime import create_runtime
+from duraagent.services.bootstrap import create_app
+from duraagent.services.testing import create_store
 
 
 @pytest.fixture
 def external_tool():
-    from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
-
     @dataclass(frozen=True)
     class NoArguments:
         pass
@@ -41,8 +45,6 @@ def storage_clock():
 
 @pytest.fixture
 def make_store(tmp_path, storage_clock):
-    from duraagent.services.testing import create_store
-
     def create(name="contracts"):
         return create_store(location=tmp_path / name, now=storage_clock.now)
 
@@ -96,8 +98,6 @@ def store_proxy():
 
 @pytest.fixture
 def make_runtime(make_store):
-    from duraagent.harness.runtime import create_runtime
-
     async def create(provider, *, extensions=(), config=None, store=None):
         storage = store if store is not None else make_store()
         runtime = create_runtime(
@@ -115,10 +115,6 @@ def make_runtime(make_store):
 
 @pytest.fixture
 async def serve():
-    from aiohttp.test_utils import TestServer
-
-    from duraagent.services.bootstrap import create_app
-
     async with AsyncExitStack() as stack:
 
         async def open_service(runtimes):

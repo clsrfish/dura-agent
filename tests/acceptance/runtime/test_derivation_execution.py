@@ -1,4 +1,4 @@
-"""Runtime derivation contracts using real execution and durable storage."""
+"""Derived work resumes through real execution and durable storage."""
 
 import asyncio
 from dataclasses import dataclass
@@ -26,15 +26,17 @@ from duraagent.harness.extensions.api import (
 from duraagent.harness.runtime import Await, Continue, ModelResponse
 from duraagent.harness.testing import MockModelProvider
 
+pytestmark = pytest.mark.acceptance
 
-@pytest.mark.spec("EXT-008", "DEP-003")
+
+@pytest.mark.requirement("EXT-008", "DEP-003")
 def test_await_requires_at_least_one_derived_request():
     """Given a processing decision, when no work is proposed, then it cannot suspend progress."""
     with pytest.raises(ValueError):
         Await(calls=())
 
 
-@pytest.mark.spec("EXT-008", "EXT-009", "DEP-003", "DEP-004", "SES-004", "ARC-001")
+@pytest.mark.requirement("EXT-008", "EXT-009", "DEP-003", "DEP-004", "SES-004", "ARC-001")
 @pytest.mark.architecture("Runtime")
 @pytest.mark.mechanism("Interceptor")
 @pytest.mark.diagram(
@@ -109,9 +111,10 @@ async def test_before_reentry_keeps_results_local_and_preserves_partial_registra
     await runtime.run(session_id="session")
     suspended = await runtime.restore(session_id="session")
     assert len(suspended.calls) == 2 and initial.requests == []
-    assert not any(
-        type(event).__name__ == "PrerequisitesRequiredEvent" for event in suspended.history
-    )
+    source = next(call for call in suspended.calls.values() if call.request.origin is None)
+    assert source.waiting and source.start is None and source.result is None
+    assert len(source.received("alpha")) == 1
+    assert source.received("alpha")[0].request.prompt == "alpha/first"
     provider = MockModelProvider(
         [
             ModelResponse(session_id="template", call_id="template", content=content)
@@ -139,7 +142,7 @@ async def test_before_reentry_keeps_results_local_and_preserves_partial_registra
     assert visits.count(("beta", ())) == 1
 
 
-@pytest.mark.spec("DEP-003", "DEP-004", "RUN-003")
+@pytest.mark.requirement("DEP-003", "DEP-004", "RUN-003")
 @pytest.mark.diagram("harness/execution/session-execution.activity:suspend")
 async def test_derived_request_commit_survives_lost_ack_without_a_companion_wait(
     make_runtime, make_store, store_proxy
@@ -204,7 +207,9 @@ async def test_derived_request_commit_survives_lost_ack_without_a_companion_wait
     assert len(provider.requests) == 2
 
 
-@pytest.mark.spec("DEP-002", "DEP-003", "MOD-001", "EXT-008", "RUN-002", "RUN-003", "EXT-005")
+@pytest.mark.requirement(
+    "DEP-002", "DEP-003", "MOD-001", "EXT-008", "RUN-002", "RUN-003", "EXT-005"
+)
 @pytest.mark.terms("Derivation", "Waiting for derived calls")
 @pytest.mark.diagram(
     "harness/domain/session-progress.activity:session",

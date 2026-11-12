@@ -58,7 +58,7 @@ The addition tool used by repository examples and integration tests lives in
 Check independent installation, the isolated Harness contracts and extension removal:
 
 ```bash
-uv run pytest tests/specs/test_distribution.py
+uv run pytest tests/acceptance/test_distribution.py
 ```
 
 ## Start the Service

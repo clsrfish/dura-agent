@@ -38,7 +38,9 @@ jobs:
           uv run --no-sync ruff check packages tests examples
       - name: Check types
         run: uv run --no-sync pyright
-      - name: Run domain and recovery acceptance
-        run: uv run --no-sync pytest -q
+      - name: Run behavioral and installed-product acceptance
+        run: uv run --no-sync pytest -q -m acceptance
+      - name: Run structural checks and implementation regressions
+        run: uv run --no-sync pytest -q -m "not acceptance"
       - name: Build distributions
         run: uv build --all-packages

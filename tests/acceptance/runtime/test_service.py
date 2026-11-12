@@ -29,7 +29,10 @@ def response(text="done"):
     return ModelResponse(session_id="template", call_id="template", content=text)
 
 
-@pytest.mark.spec("ARC-002", "SVC-002", "RUN-011", "RUN-012")
+pytestmark = pytest.mark.acceptance
+
+
+@pytest.mark.requirement("ARC-002", "SVC-002", "RUN-011", "RUN-012")
 @pytest.mark.diagram(
     "services/protocol/session-interaction.sequence:routing",
     "services/protocol/session-interaction.sequence:activation",
@@ -68,7 +71,7 @@ async def test_host_manages_each_runtime_once_and_cleans_up_partial_startup(
         closes[1].assert_awaited_once()
 
 
-@pytest.mark.spec("ARC-002", "SVC-003")
+@pytest.mark.requirement("ARC-002", "SVC-003")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:stream")
 async def test_host_shutdown_closes_live_endpoint_subscriptions(make_runtime):
     """Given an authenticated live subscription, when the host stops, then close its socket."""
@@ -87,7 +90,7 @@ async def test_host_shutdown_closes_live_endpoint_subscriptions(make_runtime):
             assert message.type == WSMsgType.CLOSE and ws.close_code == 1001
 
 
-@pytest.mark.spec("MOD-003", "SVC-001", "SVC-002")
+@pytest.mark.requirement("MOD-003", "SVC-001", "SVC-002")
 @pytest.mark.mechanism("Provider", "ModelDescriptor")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:catalog")
 async def test_model_catalog_routes_by_runtime_and_preserves_provider_instance_identity(
@@ -137,7 +140,7 @@ async def test_model_catalog_routes_by_runtime_and_preserves_provider_instance_i
         assert denied.status == 401
 
 
-@pytest.mark.spec("MOD-003", "SVC-001", "SVC-004")
+@pytest.mark.requirement("MOD-003", "SVC-001", "SVC-004")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:catalog")
 @pytest.mark.parametrize(
     "failure", [ConnectionError("Unavailable"), ValueError("Malformed catalog")]
@@ -155,7 +158,7 @@ async def test_catalog_failure_is_an_explicit_service_error(make_runtime, serve,
     assert "Service operation failed" in caplog.text
 
 
-@pytest.mark.spec("MOD-003")
+@pytest.mark.requirement("MOD-003")
 @pytest.mark.mechanism("Provider", "ModelDescriptor")
 async def test_session_creation_and_replay_keep_choices_without_catalog_queries(make_runtime):
     """Given offline discovery, when creating or replaying a Session, then retain its choice."""
@@ -178,7 +181,7 @@ async def test_session_creation_and_replay_keep_choices_without_catalog_queries(
     assert after.history == before.history
 
 
-@pytest.mark.spec("MOD-003", "SVC-001", "ARC-003")
+@pytest.mark.requirement("MOD-003", "SVC-001", "ARC-003")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:catalog")
 async def test_real_cli_queries_models_without_session_or_harness_import(make_runtime, serve):
     """Given a catalog, when the standalone CLI queries it, then no Session or Harness is needed."""
@@ -220,7 +223,7 @@ async def test_real_cli_queries_models_without_session_or_harness_import(make_ru
     ]
 
 
-@pytest.mark.spec("RUN-006", "RUN-011", "SVC-001", "SVC-003")
+@pytest.mark.requirement("RUN-006", "RUN-011", "SVC-001", "SVC-003")
 @pytest.mark.diagram(
     "services/protocol/session-interaction.sequence:resume",
     "services/protocol/session-interaction.sequence:stream",
@@ -296,7 +299,7 @@ async def test_continuation_admits_resume_and_streams_one_new_limit_notification
     assert len(provider.requests) == 1
 
 
-@pytest.mark.spec("RUN-011", "RUN-012", "SVC-002")
+@pytest.mark.requirement("RUN-011", "RUN-012", "SVC-002")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:activation")
 async def test_service_startup_advances_durable_input_without_a_client_command(make_runtime, serve):
     """Given an inbox left by a prior process, when Service starts, then Runtime resumes it."""
@@ -315,7 +318,7 @@ async def test_service_startup_advances_durable_input_without_a_client_command(m
     assert len(provider.requests) == 1
 
 
-@pytest.mark.spec("EVT-003", "SVC-001", "RUN-011")
+@pytest.mark.requirement("EVT-003", "SVC-001", "RUN-011")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:rest")
 async def test_external_event_endpoint_uses_automatic_harness_ingress(make_runtime, serve):
     """Given an authorized external notification, when posted, then admit and process its event."""
@@ -349,7 +352,7 @@ async def test_external_event_endpoint_uses_automatic_harness_ingress(make_runti
             await asyncio.sleep(0.01)
 
 
-@pytest.mark.spec("SVC-001", "RUN-008", "RUN-001")
+@pytest.mark.requirement("SVC-001", "RUN-008", "RUN-001")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:rest")
 @pytest.mark.parametrize(
     ("runtime_id", "session_id"),
@@ -411,7 +414,7 @@ async def test_rest_resources_preserve_harness_creation_admission_and_final_resu
     assert len(provider.requests) == 1
 
 
-@pytest.mark.spec("SVC-001", "RUN-007")
+@pytest.mark.requirement("SVC-001", "RUN-007")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:rest")
 async def test_external_tool_receipt_endpoint_preserves_call_identity(
     make_runtime, serve, external_tool
@@ -471,7 +474,7 @@ async def test_external_tool_receipt_endpoint_preserves_call_identity(
     assert len(provider.requests) == 2
 
 
-@pytest.mark.spec("SVC-001", "RUN-009", "SES-005")
+@pytest.mark.requirement("SVC-001", "RUN-009", "SES-005")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:rest")
 async def test_resource_preserves_all_current_work_without_selecting_display_results(
     make_runtime, serve, external_tool
@@ -518,7 +521,7 @@ async def test_resource_preserves_all_current_work_without_selecting_display_res
     assert len(provider.requests) == 1
 
 
-@pytest.mark.spec("SVC-001")
+@pytest.mark.requirement("SVC-001")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:rest")
 @pytest.mark.parametrize(
     "body",
@@ -551,7 +554,7 @@ async def test_invalid_wire_requests_do_not_admit_input(make_runtime, serve, bod
     assert await connection.history(session_id="session") == before
 
 
-@pytest.mark.spec("SVC-002", "ARC-003")
+@pytest.mark.requirement("SVC-002", "ARC-003")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:routing")
 async def test_clients_share_instances_and_select_other_runtimes_and_services(
     make_runtime, make_store, serve
@@ -580,7 +583,7 @@ async def test_clients_share_instances_and_select_other_runtimes_and_services(
     assert rejected.value.code == "runtime_not_found"
 
 
-@pytest.mark.spec("SVC-002", "SVC-003")
+@pytest.mark.requirement("SVC-002", "SVC-003")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:stream")
 async def test_live_subscribers_share_new_events_without_replaying_history(make_runtime, serve):
     """Given two subscribed clients, when either submits work, then both receive every new Event."""
@@ -606,7 +609,7 @@ async def test_live_subscribers_share_new_events_without_replaying_history(make_
     assert len(provider.requests) == 3
 
 
-@pytest.mark.spec("SVC-003")
+@pytest.mark.requirement("SVC-003")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:stream")
 async def test_reconnecting_client_pulls_missed_history_and_applies_only_new_pushes(
     make_runtime, serve
@@ -633,7 +636,7 @@ async def test_reconnecting_client_pulls_missed_history_and_applies_only_new_pus
         assert local == expected
 
 
-@pytest.mark.spec("SVC-003")
+@pytest.mark.requirement("SVC-003")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:stream")
 async def test_client_deduplicates_history_and_live_overlap_without_losing_events(
     make_runtime, serve
@@ -661,7 +664,7 @@ async def test_client_deduplicates_history_and_live_overlap_without_losing_event
         assert local[-1]["event"]["record"]["fields"]["content"] == "live"
 
 
-@pytest.mark.spec("SVC-003", "RUN-009")
+@pytest.mark.requirement("SVC-003", "RUN-009")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:stream")
 async def test_subscription_publishes_admitted_facts_before_their_processing(make_runtime, serve):
     """Given lease-blocked input, when admitted, then publish receipt without completion."""
@@ -695,7 +698,7 @@ async def test_subscription_publishes_admitted_facts_before_their_processing(mak
         await store.release_run(session_id="session", owner="held")
 
 
-@pytest.mark.spec("SVC-003")
+@pytest.mark.requirement("SVC-003")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:stream")
 @pytest.mark.parametrize("query", ["after=-1", "after=0", "after=100", "unexpected=value"])
 async def test_live_subscription_rejects_query_parameters(make_runtime, serve, query):
@@ -712,7 +715,7 @@ async def test_live_subscription_rejects_query_parameters(make_runtime, serve, q
         assert frame["type"] == "error" and frame["error"]["code"] == "invalid_request"
 
 
-@pytest.mark.spec("SVC-001", "SVC-004", "SVC-002")
+@pytest.mark.requirement("SVC-001", "SVC-004", "SVC-002")
 @pytest.mark.diagram(
     "services/protocol/session-interaction.sequence:failure",
     "services/protocol/session-interaction.sequence:routing",
@@ -760,7 +763,7 @@ async def test_admission_returns_before_execution_and_client_disconnect_does_not
     assert len(requests) == 1
 
 
-@pytest.mark.spec("SVC-004")
+@pytest.mark.requirement("SVC-004")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:failure")
 async def test_internal_failure_is_logged_and_is_not_a_successful_response(
     make_runtime, serve, caplog, monkeypatch
@@ -780,7 +783,7 @@ async def test_internal_failure_is_logged_and_is_not_a_successful_response(
     assert "Service operation failed" in caplog.text and "private diagnostic" in caplog.text
 
 
-@pytest.mark.spec("EVT-004", "RUN-013", "SVC-003")
+@pytest.mark.requirement("EVT-004", "RUN-013", "SVC-003")
 @pytest.mark.terms("Call attempt failure")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:stream")
 async def test_request_failure_is_visible_in_history_and_live_events_without_completion(
@@ -808,7 +811,7 @@ async def test_request_failure_is_visible_in_history_and_live_events_without_com
     assert len(provider.requests) == 1
 
 
-@pytest.mark.spec("SVC-005")
+@pytest.mark.requirement("SVC-005")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:authentication")
 @pytest.mark.parametrize(
     "headers",
@@ -827,7 +830,7 @@ async def test_http_requires_explicit_same_origin_authority(make_runtime, serve,
         assert (await reply.json())["error"]["code"] == "unauthorized"
 
 
-@pytest.mark.spec("SVC-005")
+@pytest.mark.requirement("SVC-005")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:authentication")
 async def test_websocket_authenticates_before_disclosing_runtime_or_session_existence(
     make_runtime, serve
@@ -845,7 +848,7 @@ async def test_websocket_authenticates_before_disclosing_runtime_or_session_exis
         assert "unknown" not in json.dumps(frame)
 
 
-@pytest.mark.spec("SVC-005")
+@pytest.mark.requirement("SVC-005")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:authentication")
 async def test_websocket_redirect_cannot_forward_host_authority():
     """Given a redirected handshake, when connecting, then no credentials reach another endpoint."""
@@ -876,7 +879,7 @@ async def test_websocket_redirect_cannot_forward_host_authority():
         assert received == []
 
 
-@pytest.mark.spec("SVC-001", "ARC-003")
+@pytest.mark.requirement("SVC-001", "ARC-003")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:rest")
 async def test_real_cli_process_uses_service_without_loading_harness(make_runtime, serve):
     """Given a running Service, when a new CLI process inspects, then it uses only the wire."""

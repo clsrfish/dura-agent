@@ -90,7 +90,10 @@ class Gate:
         return Continue()
 
 
-@pytest.mark.spec("RUN-002", "RUN-003", "EXT-009", "SES-004")
+pytestmark = pytest.mark.acceptance
+
+
+@pytest.mark.requirement("RUN-002", "RUN-003", "EXT-009", "SES-004")
 @pytest.mark.mechanism("SessionExecution", "RuntimeStore", "StagedResult", "Report")
 @pytest.mark.diagram(
     "harness/execution/contracts.class:commit",
@@ -206,7 +209,7 @@ async def test_final_commit_is_atomic_and_staged_model_output_is_reused(
     assert len(gate.calls) == 1
 
 
-@pytest.mark.spec("RUN-003", "RUN-004", "RUN-010", "CAL-005")
+@pytest.mark.requirement("RUN-003", "RUN-004", "RUN-010", "CAL-005")
 @pytest.mark.mechanism("SessionExecution", "ToolExecutions", "ToolExecution")
 @pytest.mark.diagram(
     "harness/execution/contracts.class:recovery",
@@ -273,7 +276,7 @@ async def test_interrupted_tool_effect_recovers_from_evidence_without_domain_con
     assert finished.active_call is None
 
 
-@pytest.mark.spec("RUN-005")
+@pytest.mark.requirement("RUN-005")
 @pytest.mark.diagram(
     "harness/runtime/session-activation.sequence:lease",
     "harness/runtime/session-activation.sequence:release",
@@ -291,7 +294,7 @@ async def test_other_worker_cannot_advance_a_leased_session(make_runtime):
     assert len(provider.requests) == 1
 
 
-@pytest.mark.spec("RUN-005")
+@pytest.mark.requirement("RUN-005")
 @pytest.mark.diagram("harness/execution/call-execution.activity:claim")
 async def test_expired_owner_cannot_append_or_claim_after_takeover(
     make_store, tool_session, storage_clock, persist_history
@@ -327,7 +330,7 @@ async def test_expired_owner_cannot_append_or_claim_after_takeover(
     await store.release_run(session_id="session", owner="new")
 
 
-@pytest.mark.spec("RUN-006")
+@pytest.mark.requirement("RUN-006")
 async def test_operation_bound_splits_an_interaction_without_losing_work(make_runtime):
     """Given a one-operation bound, when explicitly resumed, then advance one turn at a time."""
     from duraagent.harness.domain import ResumeRequestedEvent, TurnLimitReachedEvent
@@ -377,7 +380,7 @@ async def test_operation_bound_splits_an_interaction_without_losing_work(make_ru
     )
 
 
-@pytest.mark.spec("RUN-007")
+@pytest.mark.requirement("RUN-007")
 @pytest.mark.diagram(
     "harness/execution/call-execution.activity:receipt",
     "harness/execution/session-execution.activity:suspend",
@@ -426,7 +429,7 @@ async def test_reply_receipt_time_not_resume_time_decides_expiry(
         assert not (await resumed.submit_tool_result(**reply)).created
 
 
-@pytest.mark.spec("RUN-007")
+@pytest.mark.requirement("RUN-007")
 @pytest.mark.diagram("harness/execution/call-execution.activity:receipt")
 @pytest.mark.parametrize("fault", ["start-event", "wrong-call", "wrong-schema"])
 async def test_invalid_reply_does_not_consume_the_live_dispatch(make_runtime, storage_clock, fault):
@@ -465,7 +468,7 @@ async def test_invalid_reply_does_not_consume_the_live_dispatch(make_runtime, st
     )
 
 
-@pytest.mark.spec("RUN-007", "RUN-010", "CAL-003")
+@pytest.mark.requirement("RUN-007", "RUN-010", "CAL-003")
 async def test_receipt_lookup_preserves_session_scope_for_equal_call_ids(
     make_store, tool_session, persist_history
 ):
@@ -493,7 +496,7 @@ async def test_receipt_lookup_preserves_session_scope_for_equal_call_ids(
     assert reports["left"].result != reports["right"].result
 
 
-@pytest.mark.spec("RUN-007")
+@pytest.mark.requirement("RUN-007")
 @pytest.mark.parametrize("arrives_late", [False, True])
 async def test_consumer_timestamp_cannot_override_store_receipt_time(
     make_runtime, storage_clock, arrives_late
@@ -528,22 +531,20 @@ async def test_consumer_timestamp_cannot_override_store_receipt_time(
         assert accepted.item.report.received_at == original_time
 
 
-@pytest.mark.spec("RUN-002")
+@pytest.mark.requirement("RUN-002")
 async def test_rejected_acknowledgement_rolls_back_events_and_preserves_staged_output(
-    make_store, make_session, start_model, finish_model, altered, persist_history
+    make_store, make_session, start_model, finish_model, persist_history
 ):
     """Given staged output, when final content disagrees, then the entire commit rolls back."""
     request = ModelCallRequestEvent(session_id="session")
     session = make_session(request, start_model(request))
     store = make_store("atomic")
     await persist_history(store, session.history)
-    result = altered(
+    result = replace(
         finish_model(request),
-        {
-            "causation_id": request.event_id,
-            "correlation_id": "trace",
-            "dependencies": (session.history[0].event_id,),
-        },
+        causation_id=request.event_id,
+        correlation_id="trace",
+        dependencies=(session.history[0].event_id,),
     )
     response = ModelResponse(session_id="session", call_id=request.call_id, content=result.content)
     staged = await store.stage_result(
@@ -566,7 +567,7 @@ async def test_rejected_acknowledgement_rolls_back_events_and_preserves_staged_o
             owner="worker",
             lease_seconds=60,
             expected_next_index=len(before),
-            events=(event, altered(result, {"content": "Replacement"})),
+            events=(event, replace(result, content="Replacement")),
             consume_result=staged.result_id,
         )
     assert await store.read_history(session_id="session") == before
@@ -597,7 +598,7 @@ async def test_rejected_acknowledgement_rolls_back_events_and_preserves_staged_o
     await store.release_run(session_id="session", owner="worker")
 
 
-@pytest.mark.spec("RUN-003", "RUN-004", "RUN-005", "RUN-010")
+@pytest.mark.requirement("RUN-003", "RUN-004", "RUN-005", "RUN-010")
 @pytest.mark.diagram("harness/execution/execution-recovery.activity:recovery")
 async def test_interrupted_model_without_staged_output_can_resume_the_same_call(make_runtime):
     """Given an interrupted model without output, when resumed, then reuse the original request."""
@@ -635,7 +636,7 @@ async def test_interrupted_model_without_staged_output_can_resume_the_same_call(
     assert len(starts) == 1 and starts[0].call_id == identifiers[0]
 
 
-@pytest.mark.spec("RUN-003", "RUN-005", "RUN-007", "EXT-008")
+@pytest.mark.requirement("RUN-003", "RUN-005", "RUN-007", "EXT-008")
 @pytest.mark.diagram(
     "harness/execution/execution-recovery.activity:unstarted",
     "harness/execution/call-execution.activity:claim",
@@ -722,7 +723,7 @@ async def test_recovery_distinguishes_unstarted_work_from_a_started_external_cal
     assert len(initial.requests) == len(provider.requests) == 1
 
 
-@pytest.mark.spec("CAL-003", "DEP-002", "DEP-003", "RUN-003", "RUN-006", "EXT-005")
+@pytest.mark.requirement("CAL-003", "DEP-002", "DEP-003", "RUN-003", "RUN-006", "EXT-005")
 @pytest.mark.terms("Derivation", "Call start", "Waiting for derived calls")
 @pytest.mark.mechanism("Wrapper", "ExecutionPoint")
 @pytest.mark.diagram(
@@ -815,13 +816,11 @@ async def test_execution_derivation_survives_restart_without_restarting_or_reaut
     assert finished.active_call is None
 
 
-@pytest.mark.spec("RUN-003", "RUN-004", "EXT-005")
+@pytest.mark.requirement("RUN-003", "RUN-004", "EXT-005")
 @pytest.mark.diagram("harness/execution/call-execution.activity:known-output")
 @pytest.mark.parametrize("failure", [ValueError, ConnectionError, TimeoutError])
 @pytest.mark.parametrize("nested", [False, True])
-async def test_wrapper_failure_cannot_discard_known_effect_evidence(
-    make_runtime, altered, failure, nested
-):
+async def test_wrapper_failure_cannot_discard_known_effect_evidence(make_runtime, failure, nested):
     """Given known output, when wrapping corrupts or fails, then restart reuses that output."""
     effects = []
 
@@ -835,7 +834,7 @@ async def test_wrapper_failure_cannot_discard_known_effect_evidence(
             receipt.result["values"][0] = "corrupted"
         if failure is not ValueError:
             raise failure("Wrapper lost its reply after receiving the effect result")
-        return altered(receipt, {"session_id": "foreign"})
+        return replace(receipt, session_id="foreign")
 
     extensions = (
         tool_extension(
@@ -876,7 +875,7 @@ async def test_wrapper_failure_cannot_discard_known_effect_evidence(
     assert finished.active_call is None
 
 
-@pytest.mark.spec("RUN-003", "RUN-004", "CAL-005")
+@pytest.mark.requirement("RUN-003", "RUN-004", "CAL-005")
 async def test_invalid_local_result_is_a_definitive_execution_failure(make_runtime):
     """Given invalid local output, when recovered, then preserve failure without repeating work."""
     effects = []
@@ -902,7 +901,7 @@ async def test_invalid_local_result_is_a_definitive_execution_failure(make_runti
     assert (await runtime.restore(session_id="session")).active_call is None
 
 
-@pytest.mark.spec("RUN-003", "RUN-007")
+@pytest.mark.requirement("RUN-003", "RUN-007")
 @pytest.mark.diagram("harness/execution/execution-recovery.activity:ledger-result")
 @pytest.mark.parametrize("late", [False, True])
 async def test_local_durable_report_time_survives_interrupted_delivery(
@@ -942,7 +941,7 @@ async def test_local_durable_report_time_survives_interrupted_delivery(
     assert effects == ["a"] and session.active_call is None
 
 
-@pytest.mark.spec("DEP-003", "RUN-003", "RUN-004", "RUN-006", "RUN-010")
+@pytest.mark.requirement("DEP-003", "RUN-003", "RUN-004", "RUN-006", "RUN-010")
 async def test_completed_derivation_resumes_the_same_idempotent_execution_after_interruption(
     make_runtime,
 ):
@@ -1000,7 +999,7 @@ async def test_completed_derivation_resumes_the_same_idempotent_execution_after_
     assert len(final_provider.requests) == 1
 
 
-@pytest.mark.spec("RUN-003", "RUN-006", "RUN-007")
+@pytest.mark.requirement("RUN-003", "RUN-006", "RUN-007")
 @pytest.mark.diagram(
     "harness/execution/call-execution.activity:receipt",
     "harness/execution/call-execution.activity:claim",
@@ -1078,14 +1077,14 @@ async def test_receipt_arriving_after_a_read_miss_prevents_expiry_or_execution(
     assert effects == [] and session.active_call is None
 
 
-@pytest.mark.spec("RUN-002", "RUN-007")
+@pytest.mark.requirement("RUN-002", "RUN-007")
 @pytest.mark.diagram(
     "harness/execution/call-execution.activity:receipt",
     "harness/execution/call-execution.activity:after",
 )
 @pytest.mark.parametrize("changed_field", ["received_at", "result", "outcome"])
 async def test_final_acknowledgement_preserves_the_staged_tool_report(
-    make_store, tool_session, storage_clock, altered, changed_field, persist_history
+    make_store, tool_session, storage_clock, changed_field, persist_history
 ):
     """Given a receipt, when acknowledging changed report data, then reject all writes."""
     session, request, start = tool_session
@@ -1108,7 +1107,7 @@ async def test_final_acknowledgement_preserves_the_staged_tool_report(
         "result": 8,
         "outcome": "failed",
     }
-    changed = altered(final, {changed_field: changes[changed_field]})
+    changed = replace(final, **{changed_field: changes[changed_field]})
     before = await store.read_history(session_id="session")
     with pytest.raises(ValueError):
         await store.append(
@@ -1122,7 +1121,7 @@ async def test_final_acknowledgement_preserves_the_staged_tool_report(
     assert await store.read_history(session_id="session") == before
 
 
-@pytest.mark.spec("RUN-004", "RUN-006", "RUN-007", "EVT-004", "RUN-013")
+@pytest.mark.requirement("RUN-004", "RUN-006", "RUN-007", "EVT-004", "RUN-013")
 async def test_concurrent_receipt_does_not_hide_a_consumer_exception(make_runtime):
     """Given a report, when consumption raises, then expose the error and retain evidence."""
     visits = []
@@ -1155,7 +1154,7 @@ async def test_concurrent_receipt_does_not_hide_a_consumer_exception(make_runtim
     assert visits == ["a"] and session.active_call is None
 
 
-@pytest.mark.spec("EVT-004", "EVT-005", "RUN-013", "RUN-010", "RUN-003", "MOD-002")
+@pytest.mark.requirement("EVT-004", "EVT-005", "RUN-013", "RUN-010", "RUN-003", "MOD-002")
 @pytest.mark.terms("Call attempt failure", "Retry arrangement")
 @pytest.mark.diagram(
     "harness/execution/call-execution.activity:retry",
@@ -1240,7 +1239,7 @@ async def test_retry_restores_intent_identity_and_input_without_repeating_known_
     assert failures[0] in settled.history and retry in settled.history
 
 
-@pytest.mark.spec("EVT-004", "RUN-013", "RUN-006")
+@pytest.mark.requirement("EVT-004", "RUN-013", "RUN-006")
 async def test_failure_fact_persistence_error_is_not_an_execution_result(
     make_runtime, make_store, store_proxy
 ):
@@ -1264,7 +1263,7 @@ async def test_failure_fact_persistence_error_is_not_an_execution_result(
     assert len(provider.requests) == 1
 
 
-@pytest.mark.spec("RUN-003", "RUN-004", "EXT-005", "EXT-009")
+@pytest.mark.requirement("RUN-003", "RUN-004", "EXT-005", "EXT-009")
 @pytest.mark.diagram("harness/execution/call-execution.activity:known-output")
 @pytest.mark.parametrize("failure", [ValueError, ConnectionError, TimeoutError, "derive"])
 async def test_model_wrapper_failure_preserves_known_output(make_runtime, failure):
@@ -1310,7 +1309,7 @@ async def test_model_wrapper_failure_preserves_known_output(make_runtime, failur
     assert len(results) == 1 and results[0].content == "done"
 
 
-@pytest.mark.spec("RUN-002", "RUN-003", "RUN-013", "EXT-005")
+@pytest.mark.requirement("RUN-002", "RUN-003", "RUN-013", "EXT-005")
 @pytest.mark.diagram("harness/execution/call-execution.activity:consumer-wait")
 @pytest.mark.parametrize("kind", ["model", "tool"])
 async def test_derivation_persistence_error_does_not_finalize_source(
@@ -1397,7 +1396,7 @@ async def test_derivation_persistence_error_does_not_finalize_source(
     )
 
 
-@pytest.mark.spec("RUN-004", "RUN-006", "RUN-007", "EVT-004", "RUN-013")
+@pytest.mark.requirement("RUN-004", "RUN-006", "RUN-007", "EVT-004", "RUN-013")
 @pytest.mark.diagram("harness/execution/call-execution.activity:failure")
 @pytest.mark.parametrize("receipt", [False, True])
 async def test_definitive_model_failure_records_attempt_even_when_report_wins(
@@ -1440,7 +1439,7 @@ async def test_definitive_model_failure_records_attempt_even_when_report_wins(
     assert session.quiescent
 
 
-@pytest.mark.spec("RUN-013", "EVT-005", "RUN-010")
+@pytest.mark.requirement("RUN-013", "EVT-005", "RUN-010")
 @pytest.mark.parametrize("scheduled", [False, True])
 async def test_resume_arranges_missing_retry_without_bringing_forward_scheduled_work(
     make_runtime, storage_clock, scheduled
@@ -1491,7 +1490,7 @@ async def test_resume_arranges_missing_retry_without_bringing_forward_scheduled_
     assert settled.quiescent
 
 
-@pytest.mark.spec("RUN-003", "RUN-006", "RUN-007", "RUN-010", "RUN-013")
+@pytest.mark.requirement("RUN-003", "RUN-006", "RUN-007", "RUN-010", "RUN-013")
 @pytest.mark.diagram("harness/execution/call-execution.activity:effect")
 @pytest.mark.parametrize("kind", ["model", "tool"])
 @pytest.mark.parametrize("retry", [False, True])
@@ -1573,7 +1572,7 @@ async def test_report_admitted_inside_wrapper_prevents_terminal_invocation(
     )
 
 
-@pytest.mark.spec("RUN-004", "RUN-006", "RUN-013", "EVT-004", "EXT-005")
+@pytest.mark.requirement("RUN-004", "RUN-006", "RUN-013", "EVT-004", "EXT-005")
 @pytest.mark.diagram("harness/execution/call-execution.activity:consumer-wait")
 @pytest.mark.parametrize("kind", ["model", "tool"])
 @pytest.mark.parametrize(
@@ -1661,7 +1660,7 @@ async def test_definitive_wrapper_failure_without_output_is_a_failed_attempt(
     assert len(provider.requests) == (2 if kind == "tool" else 0)
 
 
-@pytest.mark.spec("RUN-003", "RUN-005", "RUN-006", "RUN-010", "RUN-013")
+@pytest.mark.requirement("RUN-003", "RUN-005", "RUN-006", "RUN-010", "RUN-013")
 @pytest.mark.diagram("harness/execution/call-execution.activity:effect")
 @pytest.mark.parametrize("kind", ["model", "tool"])
 @pytest.mark.parametrize("failure", ["storage", "authority"])
@@ -1743,7 +1742,7 @@ async def test_terminal_boundary_failure_is_not_an_executor_failure(
     )
 
 
-@pytest.mark.spec("EVT-003", "RUN-003", "RUN-007")
+@pytest.mark.requirement("EVT-003", "RUN-003", "RUN-007")
 @pytest.mark.diagram("harness/execution/call-execution.activity:receipt")
 @pytest.mark.parametrize("conflict", [False, True])
 @pytest.mark.parametrize("late", [False, True])
@@ -1801,7 +1800,7 @@ async def test_report_admission_respects_previously_recorded_tool_output(
     assert settled.quiescent and effects == [call.request.call_id]
 
 
-@pytest.mark.spec("RUN-003", "RUN-007")
+@pytest.mark.requirement("RUN-003", "RUN-007")
 @pytest.mark.diagram("harness/execution/call-execution.activity:receipt")
 async def test_conflicting_local_output_cannot_poison_an_admitted_tool_report(make_runtime):
     """Given a report, when local output conflicts, then reject it and recover the report."""
@@ -1828,7 +1827,7 @@ async def test_conflicting_local_output_cannot_poison_an_admitted_tool_report(ma
     assert settled.quiescent and len(effects) == 1
 
 
-@pytest.mark.spec("RUN-003", "RUN-006", "RUN-007")
+@pytest.mark.requirement("RUN-003", "RUN-006", "RUN-007")
 @pytest.mark.diagram("harness/execution/call-execution.activity:claim")
 @pytest.mark.parametrize("claim_number", [1, 2])
 async def test_completed_claim_preserves_the_current_advancement_budget(
@@ -1879,7 +1878,7 @@ async def test_completed_claim_preserves_the_current_advancement_budget(
     assert len(provider.requests) == 2 and effects == []
 
 
-@pytest.mark.spec("DEP-003", "EXT-004", "EXT-008", "RUN-002")
+@pytest.mark.requirement("DEP-003", "EXT-004", "EXT-008", "RUN-002")
 @pytest.mark.diagram("harness/execution/call-execution.activity:derive")
 async def test_before_derivation_keeps_its_descriptive_contribution(make_runtime):
     """Given before interception, when it derives work with a note, then commit both together."""

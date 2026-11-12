@@ -6,9 +6,10 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 SPEC = ROOT / "docs" / "specs" / "ubiquitous-language.md"
-SCENARIOS = Path(__file__).parent
+TESTS = ROOT / "tests"
+EVIDENCE = ("acceptance", "architecture", "packaging")
 
 
 def vocabulary(text, requirements, *, heading="Ubiquitous language"):
@@ -252,9 +253,9 @@ def markers(node, name):
     return values
 
 
-def scenarios(root=SCENARIOS):
+def scenarios(root, *, files=None):
     cases = {}
-    for path in sorted(root.rglob("test_*.py")):
+    for path in sorted(root.rglob("test_*.py") if files is None else files):
         tree = ast.parse(path.read_text())
         assert_no_bypass(tree)
         for node in tree.body:
@@ -265,11 +266,42 @@ def scenarios(root=SCENARIOS):
                 assert ast.get_docstring(node), f"{identity} needs a scenario description"
                 references = {
                     name: markers(node, name)
-                    for name in ("spec", "terms", "mechanism", "architecture", "builtin", "diagram")
+                    for name in (
+                        "requirement",
+                        "terms",
+                        "mechanism",
+                        "architecture",
+                        "builtin",
+                        "diagram",
+                    )
                 }
-                assert references["spec"], f"{identity} needs a requirement ID"
+                assert references["requirement"], f"{identity} needs a requirement ID"
                 cases[identity] = references
     return cases
+
+
+def evidence():
+    cases = {
+        f"{suite}/{name}": references
+        for suite in EVIDENCE
+        for name, references in scenarios(TESTS / suite).items()
+    }
+    cases.update(scenarios(TESTS, files=[Path(__file__).resolve()]))
+    return cases
+
+
+def assert_requirement_coverage(requirements, cases):
+    references = {rule for case in cases.values() for rule in case["requirement"]}
+    assert not references - requirements, f"Undefined requirements: {references - requirements}"
+    assert not requirements - references, f"Untested requirements: {requirements - references}"
+    behavior = {rule for rule in requirements if not rule.startswith(("ARC-", "GOV-"))}
+    accepted = {
+        rule
+        for name, case in cases.items()
+        if name.startswith("acceptance/")
+        for rule in case["requirement"]
+    }
+    assert not behavior - accepted, f"Missing behavioral acceptance: {behavior - accepted}"
 
 
 def assert_evidence(definitions, cases, marker):
@@ -277,7 +309,7 @@ def assert_evidence(definitions, cases, marker):
     for case, references in cases.items():
         for name in references[marker]:
             assert name in definitions, f"{case}: undefined {marker} reference: {name}"
-            relevant = definitions[name] & references["spec"]
+            relevant = definitions[name] & references["requirement"]
             assert relevant, f"{case}: unrelated {marker} evidence: {name}"
             evidence[name].update(relevant)
     for name, requirements in definitions.items():
@@ -344,17 +376,64 @@ def assert_public_imports(tree, declarations):
                     assert declared(name.name), f"Undeclared production module: {name.name}"
 
 
-@pytest.mark.spec("GOV-001")
-def test_every_requirement_has_independent_executable_acceptance():
-    """Given the normative baseline, when contracts are inspected, then every ID has acceptance."""
+@pytest.mark.requirement("GOV-001")
+def test_requirements_have_evidence_and_behavior_requires_acceptance():
+    """Given requirements, when tracing evidence, then structural checks cannot replace behavior."""
     declared = re.findall(r"^### ([A-Z]+-\d{3})\b", SPEC.read_text(), re.MULTILINE)
     assert declared and len(declared) == len(set(declared)), "Requirement IDs must be unique"
-    references = {rule for case in scenarios().values() for rule in case["spec"]}
-    assert not references - set(declared), f"Undefined requirements: {references - set(declared)}"
-    assert not set(declared) - references, f"Untested requirements: {set(declared) - references}"
+    assert_requirement_coverage(set(declared), evidence())
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
+def test_standalone_checks_do_not_collect_unrelated_root_tests(tmp_path):
+    """Given a standalone check, when collecting evidence, then ignore unrelated root tests."""
+    check = tmp_path / "test_specification.py"
+    check.write_text(
+        "import pytest\n"
+        '@pytest.mark.requirement("GOV-001")\n'
+        "def test_check():\n"
+        '    """Check specification consistency."""\n'
+        "    assert True\n"
+    )
+    (tmp_path / "test_regression.py").write_text("def test_regression():\n    assert True\n")
+    cases = scenarios(tmp_path, files=[check])
+    assert set(cases) == {"test_specification.py::test_check"}
+    assert cases["test_specification.py::test_check"]["requirement"] == {"GOV-001"}
+
+
+@pytest.mark.requirement("GOV-001")
+@pytest.mark.parametrize("path", ["architecture/test_dependencies.py", "test_specification.py"])
+def test_structural_requirement_links_cannot_substitute_for_behavioral_acceptance(path):
+    """Given only a structural reference, when a behavior needs acceptance, then report the gap."""
+    cases = {f"{path}::test_check": {"requirement": {"SES-001"}}}
+    with pytest.raises(AssertionError, match="Missing behavioral acceptance"):
+        assert_requirement_coverage({"SES-001"}, cases)
+    cases["acceptance/harness/test_session.py::test_behavior"] = {"requirement": {"SES-001"}}
+    assert_requirement_coverage({"SES-001"}, cases)
+
+
+@pytest.mark.requirement("GOV-001")
+@pytest.mark.parametrize(
+    ("requirements", "references", "error"),
+    [
+        ({"ARC-001", "GOV-001"}, {"ARC-001", "GOV-001"}, None),
+        ({"ARC-001", "GOV-001"}, {"ARC-001"}, "Untested requirements"),
+        ({"ARC-001"}, {"ARC-001", "MISSING-001"}, "Undefined requirements"),
+    ],
+)
+def test_structural_evidence_still_requires_complete_valid_requirement_links(
+    requirements, references, error
+):
+    """Given structural criteria, when tracing them, then retain missing and unknown ID checks."""
+    cases = {"architecture/test_check.py::test_check": {"requirement": references}}
+    if error is None:
+        assert_requirement_coverage(requirements, cases)
+    else:
+        with pytest.raises(AssertionError, match=error):
+            assert_requirement_coverage(requirements, cases)
+
+
+@pytest.mark.requirement("GOV-001")
 def test_vocabulary_and_diagrams_have_requirement_aligned_behavioral_evidence():
     """Given three independent representations, when linked, then names and evidence agree."""
     text = SPEC.read_text()
@@ -390,14 +469,14 @@ def test_vocabulary_and_diagrams_have_requirement_aligned_behavioral_evidence():
         regions.update(contracts)
         modeled[boundary].update(diagram_concepts(source))
     declarations = public_contracts(text, regions)
-    for path in sorted(SCENARIOS.rglob("*.py")):
+    for path in sorted((TESTS / "acceptance").rglob("*.py")):
         tree = ast.parse(path.read_text())
         assert_public_imports(tree, declarations)
         assert_no_bypass(tree)
     for boundary, definitions in vocabularies.items():
         missing = set(definitions) - modeled[boundary]
         assert not missing, f"Unmodeled {boundary} terms: {missing}"
-    cases = scenarios()
+    cases = evidence()
     assert_evidence(terms, cases, "terms")
     assert_evidence(extensions | execution, cases, "mechanism")
     assert_evidence(architecture, cases, "architecture")
@@ -474,7 +553,7 @@ def assert_code_model(sources, code_sources):
                 )
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 def test_implementation_realizes_the_specified_model_surface():
     """Given the target model, when checking source, then expose missing types and members."""
     harness = ROOT / "packages/duraagent-harness/src/duraagent/harness"
@@ -484,7 +563,7 @@ def test_implementation_realizes_the_specified_model_surface():
     )
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize("duplicate", ["Helper", "Session"])
 def test_only_diagram_types_require_unambiguous_source_definitions(duplicate):
     """Given repeated class names, when linking a diagram, then unrelated helpers do not matter."""
@@ -501,7 +580,7 @@ def test_only_diagram_types_require_unambiguous_source_definitions(duplicate):
             assert_code_model(sources, code)
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 def test_diagram_annotations_preserve_the_complete_editor_preview():
     """Given diagram annotations, when an editor locates the diagram, then no content is cut off."""
     files = diagrams(SPEC.parent)
@@ -513,7 +592,7 @@ def test_diagram_annotations_preserve_the_complete_editor_preview():
     assert len(identities) == len(set(identities)), "Diagram output identities must be unique"
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 def test_nested_diagrams_with_matching_basenames_keep_distinct_anchors(tmp_path):
     """Given matching diagram basenames, when discovered recursively, then retain both owners."""
     source = (
@@ -541,7 +620,7 @@ def test_nested_diagrams_with_matching_basenames_keep_distinct_anchors(tmp_path)
     }
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize(
     "concrete", ["Inquiry tool", "Tool approval", "SQLite", "Copilot", "builtin"]
 )
@@ -551,7 +630,7 @@ def test_core_diagrams_cannot_embed_concrete_capabilities(concrete):
         assert_diagram_scope("harness/execution/call-execution.activity", f":Use {concrete};")
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize("name", ["harness-call-progress", "harness/runtime/call-progress"])
 def test_diagram_names_require_ownership_and_type(name):
     """Given an ambiguous diagram name, when validating its path, then require owner and type."""
@@ -559,7 +638,7 @@ def test_diagram_names_require_ownership_and_type(name):
         assert_diagram_scope(name, "")
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize(
     "name",
     [
@@ -576,7 +655,7 @@ def test_harness_views_have_explicit_responsibility_owners(name):
         assert_diagram_scope(name, "")
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize(
     ("name", "requirement"),
     [
@@ -595,7 +674,7 @@ def test_diagram_requirements_preserve_domain_and_coordination_boundaries(name, 
         assert_requirement_ownership(name, {"region": {requirement}})
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize("kind", ["class", "activity", "sequence"])
 @pytest.mark.parametrize(
     ("notation", "source"),
@@ -614,7 +693,7 @@ def test_diagram_type_suffix_matches_its_notation(kind, notation, source):
             assert_diagram_type(f"harness/domain/example.{kind}", source)
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize(
     ("reference", "error"),
     [
@@ -661,7 +740,7 @@ def test_behavioral_views_reuse_declared_model_members(reference, error):
                 assert_model_references(f"harness/domain/example.{kind}", source, model)
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize(
     "body",
     [":Select eligible work;", '\' ""ModelCall.request""\n:Select eligible work;'],
@@ -675,7 +754,7 @@ def test_activity_regions_can_describe_behavior_without_code_references(body):
     assert_model_references("harness/domain/example.activity", source, model)
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize(
     ("source", "error"),
     [
@@ -689,7 +768,7 @@ def test_model_members_have_one_structural_definition(source, error):
         model_members({"harness/domain/model.class": source})
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 def test_execution_members_cannot_leak_into_domain_behavior():
     """Given an execution port, when used as a domain action, then reject the ownership leak."""
     model = model_members(
@@ -702,7 +781,7 @@ def test_execution_members_cannot_leak_into_domain_behavior():
         diagram_regions("domain", "class TurnState", {"RUN-006"}, {"Session", "Call"})
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 def test_builtin_capabilities_are_not_core_extension_interfaces():
     """Given a builtin capability in a core contract view, when cross-checked, then reject it."""
     with pytest.raises(AssertionError, match="undefined vocabulary term"):
@@ -719,7 +798,7 @@ def test_builtin_capabilities_are_not_core_extension_interfaces():
         )
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize(
     "annotation",
     ["' @endcontract", "' @ENDCONTRACT", "' @startcontract", "' prefix @StartContract"],
@@ -731,7 +810,7 @@ def test_preview_boundary_collisions_in_comments_are_rejected(annotation):
         assert_preview_boundaries(source)
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 def test_nested_scenarios_with_matching_filenames_keep_distinct_evidence(tmp_path):
     """Given nested suites with matching names, when discovering contracts, then neither is lost."""
     for directory, requirement in (("harness", "ARC-001"), ("integration", "ARC-002")):
@@ -739,7 +818,7 @@ def test_nested_scenarios_with_matching_filenames_keep_distinct_evidence(tmp_pat
         folder.mkdir()
         (folder / "test_contract.py").write_text(
             "import pytest\n"
-            f'@pytest.mark.spec("{requirement}")\n'
+            f'@pytest.mark.requirement("{requirement}")\n'
             "def test_behavior():\n"
             '    """Given a nested contract, when collected, then retain its identity."""\n'
             "    assert True\n"
@@ -749,18 +828,18 @@ def test_nested_scenarios_with_matching_filenames_keep_distinct_evidence(tmp_pat
         "harness/test_contract.py::test_behavior",
         "integration/test_contract.py::test_behavior",
     }
-    assert cases["harness/test_contract.py::test_behavior"]["spec"] == {"ARC-001"}
-    assert cases["integration/test_contract.py::test_behavior"]["spec"] == {"ARC-002"}
+    assert cases["harness/test_contract.py::test_behavior"]["requirement"] == {"ARC-001"}
+    assert cases["integration/test_contract.py::test_behavior"]["requirement"] == {"ARC-002"}
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize(
     ("decorator", "description"),
     [
         ("", '"""Scenario description"""'),
-        ('@pytest.mark.spec("SES-001")', ""),
-        ("@pytest.mark.spec()", '"""Scenario description"""'),
-        ('@pytest.mark.spec("SES-001", "SES-001")', '"""Scenario description"""'),
+        ('@pytest.mark.requirement("SES-001")', ""),
+        ("@pytest.mark.requirement()", '"""Scenario description"""'),
+        ('@pytest.mark.requirement("SES-001", "SES-001")', '"""Scenario description"""'),
     ],
 )
 def test_scenario_discovery_requires_described_nonduplicate_requirement_evidence(
@@ -774,7 +853,7 @@ def test_scenario_discovery_requires_described_nonduplicate_requirement_evidence
         scenarios(tmp_path)
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize(
     ("text", "message"),
     [
@@ -796,13 +875,13 @@ def test_diagram_drift_is_rejected(text, message):
         diagram_regions("domain", text, {"CAL-001"}, {"Session", "Call"})
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize("marker", ["terms", "mechanism", "architecture", "builtin", "diagram"])
 @pytest.mark.parametrize("fault", ["missing-case", "unknown-name", "unrelated-rule"])
 def test_traceability_drift_is_rejected(marker, fault):
     """Given broken scenario evidence, when vocabulary or diagram links are checked, then reject."""
     definitions = {"name": {"CAL-001"}}
-    cases = {"scenario": {"spec": {"CAL-001"}, marker: {"name"}}}
+    cases = {"scenario": {"requirement": {"CAL-001"}, marker: {"name"}}}
     message = "missing scenario evidence"
     if fault == "missing-case":
         cases = {}
@@ -810,13 +889,13 @@ def test_traceability_drift_is_rejected(marker, fault):
         cases["scenario"][marker] = {"renamed"}
         message = "undefined"
     else:
-        cases["scenario"]["spec"] = {"SES-001"}
+        cases["scenario"]["requirement"] = {"SES-001"}
         message = "unrelated"
     with pytest.raises(AssertionError, match=message):
         assert_evidence(definitions, cases, marker)
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize("fault", ["duplicate", "unjustified"])
 def test_vocabulary_requires_unique_justified_concepts(fault):
     """Given a cosmetic synonym or unsupported concept, when vocabulary is checked, then reject."""
@@ -830,7 +909,7 @@ def test_vocabulary_requires_unique_justified_concepts(fault):
         vocabulary(text, {"CAL-001"})
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 def test_extension_interfaces_cannot_silently_become_domain_terms():
     """Given an application class, when put into a domain diagram, then the boundary rejects it."""
     with pytest.raises(AssertionError, match="undefined vocabulary term"):
@@ -839,7 +918,7 @@ def test_extension_interfaces_cannot_silently_become_domain_terms():
         diagram_boundary("' @boundary unchecked")
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize(
     "declaration", ["component Client", "interface Service", "package Harness"]
 )
@@ -850,7 +929,7 @@ def test_architecture_concepts_cannot_silently_become_domain_terms(declaration):
     assert diagram_boundary("' @boundary architecture") == "architecture"
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize(
     "source",
     [
@@ -869,7 +948,7 @@ def test_module_parameter_and_aliased_bypasses_are_rejected(source):
         assert_no_bypass(ast.parse(source))
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize(
     "source",
     [
@@ -888,7 +967,7 @@ def test_test_code_cannot_silently_define_the_production_model(source):
         )
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize(
     "source",
     [
@@ -908,7 +987,7 @@ def test_public_contract_imports_do_not_prescribe_spelling_or_local_member_names
     )
 
 
-@pytest.mark.spec("GOV-001")
+@pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize(
     "row",
     [

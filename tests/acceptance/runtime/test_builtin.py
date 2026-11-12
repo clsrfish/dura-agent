@@ -16,7 +16,10 @@ class DeleteArguments:
     path: str
 
 
-@pytest.mark.spec("ARC-005", "EXT-007", "DEP-003", "DEP-005", "EXT-008", "CAL-005")
+pytestmark = pytest.mark.acceptance
+
+
+@pytest.mark.requirement("ARC-005", "EXT-007", "DEP-003", "DEP-005", "EXT-008", "CAL-005")
 @pytest.mark.architecture("Builtin extension")
 @pytest.mark.builtin("Inquiry tool", "Tool approval")
 @pytest.mark.diagram(
@@ -121,10 +124,10 @@ async def test_approval_derives_one_inquiry_and_interprets_its_result_after_rest
     assert inquiry.request.origin.call_id == original.request.call_id
     assert inquiry.request.origin.status == "before"
     assert inquiry.start is not None and effects == []
-    assert not any(
-        type(event).__name__ in {"QuestionEvent", "AnswerEvent", "PrerequisitesRequiredEvent"}
-        for event in waiting.history
-    )
+    assert inquiry.request.name == "inquire"
+    assert [call.request.call_id for call in original.received(inquiry.request.origin.point)] == [
+        inquiry.request.call_id
+    ]
 
     provider = MockModelProvider(
         [ModelResponse(session_id="template", call_id="template", content="done")]
@@ -182,7 +185,7 @@ async def test_approval_derives_one_inquiry_and_interprets_its_result_after_rest
     )
 
 
-@pytest.mark.spec("DEP-005", "EXT-007", "MOD-001", "RUN-007")
+@pytest.mark.requirement("DEP-005", "EXT-007", "MOD-001", "RUN-007")
 @pytest.mark.builtin("Inquiry tool")
 @pytest.mark.diagram("extensions/builtin/tool-approval.sequence:inquiry")
 @pytest.mark.parametrize(
@@ -257,7 +260,7 @@ async def test_model_proposed_inquiry_uses_receipts_and_returns_to_conversation(
     assert len(provider.requests) == 2
 
 
-@pytest.mark.spec("EXT-007")
+@pytest.mark.requirement("EXT-007")
 def test_builtin_rejects_recursive_inquiry_approval_configuration():
     """Given inquiry itself in approval selection, when building builtin, then reject recursion."""
     from duraagent.harness.extensions.builtin import builtin
@@ -266,7 +269,7 @@ def test_builtin_rejects_recursive_inquiry_approval_configuration():
         builtin(require_approval=("inquire",))
 
 
-@pytest.mark.spec("EXT-003", "EXT-007")
+@pytest.mark.requirement("EXT-003", "EXT-007")
 async def test_builtin_approval_selection_cannot_change_when_restoring_session(make_runtime):
     """Given bound approval rules, when configuration changes, then restoration rejects it."""
     from duraagent.harness.extensions.builtin import builtin

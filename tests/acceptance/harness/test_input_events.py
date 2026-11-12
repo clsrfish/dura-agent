@@ -1,8 +1,10 @@
 import pytest
 
 from duraagent.harness.codec import decode_event, encode_event
-from duraagent.harness.domain import Event, ToolResponse, UserInputEvent
+from duraagent.harness.domain import ToolResponse, UserInputEvent
 from duraagent.harness.runtime import ModelResponse
+
+pytestmark = pytest.mark.acceptance
 
 
 @pytest.fixture
@@ -48,20 +50,20 @@ def make_input_event():
     return create
 
 
-@pytest.mark.spec("EVT-001", "EVT-003")
+@pytest.mark.requirement("EVT-001", "EVT-003")
 @pytest.mark.terms("Event", "Input event")
 @pytest.mark.diagram("harness/runtime/session-activation.sequence:admission")
 @pytest.mark.parametrize("kind", ["user", "resume", "model", "tool", "external"])
 def test_all_inputs_are_identified_serializable_events(make_input_event, kind):
     """Given any input kind, when serialized, then preserve its event identity and payload."""
     event = make_input_event(kind)
-    assert isinstance(event, Event)
     assert event.session_id == "session" and event.event_id == "input"
     restored = decode_event(encode_event(event))
-    assert type(restored) is type(event) and restored == event
+    assert restored == event
+    assert restored.session_id == "session" and restored.event_id == "input"
 
 
-@pytest.mark.spec("EVT-001", "RUN-006", "CAL-004", "SES-004")
+@pytest.mark.requirement("EVT-001", "RUN-006", "CAL-004", "SES-004")
 def test_limit_notification_roundtrips_without_completing_or_failing_a_call(tool_session):
     """Given a limit notification, when replayed, then preserve its notice and unchanged Call."""
     from duraagent.harness.domain import Session, TurnLimitReachedEvent
@@ -76,7 +78,7 @@ def test_limit_notification_roundtrips_without_completing_or_failing_a_call(tool
     assert recorded.calls[request.call_id].result is None
 
 
-@pytest.mark.spec("EVT-003", "CAL-004", "SES-004")
+@pytest.mark.requirement("EVT-003", "CAL-004", "SES-004")
 @pytest.mark.diagram("harness/domain/records.class:admission")
 def test_report_event_records_receipt_without_final_completion(tool_session, receipt_time):
     """Given an admitted report, when replayed, then retain receipt without finalizing the Call."""
@@ -103,7 +105,7 @@ def test_report_event_records_receipt_without_final_completion(tool_session, rec
     assert finished.call(request.call_id).result.result == 7
 
 
-@pytest.mark.spec("EVT-003", "CAL-004", "DEP-003")
+@pytest.mark.requirement("EVT-003", "CAL-004", "DEP-003")
 @pytest.mark.diagram("harness/domain/records.class:admission")
 def test_report_receipt_does_not_require_derived_work_to_be_finished(
     tool_session, start_model, finish_model, receipt_time
@@ -140,7 +142,7 @@ def test_report_receipt_does_not_require_derived_work_to_be_finished(
     assert sum(event.event_id == report.event_id for event in completed.history) == 1
 
 
-@pytest.mark.spec("EVT-002", "EVT-003")
+@pytest.mark.requirement("EVT-002", "EVT-003")
 @pytest.mark.parametrize("fault", ["source", "name", "payload"])
 def test_external_input_requires_named_source_and_persistable_payload(fault):
     """Given malformed external input, when constructing its event, then reject it explicitly."""
@@ -154,7 +156,7 @@ def test_external_input_requires_named_source_and_persistable_payload(fault):
         ExternalInputEvent(**fields)
 
 
-@pytest.mark.spec("RUN-010", "CAL-005", "SES-004")
+@pytest.mark.requirement("RUN-010", "CAL-005", "SES-004")
 @pytest.mark.diagram("harness/execution/call-execution.activity:delivery")
 def test_call_identity_is_durable_and_distinct_from_processing_attempts(make_session, tool_session):
     """Given model and tool starts, when replayed, then retain each Session-scoped Call identity."""

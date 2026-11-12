@@ -1,28 +1,25 @@
-"""Shared specification fixtures using Harness contracts only."""
+"""Acceptance fixtures using only the independently installable Harness API."""
 
-from copy import deepcopy
 from datetime import UTC, datetime
 
 import pytest
 
-
-@pytest.fixture
-def altered():
-    def copy_with(value, changes):
-        copied = deepcopy(value)
-        for name, replacement in changes.items():
-            getattr(copied, name)
-            object.__setattr__(copied, name, replacement)
-        return copied
-
-    return copy_with
+from duraagent.harness.domain import (
+    CallStartedEvent,
+    ModelCallRequestEvent,
+    ModelResultEvent,
+    ModelToolCall,
+    Session,
+    SessionChoices,
+    SessionCreatedEvent,
+    UserInputEvent,
+)
+from duraagent.harness.extensions.api import InterceptorBinding, SessionBinding
+from duraagent.harness.runtime import ToolResultSpec
 
 
 @pytest.fixture
 def make_session():
-    from duraagent.harness.domain import Session, SessionChoices, SessionCreatedEvent
-    from duraagent.harness.extensions.api import SessionBinding
-
     def create(*events, session_id="session", config=None, binding=None, metadata=None):
         return Session.replay(
             (
@@ -41,8 +38,6 @@ def make_session():
 
 @pytest.fixture
 def start_model():
-    from duraagent.harness.domain import CallStartedEvent
-
     def start(request):
         return CallStartedEvent(session_id=request.session_id, call_id=request.call_id)
 
@@ -51,8 +46,6 @@ def start_model():
 
 @pytest.fixture
 def finish_model():
-    from duraagent.harness.domain import ModelResultEvent
-
     def result(request, *, content="done", outcome="succeeded", **fields):
         return ModelResultEvent(
             session_id=request.session_id,
@@ -67,14 +60,6 @@ def finish_model():
 
 @pytest.fixture
 def tool_session(make_session, start_model, finish_model):
-    from duraagent.harness.domain import (
-        CallStartedEvent,
-        ModelCallRequestEvent,
-        ModelToolCall,
-        UserInputEvent,
-    )
-    from duraagent.harness.runtime import ToolResultSpec
-
     model = ModelCallRequestEvent(session_id="session")
     session = make_session(
         UserInputEvent(session_id="session", content="Read the value"),
@@ -98,9 +83,6 @@ def tool_session(make_session, start_model, finish_model):
 
 @pytest.fixture
 def policy_session(make_session):
-    from duraagent.harness.domain import ModelCallRequestEvent
-    from duraagent.harness.extensions.api import InterceptorBinding, SessionBinding
-
     request = ModelCallRequestEvent(
         session_id="session", call_id="parent", correlation_id="interaction"
     )
