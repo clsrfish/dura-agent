@@ -49,7 +49,7 @@ decisions and interactions; scenarios demonstrate conformance. The
 | [Service interaction](services/protocol/session-interaction.sequence.puml) | Authentication, resource routing, live Events and transport failures |
 | [`tests/acceptance/`](../../tests/acceptance/) | Observable Harness, Runtime, Service and installed-distribution behavior against delivery criteria |
 | [`tests/architecture/`](../../tests/architecture/) | Package dependency directions |
-| [`tests/packaging/`](../../tests/packaging/) | Workspace and build configuration checks |
+| [`tests/test_workspace.py`](../../tests/test_workspace.py) | Workspace and build configuration checks |
 | [`tests/test_specification.py`](../../tests/test_specification.py) | Static checks for vocabulary, UML and requirement traceability; structural agreement is not behavioral acceptance |
 
 Diagram paths express ownership; filenames express a topic and diagram type:
@@ -1519,7 +1519,7 @@ not establish acceptance.
 | `tests/acceptance/runtime/conftest.py` | Concrete storage and network fixtures, unavailable to sibling suites |
 | `tests/acceptance/test_distribution.py` | Delivered wheel contents, installation, coexistence, independent use and removal |
 | `tests/architecture/` | Package-level import dependency directions |
-| `tests/packaging/` | Workspace and build configuration checks |
+| `tests/test_workspace.py` | Workspace and build configuration checks |
 | `tests/test_specification.py` | Static consistency checks for vocabulary, requirements, public contracts and diagrams |
 | `tests/harness/`, `tests/services/`, `tests/clients/`, `tests/integration/` | Component and integration regressions, including defensive validation of corrupted objects |
 

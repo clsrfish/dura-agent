@@ -9,7 +9,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = ROOT / "docs" / "specs" / "ubiquitous-language.md"
 TESTS = ROOT / "tests"
-EVIDENCE = ("acceptance", "architecture", "packaging")
+EVIDENCE = ("acceptance", "architecture")
 
 
 def vocabulary(text, requirements, *, heading="Ubiquitous language"):
@@ -286,7 +286,7 @@ def evidence():
         for suite in EVIDENCE
         for name, references in scenarios(TESTS / suite).items()
     }
-    cases.update(scenarios(TESTS, files=[Path(__file__).resolve()]))
+    cases.update(scenarios(TESTS, files=[Path(__file__).resolve(), TESTS / "test_workspace.py"]))
     return cases
 
 
