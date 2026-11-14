@@ -1,1 +1,5 @@
-"""Web client package shell; no runtime behavior or public client API yet."""
+"""Independently hosted Web client for the public Service API."""
+
+from .host import create_app, main
+
+__all__ = ["create_app", "main"]

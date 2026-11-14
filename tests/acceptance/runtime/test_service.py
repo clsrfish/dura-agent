@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import sys
 from unittest.mock import AsyncMock
@@ -73,8 +74,11 @@ async def test_host_manages_each_runtime_once_and_cleans_up_partial_startup(
 
 @pytest.mark.requirement("ARC-002", "SVC-003")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:stream")
-async def test_host_shutdown_closes_live_endpoint_subscriptions(make_runtime):
-    """Given an authenticated live subscription, when the host stops, then close its socket."""
+@pytest.mark.parametrize("authenticated", [False, True])
+async def test_host_shutdown_closes_live_endpoint_subscriptions(
+    make_runtime, caplog, authenticated
+):
+    """Given a subscription, when the host stops, then close without a protocol or server error."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     await runtime.create_session(session_id="session")
     async with (
@@ -82,12 +86,14 @@ async def test_host_shutdown_closes_live_endpoint_subscriptions(make_runtime):
         ClientSession() as http,
         http.ws_connect(server.make_url("/v1/runtimes/main/sessions/session/events")) as ws,
     ):
-        await ws.send_json({"type": "authenticate", "token": TOKEN})
-        assert (await ws.receive_json())["type"] == "checkpoint"
+        if authenticated:
+            await ws.send_json({"type": "authenticate", "token": TOKEN})
+            assert (await ws.receive_json())["type"] == "checkpoint"
         async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
             tasks.create_task(server.close())
             message = await ws.receive()
             assert message.type == WSMsgType.CLOSE and ws.close_code == 1001
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
 
 
 @pytest.mark.requirement("MOD-003", "SVC-001", "SVC-002")

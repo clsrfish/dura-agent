@@ -32,6 +32,8 @@ jobs:
           enable-cache: true
       - name: Install locked dependencies
         run: uv sync --locked --python "${{ matrix.python-version }}"
+      - name: Install Chromium and browser system dependencies
+        run: uv run --no-sync playwright install --with-deps chromium
       - name: Check formatting and lint
         run: |
           uv run --no-sync ruff format --check packages tests examples

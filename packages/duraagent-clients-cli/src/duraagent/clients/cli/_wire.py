@@ -36,6 +36,11 @@ MODEL_SCHEMA = object_schema(
     }
 )
 MODELS_SCHEMA = {"type": "array", "items": MODEL_SCHEMA}
+SESSIONS_SCHEMA = {
+    "type": "array",
+    "items": object_schema({"session_id": {"type": "string", "pattern": r"\S"}}),
+    "uniqueItems": True,
+}
 HISTORY_ITEM_SCHEMA = object_schema(
     {"index": {"type": "integer", "minimum": 0}, "recorded_at": TEXT, "event": {"type": "object"}}
 )

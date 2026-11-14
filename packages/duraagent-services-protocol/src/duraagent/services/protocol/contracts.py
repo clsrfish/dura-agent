@@ -105,6 +105,10 @@ class InputReceipt(TypedDict):
     event_id: str
 
 
+class SessionIdentity(TypedDict):
+    session_id: str
+
+
 class SessionResource(TypedDict):
     session_id: str
     version: int

@@ -18,6 +18,7 @@ class SessionExecution <<internal execution>> {
   _observe(entry): void
 }
 class RuntimeStore <<port>> {
+  list_sessions(): tuple[str, ...]
   read_history(session_id): tuple[HistoryEntry, ...]
   pending_inputs(session_id): tuple[Event, ...]
   read_response(session_id, call_id): ToolResponse?

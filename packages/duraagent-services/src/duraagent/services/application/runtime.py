@@ -35,6 +35,7 @@ from duraagent.services.protocol.contracts import (
     ModelResource,
     Outcome,
     RequestError,
+    SessionIdentity,
     SessionResource,
 )
 
@@ -78,6 +79,12 @@ class RuntimeEndpoint:
 
     def __init__(self, runtime: Runtime):
         self._runtime = runtime
+
+    @_operation
+    async def sessions(self) -> list[SessionIdentity]:
+        return [
+            {"session_id": session_id} for session_id in await self._runtime.store.list_sessions()
+        ]
 
     @_operation
     async def models(self) -> list[ModelResource]:

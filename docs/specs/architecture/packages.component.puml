@@ -14,7 +14,7 @@ package "Service\nduraagent.services" as Service <<duraagent-services>> {
   component "Infrastructure adapter\nstorage.sqlite / llm.providers.github_copilot" as Adapter
 }
 component "Client\nduraagent.clients.cli" as CLI <<duraagent-clients-cli>>
-component "Client\nduraagent.clients.web (shell)" as Web <<duraagent-clients-web>>
+component "Client\nduraagent.clients.web" as Web <<duraagent-clients-web>>
 package "Concrete extension" {
   component "Builtin extension\ninquiry / tool approval" as Builtin <<duraagent-harness-extensions-builtin>>
 }
@@ -23,6 +23,7 @@ package "Concrete extension" {
 Host --> Harness : versioned dependency
 Host --> Protocol : versioned dependency
 CLI --> Protocol : versioned dependency
+Web ..> Protocol : consumes public JSON data contracts\nbrowser-owned validation; no Python import
 Adapter --> Harness : implements ports
 ' @contract-end
 ' @contract builtin ARC-005
@@ -30,8 +31,9 @@ Builtin --> Harness : public derivation and execution contracts\nno reverse depe
 ' @contract-end
 
 note bottom of Web
-  Empty shell with no dependencies or entry point.
-  Future interaction uses the Service protocol.
+  Loopback aiohttp host, bundled HTML/CSS/JavaScript.
+  dura-agent-web selects one fixed upstream Service.
+  Discovery, Session/history reads, creation and explicit inputs.
 end note
 legend bottom
   Stereotypes identify the six published distributions; the uv root is development-only.

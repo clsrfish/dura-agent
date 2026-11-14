@@ -16,6 +16,7 @@ from duraagent.clients.cli._wire import (
     INPUT_RECEIPT_SCHEMA,
     MODELS_SCHEMA,
     SESSION_SCHEMA,
+    SESSIONS_SCHEMA,
 )
 from duraagent.clients.cli.transport import Connection, HttpConnection, ServiceError
 from duraagent.services.protocol import RequestError
@@ -187,9 +188,40 @@ async def test_model_catalog_requires_complete_identity_resources(payload):
 
 
 @pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"sessions": []},
+        ["session"],
+        [{}],
+        [{"session_id": None}],
+        [{"session_id": 1}],
+        [{"session_id": ""}],
+        [{"session_id": " \n\t"}],
+        [{"session_id": "session", "state": "idle"}],
+        [{"session_id": "session"}, {"session_id": "session"}],
+    ],
+)
+async def test_session_directory_requires_unique_identity_resources(payload):
+    with pytest.raises(ValidationError):
+        Draft202012Validator(SESSIONS_SCHEMA).validate(payload)
+
+    async def sessions(request):
+        return web.json_response(payload)
+
+    app = web.Application()
+    app.router.add_get("/v1/runtimes/main/sessions", sessions)
+    async with TestServer(app) as server:
+        connection = HttpConnection(str(server.make_url("/")), runtime="main", token="test-token")
+        with pytest.raises(ValidationError):
+            await connection.sessions()
+
+
+@pytest.mark.parametrize(
     ("arguments", "method", "parameters"),
     [
         (["models"], "models", {}),
+        (["sessions"], "sessions", {}),
         (
             ["create", "session", "--model", "github-copilot/openai/model"],
             "create",
@@ -229,7 +261,7 @@ async def test_cli_uses_only_protocol_operations(arguments, method, parameters, 
     connection = Mock(spec_set=Connection)
     response = (
         []
-        if method in {"models", "history"}
+        if method in {"models", "sessions", "history"}
         else snapshot
         if method in {"create", "status"}
         else {"session_id": "session", "event_id": "input", "created": True}

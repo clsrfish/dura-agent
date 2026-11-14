@@ -17,6 +17,7 @@ from duraagent.services.protocol import (
     Outcome,
     RequestError,
     RequestErrorCode,
+    SessionIdentity,
     SessionResource,
 )
 
@@ -26,6 +27,7 @@ from ._wire import (
     INPUT_RECEIPT_SCHEMA,
     MODELS_SCHEMA,
     SESSION_SCHEMA,
+    SESSIONS_SCHEMA,
     load_json,
 )
 
@@ -34,6 +36,8 @@ class Connection(Protocol):
     """Client-side access to Service operations using transport-independent input/output data."""
 
     async def models(self) -> list[ModelResource]: ...
+
+    async def sessions(self) -> list[SessionIdentity]: ...
 
     async def create(
         self,
@@ -118,6 +122,12 @@ class HttpConnection:
         return cast(
             list[ModelResource],
             await self._request("GET", self._runtime_url + "/models", schema=MODELS_SCHEMA),
+        )
+
+    async def sessions(self) -> list[SessionIdentity]:
+        return cast(
+            list[SessionIdentity],
+            await self._request("GET", self._root, schema=SESSIONS_SCHEMA),
         )
 
     async def _request(self, method: str, url: str, *, body=None, schema=SESSION_SCHEMA):

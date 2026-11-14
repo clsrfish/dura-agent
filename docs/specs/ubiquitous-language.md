@@ -18,7 +18,9 @@ Network transport is outside the Harness, not outside the product. Performance,
 distributed scheduling, compression algorithms and billing remain outside this
 baseline. The Service transport section defines the v1 REST resources, shared-host
 authentication and live committed-Event subscriptions. It is a local,
-single-authority service baseline, not a multi-tenant deployment or a web/desktop UI.
+single-authority service baseline, not a multi-tenant deployment. A separately
+installed local Web client provides browsing and explicit Session inputs under
+WEB-001–WEB-009; desktop UI is outside this baseline.
 
 ## Reading the specification
 
@@ -30,7 +32,7 @@ decisions and interactions; scenarios demonstrate conformance. The
 | --- | --- |
 | This document | Definitions, ownership, invariants and required behavior |
 | [Logical architecture](architecture/layers.component.puml) | Product ownership and abstract dependency directions, without selected implementations |
-| [Current package composition](architecture/packages.component.puml) | Distribution dependencies, concrete adapters and the Web shell |
+| [Current package composition](architecture/packages.component.puml) | Distribution dependencies, concrete adapters and the local Web client |
 | [Domain entities](harness/domain/model.class.puml) | Session ownership, independent ModelCall/ToolCall and derivation relationships |
 | [Domain records](harness/domain/records.class.puml) | Session facts, reports, attempts, requests, starts and final results |
 | [Call state machine](harness/domain/call.state.puml) | Call status, derived blocking and mandatory final results |
@@ -47,6 +49,7 @@ decisions and interactions; scenarios demonstrate conformance. The
 | [Extension composition](harness/extensions/composition.activity.puml) | Resolve, validate and assemble capabilities without executing Calls |
 | [Builtin tool approval](extensions/builtin/tool-approval.sequence.puml) | Concrete inquiry-based approval using the generic mechanisms |
 | [Service interaction](services/protocol/session-interaction.sequence.puml) | Authentication, resource routing, live Events and transport failures |
+| [Web browsing and inputs](clients/web/browse.sequence.puml) | Independent local client, explicit input admission/retry and page-owned authority/selection |
 | [`tests/acceptance/`](../../tests/acceptance/) | Observable Harness, Runtime, Service and installed-distribution behavior against delivery criteria |
 | [`tests/architecture/`](../../tests/architecture/) | Package dependency directions |
 | [`tests/test_workspace.py`](../../tests/test_workspace.py) | Workspace and build configuration checks |
@@ -723,7 +726,7 @@ marker alongside the separate extension interface vocabulary.
 | ModelInput | Execution-side input projected from accepted Session facts for one Model Call; carries bounded history or a local prompt, settings and tools. Reconstructible, not a persisted domain record. | MOD-001, MOD-002 |
 | Provider | External-model port exposing available models and executing prepared input with stable Session/Call identity; it neither reads the aggregate nor derives work. | MOD-002, MOD-003, RUN-010 |
 | ModelDescriptor | Available model coordinates and canonical selector, separating configured provider instance identity from adapter type; not domain state. | MOD-003 |
-| RuntimeStore | Harness execution port extending Session history with durable input, turn accounting, report staging and fenced atomic commitment. | RUN-002, RUN-006 |
+| RuntimeStore | Harness storage port extending Session history with a persisted identity directory, durable input, turn accounting, report staging and fenced atomic commitment. | RUN-002, RUN-006, SVC-006 |
 | TurnState | Durable turn identity, charged attempt count, in-flight Call identity and exhaustion; not a domain Session status. | RUN-006 |
 | StagedResult | Durable definitive Report paired with the input acknowledgement handle consumed by final commitment. | RUN-002 |
 | Report | Model output or a Tool response supplied to result processing; distinct from an accepted Final result. | RUN-002 |
@@ -1180,8 +1183,10 @@ not production contracts. Concrete store selection belongs to
 | duraagent.services.testing.create_store | Select the real persistence adapter outside the Harness for its contract suite | harness/execution/call-execution.activity:after |
 | duraagent.services.bootstrap.create_app | Compose authenticated transports, mount endpoints and manage initialized Runtime lifetimes | services/protocol/session-interaction.sequence:routing |
 | duraagent.services.protocol.RequestError | Expected Service request rejection, distinct from an execution outcome or internal fault | services/protocol/session-interaction.sequence:rest |
+| duraagent.services.protocol.SessionIdentity | Persisted Session identity without reconstructed state or presentation metadata | services/protocol/session-interaction.sequence:discovery |
 | duraagent.clients.cli.transport.HttpConnection | Client implementation of REST operations and live Event subscriptions | services/protocol/session-interaction.sequence:rest |
 | duraagent.clients.cli.transport.ServiceError | Explicit transport failure, never a successful agent result | services/protocol/session-interaction.sequence:failure |
+| duraagent.clients.web.create_app | Compose the independent local Web host and explicitly mapped upstream transport | clients/web/browse.sequence:read |
 
 ### Record and transition surface
 
@@ -1292,6 +1297,7 @@ and `event`. `RuntimeStore` extends that port; `ToolExecutions` records effect e
 | Operations | Contract |
 | --- | --- |
 | `create_session(event=...)` | Return whether creation won atomically (RUN-008) |
+| `list_sessions()` | Return all persisted Session IDs as a unique tuple in ascending, case-sensitive lexical order, without replay or activation (SVC-006) |
 | `read_snapshot` | Coherent `SessionSnapshot(history, pending_inputs)` (RUN-009) |
 | `enqueue(item=...)`, `pending_inputs`, `read_response` | Atomic history admission, pending disposition and readiness; report payload access (RUN-001, RUN-007) |
 | `stage_result(response=...)`, `staged_result` | Admit a report once, then retain its pending acknowledgement handle (RUN-002) |
@@ -1353,8 +1359,9 @@ selection, presentation order, a recommended model or client interaction policy.
 All Session paths below start with `/v1/runtimes/{runtime}/sessions`. Path identifiers are
 URL-encoded strings. POST bodies MUST be finite JSON objects with the declared
 fields; unknown fields, duplicate keys and wrong types are rejected before Harness
-admission. Creation and inspection return `SessionResource`; input submission
-returns `InputReceipt`; history returns `HistoryItem[]`.
+admission. Collection discovery returns `SessionIdentity[]`; creation and inspection
+return `SessionResource`; input submission returns `InputReceipt`; history returns
+`HistoryItem[]`.
 Service input/output types are in `duraagent.services.protocol`. HTTP body schemas
 belong to the endpoints; JSON decoding and response schemas belong to each
 transport adapter, not to the shared input/output package.
@@ -1377,6 +1384,7 @@ model invocation, tool execution or idle boundary.
 
 | Method and suffix | Body | Result |
 | --- | --- | --- |
+| `GET` collection (no trailing slash) | None | 200, persisted `SessionIdentity[]` ordered by `session_id` (SVC-006) |
 | `POST` collection (no trailing slash) | `session_id`, `model`; optional `system_prompt`, `reasoning_effort` | 201, strict creation |
 | `GET /{session_id}` | None | 200, coherent state inspection |
 | `GET /{session_id}/history` | None | 200, all accepted Events with zero-based `index`, `recorded_at`, `event` |
@@ -1474,6 +1482,299 @@ This is one trusted host authority with access to all configured Runtimes, not
 per-user or per-Session authorization. Remote deployment, TLS termination,
 multi-user identity and cross-origin UI hosting require a separate deployment
 policy; the baseline does not claim to implement them.
+
+### SVC-006 — Persisted Session identity discovery
+
+`GET /v1/runtimes/{runtime}/sessions` returns every Session identity persisted in
+the selected Runtime's store as `SessionIdentity[]`. Each item contains exactly
+`session_id: str`; an empty store returns `[]`. IDs appear once, in ascending,
+case-sensitive lexical (Unicode code point) order, without locale collation or
+normalization. A successful creation is visible to subsequent queries.
+The directory includes idle Sessions, Sessions whose current work segment has
+settled, Sessions waiting for external tool input and Sessions with pending work.
+It survives reopening the store and Runtime; it is neither the pending-work queue
+nor the resident activation set.
+
+The application queries `RuntimeStore.list_sessions()` directly. Discovery MUST
+NOT reconstruct Sessions, require matching execution bindings, query model catalogs,
+invoke providers/tools, activate work, acquire execution authority, admit inputs or
+change history or processing dispositions. Normal host-owned activation remains
+independent of this read. Different stores have separate directories; Runtimes
+deliberately sharing one store see the same persisted identities.
+
+The operation uses the existing authentication-before-lookup and error boundary:
+401 for absent/invalid authority, 404 `runtime_not_found` for an unknown Runtime,
+and logged HTTP 500 `internal_error` for unexpected storage failures. Failures MUST
+NOT be converted to an empty directory. The response has no state summary, title,
+pagination, search, archive/delete semantics or client presentation policy.
+
+Client `Connection.sessions()` and `HttpConnection.sessions()` return the same
+identity list. `dura-agent --runtime NAME sessions` prints this JSON array on stdout
+and exits 0 on success; request, transport and response-validation failures use
+stderr and exit 1 without success output. The CLI needs no Harness or local store.
+
+## Local Web client
+
+### WEB-001 — Independently installed browsing entry
+
+`duraagent-clients-web` MUST install and run independently of the Harness,
+Service implementation and CLI, including all browser assets in its wheel.
+`dura-agent-web` and `python -m duraagent.clients.web` start the same local client
+host, using aiohttp and bundled HTML/CSS/JavaScript without a Node build or CDN.
+Defaults are `127.0.0.1:8766` and upstream `http://127.0.0.1:8765`.
+The Service MUST NOT import, mount or install this client.
+
+The browser MUST let a user connect with an existing Service token, discover and
+select a Runtime, discover its saved Sessions, and inspect a selected
+`SessionResource` plus ordered `HistoryItem[]`. Refresh reloads discovery and
+selected resources; disconnect clears local connection and presentation state.
+The directory may be empty. History MUST retain every received event, including
+unrecognized types, with position, recorded time, available type/identity and
+expandable original JSON. Presentation MUST NOT invent a domain Session state or
+collapse history to a latest answer. Resource and history are separate reads and
+MUST NOT be presented as one atomic snapshot. Labels, keyboard-operable controls,
+announced loading/error state and a narrow-screen layout MUST support basic access.
+
+### WEB-002 — Fixed operation transport and transient authority
+
+The Web-owned host MUST bind only to loopback, selecting a single HTTP(S) upstream
+origin at startup through `--service-url`. Upstream credentials, paths, query and
+fragments are not configuration inputs. Client-owned local GET resources
+`/api/runtimes`, `/api/models?runtime=...`, `/api/sessions?runtime=...`,
+`/api/session?runtime=...&session=...` and
+`/api/history?runtime=...&session=...` forward only their corresponding public
+Service GET resources. Local POST operations `/api/create?runtime=...`,
+`/api/send?runtime=...&session=...`, `/api/resume?runtime=...&session=...` and
+`/api/answer?runtime=...&session=...&call=...` forward only to public Session
+creation, messages, continuations and the selected Call's `/receipts`, respectively.
+The host MUST distinguish GET discovery from POST creation on the same upstream
+Sessions path. Runtime, Session and Call identities MUST be individually path encoded,
+preserving slash, Unicode, percent and dot-only identities.
+Extra/duplicate parameters, arbitrary URLs, non-allowlisted methods/operations,
+generic event submissions MUST NOT be forwarded. Call receipts accept exactly
+`outcome` (`succeeded` or `failed`) and `result` (finite JSON), never `input_id`.
+The sole live route is
+GET WebSocket `/api/events?runtime=...&session=...`, mapped to the selected
+Session's public `/events` subscription, with no arbitrary target or query.
+Writes MUST use uncompressed `application/json` objects within the 1 MiB request
+bound, with the public operation's allowed/required fields and primitive types;
+duplicate keys, malformed JSON and extra fields MUST fail before forwarding.
+The Service remains authoritative for semantic validation.
+
+The Service token MUST exist only in page memory, per-request Authorization
+headers and the first WebSocket authentication frame: no browser storage, cookies, URL, file persistence, server-rendered token
+or access logging. Connect clears the input field; disconnect/reload discards the
+token. Shared transport connections MUST NOT store default authority or cookies
+that leak between browser clients. Redirects MUST be rejected without sending
+the token to their destination. Cross-origin browser requests and non-loopback
+Host headers MUST be rejected, without adding broad Service CORS.
+All external content MUST render as text, never executable HTML.
+
+This is a trusted local single-authority client, not remote hosting or multi-user
+authorization. The Web process sees forwarded credentials, and the token still
+grants full Service authority. Operators MUST trust that process and upstream;
+remote upstreams require HTTPS to protect tokens in transit.
+
+### WEB-003 — Explicit failure and obsolete-read isolation
+
+The browser MUST distinguish loading, empty, unauthorized, unavailable and invalid
+response states. Network, upstream, authentication, malformed resource and
+noncontiguous history errors MUST NOT appear as successful empty data.
+Unauthorized reads clear authority and require a new connection. Reads exceeding
+the 15-second upstream deadline or 16 MiB response bound MUST fail explicitly,
+not silently truncate history.
+
+Runtime/Session changes, refresh and disconnect MUST invalidate outstanding reads.
+Older success or failure results MUST NOT replace current selection, restore
+disconnected data or clear a newer connection. The page MUST clear the previous
+resource while loading and publish detail only after both selected reads succeed.
+Only the selected Session identity may be rendered. Unknown event payloads remain
+visible; response validation belongs to the Web client, not Service protocol types.
+
+### WEB-004 — Model discovery and explicit Session inputs
+
+Selecting a Runtime MUST expose its advertised `ModelResource[]` independently of
+saved-Session browsing. Creation uses the exact selected `ModelResource.name`,
+not a client-constructed selector. Empty, failed or malformed model discovery
+MUST be explicit and MUST NOT invent an available model. The creation form
+requires nonblank Session ID, model and system prompt; optional reasoning effort
+is free text, omitted when blank, with no client capability enum or invented default.
+A successful creation refreshes discovery and selects that Session only if the
+user has not moved to another selection or connection meanwhile.
+`session_exists` is a rejection, never successful creation or permission to overwrite.
+
+The selected Session supports user-message submission and explicit Resume.
+`InputReceipt` confirms only durable input admission; `created=false` identifies
+an already admitted input, not a second execution. Success MAY trigger a resource/
+history read, but failure of that read MUST NOT change admission into write failure.
+Overlapping post-admission and manual refresh reads MUST restore both discovery
+controls and the selected resource on success, never leave a ready view with
+disabled loading placeholders.
+Manual refresh remains available alongside WEB-006 live observation; there is no history polling.
+Browsing, refreshing and turn-limit notifications MUST NOT trigger Resume.
+
+### WEB-005 — Immutable write identity and uncertain outcomes
+
+Each logical message or Resume MUST generate one `input_id` before sending.
+The Runtime, Session and payload of a write MUST be captured independently of
+mutable selection/read state. Pending writes disable duplicate submission for
+that target. Refresh and target changes MUST NOT rewrite or automatically replay
+the request. Late results MUST NOT replace another target's receipt/draft or
+select a created Session over a newer user selection.
+
+Definitive structured 4xx rejections retain the original request and draft.
+A retry rejection describes that attempt only and MUST NOT clear unresolved
+admission uncertainty from an earlier attempt of the same logical request.
+The page MUST retain and show that uncertainty separately from the latest
+attempt's rejection, including through disconnect/reconnect. Until an authoritative
+receipt resolves it, editing as new input still requires duplication confirmation.
+Lost connections, timeouts, 5xx replies and invalid/mismatched success responses
+MUST be shown as **result unknown**, since admission may already have occurred.
+Explicit retry MUST reuse the original operation, target, payload and `input_id`;
+editing as a new input is a distinct action, with an explicit duplication warning
+and confirmation when discarding an uncertain input's retry identity.
+Creation has no input ID; retrying it MUST preserve the payload and MUST NOT treat
+an existing Session conflict as evidence that the earlier creation succeeded.
+No write retry is automatic.
+
+Disconnect clears authority and displayed content, marks pending writes unknown,
+and MUST NOT imply server-side cancellation. Target-scoped drafts and original
+requests remain only in page memory for explicit reconnect/reselection/retry;
+reload discards them. Late pre-disconnect replies MUST NOT resolve these requests
+or alter a newer connection. This is not a persistent outbox.
+
+### WEB-006 — Read-only live observation and gap-free catch-up
+
+Selecting a Session MUST authenticate a read-only stream and validate its initial
+checkpoint before requesting full history. New stream facts MUST be buffered
+while catch-up reads complete, then merged by contiguous zero-based index.
+The history snapshot MUST cover the initial checkpoint (including `-1` for an
+empty tail); it may lead or lag later live delivery. Identical overlap MUST be
+deduplicated, conflicting overlap MUST fail, and history behind the initial
+checkpoint MUST NOT be accepted as caught up. Events before readiness,
+noncontiguous events, regressing/repeated/jumping batch checkpoints, invalid
+shapes, non-text frames and unknown envelopes MUST fail explicitly.
+Unknown event payloads MUST remain original inspectable JSON, not domain objects.
+
+New facts MUST become visible without manual refresh. Each stream batch MAY
+trigger a public Session-resource GET; concurrent refreshes MUST be coalesced,
+not rebuilt from event interpretations. Resource and history remain separate
+snapshots. A healthy idle stream MUST NOT cause periodic history GETs.
+Observation connection states connecting/live/reconnecting/stopped/error MUST
+remain distinct from domain Call status and input receipt status.
+
+Transient disconnects MAY retry only observation, with bounded backoff and a
+finite retry budget. Every reconnect MUST resubscribe before full-history catch-up
+to include offline facts, without regressing or replacing already observed facts.
+The current target's observed-fact baseline MUST survive socket retirement and
+retry-budget resets. Explicit reconnect, full Refresh, post-admission rereads and
+static snapshot reads MUST validate that baseline too; none may replace or drop
+its established prefix. Changing selection or disconnecting clears the baseline.
+Authentication/malformed-stream failures MUST stop
+automatic retries; explicit reconnect and full Refresh remain available.
+If streaming transport remains unavailable during explicit Refresh, a one-shot
+REST snapshot MAY be displayed with the stream error and an explicit lack of live
+coverage. Such a read MUST NOT claim caught-up/live status or become polling.
+Stopping observation, switching selection, refreshing, disconnecting and page
+exit MUST retire obsolete sockets, timers and reads. Late callbacks MUST NOT
+revive old targets, clear drafts/receipts, resubmit inputs or Resume execution.
+User-requested observation stop MUST survive late successful write receipts and
+their full catalog refresh. Such receipts still resolve admission and MAY trigger
+a one-shot snapshot, but MUST NOT silently reopen a subscription. Only explicit
+Reconnect/Refresh or a new selection enables observation again.
+Last displayed facts after stream failure MUST be identified as potentially stale.
+
+The loopback host MUST enforce existing Host/Origin checks and exact identity
+query/method rules. Authentication is one exact first JSON frame within five
+seconds, bounded to 64 KiB; no token in URL/subprotocol/cookie/log.
+Additional application messages MUST NOT be forwarded. Redirects MUST be blocked
+before a second handshake or token forwarding. Host subscription concurrency is
+bounded to eight with a separate HTTP pool; upstream handshakes and forwarding
+writes are bounded to five seconds, frames to 1 MiB. Healthy streams MUST NOT
+inherit the HTTP total deadline. Either peer's closure, cancellation or host
+shutdown MUST close the paired connection and retire relay tasks.
+The browser bounds initial/batch checkpoint waits to ten seconds and both
+catch-up buffers and uncheckpointed batches to 4,096 facts / 8 MiB, failing
+explicitly on overflow. Automatic reconnect permits at most five retries,
+delayed 0.5/1/2/4/8 seconds, per explicit observation cycle.
+
+### WEB-007 — Public-fact inquiry answers and builtin approval boundary
+
+The Web client MUST recognize answerable builtin `inquire` Calls only from
+version-1 public request/start facts: tool kind, executing status, matching
+Session/Call identities, a declared start/result specification, text prompt,
+and no final result. Duplicate or inconsistent identities and unsupported
+encodings/schemas MUST NOT generate a new-answer form; the original facts remain
+inspectable. Question wording and `waiting` alone MUST NOT infer answerability
+or approval permission. Available structured origin/parent information MUST be
+displayed as text along with the inquiry Call identity and question.
+
+The user MUST be able to submit a text string or an explicit JSON value,
+including real boolean true/false distinct from their string spellings.
+Malformed/non-finite JSON and integers outside the browser's exact range MUST
+fail explicitly. The browser wraps the answer as `{answer: value}` with outcome
+`succeeded`, targeting only the inquiry Call's existing receipt endpoint.
+It MUST NOT submit a final result to the guarded parent or bypass its builtin
+hook. Only that hook interprets an approval inquiry result and permits/rejects
+the original tool. No client presentation fields belong in Service contracts.
+
+### WEB-008 — Stable per-Call drafts and receipt retry semantics
+
+Each answer MUST capture immutable Runtime/Session/Call/outcome/result and
+prevent double submission. Call receipts have no client `input_id`; the
+Service-generated receipt event ID MUST be nonblank and the receipt Session
+must match the captured target. Explicit retry reuses the same Call and full
+payload, relying on Service result deduplication rather than a new event identity.
+Receipt admission MUST NOT be presented as approval permission or completion.
+Conflicting, foreign and stale answers MUST be rejected without overwriting facts.
+
+The existing unknown-outcome and obsolete-reply rules apply to answers too.
+Later 4xx responses MUST NOT clear an earlier unknown; only an authoritative
+receipt resolves it. Disappearance/retirement of a Call or another client's
+result MUST NOT imply that the local draft was submitted. Pending/unknown
+originals and explicit retry MUST survive disappearance from current resources.
+Unknown answers remain immutable; editing is allowed only after definitive
+rejection without prior uncertainty and only for a currently answerable Call.
+
+Live resource updates MUST preserve each pending Call's draft, mode and focus.
+Same-target background write-follow-up refreshes MUST retain the editing DOM,
+cursor and ability to type throughout the read window, not hide and later
+refocus it. New-answer submission MUST remain gated until the refreshed resource
+confirms answerability; selection/authority changes MUST still retire old controls.
+Final results or retirement MUST hide new-answer controls without losing
+original submission status. Multiple Calls and Runtime/Session selections have
+independent drafts/attempts. Disconnect clears authority/display and marks pending
+answers unknown; same-page reconnect/reselection restores originals, while reload
+discards them. No persistent outbox or automatic retry is introduced.
+Successful answers refresh the full catalog and selected resources, respecting
+user-stopped observation and the existing observed-history prefix invariant.
+
+### WEB-009 — Installed local delivery and process recovery
+
+The local product MUST be usable from built wheels outside the checkout, with
+Service and builtin installed separately from the CLI/Web client environment.
+Client environments MUST NOT require Harness or Service implementation packages.
+The repository entry guide MUST describe source development, clean local-wheel
+installation, separate host startup, model discovery and shutdown/recovery without
+assuming a published package, bundled example module or test-only production mode.
+API authority and model-provider login MUST be distinguished.
+
+Acceptance MUST drive installed Web assets in a real browser and an independently
+invoked CLI against a Service subprocess. Deterministic test-only Provider/tool
+composition through public host APIs controls external conditions; it MUST NOT
+stand in for live model-provider authentication or access verification.
+Replacing the Service process with the same storage and capability binding MUST
+preserve pending builtin approval and completed execution facts. The guarded tool
+MUST NOT execute before approval, and completed effects MUST NOT repeat after
+restart. Automatic live reconnection and explicit reconnection after the retry
+budget is exhausted MUST restore an ordered, consistent observed prefix. CLI
+history and browser history MUST agree after catch-up.
+
+Restarting Web and reloading the page MUST require re-entering the API token;
+page-memory drafts and retry identities do not survive reload. Reconnecting with
+authority MUST discover saved Sessions and their durable history. Restarting only
+the Web process does not clear an already loaded page's memory. Process acceptance
+MUST clean up its own hosts and report startup/exit failures without logging tokens.
 
 ## Executable acceptance and change discipline
 

@@ -219,10 +219,14 @@ def test_protocol_and_cli_install_without_harness_or_server(wheels, environment)
         environment,
         """
 from importlib.util import find_spec
-from duraagent.services.protocol import CreateSessionInput, InputReceipt, RequestError
+from duraagent.services.protocol import (
+    CreateSessionInput, InputReceipt, RequestError, SessionIdentity,
+)
 request: CreateSessionInput = {"session_id": "session", "model": "provider/vendor/model"}
 receipt: InputReceipt = {"session_id": request["session_id"], "event_id": "input", "created": True}
 assert receipt["session_id"] == "session"
+identity: SessionIdentity = {"session_id": "session"}
+assert identity == {"session_id": request["session_id"]}
 assert RequestError(code="invalid_request", message="bad").as_dict()["code"] == "invalid_request"
 assert find_spec("duraagent.harness") is None
 assert find_spec("duraagent.services.application") is None
@@ -239,6 +243,8 @@ from importlib.util import find_spec
 from duraagent.clients.cli import parser
 from duraagent.clients.cli.transport import HttpConnection
 assert parser().parse_args(["status", "demo"]).session == "demo"
+assert parser().parse_args(["--runtime", "research", "sessions"]).command == "sessions"
+assert callable(HttpConnection.sessions)
 assert find_spec("duraagent.harness") is None
 assert find_spec("duraagent.services.application") is None
 assert find_spec("litellm") is None
@@ -309,3 +315,36 @@ assert callable(ExtensionRegistry)
 assert find_spec("duraagent.harness.extensions.builtin") is None
 """,
     )
+
+
+@pytest.mark.requirement("ARC-003", "ARC-004", "WEB-001")
+@pytest.mark.architecture("Client")
+@pytest.mark.diagram(
+    "architecture/packages.component:dependencies", "clients/web/browse.sequence:read"
+)
+def test_web_installs_with_assets_and_runs_without_harness_service_or_cli(wheels, environment):
+    """Given the Web wheel, when installed independently, then its entry and local assets work."""
+    install(environment, wheels, "duraagent-clients-web")
+    inspect(
+        environment,
+        """
+import asyncio
+from importlib.metadata import distributions
+from importlib.util import find_spec
+from aiohttp import ClientSession
+from aiohttp.test_utils import TestServer
+from duraagent.clients.web import create_app
+assert {item.metadata["Name"] for item in distributions()
+        if item.metadata["Name"].startswith("duraagent-")} == {"duraagent-clients-web"}
+assert find_spec("duraagent.harness") is None
+assert find_spec("duraagent.services") is None
+assert find_spec("duraagent.clients.cli") is None
+async def check():
+    async with TestServer(create_app()) as host, ClientSession() as http:
+        for path in ("/", "/assets/app.js", "/assets/style.css"):
+            async with http.get(host.make_url(path)) as response:
+                assert response.status == 200 and await response.read()
+asyncio.run(check())
+""",
+    )
+    run(str(environment), "-I", "-m", "duraagent.clients.web", "--help", cwd=environment.parent)

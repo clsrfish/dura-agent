@@ -38,6 +38,9 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser(
         "models", help="Query models available from the selected Runtime's provider"
     )
+    commands.add_parser(
+        "sessions", help="List persisted Session identities in the selected Runtime"
+    )
     create = commands.add_parser("create", help="Create a Session with fixed model choices")
     create.add_argument("session")
     create.add_argument("--model", required=True, type=_model_name)
@@ -74,6 +77,9 @@ async def execute(args: argparse.Namespace, connection: Connection) -> int:
     """Use a selected protocol endpoint; no core ownership or permanent binding."""
     if args.command == "models":
         _print(await connection.models())
+        return 0
+    if args.command == "sessions":
+        _print(await connection.sessions())
         return 0
     if args.command == "history":
         _print(await connection.history(session_id=args.session))

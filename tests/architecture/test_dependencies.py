@@ -11,6 +11,7 @@ HARNESS = PACKAGES / "duraagent-harness" / "src" / "duraagent" / "harness"
 SERVICE = PACKAGES / "duraagent-services" / "src" / "duraagent" / "services"
 PROTOCOL = PACKAGES / "duraagent-services-protocol" / "src" / "duraagent" / "services" / "protocol"
 CLIENT = PACKAGES / "duraagent-clients-cli" / "src" / "duraagent" / "clients" / "cli"
+WEB = PACKAGES / "duraagent-clients-web" / "src" / "duraagent" / "clients" / "web"
 ACCEPTANCE = Path(__file__).parents[1] / "acceptance"
 
 
@@ -213,6 +214,7 @@ def test_service_application_is_independent_of_interfaces_and_concrete_adapters(
     ("root", "package"),
     [
         (CLIENT, "duraagent.clients.cli"),
+        (WEB, "duraagent.clients.web"),
         (ACCEPTANCE.parent / "clients", "tests.clients"),
     ],
 )
@@ -235,6 +237,15 @@ def test_clients_do_not_depend_on_harness_or_service_implementation_objects(root
     }
     forbidden = {path: names for path, names in forbidden.items() if names}
     assert not forbidden, f"Clients bypass the Service protocol boundary: {forbidden}"
+
+
+@pytest.mark.requirement("ARC-003")
+def test_web_does_not_depend_on_the_cli_client():
+    """Given Web imports, when checked, then it owns transport without using CLI internals."""
+    imports = dependencies(WEB, "duraagent.clients.web")
+    assert not any(
+        within(name, "duraagent.clients.cli") for names in imports.values() for name in names
+    )
 
 
 @pytest.mark.requirement("GOV-001")

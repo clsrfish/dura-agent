@@ -15,6 +15,7 @@ from ..application.runtime import RuntimeEndpoint
 
 logger = logging.getLogger(__name__)
 PREFIX = "/v1/runtimes/{runtime}/sessions"
+_CLOSED_MESSAGES = {WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED, WSMsgType.ERROR}
 
 
 def _load_json(text: str) -> Any:
@@ -77,6 +78,7 @@ class Endpoints:
         return [
             web.get("/v1/runtimes", self.list_runtimes),
             web.get("/v1/runtimes/{runtime}/models", self.operate, name="models"),
+            web.get(PREFIX, self.operate, name="sessions"),
             web.post(PREFIX, self.operate, name="create"),
             web.get(PREFIX + "/{session_id}", self.operate, name="status"),
             web.get(PREFIX + "/{session_id}/history", self.operate, name="history"),
@@ -131,6 +133,8 @@ class Endpoints:
         try:
             try:
                 message = await asyncio.wait_for(ws.receive(), timeout=5)
+                if message.type in _CLOSED_MESSAGES:
+                    return ws
                 credentials = _load_json(message.data) if message.type == WSMsgType.TEXT else None
             except (TimeoutError, ValueError):
                 credentials = None
@@ -173,7 +177,7 @@ class Endpoints:
                 except TimeoutError:
                     history = await read_history()
                     continue
-                if message.type in {WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR}:
+                if message.type in _CLOSED_MESSAGES:
                     break
                 raise RequestError(code="invalid_request", message="Subscription is read-only")
         except RequestError as error:

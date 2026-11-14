@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DuraAgent · Sessions</title>
+  <link rel="stylesheet" href="/assets/style.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <div><h1>DuraAgent <span>Sessions</span></h1><p>Create Sessions, submit inputs and inspect their complete history.</p></div>
+    <span class="badge">Local client</span>
+  </header>
+  <main>
+    <section aria-label="Connection" class="connection">
+      <form id="connect-form">
+        <label for="token">Service token</label>
+        <div class="row"><input id="token" type="password" autocomplete="off" required spellcheck="false">
+          <button id="connect" type="submit">Connect</button>
+          <button id="disconnect" type="button" disabled>Disconnect</button>
+        </div>
+      </form>
+      <p class="hint">Token stays in this page's memory only. Disconnect or reload to clear it. Use only a trusted local Web host.</p>
+    </section>
+    <p id="status" role="status" aria-live="polite" data-state="disconnected">Disconnected. Enter a Service token.</p>
+    <p class="hint">Writes are not cancelled by switching or disconnecting. Unresolved requests and drafts stay only in this page's memory; reconnect and select the original target to inspect or retry them. Reload discards them.</p>
+    <div class="layout">
+      <aside aria-label="Resource selection">
+        <label for="runtime">Runtime</label>
+        <select id="runtime" disabled><option value="">Select a Runtime</option></select>
+        <label for="session">Saved Session</label>
+        <select id="session" disabled><option value="">Select a Session</option></select>
+        <button id="refresh" type="button" disabled>Refresh</button>
+        <p class="hint">Refresh reloads the directory and selected resources. It never starts or resumes work.</p>
+        <p id="stream-status" aria-live="polite" data-state="stopped">stopped: Select a Session to observe new facts.</p>
+        <button id="reconnect" type="button" disabled>Reconnect observation</button>
+        <button id="stop-stream" type="button" disabled>Stop observation</button>
+        <section id="create-panel" hidden aria-label="Create Session">
+          <h2>Create Session</h2>
+          <p id="model-status" aria-live="polite"></p>
+          <form id="create-form">
+            <label for="new-session">New Session ID</label>
+            <input id="new-session" required>
+            <label for="model">Model</label>
+            <select id="model" required disabled></select>
+            <label for="system-prompt">System prompt</label>
+            <textarea id="system-prompt" rows="3" required></textarea>
+            <label for="reasoning">Reasoning effort (optional)</label>
+            <input id="reasoning">
+            <p class="hint">Use a value supported by your Service/model; blank leaves it unspecified.</p>
+            <button id="create" type="submit">Create Session</button>
+          </form>
+          <p id="create-status" aria-live="polite"></p>
+          <pre id="create-payload" hidden></pre>
+          <button id="retry-create" type="button" hidden>Retry original creation</button>
+          <button id="edit-create" type="button" hidden>Edit creation</button>
+        </section>
+      </aside>
+      <section id="content" aria-label="Selected Session" aria-busy="false">
+        <h2 id="selected">No Session selected</h2>
+        <p id="empty">Connect to browse saved work.</p>
+        <section id="input-panel" hidden aria-label="Session input">
+          <h3 id="input-target"></h3>
+          <form id="message-form">
+            <label for="message">User message</label>
+            <textarea id="message" rows="4" required></textarea>
+            <div class="row">
+              <button id="send" type="submit">Send message</button>
+              <button id="resume" type="button">Resume</button>
+            </div>
+          </form>
+          <p class="hint">A receipt confirms admission, not execution completion. Resume is explicit; reaching a turn limit never resumes automatically.</p>
+          <p id="input-status" aria-live="polite"></p>
+          <pre id="input-payload" hidden></pre>
+          <button id="retry-input" type="button" hidden>Retry original input</button>
+          <button id="edit-input" type="button" hidden>Edit as new input</button>
+          <p id="new-input-warning" class="hint" hidden>A new input uses a new ID and may duplicate an earlier uncertain input. Retry original input instead to preserve its identity.</p>
+        </section>
+        <section id="inquiry-panel" hidden aria-label="Inquiry answers">
+          <h3>Inquiry answers</h3>
+          <p class="hint">Answer the inquiry Call, never its parent. Text mode sends a string; JSON mode can send boolean true or false. Only the Service's builtin approval rule decides whether a guarded tool runs.</p>
+          <p id="inquiry-notice"></p>
+          <div id="inquiries"></div>
+        </section>
+        <div id="resource" hidden>
+          <h3>Session resource</h3>
+          <p>Public configuration, version, metadata, pending inputs and current-work Calls.</p>
+          <pre id="snapshot"></pre>
+          <h3>History <span id="count"></span></h3>
+          <p class="hint">Ordered by accepted position. Resource and history are separate reads, not an atomic pair.</p>
+          <ol id="history"></ol>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

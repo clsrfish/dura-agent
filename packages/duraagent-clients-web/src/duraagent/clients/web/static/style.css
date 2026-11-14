@@ -1,0 +1,41 @@
+:root { color-scheme: light; font-family: system-ui, sans-serif; color: #172a3a; background: #f3f6f9; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+header, main { max-width: 1200px; margin: auto; padding: 1.5rem; }
+header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+h1 { margin: 0; font-size: 1.6rem; } h1 span { color: #506378; font-weight: 400; }
+h2 { font-size: 1.3rem; overflow-wrap: anywhere; } h3 { font-size: 1rem; }
+p { line-height: 1.5; } header p { margin-bottom: 0; }
+.badge { border: 1px solid #769aac; border-radius: 2rem; padding: .3rem .8rem; white-space: nowrap; color: #244e65; }
+.connection, aside, #content { background: white; border: 1px solid #d5dfe7; border-radius: .6rem; padding: 1.2rem; }
+.row { display: flex; gap: .6rem; flex-wrap: wrap; }
+label { display: block; font-size: .9rem; font-weight: 650; margin-bottom: .5rem; }
+input, select, textarea, button { font: inherit; border: 1px solid #8a9cac; border-radius: .3rem; padding: .65rem; min-width: 0; }
+input { flex: 1; min-width: 10rem; }
+button { cursor: pointer; background: #155b83; color: white; }
+button:disabled { cursor: default; opacity: .5; }
+:focus-visible { outline: 3px solid #b46c00; outline-offset: 3px; }
+.hint { font-size: .85rem; color: #536579; }
+.connection .hint { margin-bottom: 0; }
+#status { padding: .8rem 1rem; border-left: 4px solid #3c728f; background: #e7eff5; overflow-wrap: anywhere; }
+#status[data-state="unauthorized"], #status[data-state="unavailable"],
+#status[data-state="invalid-response"], #status[data-state="error"] { border-color: #b13a28; background: #fff0ec; color: #852b1d; }
+.layout { display: grid; grid-template-columns: minmax(200px, 260px) minmax(0, 1fr); gap: 1rem; align-items: start; }
+aside select { width: 100%; margin-bottom: 1.2rem; }
+textarea { width: 100%; resize: vertical; }
+#create-panel input, #create-panel textarea { width: 100%; min-width: 0; margin-bottom: .8rem; }
+#create-panel, #input-panel { border-top: 1px solid #d5dfe7; margin-top: 1rem; padding-top: 1rem; }
+#inquiry-panel, .inquiry { border-top: 1px solid #d5dfe7; margin-top: 1rem; padding-top: 1rem; overflow-wrap: anywhere; }
+.inquiry select { margin-bottom: .8rem; }
+#create-status, #model-status, #input-status, #input-target { overflow-wrap: anywhere; }
+[data-state="unknown"], [data-state="rejected"] { color: #852b1d; }
+#content { min-height: 22rem; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 1rem; background: #f4f7f9; border-radius: .3rem; font-size: .8rem; }
+#history { list-style: none; padding: 0; }
+#history li { border-top: 1px solid #d5dfe7; padding: .7rem 0; }
+summary { cursor: pointer; overflow-wrap: anywhere; line-height: 1.6; }
+.event-meta { display: block; font-size: .8rem; color: #536579; margin-left: 1rem; }
+@media (max-width: 650px) {
+  header, main { padding: 1rem; } header { align-items: start; }
+  .layout { grid-template-columns: 1fr; } .badge { font-size: .8rem; }
+}

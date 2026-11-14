@@ -1,10 +1,14 @@
-"""Acceptance of the Web client shell as an independently installed distribution."""
+"""Build and isolated-entry smoke check for the independently installed Web product."""
 
 import os
+import socket
 import subprocess
 import sys
+import time
 from email.parser import BytesParser
 from pathlib import Path
+from urllib.error import URLError
+from urllib.request import urlopen
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,7 +21,7 @@ def run(*arguments, cwd):
     return result.stdout
 
 
-def test_web_shell_builds_and_installs_without_other_workspace_packages(tmp_path):
+def test_web_builds_and_serves_packaged_assets_without_other_workspace_packages(tmp_path):
     output = tmp_path / "dist"
     run(
         "uv",
@@ -37,14 +41,20 @@ def test_web_shell_builds_and_installs_without_other_workspace_packages(tmp_path
         payload = {name for name in names if ".dist-info/" not in name}
         assert payload == {
             "duraagent/clients/web/__init__.py",
+            "duraagent/clients/web/__main__.py",
+            "duraagent/clients/web/host.py",
             "duraagent/clients/web/py.typed",
+            "duraagent/clients/web/static/index.html",
+            "duraagent/clients/web/static/app.js",
+            "duraagent/clients/web/static/style.css",
         }
         metadata_path = next(name for name in names if name.endswith("/METADATA"))
         metadata = BytesParser().parsebytes(wheel.read(metadata_path))
         assert metadata["Name"] == "duraagent-clients-web"
         assert metadata["Requires-Python"] == ">=3.12"
-        assert not metadata.get_all("Requires-Dist", [])
-        assert not any(name.endswith("/entry_points.txt") for name in names)
+        assert metadata.get_all("Requires-Dist") == ["aiohttp>=3.11"]
+        entry = next(name for name in names if name.endswith("/entry_points.txt"))
+        assert "dura-agent-web = duraagent.clients.web:main" in wheel.read(entry).decode()
 
     environment = tmp_path / "venv"
     run("uv", "venv", "--python", sys.executable, str(environment), cwd=tmp_path)
@@ -66,6 +76,9 @@ def test_web_shell_builds_and_installs_without_other_workspace_packages(tmp_path
         """
 from importlib.metadata import distributions
 from importlib.util import find_spec
+import asyncio
+from aiohttp import ClientSession
+from aiohttp.test_utils import TestServer
 import duraagent
 import duraagent.clients
 import duraagent.clients.web
@@ -73,12 +86,56 @@ import duraagent.clients.web
 assert duraagent.__file__ is None
 assert duraagent.clients.__file__ is None
 assert duraagent.clients.web.__file__ is not None
-assert {item.metadata["Name"] for item in distributions()} == {"duraagent-clients-web"}
+assert {item.metadata["Name"] for item in distributions()
+        if item.metadata["Name"].startswith("duraagent-")} == {"duraagent-clients-web"}
 assert find_spec("duraagent.harness") is None
 assert find_spec("duraagent.services") is None
 assert find_spec("duraagent.clients.cli") is None
-assert find_spec("duraagent.clients.web.__main__") is None
-assert not any(not name.startswith("_") for name in vars(duraagent.clients.web))
+assert find_spec("duraagent.clients.web.__main__") is not None
+async def check():
+    async with TestServer(duraagent.clients.web.create_app()) as host, ClientSession() as http:
+        for path, content in [
+            ("/", "Service token"), ("/assets/app.js", "AbortController"),
+            ("/assets/style.css", "@media"),
+        ]:
+            async with http.get(host.make_url(path)) as response:
+                assert response.status == 200
+                assert content in await response.text()
+asyncio.run(check())
 """,
         cwd=tmp_path,
     )
+    run(str(python), "-I", "-m", "duraagent.clients.web", "--help", cwd=tmp_path)
+    command = environment / (
+        "Scripts/dura-agent-web.exe" if os.name == "nt" else "bin/dura-agent-web"
+    )
+    assert "--service-url" in run(str(command), "--help", cwd=tmp_path)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    process = subprocess.Popen(
+        [str(command), "--port", str(port)],
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while True:
+            assert process.poll() is None, process.communicate()
+            try:
+                with urlopen(f"http://127.0.0.1:{port}/", timeout=1) as response:
+                    assert response.status == 200 and b"Service token" in response.read()
+                break
+            except URLError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+    finally:
+        process.terminate()
+        try:
+            process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate(timeout=5)

@@ -22,6 +22,10 @@ class RuntimeStore(SessionRepository, Protocol):
 
     async def initialize(self) -> None: ...
 
+    async def list_sessions(self) -> tuple[str, ...]:
+        """Read all persisted IDs in ascending lexical order, without replay or activation."""
+        ...
+
     async def read_snapshot(self, *, session_id: str) -> SessionSnapshot:
         """Read history and pending inputs from one consistent, read-only snapshot."""
         ...

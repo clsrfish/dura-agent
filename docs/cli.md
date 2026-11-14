@@ -1,12 +1,14 @@
-# Service and command-line client
+# Service and clients
 
 `dura-agent-service` hosts Harness instances behind REST and WebSocket.
 `dura-agent` is the separate network client; installing it does not install the
 Harness or host. Both use `duraagent-services-protocol`, which defines Service
 input/output data and expected errors, independently of transports and clients.
 
-This guide covers building, running and operating them. The
-[specification](specs/ubiquitous-language.md) owns behavioral and wire contracts;
+The [root quickstart](../README.md) provides source and clean local-wheel
+installation paths plus a first browser/CLI session, without assuming a PyPI
+release. The [specification](specs/ubiquitous-language.md) defines behavioral and
+wire contracts;
 [package composition](specs/architecture/packages.component.puml) shows dependencies.
 
 Service endpoint definitions live in `duraagent.services.interfaces` and delegate
@@ -27,7 +29,7 @@ and version, and a `src/duraagent/...` import tree:
 | `duraagent-services-protocol` | `duraagent.services.protocol` |
 | `duraagent-services` | `duraagent.services` application, interfaces and infrastructure |
 | `duraagent-clients-cli` | `duraagent.clients.cli` |
-| `duraagent-clients-web` | `duraagent.clients.web` (empty shell) |
+| `duraagent-clients-web` | `duraagent.clients.web` (local browser) |
 | `duraagent-harness-extensions-builtin` | `duraagent.harness.extensions.builtin` |
 
 `uv sync --locked` installs the development group and workspace members as editable
@@ -46,7 +48,9 @@ dist PACKAGE_NAME`, or the equivalent `uv pip install` command. The CLI needs on
 the protocol distribution and its transport dependencies. The Service includes
 GitHub Copilot support and installs its HTTP and LiteLLM dependencies directly.
 
-The Web distribution is an empty shell, without an entry point or protocol implementation.
+The Web distribution includes a local host and browser assets; it depends only
+on aiohttp and consumes the public Service JSON resources without installing the
+Harness, Service implementation or CLI.
 For embedding, compose your tool extensions with `builtin(require_approval=("tool_name",))`
 to require approval; `builtin()` alone provides inquiry.
 If Session tool choices are explicit, include `inquire` as well as approved
@@ -82,8 +86,8 @@ and logs. For example, in a shell whose environment will be shared with clients:
 ```bash
 export DURA_AGENT_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
 uv run dura-agent-service \
-  --runtime main=.local/main \
-  --runtime research=.local/research \
+  --runtime "main=$HOME/.local/share/dura-agent/main" \
+  --runtime "research=$HOME/.local/share/dura-agent/research" \
   --extension duraagent.harness.extensions.builtin:builtin \
   serve
 ```
@@ -98,16 +102,180 @@ Embedded hosts can construct `GitHubCopilotProvider(instance_id="work")` directl
 Without `--runtime`, it mounts `main` at `~/.local/share/dura-agent`.
 Runtime names must be unique. Each path selects a real SQLite store; deliberately
 using the same path also shares that store's Sessions and execution authority.
+Prefer absolute paths: relative paths resolve from the process working directory,
+so changing directories before a restart can silently select a different store.
 Host extensions are trusted `MODULE:FACTORY` functions returning Harness Extensions.
 The host initializes and starts Runtime instances once, before accepting requests.
 It automatically activates eligible persisted work on startup and after Event
 admission, retaining idle instances temporarily before reclaiming them.
+Shutdown closes observation connections normally, including clients still
+authenticating. Clients can reconnect after restart with the same store and
+provider identity.
 
 `python -m duraagent.services` provides the same host commands.
 The Service is a local, single-authority baseline. The token grants access to all
 mounted Runtimes. Multi-user authorization, remote TLS deployment and cross-origin
 UI hosting are not provided. Browser requests must be same-origin; native clients
 use Bearer authentication. Do not expose this listener as an unauthenticated proxy.
+
+## Web browser
+
+Run the independently installed Web client beside an already running Service:
+
+```bash
+uv run dura-agent-web --service-url http://127.0.0.1:8765 --port 8766
+# Or: python -m duraagent.clients.web
+```
+
+Open **http://127.0.0.1:8766**, enter the Service's `DURA_AGENT_TOKEN`, and connect.
+Select a Runtime, then a saved Session. The page shows the public Session resource
+(configuration, version, metadata, pending inputs and current-work Calls) and all
+history events in accepted order. Expand any event to inspect its JSON, including
+unrecognized event types. There is no inferred Session state or selected final
+answer. Resource and history are separate reads, not an atomic pair.
+**Refresh** reloads discovery, models and the selected resources; **Disconnect**
+clears authority, selection and displayed data.
+
+### Create, send and answer
+
+Choose an advertised model in **Create Session**, then supply a nonblank Session
+ID and system prompt. Optional reasoning effort is passed as free text, without
+client-defined defaults or capability enums. The exact advertised model name is
+sent to the Service. Success refreshes the directory and selects the new Session
+unless you have switched targets. Empty/failed model discovery is explicit and
+disables creation without preventing saved-Session browsing.
+
+**Send message** and **Resume** submit inputs for the selected Session. Each
+logical input gets one random `input_id` before submission. A receipt confirms
+durable admission, not execution completion. Discovery and selected resources
+refresh once after admission, including when a manual Refresh is already running.
+A turn-limit event requires an explicit Resume or another fresh input.
+
+Started builtin `inquire` Calls show their question, Call identity and derivation
+origin. **Text (string)** sends the exact text; **JSON value** parses a JSON value.
+The boolean shortcuts select JSON `true` / `false`, distinct from strings. The page submits
+`{answer: value}` only to the inquiry Call, including approval inquiries, never
+the guarded parent. Only the builtin hook decides permission. Unsupported or
+inconsistent facts remain in the original viewer without an inferred form.
+Each Call's draft, answer mode, focus and cursor survive live updates and
+same-target write-follow-up refreshes. You can keep typing during those reads;
+new-answer submission waits for resource revalidation. Switching selection or
+disconnecting removes the controls from view. Completed/retired Calls lose
+new-answer controls, without treating an unsent draft as admitted.
+
+Answers have no `input_id`: **Retry original answer** preserves the captured
+Runtime/Session/Call/outcome/result and relies on Service receipt deduplication.
+A valid Service-generated event ID confirms admission. Lost or malformed replies
+remain unknown even after a later rejection, Call retirement or another client's
+answer; original status and explicit retry stay available. Uncertain answers cannot be
+edited into a conflicting retry. Definitively rejected answers can be edited
+only while still answerable. JSON parsing rejects non-finite numbers and integers
+outside the browser's exact range rather than silently changing the value.
+
+### Retry uncertain writes
+
+Pending writes lock the target's form and capture its original target and payload.
+Switching targets cannot redirect a write or display its receipt under another
+target. A structured 4xx rejection retains the draft and displays its error code.
+A lost reply, network failure, timeout, 5xx or malformed/mismatched response means
+**Result unknown**: the Service may already have accepted the request.
+**Retry original input** reuses the same payload and `input_id`; **Edit as new input** generates
+a new identity and requires confirmation after an unknown result. No automatic
+retry occurs. Failed post-admission reads do not change a successful receipt.
+A rejected retry describes only that attempt; it cannot clear an earlier
+unknown admission or its duplication confirmation, even after reconnecting.
+Only an authoritative receipt resolves that uncertainty.
+Creation has no `input_id`: retry retains the payload, and `session_exists` is
+always a rejection, never an overwrite or assumed success. Inspect the saved
+Session separately.
+
+Switching targets keeps drafts and original requests isolated in page memory.
+Disconnect marks pending writes unknown, not cancelled on the Service. Reconnect
+and reselect the original target to inspect/retry; reload loses those drafts and
+retry identities. There is no persistent outbox.
+
+### Observe and reconnect
+
+Selecting a Session starts a read-only subscription, catches up ordered history
+and updates it as new facts arrive. Connection states
+**connecting/live/reconnecting/stopped/error** describe observation, independently
+of Call execution and input admission. Transient disconnections retry at most
+five times and catch up offline history; invalid streams and authentication
+failures stop explicitly. Displayed facts after a stream error may be stale.
+
+**Reconnect observation** starts a new read cycle. **Stop observation** stops
+updates while preserving displayed facts, token, drafts and receipts; Service
+execution continues, so an answer may still be rejected as stale.
+Stopping also applies to late write receipts: admission and full catalog refresh
+complete, but only a static snapshot is read. Explicit Reconnect/Refresh or a new
+selection enables observation again.
+
+**Refresh** reloads the directory, models and selected resources. If streaming
+transport is unavailable, it can show a one-shot REST snapshot labelled
+**without live coverage**, with observation still in error. Authentication and
+malformed-stream failures remain errors. There is no history polling, automatic
+input replay or automatic Resume.
+
+All same-target rereads preserve the history prefix already observed, including
+explicit reconnect, Refresh, write follow-up and static snapshots. Selection
+changes and Disconnect clear that baseline. Obsolete sockets, timers and reads
+are retired so late results cannot replace the current target or connection.
+
+Loading, empty, unauthorized, unavailable and invalid-response states are
+explicit. Unauthorized reads require connecting again. Requests have a 15-second
+upstream deadline and 16 MiB response limit; exceeding either fails explicitly.
+The browser's write wait is also bounded at 20 seconds. Model discovery is
+Runtime-scoped and is not cancelled by choosing a saved Session.
+
+### Local host and acceptance
+
+The Web client needs no Node build, CDN or model credentials. Its token stays in
+page memory and is discarded on reload/disconnect. Trust the local Web process
+and configured upstream: both receive the token, which grants full Service
+authority. Do not expose or reverse-proxy the loopback listener. Use HTTPS for a
+non-local Service to protect its token in transit.
+
+`--service-url` accepts an HTTP(S) origin without credentials, path, query or
+fragment. The [Web package guide](../packages/duraagent-clients-web/README.md#trust-and-limits)
+lists exact operation mappings, request validation, authority isolation and
+transport bounds. The Service needs no authentication changes or CORS exceptions.
+
+The browser acceptance uses real loopback Service/storage plus deterministic
+providers and Chromium; it does not call real models:
+
+```bash
+uv sync --locked
+uv run --no-sync playwright install chromium
+LITELLM_LOCAL_MODEL_COST_MAP=True uv run --no-sync pytest -q \
+  tests/clients/test_web_host.py tests/acceptance/runtime/test_web_browser.py \
+  tests/acceptance/runtime/test_web_inquiry.py tests/test_web_package.py
+```
+
+The Linux CI matrix installs Chromium and its system dependencies with
+`uv run --no-sync playwright install --with-deps chromium` after `uv sync --locked`
+and before acceptance tests in each Python job. The Python package alone does
+not include browser binaries.
+
+On hosts unsupported by Playwright's bundled Chromium (such as macOS 13 with
+current Playwright), install/use a supported local Chrome and set
+`DURA_WEB_TEST_BROWSER_CHANNEL=chrome` for pytest. Tests fail rather than skip if
+no browser is available. `DURA_WEB_TEST_ARTIFACTS=/absolute/output/path` saves
+desktop/mobile/error and input/retry screenshots from the actual browser scenarios.
+
+Installed-product acceptance reuses the built wheels in separate fresh Service
+and client environments, outside the checkout. It starts independent Service/Web
+processes, drives the installed assets in a real browser, and invokes the installed
+CLI in another process. A test-only composition uses public `bootstrap.create_app`,
+Runtime, SQLite, builtin approval and a deterministic Provider; it is not a stock
+host mode or evidence of live GitHub Copilot model access. The scenarios cover
+automatic/budget-exhausted reconnect, pending approval across Service restart,
+completed effects not repeated, CLI/browser history agreement, and Web restart
+plus page reload without persisted token or drafts.
+
+```bash
+LITELLM_LOCAL_MODEL_COST_MAP=True uv run --no-sync pytest -q \
+  tests/acceptance/runtime/test_installed_product.py
+```
 
 ## Use the CLI from another process
 
@@ -117,6 +285,7 @@ With the same token configured in the Client environment:
 uv run dura-agent models
 uv run dura-agent create demo --model 'github-copilot/openai/<your-chat-model>' \
   --system-prompt 'Answer briefly.'
+uv run dura-agent sessions
 uv run dura-agent send demo 'What is 2 + 3?' --input-id first-message
 uv run dura-agent status demo
 uv run dura-agent history demo
@@ -132,7 +301,30 @@ which names it supports. Global routing options precede the command:
 uv run dura-agent --url http://127.0.0.1:8765 --runtime research \
   create demo --model 'github-copilot/openai/<your-chat-model>'
 uv run dura-agent --runtime research status demo
+uv run dura-agent --runtime research sessions
 ```
+
+`sessions` performs `GET /v1/runtimes/{runtime}/sessions` and prints the persisted
+Session identity directory, for example:
+
+```json
+[
+  {"session_id": "demo"},
+  {"session_id": "research"}
+]
+```
+
+Each item contains only `session_id`. IDs are unique and sorted in ascending,
+case-sensitive Unicode code point order; an empty store returns `[]`. The directory
+includes idle Sessions, completed work segments, external tool waits and pending
+work, even after reopening the store/Runtime. It is not limited to resident or
+pending Sessions. Runtime names select stores: separate stores are isolated;
+Runtimes deliberately sharing storage see the same directory.
+Listing does not replay Sessions, validate execution bindings, query providers,
+execute tools, activate work or modify history. Authentication, missing Runtime
+and storage failures remain errors rather than an empty list. The Python client's
+`await connection.sessions()` returns the same list. Listing requires the running
+Service, not direct client access to the store.
 
 `models` performs `GET /v1/runtimes/{runtime}/models`, without creating a Session.
 Copy a returned `name` into `create --model`. For example:
@@ -173,6 +365,18 @@ the first payload. Use a new identity for genuinely new input. The Client never
 automatically retries mutations after an ambiguous response.
 
 ## Inspection, waiting and recovery
+
+Stop a foreground Service or Web host with Ctrl-C and wait for exit. Start the
+Service again with the same absolute storage directories, Runtime names, provider
+ID and extension factories/versions; do not launch a replacement while the old
+authority is still running. Keep the same API token for an existing browser to
+reconnect, or reconnect manually with the replacement token if rotating it.
+Automatic startup activation does not remove external waits or bypass turn limits.
+The Web process and Service are independent: stopping Web does not stop execution.
+A Web process restart does not erase a still-open page's memory, but page reload
+does clear its token, drafts and retry identities. Re-enter the token and select
+the persisted Session; do not assume an uncertain request failed just because its
+local draft was lost.
 
 `send`, `resume` and `receipt` return `session_id`, `event_id` and `created` as
 soon as the input is durably admitted. They do not wait for execution to finish.
@@ -222,7 +426,7 @@ The builtin approval interceptor accepts only a boolean answer. Equivalent
 receipt retries reuse the first admission; conflicting results are rejected.
 Generic external input uses the protocol's `submit_event` operation.
 
-Commands print JSON on stdout and errors on stderr. Mutation exit codes:
+Commands print JSON on stdout and errors on stderr. Exit codes:
 `0` confirms successful admission or resource retrieval, not successful agent
 execution; `1` reports a request/transport error. Background execution errors are
 observable in history and current Call data, not the admission exit code;
@@ -275,6 +479,7 @@ runtimes
 left models
 left create demo --model github-copilot/openai/<your-chat-model>
 right create demo --model github-copilot/openai/<your-chat-model>
+left sessions
 left send demo "Use add to calculate 2 + 3" --input-id first
 left status demo
 right status demo

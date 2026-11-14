@@ -1,10 +1,13 @@
 [project]
 name = "duraagent-clients-web"
 version = "0.1.0"
-description = "Web client package shell for DuraAgent services"
+description = "Local Web client for DuraAgent sessions and inputs"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = ["aiohttp>=3.11"]
+
+[project.scripts]
+dura-agent-web = "duraagent.clients.web:main"
 
 [build-system]
 requires = ["hatchling>=1.27"]

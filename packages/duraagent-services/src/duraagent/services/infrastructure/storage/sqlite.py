@@ -198,6 +198,13 @@ class SqliteStore:
         with closing(self._connect()) as connection:
             return self._history(connection, session_id)
 
+    async def list_sessions(self) -> tuple[str, ...]:
+        with closing(self._connect()) as connection:
+            return tuple(
+                row["session_id"]
+                for row in connection.execute("SELECT session_id FROM sessions ORDER BY session_id")
+            )
+
     async def read_snapshot(self, *, session_id: str) -> SessionSnapshot:
         with closing(self._connect()) as connection:
             connection.execute("BEGIN")
