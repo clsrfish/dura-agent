@@ -51,6 +51,11 @@ module = importlib.import_module("duraagent.harness.extensions.builtin.telemetry
 SECRET = "payload-content-only"
 
 
+@dataclass(frozen=True)
+class NoArguments:
+    pass
+
+
 def response(**values):
     return ModelResponse(
         session_id="template",
@@ -152,16 +157,20 @@ async def test_sdk_spans_logs_content_modes_parentage_metadata_and_no_global_ins
     )
     assert details.trace_id == model.context.trace_id and details.span_id == model.context.span_id
     assert details.severity_number == SeverityNumber.DEBUG
-    assert ("gen_ai.input.messages" in model.attributes) == (
-        mode in ("SPAN_ONLY", "SPAN_AND_EVENT")
-    )
-    assert ("gen_ai.input.messages" in details.attributes) == (
-        mode in ("EVENT_ONLY", "SPAN_AND_EVENT")
-    )
-    if mode in ("SPAN_ONLY", "SPAN_AND_EVENT"):
-        assert model.attributes["gen_ai.input.messages"][0]["parts"][0]["content"] == SECRET
-        assert model.attributes["gen_ai.output.messages"][0]["role"] == "assistant"
-        assert model.attributes["gen_ai.system_instructions"][0]["content"] == SECRET
+    for item, captured in (
+        (model, mode in ("SPAN_ONLY", "SPAN_AND_EVENT")),
+        (details, mode in ("EVENT_ONLY", "SPAN_AND_EVENT")),
+    ):
+        for key in (
+            "gen_ai.input.messages",
+            "gen_ai.output.messages",
+            "gen_ai.system_instructions",
+        ):
+            assert (key in item.attributes) == captured
+        if captured:
+            assert item.attributes["gen_ai.input.messages"][0]["parts"][0]["content"] == SECRET
+            assert item.attributes["gen_ai.output.messages"][0]["role"] == "assistant"
+            assert item.attributes["gen_ai.system_instructions"][0]["content"] == SECRET
     if mode == "NO_CONTENT":
         assert SECRET not in repr([span.attributes for span in spans]) + repr(
             [log.attributes for log in logs]
@@ -381,7 +390,10 @@ async def test_runtime_shutdown_cancellation_flushes_closes_and_resume_starts_ne
 
 
 @pytest.mark.parametrize("shape", ["object", "array", "scalar", "null"])
-async def test_local_tool_content_uses_provider_identity_and_actual_result(build, observed, shape):
+@pytest.mark.parametrize("mode", ["NO_CONTENT", "SPAN_ONLY", "EVENT_ONLY", "SPAN_AND_EVENT"])
+async def test_local_tool_content_uses_provider_identity_and_actual_result(
+    build, observed, shape, mode
+):
     _, spans, logs = observed
 
     @dataclass(frozen=True)
@@ -422,19 +434,26 @@ async def test_local_tool_content_uses_provider_identity_and_actual_result(build
     runtime, _, _ = await build(
         provider,
         extensions=(tool,),
-        config=TelemetryConfig(enabled=True, capture_content="SPAN_AND_EVENT"),
+        config=TelemetryConfig(enabled=True, capture_content=mode),
     )
     await execute(runtime)
     executed = next(span for span in spans if span.name == "execute_tool read")
     assert executed.attributes["gen_ai.tool.call.id"] == "provider-generated"
     assert executed.attributes["duraagent.call.id"] != "provider-generated"
-    assert executed.attributes["gen_ai.tool.call.arguments"] == {"value": SECRET}
     key = "gen_ai.tool.call.result" if shape == "object" else "duraagent.tool.result"
     expected = tuple(value) if isinstance(value, list) else value
-    assert executed.attributes[key] == expected
-    assert ("gen_ai.tool.call.result" in executed.attributes) == (shape == "object")
     log = next(log for log in logs if log.event_name == "duraagent.tool.invocation.details")
     assert log.span_id == executed.context.span_id and log.trace_id == executed.context.trace_id
+    for item, captured in (
+        (executed, mode in ("SPAN_ONLY", "SPAN_AND_EVENT")),
+        (log, mode in ("EVENT_ONLY", "SPAN_AND_EVENT")),
+    ):
+        assert ("gen_ai.tool.call.arguments" in item.attributes) == captured
+        assert ("gen_ai.tool.call.result" in item.attributes) == (captured and shape == "object")
+        assert ("duraagent.tool.result" in item.attributes) == (captured and shape != "object")
+        if captured:
+            assert item.attributes["gen_ai.tool.call.arguments"] == {"value": SECRET}
+            assert item.attributes[key] == expected
 
 
 @pytest.mark.parametrize("signal", ["traces", "logs", "neither"])
@@ -521,10 +540,6 @@ async def test_derived_work_is_actual_local_work_with_source_identity_not_a_fake
 ):
     _, spans, _ = observed
 
-    @dataclass(frozen=True)
-    class Arguments:
-        pass
-
     async def perform(arguments, **kwargs):
         return {"done": True}
 
@@ -562,7 +577,7 @@ async def test_derived_work_is_actual_local_work_with_source_identity_not_a_fake
         model_call=CallContributions(wrappers=(wrap,)),
         tools=(
             BoundTool(
-                definition=ToolDefinition(name="local"), arguments_type=Arguments, handler=perform
+                definition=ToolDefinition(name="local"), arguments_type=NoArguments, handler=perform
             ),
         ),
     )
@@ -601,10 +616,6 @@ async def test_local_tool_failure_and_cancellation_close_spans_without_exception
     _, spans, logs = observed
     error = asyncio.CancelledError("tool-private") if cancelled else ValueError("tool-private")
 
-    @dataclass(frozen=True)
-    class Arguments:
-        pass
-
     async def perform(arguments, **kwargs):
         raise error
 
@@ -614,7 +625,7 @@ async def test_local_tool_failure_and_cancellation_close_spans_without_exception
         tools=(
             BoundTool(
                 definition=ToolDefinition(name="fail"),
-                arguments_type=Arguments,
+                arguments_type=NoArguments,
                 handler=perform,
             ),
         ),
@@ -810,10 +821,6 @@ async def test_nested_runtime_admission_has_its_own_scope_even_with_shared_exten
     inner_observation = outer_observation if case == "shared-extension" else telemetry(inner_config)
     nested = []
 
-    @dataclass(frozen=True)
-    class Arguments:
-        pass
-
     async def bridge(arguments, **kwargs):
         owner = current_observation_context()
         parent = trace.get_current_span().get_span_context()
@@ -828,7 +835,7 @@ async def test_nested_runtime_admission_has_its_own_scope_even_with_shared_exten
         tools=(
             BoundTool(
                 definition=ToolDefinition(name="bridge"),
-                arguments_type=Arguments,
+                arguments_type=NoArguments,
                 handler=bridge,
             ),
         ),

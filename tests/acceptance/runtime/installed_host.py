@@ -279,11 +279,7 @@ def register_combined_provider(registry: ExtensionRegistry):
 
 async def application(location, effects):
     async def record(arguments, *, session_id, call_id):
-        # Record every actual invocation, not only unique IDs, to expose repeated effects.
-        with effects.open("a") as output:
-            output.write(json.dumps({"session_id": session_id, "call_id": call_id}) + "\n")
-            output.flush()
-            os.fsync(output.fileno())
+        record_invocation(effects, session_id=session_id, call_id=call_id)
         return "effect recorded"
 
     extension = Extension(

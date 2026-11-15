@@ -42,10 +42,12 @@ the host; providers are not a separate Runtime parameter. Choose a canonical
 model through the Runtime's default Session configuration or explicit creation choices.
 
 `BuiltinConfig` declares `require_approval: list[str]`, defaulting to `[]`.
-Names must be nonblank and unique, and must not include `inquire`. A Session
-override replaces the entire list; omission inherits the global list. Unknown
-fields or non-string names are rejected before creation. Saved settings, not new
-global defaults, determine approval when the Session is restored.
+Names must be nonblank and unique. Configuring `require_approval=("inquire",)`
+raises `ValueError` to prevent recursive approval. A Session override replaces
+the entire list; omission inherits the global list. Unknown fields or non-string
+names are rejected before creation. Saved settings determine approval after
+restoration, independently of new global defaults. The selected names are recorded
+in the extension and interceptor bindings.
 
 The Service selects this registration with
 `--extension duraagent.harness.extensions.builtin:register`.
@@ -67,9 +69,7 @@ original tool. Approved work continues through remaining before interceptors.
 
 The stable derivation key preserves the inquiry across retries and restart.
 Approval results remain local to the approval processing point; model-proposed
-inquiries return their results to the conversation normally. Configuring
-`require_approval=("inquire",)` raises `ValueError` to prevent recursive approval.
-The selected names are recorded in the extension and interceptor bindings.
+inquiries return their results to the conversation normally.
 
 The [specification](../../docs/specs/ubiquitous-language.md#ext-007--inquiry-based-tool-approval)
 defines approval behavior; this package implements it through public Harness contracts.
@@ -95,7 +95,7 @@ Create an explicit collection containing only skill directories:
       inspect.py
 ```
 
-An original minimal `SKILL.md` could be:
+A minimal `SKILL.md`:
 
 ```markdown
 ---
@@ -156,8 +156,8 @@ dura-agent create local --model "$MODEL" \
 For a different Session collection, replace both `roots` and `selected` as needed.
 The Web creation JSON accepts the same `extension_config` mapping. Explicit
 Session tool choices remain authoritative: excluded tools cannot execute. Include
-`inquire` when requiring approval. Approval derives a normal inquiry and waits;
-neither skill instructions nor allowed-tools metadata can approve that inquiry.
+`inquire` when requiring approval; neither skill instructions nor allowed-tools
+metadata can approve it.
 
 Embedding uses the same registry:
 
@@ -186,8 +186,8 @@ The model initially sees only names/descriptions in `load_skill`'s description,
 plus brief use and safety guidance. Neither Profile nor system prompt is changed.
 `load_skill` returns `name`, `description`, full Markdown `instructions`, supplied
 standard optional metadata, and `resources`: relative `path`, `bytes`, and
-`format` (`utf-8` or `binary`) for each resource file. The next model input contains
-that normal durable tool result. It does not contain the resource text yet.
+`format` (`utf-8` or `binary`) for each resource file. Resource text is disclosed
+separately through `read_skill_resource`.
 
 `read_skill_resource` returns `{"name": "...", "path": "...", "text": "..."}`.
 The path is relative to that skill directory, with no absolute paths, `..`, `.`,
@@ -198,10 +198,9 @@ Scripts are readable data only: no execution, imports or subprocesses, and no
 general shell runner is installed. `allowed-tools` is preserved information, not
 an authority grant or an instruction to change Session choices.
 
-Ordinary tool results enter durable history and subsequent model context.
+Both tools return ordinary results that enter durable history and subsequent model context.
 Telemetry exports no body/resource bytes by default. With explicit content
-capture, real skill read results and later model input may be exported; this does
-not represent script execution.
+capture, real skill read results and later model input may be exported.
 
 ### Validation, source binding and limits
 
@@ -244,10 +243,10 @@ Excess size, missing sources and unsafe/invalid entries are errors: nothing is
 silently skipped or truncated. Fingerprinting reads files during discovery;
 progressive disclosure restricts model context, not disk access.
 
-The existing ToolDefinition binding records one deterministic content/provenance
+The ToolDefinition binding records one deterministic content/provenance
 fingerprint. Selected document/resource bytes, entries, collection paths and
 filesystem identity/ownership/mode are pinned; effective settings remain only
-in the existing extension requirement. No complete file snapshot or second
+in the extension requirement. No complete file snapshot or second
 durable registry is stored. Unchanged files survive restart, including a changed
 process working directory. Replacing a file with identical bytes is conservatively
 incompatible because its provenance changed. New Sessions may adopt changed valid
@@ -281,7 +280,7 @@ dura-agent-service --runtime "main=/absolute/path/store" \
   --config /absolute/path/config.json serve
 ```
 
-The existing Service API token and provider credentials are still host-side.
+Service API tokens and provider credentials remain host-side.
 For console output, a configuration file can contain:
 
 ```json

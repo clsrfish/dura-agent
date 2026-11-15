@@ -157,9 +157,10 @@ def telemetry(config: TelemetryConfig | None = None) -> Extension:
         name, kind, attributes = _mapping.invocation(context)
         if scope.run_id is not None:
             attributes["duraagent.run.id"] = scope.run_id
+        span_attributes = attributes.copy()
         if span_content:
-            attributes.update(_mapping.content(context))
-        span, token = _start(scope, name, kind, attributes)
+            span_attributes.update(_mapping.content(context))
+        span, token = _start(scope, name, kind, span_attributes)
 
         def finish(result: InvocationResult) -> None:
             try:
@@ -172,10 +173,7 @@ def telemetry(config: TelemetryConfig | None = None) -> Extension:
                         span.set_attributes(_mapping.content(context, result))
                     if "error.type" in details and not result.cancelled:
                         span.set_status(StatusCode.ERROR)
-                _, _, log_attributes = _mapping.invocation(context)
-                log_attributes.update(details)
-                if scope.run_id is not None:
-                    log_attributes["duraagent.run.id"] = scope.run_id
+                log_attributes = {**attributes, **details}
                 if event_content:
                     log_attributes.update(_mapping.content(context, result))
                 scope.emit(

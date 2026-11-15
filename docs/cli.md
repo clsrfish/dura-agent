@@ -213,6 +213,10 @@ fail before admission or effects. Optional observation settings are recorded but
 do not block execution recovery: compatible registered observers reuse saved
 settings; absent observers can be removed, and incompatible optional settings are
 skipped with a diagnostic. Newly added observers use current host settings.
+Restoration validates all required declarations before invoking any factory.
+Factory implementation faults are not invalid client settings; optional factory
+failures retain their cause in diagnostics. Conflicting reconstructed capabilities
+are reported as binding mismatches before admission.
 
 For local Agent Skills, additionally select
 `--extension duraagent.harness.extensions.builtin.skills:register`. Its global
@@ -251,10 +255,6 @@ reject admission with binding_mismatch/409; malformed new selection is
 invalid_request/400. History remains readable. See the
 [Skills guide](../packages/duraagent-harness-extensions-builtin/README.md#agent-skills)
 for format, resource limits and recovery.
-Restoration validates all required declarations before invoking any factory.
-Factory implementation faults are not invalid client settings; optional factory
-failures retain their cause in diagnostics. Conflicting reconstructed capabilities
-are reported as binding mismatches before admission.
 
 For embedding, pass `extension_specs` and `extension_registry` to `create_runtime`
 or `create_runtime_for_profile`, and `extension_config` to `Runtime.create_session`.

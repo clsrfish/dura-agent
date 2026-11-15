@@ -9,6 +9,7 @@ from duraagent.harness.domain import (
     ModelResultEvent,
     ToolCallRequestEvent,
     ToolReportedEvent,
+    ToolResponse,
     ToolResultEvent,
     TurnLimitReachedEvent,
     UserInputEvent,
@@ -169,13 +170,14 @@ def content(context: InvocationContext, result: InvocationResult | None = None) 
             attributes["gen_ai.output.messages"] = [output_message(result.report)]
         return attributes
     attributes: Attributes = {"gen_ai.tool.call.arguments": context.request.arguments}
-    if result is not None and result.report is not None and result.report.outcome == "succeeded":
-        from duraagent.harness.domain import ToolResponse
-
-        if isinstance(result.report, ToolResponse):
-            value = result.report.result
-            key = "gen_ai.tool.call.result" if isinstance(value, dict) else "duraagent.tool.result"
-            attributes[key] = value
+    if (
+        result is not None
+        and isinstance(result.report, ToolResponse)
+        and result.report.outcome == "succeeded"
+    ):
+        value = result.report.result
+        key = "gen_ai.tool.call.result" if isinstance(value, dict) else "duraagent.tool.result"
+        attributes[key] = value
     return attributes
 
 

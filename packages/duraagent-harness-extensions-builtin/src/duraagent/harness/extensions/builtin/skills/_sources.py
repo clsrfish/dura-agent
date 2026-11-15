@@ -6,7 +6,7 @@ import os
 import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from ._document import parse_document
@@ -203,11 +203,7 @@ class _Budget:
                     _attached(descriptor, name, info)
             elif stat.S_ISREG(info.st_mode):
                 entry, data = self.read(descriptor, name, info)
-                entries.append(
-                    Entry(
-                        relative, entry.kind, entry.identity, entry.size, entry.digest, entry.text
-                    )
-                )
+                entries.append(replace(entry, path=relative))
                 if relative == "SKILL.md":
                     document = data
                 if relative == capture:
