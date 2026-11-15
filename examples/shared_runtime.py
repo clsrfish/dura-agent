@@ -14,10 +14,11 @@ from aiohttp import web
 
 from duraagent.clients.cli import console
 from duraagent.clients.cli.transport import HttpConnection
+from duraagent.harness.extensions.api import ExtensionRegistry
 from duraagent.harness.extensions.builtin import builtin
+from duraagent.harness.extensions.github_copilot import register
 from duraagent.harness.runtime import RunLeaseLostError, Runtime, create_runtime
 from duraagent.services.bootstrap import create_app
-from duraagent.services.infrastructure.llm.providers.github_copilot import GitHubCopilotProvider
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from examples.arithmetic import arithmetic
 
@@ -26,11 +27,14 @@ async def create_runtimes(locations: Mapping[str, Path]) -> dict[str, Runtime]:
     runtimes: dict[str, Runtime] = {}
     for name, location in locations.items():
         store = SqliteStore(location=location, now=lambda: datetime.now(UTC))
+        registry = ExtensionRegistry()
+        declaration = register(registry)
         runtime = create_runtime(
             store=store,
             tool_executions=store,
-            provider=GitHubCopilotProvider(),
             extensions=(arithmetic(), builtin(require_approval=("add",))),
+            extension_registry=registry,
+            extension_specs=(declaration,),
         )
         await runtime.initialize()
         runtimes[name] = runtime

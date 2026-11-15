@@ -7,9 +7,7 @@ dependencies = [
     "duraagent-harness>=0.1.0,<0.2",
     "duraagent-services-protocol>=0.1.0,<0.2",
     "aiohttp>=3.12,<4",
-    "httpx[socks]>=0.28.1",
     "jsonschema>=4.23",
-    "litellm[mcp]>=1.108.2,<1.109",
 ]
 
 [project.scripts]

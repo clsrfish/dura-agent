@@ -3,17 +3,28 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from duraagent.harness.domain import ToolResponse
 from duraagent.harness.domain._validation import Json, nonblank
-from duraagent.harness.domain.events import CallRequestEvent, Event, new_id
+from duraagent.harness.domain.events import (
+    CallRequestEvent,
+    Event,
+    ModelCallRequestEvent,
+    ToolCallRequestEvent,
+    new_id,
+)
 from duraagent.harness.domain.repositories import HistoryEntry
 from duraagent.harness.domain.value_objects import ModelResponse as ModelResponse
+from duraagent.harness.domain.value_objects import ToolDefinition
 
 from ._model_input import ModelInput
 
 type Report = ModelResponse | ToolResponse
+
+
+class SessionConfigurationError(ValueError):
+    """Session settings were rejected before creation or execution."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -69,9 +80,39 @@ class ExecutionPoint:
 
 
 @dataclass(frozen=True, kw_only=True)
+class ObservationContext:
+    runtime_id: str
+
+
+@dataclass(frozen=True, kw_only=True)
 class RunContext:
     session_id: str
     run_id: str = field(default_factory=new_id)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ModelInvocation:
+    request: ModelCallRequestEvent
+    model_input: ModelInput
+    provider_id: str
+    provider_type: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class ToolInvocation:
+    request: ToolCallRequestEvent
+    definition: ToolDefinition
+    model_tool_call_id: str | None = None
+
+
+type InvocationContext = ModelInvocation | ToolInvocation
+
+
+@dataclass(frozen=True, kw_only=True)
+class InvocationResult:
+    report: Report | None = None
+    error_type: str | None = None
+    cancelled: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -170,3 +211,17 @@ class Provider(Protocol):
     async def complete(
         self, model_input: ModelInput, *, session_id: str, call_id: str
     ) -> ModelResponse: ...
+
+
+def parse_model_selector(name: str) -> tuple[str, str, str]:
+    """Decode only canonical instance/vendor/model selectors, without discovery."""
+    nonblank(name, "model selector")
+    parts = name.split("/")
+    if len(parts) != 3:
+        raise ValueError("Model selector must identify provider/vendor/model")
+    values = tuple(unquote(part, encoding="utf-8", errors="strict") for part in parts)
+    for value in values:
+        nonblank(value, "model coordinate")
+    if "/".join(quote(value, safe="") for value in values) != name:
+        raise ValueError("Model selector must use canonical percent encoding")
+    return values[0], values[1], values[2]

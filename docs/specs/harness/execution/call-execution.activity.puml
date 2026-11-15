@@ -64,12 +64,12 @@ else (no)
         :Reselect current evidence within the same budget slot,\nor expose the infrastructure error;\ndo not invoke or manufacture an execution failure;
         stop
       endif
-      :At the terminal model boundary project ModelInput;\ninvoke provider or fixed tool arguments with stable Session/Call identity;
+      :At the terminal model boundary project ModelInput;\nresolve the canonical selector from ""Composition.providers"";\ninvoke provider or fixed tool arguments with stable Session/Call identity;
     endif
 ' @contract-end
-' @contract known-output RUN-003 RUN-004 EXT-005
-    if (Wrapper fails after valid output was produced?) then (yes)
-      :Preserve the valid model Report or ToolExecution evidence\nindependently of later wrapper-visible payload mutation;\nexpose the wrapper error without discarding known output;
+' @contract known-output RUN-003 RUN-004 EXT-005 MOD-004
+    if (Wrapper fails after valid output or rejected model evidence?) then (yes)
+      :Preserve the valid model Report or ToolExecution evidence\nindependently of later wrapper-visible payload mutation;\nfor rejected model output retain only neutral failed evidence;\nexpose the original wrapper error regardless of its network category;
       stop
     endif
 ' @contract-end

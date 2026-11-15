@@ -45,10 +45,14 @@
             <label for="model">Model</label>
             <select id="model" required disabled></select>
             <label for="system-prompt">System prompt</label>
-            <textarea id="system-prompt" rows="3" required></textarea>
+            <textarea id="system-prompt" rows="3"></textarea>
+            <p class="hint">Leave untouched to inherit the global prompt. Clearing an edited prompt explicitly selects an empty prompt.</p>
             <label for="reasoning">Reasoning effort (optional)</label>
             <input id="reasoning">
-            <p class="hint">Use a value supported by your Service/model; blank leaves it unspecified.</p>
+            <p class="hint">Leave untouched to inherit the global effort; enter null to clear it.</p>
+            <label for="configuration-overrides">Configuration overrides (JSON)</label>
+            <textarea id="configuration-overrides" rows="4" spellcheck="false"></textarea>
+            <p class="hint">Optional fields: extension_config, tools, max_operations_per_run, context_window_tokens, system_prompt, reasoning_effort. For example: {"extension_config":{"builtin":{"require_approval":["add"]}}}. Values are saved in Session history; never enter credentials.</p>
             <button id="create" type="submit">Create Session</button>
           </form>
           <p id="create-status" aria-live="polite"></p>

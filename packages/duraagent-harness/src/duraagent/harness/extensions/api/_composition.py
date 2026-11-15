@@ -6,10 +6,15 @@ from duraagent.harness.domain._validation import revalidated
 from duraagent.harness.domain.value_objects import (
     ExtensionRequirement,
     InterceptorBinding,
+    ProviderBinding,
     SessionBinding,
 )
 
-from ._contracts import BoundTool, Extension, Wrapper
+from ._contracts import BoundProvider, BoundTool, Extension, InvocationObserver, Wrapper
+
+
+class CompositionConflict(ValueError):
+    """Conflicting identities between extension contributions."""
 
 
 class Composition:
@@ -17,28 +22,48 @@ class Composition:
         if any(not isinstance(extension, Extension) for extension in extensions):
             raise TypeError("Composition requires Extension bundles")
         if len({extension.id for extension in extensions}) != len(extensions):
-            raise ValueError("Duplicate extension identities")
+            raise CompositionConflict("Duplicate extension identities")
         self.extensions = extensions
         self.tools: dict[str, BoundTool] = {}
+        self.providers: dict[str, BoundProvider] = {}
         self.wrapper_origins: dict[str, tuple[str, str]] = {}
         self.interceptors = {"model_call": [], "tool_call": []}
+        self.observers: dict[str, list[InvocationObserver]] = {"model_call": [], "tool_call": []}
         self.wrappers: dict[str, list[tuple[str, Wrapper]]] = {
             hook: [] for hook in ("model_call", "tool_call", "run", "event_commit")
         }
         bindings = []
+        provider_bindings = []
         requirements = []
         for original in extensions:
             extension = replace(original)
             for tool in extension.tools:
                 tool = replace(tool, definition=revalidated(tool.definition))
                 if tool.definition.name in self.tools:
-                    raise ValueError("Duplicate tool names")
+                    raise CompositionConflict("Duplicate tool names")
                 self.tools[tool.definition.name] = tool
             points = []
             if extension.tools:
                 points.append("tools")
+            for contribution in extension.providers:
+                provider = replace(contribution)
+                if provider.provider_id in self.providers:
+                    raise CompositionConflict(
+                        f"Duplicate provider identity: {provider.provider_id}"
+                    )
+                self.providers[provider.provider_id] = provider
+                provider_bindings.append(
+                    ProviderBinding(
+                        provider_id=provider.provider_id,
+                        provider_type=provider.provider_type,
+                        extension_id=extension.id,
+                    )
+                )
+            if extension.providers:
+                points.append("providers")
             for hook in ("model_call", "tool_call"):
                 contribution = getattr(extension, hook)
+                self.observers[hook].extend(contribution.invocation)
                 for interceptor in contribution.interceptors:
                     if not callable(getattr(interceptor, "intercept", None)):
                         raise TypeError("Interceptors must provide a callable intercept operation")
@@ -50,7 +75,7 @@ class Composition:
                         config=interceptor.binding,
                     )
                     if any(item.id == binding.id and item.hook == hook for item in bindings):
-                        raise ValueError("Duplicate interceptor identity within hook")
+                        raise CompositionConflict("Duplicate interceptor identity within hook")
                     bindings.append(binding)
                     self.interceptors[hook].append(interceptor)
                 if contribution.interceptors:
@@ -63,29 +88,29 @@ class Composition:
                 ("event_commit", wrapper) for wrapper in extension.event_commit
             )
             points.extend("run" for _ in extension.run)
-            if points:
-                requirement = ExtensionRequirement(
-                    id=extension.id,
-                    version=extension.version,
-                    config=extension.config,
-                    points=tuple(points),
+            requirement = ExtensionRequirement(
+                id=extension.id,
+                version=extension.version,
+                config=extension.config,
+                points=tuple(points),
+                required=extension.bind_to_session and bool(points),
+            )
+            for hook in ("model_call", "tool_call"):
+                self.wrapper_origins.update(
+                    (point, (extension.id, extension.version))
+                    for point in requirement.execution_points(hook)
                 )
-                for hook in ("model_call", "tool_call"):
-                    self.wrapper_origins.update(
-                        (point, (extension.id, extension.version))
-                        for point in requirement.execution_points(hook)
+                self.wrappers[hook].extend(
+                    zip(
+                        requirement.execution_points(hook),
+                        getattr(extension, hook).wrappers,
+                        strict=True,
                     )
-                    self.wrappers[hook].extend(
-                        zip(
-                            requirement.execution_points(hook),
-                            getattr(extension, hook).wrappers,
-                            strict=True,
-                        )
-                    )
-                if extension.bind_to_session:
-                    requirements.append(requirement)
+                )
+            requirements.append(requirement)
         self.binding = SessionBinding(
             tools=tuple(tool.definition for tool in self.tools.values()),
+            providers=tuple(provider_bindings),
             interceptors=tuple(bindings),
             extensions=tuple(requirements),
         )

@@ -25,8 +25,16 @@ from duraagent.harness.domain import (
     ToolResultEvent,
     TurnLimitReachedEvent,
 )
-from duraagent.harness.extensions.api import BoundTool, CallContributions, Extension, ToolDefinition
+from duraagent.harness.extensions.api import (
+    BoundTool,
+    CallContributions,
+    Extension,
+    ExtensionSpec,
+    ToolDefinition,
+)
 from duraagent.harness.extensions.builtin import builtin
+from duraagent.harness.extensions.github_copilot import github_copilot
+from duraagent.harness.extensions.github_copilot._provider import GitHubCopilotProvider
 from duraagent.harness.runtime import (
     Await,
     Continue,
@@ -35,7 +43,6 @@ from duraagent.harness.runtime import (
     ToolResultSpec,
     create_runtime,
 )
-from duraagent.services.infrastructure.llm.providers.github_copilot import GitHubCopilotProvider
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 
 MODEL = "github-copilot/openai/gpt-4.1"
@@ -86,9 +93,20 @@ def invoke(store, capsys):
 
 @pytest.fixture
 def install_extension(monkeypatch):
+    @dataclass(frozen=True)
+    class Settings:
+        pass
+
     def install(extension):
         module = ModuleType("cli_capabilities")
-        module.build = lambda: extension
+
+        def register(registry):
+            if not isinstance(extension, Extension):
+                raise ValueError("Invalid test extension")
+            registry.register(extension.id, extension.version, Settings, lambda config: extension)
+            return ExtensionSpec(id=extension.id, version=extension.version)
+
+        module.build = register
         monkeypatch.setitem(sys.modules, module.__name__, module)
         return ("--extension", "cli_capabilities:build")
 
@@ -383,8 +401,10 @@ def test_operation_bound_preserves_work_and_requires_fresh_input(
         runtime = create_runtime(
             store=store,
             tool_executions=store,
-            provider=GitHubCopilotProvider(),
-            extensions=(extension,),
+            extensions=(
+                extension,
+                github_copilot(),
+            ),
             default_session_config=SessionChoices(
                 model=ModelSettings(name=MODEL),
                 max_operations_per_run=1,

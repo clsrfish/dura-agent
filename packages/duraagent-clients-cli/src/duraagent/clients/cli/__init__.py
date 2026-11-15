@@ -44,8 +44,32 @@ def parser() -> argparse.ArgumentParser:
     create = commands.add_parser("create", help="Create a Session with fixed model choices")
     create.add_argument("session")
     create.add_argument("--model", required=True, type=_model_name)
-    create.add_argument("--system-prompt", default="")
-    create.add_argument("--reasoning-effort")
+    create.add_argument("--system-prompt", default=argparse.SUPPRESS)
+    create.add_argument(
+        "--reasoning-effort",
+        default=argparse.SUPPRESS,
+        type=lambda value: None if value == "null" else value,
+        help="Override reasoning effort; null explicitly clears the global value",
+    )
+    create.add_argument(
+        "--context-window-tokens",
+        default=argparse.SUPPRESS,
+        type=_json_value,
+        help="Positive integer or null to clear the global value",
+    )
+    create.add_argument("--max-operations-per-run", default=argparse.SUPPRESS, type=int)
+    create.add_argument(
+        "--tools",
+        default=argparse.SUPPRESS,
+        type=_json_value,
+        help="JSON tool-name list; [] selects none, null selects all available tools",
+    )
+    create.add_argument(
+        "--extension-config",
+        default=argparse.SUPPRESS,
+        type=_json_value,
+        help='Session overrides as JSON, e.g. {"builtin":{"require_approval":["add"]}}',
+    )
     send = commands.add_parser("send", help="Durably admit a message without waiting for execution")
     send.add_argument("session")
     send.add_argument("message")
@@ -91,8 +115,18 @@ async def execute(args: argparse.Namespace, connection: Connection) -> int:
         report = await connection.create(
             session_id=args.session,
             model=args.model,
-            reasoning_effort=args.reasoning_effort,
-            system_prompt=args.system_prompt,
+            **{
+                key: getattr(args, key)
+                for key in (
+                    "system_prompt",
+                    "reasoning_effort",
+                    "context_window_tokens",
+                    "max_operations_per_run",
+                    "tools",
+                    "extension_config",
+                )
+                if hasattr(args, key)
+            },
         )
     elif args.command == "send":
         report = await connection.send(

@@ -5,6 +5,7 @@ import signal
 import subprocess
 import sys
 from contextlib import AsyncExitStack
+from dataclasses import dataclass
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -13,6 +14,7 @@ import pytest
 
 from duraagent.clients.cli import console
 from duraagent.harness.domain import ModelToolCall
+from duraagent.harness.extensions.api import BoundProvider, Extension, ExtensionSpec
 from duraagent.harness.runtime import ModelResponse
 from duraagent.harness.testing import MockModelProvider
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
@@ -24,6 +26,28 @@ example = spec_from_file_location(
 assert example is not None and example.loader is not None
 shared_runtime = module_from_spec(example)
 example.loader.exec_module(shared_runtime)
+
+
+def register_provider(registry, provider):
+    @dataclass(frozen=True)
+    class Settings:
+        pass
+
+    registry.register(
+        "test-provider",
+        "1",
+        Settings,
+        lambda settings: Extension(
+            id="test-provider",
+            version="1",
+            providers=(
+                BoundProvider(
+                    provider_id="github-copilot", provider_type="mock", provider=provider
+                ),
+            ),
+        ),
+    )
+    return ExtensionSpec(id="test-provider", version="1")
 
 
 async def commands(*lines):
@@ -185,7 +209,11 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
         for content in ("5", "Not approved")
     ]
     provider_iterator = iter(providers)
-    monkeypatch.setattr(shared_runtime, "GitHubCopilotProvider", lambda: next(provider_iterator))
+    monkeypatch.setattr(
+        shared_runtime,
+        "register",
+        lambda registry: register_provider(registry, next(provider_iterator)),
+    )
     connections = await network_hosts(
         {
             "left": tmp_path / "left",
@@ -261,7 +289,9 @@ async def test_provider_failure_over_http_keeps_console_and_host_available(
 ):
     failure = RuntimeError("Provider rejected request")
     provider = MockModelProvider([failure])
-    monkeypatch.setattr(shared_runtime, "GitHubCopilotProvider", lambda: provider)
+    monkeypatch.setattr(
+        shared_runtime, "register", lambda registry: register_provider(registry, provider)
+    )
     connections = await network_hosts({"left": tmp_path})
     await console.run(
         connections,

@@ -1,0 +1,53 @@
+@startuml extensions_builtin_skills_sequence
+' @boundary builtin
+' @role Agent Skills
+' @role Skill source binding
+title Builtin Agent Skills - bound local sources through ordinary tools
+autonumber
+hide footbox
+participant "Harness\nconfiguration / model / tool execution" as Harness
+participant "Agent Skills\nbuiltin.skills" as Skills
+participant "Explicit local collections\nread-only POSIX directory descriptors" as Files
+
+' @contract discovery SKL-001 SKL-003
+Harness -> Skills : validate typed roots and selected names
+Skills -> Files : anchored, bounded discovery and strict SKILL.md parsing
+Files --> Skills : metadata, directory/file identities and content digests
+Skills --> Harness : absolute effective roots; ordinary BoundTools\nSkill source binding in ToolDefinition.binding
+note over Skills, Files
+  No implicit HOME/repository scan, symlinks or nonregular files.
+  No duplicate canonical names, malformed YAML repair or silent skips.
+  Selected bodies/resources stay out of model input.
+end note
+' @contract-end
+' @contract disclosure SKL-002 SKL-003
+Harness -> Skills : reconstruct saved config; compare execution binding
+Harness -> Harness : prepare ordinary model input\nselected tools; activation description has names/descriptions only
+Harness -> Skills : real load_skill(name), after normal approval if required
+Skills -> Files : verify bytes and opened identity against bound fingerprint
+Files --> Skills : complete SKILL.md and relative resource metadata
+Skills --> Harness : instructions and metadata via durable ToolResult
+Harness -> Harness : next model input includes accepted instructions
+Harness -> Skills : real read_skill_resource(name, relative_path)
+Skills -> Files : verify bound sources; bounded UTF-8 read
+Files --> Skills : requested text, or explicit unsupported/missing/changed error
+Skills --> Harness : ordinary durable resource ToolResult
+note over Harness, Skills
+  Tool choices and approval remain authoritative.
+  allowed-tools is information, not permission.
+  Scripts are readable data, never automatically executed.
+  Telemetry sees real tool reads; content is opt-in only.
+end note
+' @contract-end
+' @contract recovery SKL-003
+Harness -> Skills : restore compatible required execution binding
+Skills -> Files : verify selected content, entries and source provenance
+Skills --> Harness : compatible, or binding_mismatch before admission/effect
+Harness -> Harness : reuse completed/staged results without invoking their tools again
+note over Harness, Skills
+  New Sessions may adopt changed valid files.
+  Old Sessions never silently switch content.
+  History/inspection remain readable even when sources are unavailable.
+end note
+' @contract-end
+@enduml

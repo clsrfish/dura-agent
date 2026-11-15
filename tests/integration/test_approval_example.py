@@ -35,7 +35,7 @@ def application(tmp_path):
                 "--store",
                 str(store.path.parent),
                 "--extension",
-                "examples.arithmetic:arithmetic",
+                "examples.arithmetic:register",
                 "--extension",
                 factory,
                 *arguments,
@@ -109,22 +109,12 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
     assert command("status", "approval")["calls"] == waiting["calls"]
     assert session().history[:-1] == before
     assert isinstance(session().history[-1], ResumeRequestedEvent) and len(effects()) == 1
-    before = session().history
-    command(
-        "receipt",
-        "approval",
-        inquiry["call_id"],
-        json.dumps({"answer": json.loads(answer)}),
-        factory="duraagent.harness.extensions.builtin:builtin",
-        expected=1,
-    )
-    assert session().history == before and len(effects()) == 1
-
     completed = command(
         "receipt",
         "approval",
         inquiry["call_id"],
         json.dumps({"answer": json.loads(answer)}),
+        factory="duraagent.harness.extensions.builtin:register",
     )
     assert completed["created"] and command("status", "approval")["calls"] == []
     calls = effects()

@@ -10,7 +10,14 @@ from duraagent.harness.domain.value_objects import ToolDefinition, ToolResultSpe
 
 if TYPE_CHECKING:
     from duraagent.harness.domain import Session
-    from duraagent.harness.runtime._contracts import Decision, ExecutionPoint, Report
+    from duraagent.harness.runtime._contracts import (
+        Decision,
+        ExecutionPoint,
+        InvocationContext,
+        InvocationResult,
+        Provider,
+        Report,
+    )
 
 
 class Interceptor(Protocol):
@@ -25,6 +32,7 @@ class Interceptor(Protocol):
 
 
 type Wrapper = Callable[..., Awaitable[object]]
+type InvocationObserver = Callable[[InvocationContext], Callable[[InvocationResult], None]]
 
 
 class ToolHandler[T](Protocol):
@@ -65,13 +73,31 @@ class BoundTool[T]:
 
 
 @dataclass(frozen=True, kw_only=True)
+class BoundProvider:
+    provider_id: str
+    provider_type: str
+    provider: Provider
+
+    def __post_init__(self):
+        nonblank(self.provider_id, "provider identity")
+        nonblank(self.provider_type, "provider type")
+        if not callable(getattr(self.provider, "models", None)) or not callable(
+            getattr(self.provider, "complete", None)
+        ):
+            raise TypeError("Provider requires callable models and complete operations")
+
+
+@dataclass(frozen=True, kw_only=True)
 class CallContributions:
     interceptors: tuple[Interceptor, ...] = ()
     wrappers: tuple[Wrapper, ...] = ()
+    invocation: tuple[InvocationObserver, ...] = ()
 
     def __post_init__(self):
         if any(not callable(wrapper) for wrapper in self.wrappers):
             raise TypeError("Invocation wrappers must be callable")
+        if any(not callable(observer) for observer in self.invocation):
+            raise TypeError("Invocation observers must be callable")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -80,6 +106,7 @@ class Extension:
     version: str
     config: dict[str, Json] = field(default_factory=dict)
     tools: tuple[BoundTool, ...] = ()
+    providers: tuple[BoundProvider, ...] = ()
     model_call: CallContributions = field(default_factory=CallContributions)
     tool_call: CallContributions = field(default_factory=CallContributions)
     run: tuple[Wrapper, ...] = ()
@@ -98,18 +125,27 @@ class Extension:
             raise TypeError("Call contributions must be declared explicitly")
         if any(not callable(wrapper) for wrapper in (*self.run, *self.event_commit)):
             raise TypeError("Run and event wrappers must be callable")
+        if any(not isinstance(provider, BoundProvider) for provider in self.providers):
+            raise TypeError("Provider contributions must be BoundProvider values")
         if not (
             self.tools
+            or self.providers
             or self.model_call.interceptors
             or self.tool_call.interceptors
             or self.model_call.wrappers
             or self.tool_call.wrappers
+            or self.model_call.invocation
+            or self.tool_call.invocation
             or self.run
             or self.event_commit
         ):
             raise ValueError("An Extension must contribute a capability")
         if not self.bind_to_session and (
-            self.tools or self.model_call.interceptors or self.tool_call.interceptors
+            self.tools
+            or self.providers
+            or self.model_call.interceptors
+            or self.tool_call.interceptors
         ):
-            raise ValueError("Tools and durable interceptors must bind to the Session")
+            raise ValueError("Tools, providers and durable interceptors must bind to the Session")
+        object.__setattr__(self, "providers", tuple(self.providers))
         object.__setattr__(self, "config", deepcopy(self.config))

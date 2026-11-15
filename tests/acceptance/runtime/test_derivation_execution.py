@@ -24,7 +24,7 @@ from duraagent.harness.extensions.api import (
     ToolDefinition,
 )
 from duraagent.harness.runtime import Await, Continue, ModelResponse
-from duraagent.harness.testing import MockModelProvider
+from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 
 pytestmark = pytest.mark.acceptance
 
@@ -105,7 +105,9 @@ async def test_before_reentry_keeps_results_local_and_preserves_partial_registra
     )
     initial = MockModelProvider([])
     runtime, _ = await make_runtime(
-        initial, extensions=(extension,), config=SessionChoices(max_operations_per_run=1)
+        initial,
+        extensions=(extension,),
+        config=SessionChoices(model=MOCK_MODEL, max_operations_per_run=1),
     )
     await runtime.submit_message(session_id="session", content="Work")
     await runtime.run(session_id="session")

@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -10,14 +11,14 @@ import httpx
 from _service_harness import main
 
 from duraagent.harness.domain import ModelToolCall, ToolResultEvent
-from duraagent.harness.extensions.builtin import builtin
+from duraagent.harness.extensions.builtin import register
+from duraagent.harness.extensions.github_copilot._provider import GitHubCopilotProvider
 from duraagent.harness.runtime import ModelResponse
-from duraagent.services.infrastructure.llm.providers.github_copilot import GitHubCopilotProvider
 from examples import arithmetic as arithmetic_extension
 
 
-def approval():
-    return builtin(require_approval=("add",))
+def approval(registry):
+    return replace(register(registry), config={"require_approval": ["add"]})
 
 
 def run() -> int:

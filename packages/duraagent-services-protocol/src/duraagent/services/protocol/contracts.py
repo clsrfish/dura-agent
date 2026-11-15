@@ -36,10 +36,17 @@ class SessionInput(TypedDict):
     session_id: str
 
 
-class CreateSessionInput(SessionInput):
+class SessionOverrides(TypedDict, total=False):
+    system_prompt: str
+    reasoning_effort: str | None
+    context_window_tokens: int | None
+    max_operations_per_run: int
+    tools: list[str] | None
+    extension_config: dict[str, dict[str, Json]]
+
+
+class CreateSessionInput(SessionInput, SessionOverrides):
     model: str
-    system_prompt: NotRequired[str]
-    reasoning_effort: NotRequired[str | None]
 
 
 class SendMessageInput(SessionInput):
@@ -80,6 +87,7 @@ class SessionConfiguration(TypedDict):
     model: ModelConfiguration
     max_operations_per_run: int
     tools: list[str] | None
+    extension_config: dict[str, dict[str, Json]]
 
 
 class InputReference(TypedDict):

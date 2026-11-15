@@ -11,11 +11,13 @@ from pathlib import Path
 from duraagent.harness.domain import (
     ModelCallRequestEvent,
     ModelResultEvent,
+    ModelSettings,
     ModelToolCall,
+    SessionChoices,
     ToolResultEvent,
 )
-from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
-from duraagent.harness.runtime import ModelResponse, create_runtime
+from duraagent.harness.extensions.api import BoundProvider, BoundTool, Extension, ToolDefinition
+from duraagent.harness.runtime import ModelDescriptor, ModelResponse, create_runtime
 from duraagent.services.testing import create_store
 
 
@@ -45,6 +47,16 @@ async def main():
             os.fsync(stream.fileno())
 
     class Provider:
+        async def models(self):
+            return (
+                ModelDescriptor(
+                    provider_id="process",
+                    provider_type="deterministic",
+                    vendor="test",
+                    model_id="recovery",
+                ),
+            )
+
         async def complete(self, model_input, *, session_id, call_id):
             record("model.jsonl", call_id)
             done = any(isinstance(event, ToolResultEvent) for event in model_input.events)
@@ -104,11 +116,18 @@ async def main():
     runtime = create_runtime(
         store=ports,
         tool_executions=ports,
-        provider=Provider(),
+        default_session_config=SessionChoices(model=ModelSettings(name="process/test/recovery")),
         extensions=(
             Extension(
                 id="tools",
                 version="1",
+                providers=(
+                    BoundProvider(
+                        provider_id="process",
+                        provider_type="deterministic",
+                        provider=Provider(),
+                    ),
+                ),
                 tools=(
                     BoundTool(
                         definition=ToolDefinition(

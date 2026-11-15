@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import suppress
+from dataclasses import replace
 from datetime import datetime
 from math import isfinite
 
@@ -17,23 +18,31 @@ from duraagent.harness.domain import (
     ToolResponse,
     UserInputEvent,
 )
-from duraagent.harness.domain._validation import Json, revalidated
+from duraagent.harness.domain._validation import Json, finite_json, revalidated
 from duraagent.harness.domain.events import Event, new_id
-from duraagent.harness.extensions.api import Extension, ExtensionRegistry, ExtensionSpec
-from duraagent.harness.extensions.api._composition import Composition
+from duraagent.harness.extensions.api import (
+    Extension,
+    ExtensionConfigurationError,
+    ExtensionRegistry,
+    ExtensionSpec,
+)
+from duraagent.harness.extensions.api._composition import Composition, CompositionConflict
 
 from ._contracts import (
     Activation,
     Admission,
     ModelDescriptor,
-    Provider,
+    ObservationContext,
     RunContext,
     SessionAlreadyExistsError,
     SessionBindingError,
+    SessionConfigurationError,
     SessionNotFoundError,
 )
 from ._execution import SessionExecution, _invoke, _observe_event
+from ._observation import _bind_observation_context
 from ._ports import RuntimeStore, ToolExecutions
+from ._providers import model_catalog
 
 logger = logging.getLogger(__name__)
 
@@ -44,16 +53,29 @@ class Runtime:
         *,
         store: RuntimeStore,
         tool_executions: ToolExecutions,
-        provider: Provider,
         extensions: tuple[Extension, ...] = (),
+        extension_specs: tuple[ExtensionSpec, ...] = (),
+        extension_registry: ExtensionRegistry | None = None,
         default_session_config: SessionChoices | None = None,
     ):
         self.store = store
         self.tool_executions = tool_executions
-        self.provider = provider
-        self.composition = Composition(extensions)
+        self._observation_context = ObservationContext(runtime_id=new_id())
+        if extension_specs and extension_registry is None:
+            raise ValueError("Extension declarations require an explicit registry")
+        self._extensions = tuple(replace(extension) for extension in extensions)
+        self._registry = extension_registry
+        if len({item.id for item in extension_specs}) != len(extension_specs):
+            raise ValueError("Duplicate extension selections")
+        self._specs = (
+            tuple(extension_registry.configure(item) for item in extension_specs)
+            if extension_registry is not None
+            else ()
+        )
+        self.composition = self._configured_composition({})
         self.defaults = self._validated_config(
-            SessionChoices() if default_session_config is None else default_session_config
+            SessionChoices() if default_session_config is None else default_session_config,
+            self.composition,
         )
         self.lease_seconds = 60.0
         self._loop: asyncio.Task[None] | None = None
@@ -64,23 +86,118 @@ class Runtime:
         self._wake = asyncio.Event()
         self._idle_retention = 60.0
 
-    def _validated_config(self, config: SessionChoices) -> SessionChoices:
+    @staticmethod
+    def _validated_config(config: SessionChoices, composition: Composition) -> SessionChoices:
         config = revalidated(config)
-        if config.tools is not None and not set(config.tools) <= self.composition.tools.keys():
+        if not isinstance(config, SessionChoices):
+            raise ValueError("Session configuration must be SessionChoices")
+        if config.tools is not None and not set(config.tools) <= composition.tools.keys():
             raise ValueError("Selected tools are not available in the execution capabilities")
         return config
+
+    def _configured_composition(self, overrides: dict[str, dict[str, Json]]) -> Composition:
+        try:
+            if not isinstance(overrides, dict):
+                raise ValueError("Extension configuration must be a JSON object")
+            finite_json(overrides)
+            if not overrides.keys() <= {item.id for item in self._specs}:
+                raise ValueError("Configuration selects an unknown or unregistered extension")
+            if any(not isinstance(value, dict) for value in overrides.values()):
+                raise ValueError("Each extension configuration must be a JSON object")
+            declarations = (
+                tuple(
+                    self._registry.configure(
+                        replace(item, config={**item.config, **overrides.get(item.id, {})})
+                    )
+                    for item in self._specs
+                )
+                if self._registry is not None
+                else ()
+            )
+        except (ValueError, LookupError) as error:
+            raise SessionConfigurationError(str(error)) from error
+        try:
+            configured = (
+                tuple(self._registry.resolve(item) for item in declarations)
+                if self._registry is not None
+                else ()
+            )
+        except ExtensionConfigurationError as error:
+            raise SessionConfigurationError(str(error)) from error
+        try:
+            return Composition((*self._extensions, *configured))
+        except CompositionConflict as error:
+            raise SessionConfigurationError(str(error)) from error
+
+    def _session_composition(self, session: Session) -> Composition:
+        saved = {item.id: item for item in session.binding.extensions}
+        available = {item.id for item in (*self._extensions, *self._specs)}
+        if any(item.required and item.id not in available for item in saved.values()):
+            raise SessionBindingError("A required Session extension is unavailable")
+        declarations: list[tuple[ExtensionSpec, bool]] = []
+        for declaration in self._specs:
+            accepted = saved.get(declaration.id)
+            required = accepted is None or accepted.required
+            selected = (
+                ExtensionSpec(id=accepted.id, version=accepted.version, config=accepted.config)
+                if accepted is not None
+                else declaration
+            )
+            assert self._registry is not None
+            try:
+                configured = self._registry.configure(selected)
+            except (ValueError, LookupError, TypeError) as error:
+                if required:
+                    raise SessionBindingError(
+                        f"Cannot restore required extension: {selected.id}"
+                    ) from error
+                logger.warning(
+                    "Skipping incompatible optional extension %s for Session %s",
+                    selected.id,
+                    session.session_id,
+                )
+            else:
+                declarations.append((configured, required))
+        extensions = list(self._extensions)
+        for selected, required in declarations:
+            assert self._registry is not None
+            try:
+                extensions.append(self._registry.resolve(selected))
+            except ExtensionConfigurationError as error:
+                if required:
+                    raise SessionBindingError(
+                        f"Cannot restore required extension: {selected.id}"
+                    ) from error
+                logger.warning(
+                    "Skipping incompatible optional extension %s for Session %s",
+                    selected.id,
+                    session.session_id,
+                )
+            except Exception:
+                if required:
+                    raise
+                logger.exception(
+                    "Failed to construct optional extension %s for Session %s",
+                    selected.id,
+                    session.session_id,
+                )
+        try:
+            composition = Composition(tuple(extensions))
+        except CompositionConflict as error:
+            raise SessionBindingError(
+                "Current execution capabilities conflict with the Session binding"
+            ) from error
+        if not session.binding.matches(composition.binding):
+            raise SessionBindingError(
+                "Current execution capabilities do not match the Session binding"
+            )
+        return composition
 
     async def initialize(self) -> None:
         await self.store.initialize()
 
     async def models(self) -> tuple[ModelDescriptor, ...]:
-        models = tuple(await self.provider.models())
-        if any(not isinstance(model, ModelDescriptor) for model in models):
-            raise TypeError("Provider catalog must contain ModelDescriptor values")
-        models = tuple(revalidated(model) for model in models)
-        if len({model.name for model in models}) != len(models):
-            raise ValueError("Provider catalog contains duplicate model identities")
-        return models
+        return await model_catalog(self.composition.providers.values())
 
     async def start(self, *, idle_retention: float = 60) -> None:
         if not isfinite(idle_retention) or idle_retention < 0:
@@ -171,20 +288,36 @@ class Runtime:
         session_id: str,
         metadata: dict[str, Json] | None = None,
         config: SessionChoices | None = None,
+        extension_config: dict[str, dict[str, Json]] | None = None,
         exist_ok: bool = True,
     ) -> Session:
-        created = await self.store.create_session(
-            event=SessionCreatedEvent(
-                session_id=session_id,
-                config=self.defaults if config is None else self._validated_config(config),
-                binding=self.composition.binding,
-                metadata={} if metadata is None else metadata,
-            )
+        composition = self._configured_composition(
+            {} if extension_config is None else extension_config
         )
+        try:
+            choices = self._validated_config(
+                self.defaults if config is None else config, composition
+            )
+        except ValueError as error:
+            raise SessionConfigurationError(str(error)) from error
+        event = SessionCreatedEvent(
+            session_id=session_id,
+            config=choices,
+            binding=composition.binding,
+            metadata={} if metadata is None else metadata,
+        )
+        created = await self.store.create_session(event=event)
         if type(created) is not bool:
             raise TypeError("Session creation must report whether it created the Session")
         if not created and not exist_ok:
             raise SessionAlreadyExistsError(f"Session already exists: {session_id}")
+        if created:
+            history = await self.store.read_history(session_id=session_id)
+            await _observe_event(
+                composition,
+                next(entry for entry in history if entry.event.event_id == event.event_id),
+                context=self._observation_context,
+            )
         return await self.restore(session_id=session_id)
 
     async def inspect(self, *, session_id: str) -> Session:
@@ -202,10 +335,7 @@ class Runtime:
 
     async def restore(self, *, session_id: str) -> Session:
         session = await self.inspect(session_id=session_id)
-        if not session.binding.matches(self.composition.binding):
-            raise SessionBindingError(
-                "Current execution capabilities do not match the Session binding"
-            )
+        self._session_composition(session)
         return session
 
     async def submit_message(
@@ -215,7 +345,10 @@ class Runtime:
         content: str,
         event_id: str | None = None,
     ) -> Admission:
-        await self.create_session(session_id=session_id)
+        try:
+            await self.restore(session_id=session_id)
+        except SessionNotFoundError:
+            await self.create_session(session_id=session_id)
         return await self.submit_event(
             UserInputEvent(
                 session_id=session_id,
@@ -225,13 +358,15 @@ class Runtime:
         )
 
     async def submit_event(self, event: Event) -> Admission:
-        await self.restore(session_id=event.session_id)
+        session = await self.inspect(session_id=event.session_id)
+        composition = self._session_composition(session)
         admission = await self.store.enqueue(session_id=event.session_id, item=event)
         if admission.created:
             history = await self.store.read_history(session_id=event.session_id)
             await _observe_event(
-                self.composition,
+                composition,
                 next(entry for entry in history if entry.event.event_id == admission.item.event_id),
+                context=self._observation_context,
             )
         await self.activate(session_id=event.session_id)
         return admission
@@ -244,7 +379,6 @@ class Runtime:
         result: Json,
         outcome: str = "succeeded",
     ) -> Admission:
-        await self.restore(session_id=session_id)
         return await self.submit_event(
             ToolReportedEvent(
                 session_id=session_id,
@@ -258,7 +392,8 @@ class Runtime:
         )
 
     async def run(self, *, session_id: str) -> None:
-        await self.restore(session_id=session_id)
+        session = await self.inspect(session_id=session_id)
+        composition = self._session_composition(session)
         owner = new_id()
         if not await self.store.acquire_run(
             session_id=session_id, owner=owner, lease_seconds=self.lease_seconds
@@ -267,24 +402,25 @@ class Runtime:
         try:
 
             async def restore() -> Session:
-                return await self.restore(session_id=session_id)
+                return await self.inspect(session_id=session_id)
 
             async def execute(context: object) -> None:
                 execution = SessionExecution(
                     store=self.store,
                     tool_executions=self.tool_executions,
-                    provider=self.provider,
-                    composition=self.composition,
+                    composition=composition,
                     restore=restore,
                     lease_seconds=self.lease_seconds,
+                    observation_context=self._observation_context,
                 )
                 await execution.run(session_id, owner)
 
-            await _invoke(
-                RunContext(session_id=session_id),
-                self.composition.wrappers["run"],
-                execute,
-            )
+            with _bind_observation_context(self._observation_context):
+                await _invoke(
+                    RunContext(session_id=session_id),
+                    composition.wrappers["run"],
+                    execute,
+                )
         finally:
             await self.store.release_run(session_id=session_id, owner=owner)
 
@@ -293,15 +429,17 @@ def create_runtime(
     *,
     store: RuntimeStore,
     tool_executions: ToolExecutions,
-    provider: Provider,
     extensions: tuple[Extension, ...] = (),
+    extension_specs: tuple[ExtensionSpec, ...] = (),
+    extension_registry: ExtensionRegistry | None = None,
     default_session_config: SessionChoices | None = None,
 ) -> Runtime:
     return Runtime(
         store=store,
         tool_executions=tool_executions,
-        provider=provider,
         extensions=extensions,
+        extension_specs=extension_specs,
+        extension_registry=extension_registry,
         default_session_config=default_session_config,
     )
 
@@ -310,22 +448,18 @@ def create_runtime_for_profile(
     *,
     store: RuntimeStore,
     tool_executions: ToolExecutions,
-    provider: Provider,
     profile: Profile,
+    extensions: tuple[Extension, ...] = (),
     extension_specs: tuple[ExtensionSpec, ...] = (),
     extension_registry: ExtensionRegistry | None = None,
 ) -> Runtime:
     profile = revalidated(profile)
-    if extension_specs and extension_registry is None:
-        raise ValueError("Extension declarations require an explicit registry")
-    extensions = (
-        extension_registry.resolve_all(extension_specs) if extension_registry is not None else ()
-    )
     runtime = create_runtime(
         store=store,
         tool_executions=tool_executions,
-        provider=provider,
         extensions=extensions,
+        extension_specs=extension_specs,
+        extension_registry=extension_registry,
         default_session_config=SessionChoices(
             system_prompt=profile.system_prompt, model=profile.model, tools=profile.tools
         ),

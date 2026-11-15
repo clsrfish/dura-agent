@@ -12,8 +12,19 @@ dura-agent-web --service-url http://127.0.0.1:8765 --port 8766
 Open **http://127.0.0.1:8766**, enter the running Service's token, connect, select a
 Runtime, then a saved Session. Inspect the complete public Session resource and
 ordered history; expand an event to see its original JSON.
-Select an advertised model to create a Session using a nonblank ID and system
-prompt, then use **Send message** or **Resume**. Started builtin `inquire` Calls
+Select an advertised model to create a Session using a nonblank ID, then use
+**Send message** or **Resume**. Untouched system-prompt and reasoning inputs inherit
+global defaults; clearing an edited prompt selects `""`, and reasoning text `null`
+clears that value. **Configuration overrides (JSON)** accepts the Service's
+optional creation settings, including
+`{"extension_config":{"builtin":{"require_approval":["delete"]}}}`.
+Lists and nested configuration fields replace previous values, without implicit
+deep merging. Unknown fields, malformed/duplicate/non-finite JSON and invalid
+settings are rejected; do not put credentials in settings saved to Session history.
+Configuration JSON keeps its numeric tokens: `1.0` and `1e0` remain floats rather
+than becoming integer `1`. The captured request body is forwarded unchanged and
+reused for explicit retries.
+Started builtin `inquire` Calls
 show answer forms, including inquiries derived by the builtin approval rule.
 A receipt confirms admission; execution continues in the Service.
 

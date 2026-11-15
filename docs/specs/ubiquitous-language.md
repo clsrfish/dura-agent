@@ -48,6 +48,8 @@ decisions and interactions; scenarios demonstrate conformance. The
 | [Extension contracts](harness/extensions/contracts.class.puml) | Core extension interfaces and permitted contributions |
 | [Extension composition](harness/extensions/composition.activity.puml) | Resolve, validate and assemble capabilities without executing Calls |
 | [Builtin tool approval](extensions/builtin/tool-approval.sequence.puml) | Concrete inquiry-based approval using the generic mechanisms |
+| [Builtin telemetry](extensions/builtin/telemetry.sequence.puml) | Invocation-scoped SDK spans, committed-event logs and bounded export |
+| [Builtin Skills](extensions/builtin/skills.sequence.puml) | Explicit local catalog, progressive tool disclosure and fixed source binding |
 | [Service interaction](services/protocol/session-interaction.sequence.puml) | Authentication, resource routing, live Events and transport failures |
 | [Web browsing and inputs](clients/web/browse.sequence.puml) | Independent local client, explicit input admission/retry and page-owned authority/selection |
 | [`tests/acceptance/`](../../tests/acceptance/) | Observable Harness, Runtime, Service and installed-distribution behavior against delivery criteria |
@@ -115,9 +117,10 @@ These are software-boundary terms, not new domain entities. The package names
 `duraagent.harness`, `duraagent.services` and `duraagent.clients` identify target ownership;
 workspace members have independent distribution metadata and version constraints.
 
-Concrete adapters are grouped by capability under `duraagent.services.infrastructure`:
-`storage.sqlite` implements Harness storage ports, and `llm.providers.github_copilot` implements the
-Harness model provider port. Port contracts remain in the Harness, not in concrete
+`duraagent.services.infrastructure.storage.sqlite` implements Harness storage ports.
+The independently installed `duraagent.harness.extensions.github_copilot` contributes
+the concrete model Provider through the ordinary extension registry.
+Port contracts remain in the Harness, not in concrete
 adapter packages. The common Python namespace is `duraagent`; distribution and
 workspace directory names use hyphens, such as `duraagent-harness`.
 
@@ -232,6 +235,10 @@ The protocol MUST be installable without the Harness or server implementation; t
 CLI depends on that protocol, not the Harness or host. The Service depends on the Harness
 and protocol. A concrete extension depends on the Harness; removing that extension
 MUST NOT remove or break the Harness's extension API.
+The Service MUST NOT depend on a concrete model provider or its SDK. The
+`duraagent-harness-extensions-github-copilot` distribution owns its adapter,
+SDK dependencies and provider-specific login entrypoint. Hosts select trusted
+registration functions explicitly; clients cannot select import paths.
 
 Acceptance MUST build real wheels and exercise them in fresh environments outside
 the checkout, without editable installs or source-path injection. The same pure
@@ -270,6 +277,7 @@ do not belong in this vocabulary.
 | Call request | An Event establishing a Call and fixing what it must do. It does not establish that the work has been performed. | CAL-001, CAL-002 |
 | Model Call | A Call asking a model to respond. Its response may include Model tool calls. | CAL-004, MOD-001 |
 | Model tool call | A model's suggestion to use a tool with particular input, identified within that Model Call's response. Accepting it establishes a distinct Tool Call and preserves its origin. | CAL-002 |
+| Model response metadata | Provider-reported response identity, model and input/output token totals retained with a model report and its Final result; not lifecycle state or telemetry schema. | MOD-004 |
 | Tool Call | A Call asking a tool to perform an action. A Model tool call alone does not authorize or deliver that action. | CAL-002, CAL-003 |
 | Call start | The Event beginning execution of an established Model or Tool Call under a stable Call identity. A Tool start also fixes the result schema and deadline. It does not duplicate requested work or prove completion. | CAL-003, CAL-005 |
 | Tool response | An executor's reported outcome for a Tool Call's Call identity, requiring validation and acceptance before it establishes a Final result. It is an input value, not another Call state. | CAL-003, CAL-004 |
@@ -405,6 +413,9 @@ before the retry. A crash without an observed outcome still follows RUN-003.
 A Session MUST begin with exactly one creation event. Its identity, configuration,
 binding and metadata MUST be recoverable from that event. Later input MUST NOT
 replace its creation configuration.
+Global defaults and Session overrides are resolved before creation; the accepted
+effective settings MUST be detached from both inputs. There is no live configuration
+mutation. Changes to global or schema defaults affect new Sessions, not saved ones.
 
 ### SES-002 — Atomic transitions
 
@@ -691,7 +702,8 @@ Model tool calls remain unrequested or unfinished.
 ### MOD-003 — Discoverable models and provider-instance identity
 
 `Provider.models()` asynchronously queries the models available through its configured
-integration. `Runtime.models()` exposes that catalog without creating, activating or
+integration. `Runtime.models()` aggregates the globally configured composition's
+provider contributions without creating, replaying, activating or
 advancing a Session. Each `ModelDescriptor` contains nonblank `provider_id`,
 `provider_type`, `vendor` and `model_id`. Provider type identifies an adapter kind;
 provider ID identifies a configured logical instance, not a Runtime, process or Python object.
@@ -702,8 +714,10 @@ instances of the same type. Multiple Runtimes may share one configured instance.
 component of `(provider_id, vendor, model_id)` separately, leaving only URI-unreserved
 characters unescaped, then join with `/`. Embedded separators and literal percent signs
 MUST NOT cause collisions. Provider type remains separate metadata; it is not a substitute
-for instance identity. A catalog MUST reject duplicate selectors rather than choose an
-arbitrary entry. Query failure MUST remain an explicit error, not an empty catalog or a
+for instance identity. Composition MUST reject duplicate provider IDs, including
+across different adapter types. A catalog MUST reject duplicate selectors and
+descriptors whose provider ID or type differs from their contribution, rather than
+choose an arbitrary entry. Query failure MUST remain an explicit error, not an empty catalog or a
 static fallback.
 
 Clients may select a returned name for `ModelSettings.name`. The domain retains this
@@ -712,6 +726,33 @@ Catalog changes do not rewrite Session choices or retry identities. Concrete ada
 must resolve the selected instance, vendor and model exactly, or reject invocation;
 they MUST NOT silently change vendor, provider instance or model.
 Catalog data is execution-environment information, not Session domain state or history.
+At the terminal invocation boundary, execution MUST require a canonical selector
+and resolve its provider ID from this Session's accepted composition. Unknown IDs,
+malformed encodings and alternate spellings MUST fail explicitly before Provider
+invocation. There is no first-provider, adapter-type or alternate-model fallback.
+Provider implementations remain responsible for exact vendor/model availability
+validation. Discovery and invocation use the same ordinary contribution mechanism.
+
+### MOD-004 — Reported response metadata
+
+Model reports and Final results MAY retain `ModelResponseMetadata`: optional
+`response_id`, `model`, `input_tokens` and `output_tokens`. Present identities MUST
+be nonblank text; present counts MUST be nonnegative integers, not booleans.
+Missing values MUST remain absent, distinct from a reported zero. An adapter MUST
+NOT replace an absent response identity/model/usage with SDK-generated defaults,
+the requested model, an estimate or fabricated counts. Aggregating explicitly
+reported disjoint token categories is permitted. Stop reasons, when present, MUST
+be nonblank text and survive finalization.
+The same validated values MUST survive report admission, staging, finalization,
+encoding, replay and client-visible history. Metadata does not alter outcome
+meaning or authorize finalization. It contains no SDK objects or telemetry fields.
+A valid but nondefinitive response rejected by execution MUST retain its reported
+metadata and stop reason in the failed Final result and invocation observation.
+This evidence MUST NOT accept partial output as success, execute its tool proposals
+or retain that rejected content in the failure evidence.
+Known rejected evidence takes precedence over a later wrapper's exception category,
+including timeout or connection failure. Without a validated response, recoverable
+invocation failures retain the retry behavior defined by RUN-013.
 
 ## Execution mechanism
 
@@ -726,6 +767,9 @@ marker alongside the separate extension interface vocabulary.
 | ModelInput | Execution-side input projected from accepted Session facts for one Model Call; carries bounded history or a local prompt, settings and tools. Reconstructible, not a persisted domain record. | MOD-001, MOD-002 |
 | Provider | External-model port exposing available models and executing prepared input with stable Session/Call identity; it neither reads the aggregate nor derives work. | MOD-002, MOD-003, RUN-010 |
 | ModelDescriptor | Available model coordinates and canonical selector, separating configured provider instance identity from adapter type; not domain state. | MOD-003 |
+| ModelInvocation | Detached terminal observation input containing the accepted request, prepared ModelInput and selected provider identity/type. No continuation or authority. | EXT-010 |
+| ToolInvocation | Detached terminal observation input for a local handler, with request, definition and an actual model-supplied tool-call ID when available. External waits do not enter this boundary. | EXT-010 |
+| InvocationResult | Detached completion information: a validated report and/or original exception class name and cancellation flag, never the exception object or traceback. A rejected nondefinitive response retains only neutral failed evidence. | EXT-010 |
 | RuntimeStore | Harness storage port extending Session history with a persisted identity directory, durable input, turn accounting, report staging and fenced atomic commitment. | RUN-002, RUN-006, SVC-006 |
 | TurnState | Durable turn identity, charged attempt count, in-flight Call identity and exhaustion; not a domain Session status. | RUN-006 |
 | StagedResult | Durable definitive Report paired with the input acknowledgement handle consumed by final commitment. | RUN-002 |
@@ -977,14 +1021,18 @@ path and the extension identity/version recorded in Session bindings.
 | ExtensionSpec | Declarative selection of an extension identity, version and configuration; never an import path. | EXT-001 |
 | ExtensionRegistry | Allowlisted resolution of declarations through typed factories. | EXT-001 |
 | Extension factory | Constructs a contribution bundle from validated configuration; must return the selected identity and version. | EXT-001 |
-| Extension | An assembly-time bundle of tools, interception and invocation contributions; has no Session state or execution lifecycle of its own. | EXT-002, EXT-003 |
-| CallContributions | Ordered interceptors and wrappers for one model or tool execution point. | EXT-002, EXT-004, EXT-005 |
+| Extension | An assembly-time bundle of providers, tools, interception and invocation contributions; has no Session state or execution lifecycle of its own. | EXT-002, EXT-003 |
+| CallContributions | Ordered interceptors, execution wrappers and terminal observers for model or tool work. | EXT-002, EXT-004, EXT-005, EXT-010 |
 | BoundTool | Tool definition paired with validated input and an optional local handler; absence of a local handler means external result delivery, not success. | EXT-002 |
+| BoundProvider | A stable configured provider identity and adapter type paired with an implementation of the Provider port. | EXT-002, MOD-003 |
+| ProviderBinding | Accepted provider identity, type and owning required extension identity; the referenced extension requirement owns version and effective configuration. | EXT-003, MOD-003 |
 | Interceptor | Before/after execution hook implementing an extension's rule. Returns decisions or proposed Events; cannot commit them itself. | EXT-004, EXT-008, EXT-009 |
 | Wrapper | Invocation adapter reading an immutable Session version, selected Call identity and bound ExecutionPoint; its continuation remains process-local, not a durable wait. | EXT-005 |
 | RunContext | Identity of one execution attempt, not a Session or a lease capability. | EXT-005 |
+| ObservationContext | Read-only snapshot identifying the current process-local Runtime observation owner. Not configurable, persisted, exported or execution authority. | EXT-006, EXT-010 |
 | HistoryEntry | Detached observation of an already committed Event, with recording position and time. | EXT-006 |
 | EventObserver | A post-commit role of Wrapper, not an interceptor that can reject an Event. | EXT-006 |
+| InvocationObserver | Synchronous start callback returning a synchronous completion callback; receives detached input/result information but no terminal continuation. | EXT-010 |
 | Composition | Validates and combines contributions, preserving order and producing executable contracts and Session binding. | EXT-002, EXT-003 |
 | SessionBinding | Fixed execution requirements used to reject incompatible restoration, separate from optional observation. | EXT-003 |
 
@@ -996,27 +1044,84 @@ unknown configuration fields and invalid configuration types MUST fail before
 execution. Factories MUST return the selected identity/version and an Extension;
 validated defaults MUST be captured in the effective configuration.
 
+Configuration MUST support global defaults and Session-scoped overrides for
+host-selected extensions. An extension owns a typed dataclass schema, defaults and
+validation; required fields, unknown fields, invalid nested types, bool-as-int and
+non-finite JSON MUST be rejected before creation or execution. All selected
+declarations MUST validate before any extension factory is called, including when
+restoring saved declarations. Missing required selections MUST also be rejected
+before construction. A factory implementation failure after successful validation
+MUST retain its original cause, not be classified as invalid client configuration.
+If typed construction revalidates a dependency during resolution, that validation
+failure MUST retain its configuration category and cause: invalid creation input
+or an incompatible saved required extension. Only errors raised inside typed
+construction are classified this way; the subsequent factory call is outside that
+boundary. Cancellation MUST propagate unchanged. Optional saved configuration
+failures remain explicitly diagnosed and skipped, including at this second gate.
+Clients MUST NOT select arbitrary Python imports or introduce unregistered extensions.
+
+Precedence is schema/declaration defaults, global fields, then Session fields.
+Absent fields inherit; explicit null/empty values are retained if valid.
+Each supplied field replaces its whole value. Lists replace, and dictionary/nested
+object fields do not deep-merge across scopes. A replaced nested typed object may
+fill omitted members from its schema defaults, never from the lower-scope object.
+An empty extension configuration object overrides no fields.
+Provider factories MUST remain offline and must not allocate unmanaged long-lived
+clients; per-Session reconstruction may occur at admission, restoration and execution.
+Invocation-scoped resources belong to the concrete provider operation.
+
 ### EXT-002 — Unambiguous contributions
 
 An Extension MUST contribute at least one supported capability. Supported points
-are tools, model before/after interception, tool before/after interception,
-model invocation wrapping, local tool consumption wrapping, run wrapping and
-post-commit observation. Composition MUST reject duplicate extension identities,
-tool names and interceptor identities within a hook. The same interceptor identity
+are providers, tools, model before/after interception, tool before/after interception,
+model invocation wrapping, local tool consumption wrapping, run wrapping,
+post-commit observation and terminal invocation observation. Composition MUST reject duplicate extension identities,
+provider IDs, tool names and interceptor identities within a hook. Providers MUST
+declare nonblank identity and type and implement callable `models` and `complete`
+operations. The same interceptor identity
 may serve different hooks. Phases MUST be nonempty, unique before/after values.
 Interceptors MUST provide a callable `intercept` operation.
 Call, run and event wrappers MUST be callable. External tools MAY omit a local
 handler; they still require an execution start and a valid receipt.
+Terminal observers MUST be callable and do not add required execution points.
 
 ### EXT-003 — Stable execution requirements
 
-Tools and durable interceptors MUST bind to the Session. Execution-affecting
+Providers, tools and durable interceptors MUST bind to the Session. Execution-affecting
 wrappers MUST be bound unless explicitly declared nonbinding by the application.
 Binding MUST retain identity, version, effective configuration, contribution
 points and execution-significant order. Incompatible restoration MUST fail
 before execution. Observation-only changes MUST NOT rewrite or prevent restoring
 the Session. Nonbinding is a trusted application declaration, not a permission to
 change durable behavior or bypass domain validation.
+
+Each recorded extension requirement includes its effective configuration and a
+`required` flag. Optional observation records retain accepted settings but are
+excluded from execution compatibility and domain execution points. Extension
+configuration has one durable authority in these records, not a second copy in
+Session choices. Required configuration is input to factory reconstruction;
+derived provider identities/types/owners, tools, interceptors and ordered execution contributions
+must still match. An existing Session MUST NOT silently switch provider instances
+or settings when host globals or schema defaults change.
+Every bound provider MUST reference its owning required provider extension.
+Moving a provider between extensions MUST reject restoration and input admission
+before effects, even when the flattened provider identities, types and order and
+every extension's identity, version and configuration remain unchanged.
+The ownership reference MUST NOT duplicate the extension's version or configuration.
+Structural conflicts between reconstructed and current contributions are binding
+incompatibilities, not transient internal execution failures.
+Comparing only today's default composition with the old binding is insufficient.
+Different Sessions in one Runtime MUST use their own accepted compositions without
+temporarily replacing Runtime-global settings. Direct prebuilt extensions remain
+fixed capabilities, not configurable factories.
+
+Compatible registered observers reuse accepted settings. Missing observers do not
+prevent restoration; incompatible optional configuration is skipped with an explicit
+diagnostic. New host observers may use current defaults without rewriting history.
+An optional observer factory failure remains best-effort but MUST retain its actual
+exception diagnostic without logging configuration payloads; it is not a schema
+incompatibility.
+Observation MUST NOT become required execution behavior during restoration.
 
 ### EXT-004 — Interception authority and order
 
@@ -1067,6 +1172,17 @@ best-effort, not a delivery guarantee. Restoring/replaying a Session MUST NOT
 republish historical observations. Observation cannot authorize, reject or
 finalize work retroactively. Reliable Session activation belongs to RUN-011,
 not to these disposable observation callbacks.
+Authoritative creation MUST publish its newly stored `SessionCreatedEvent` entry
+through this same observation path. Duplicate creation, `exist_ok`, restoration
+and replay MUST NOT publish the creation again.
+
+`current_observation_context()` returns a detached, read-only `ObservationContext`
+or `None` outside Runtime observation. Every Runtime owns its own process-local
+token. Run and event-commit entry bind that owner using the same scoped mechanism,
+and restore the preceding context on normal exit, failure and cancellation.
+Sharing Session IDs, settings or Extension objects MUST NOT merge Runtime
+observation ownership. This token MUST NOT enter domain state, history, execution
+bindings, user configuration or exported telemetry.
 
 ### EXT-008 — Before-execution decisions
 
@@ -1089,6 +1205,27 @@ Interceptor failure MUST preserve the report and expose the failure; recovery
 MUST NOT repeat a known effect or publish a resultless completion. Consuming an
 already accepted result to derive work is distinct from after interception.
 
+### EXT-010 — Read-only terminal invocation observation
+
+`CallContributions.invocation` observes the actual Provider or local tool handler,
+inside the existing execution wrappers and after authority revalidation. Execution
+short-circuits, Await decisions, external tool starts/waits and recovery from a
+known report MUST NOT trigger this boundary. Input is a separate `ModelInvocation`
+or `ToolInvocation` snapshot for each observer, not a second mutable Session.
+The start callback returns a completion callback; Harness alone invokes the
+terminal exactly once, without exposing it to observers. Starts follow declaration
+order and completions unwind that order. Each completion receives its own detached
+`InvocationResult`. Observer mutation MUST NOT alter the terminal input, returned
+report, another observer's snapshot or persisted facts. Ordinary initialization,
+completion and cleanup failures MUST be diagnosed without skipping the terminal,
+replacing its result or masking its exception. Cancellation MUST propagate after
+cleanup. Callbacks are synchronous and MUST NOT perform blocking I/O.
+Valid response evidence rejected as nondefinitive follows MOD-004: completion may
+carry a neutral failed report together with the rejection's exception category,
+without partial content or tool proposals. Its original reported stop reason is
+not replaced by a generic error reason.
+Observation alone MUST NOT become a required execution binding.
+
 ## Builtin extension vocabulary
 
 These are concrete capability terms, not Harness extension interfaces or new core
@@ -1099,6 +1236,10 @@ public derivation, Call start and interception contracts.
 | --- | --- | --- |
 | Inquiry tool | Builtin ordinary Tool Call collecting a typed human answer through a host executor and an ordinary receipt. | EXT-007, DEP-005 |
 | Tool approval | Builtin before interceptor deriving inquiry work and interpreting its result without performing the original tool action. | EXT-007 |
+| GenAI telemetry | Separately selected, nonbinding builtin observation that emits SDK spans and LogRecords for invocations and committed facts. | TEL-001, TEL-002 |
+| Content capture | Explicit per-signal opt-in to export supported structured model messages and tool content, independent of execution and durable history. | TEL-002 |
+| Agent Skills | Separately selected builtin tools discovering standard local SKILL.md documents and progressively returning instructions and relative text resources. | SKL-001, SKL-002 |
+| Skill source binding | Content and filesystem provenance fingerprint in ordinary tool definitions, rejecting changed or unavailable accepted skill sources. | SKL-003 |
 
 ### EXT-007 — Inquiry-based tool approval
 
@@ -1116,6 +1257,175 @@ inquiry returns normally to the model's result recipient.
 be rejected. Inquiry takes `prompt` and returns `{"answer": ...}`; general
 inquiries may return any JSON answer, while approval requires a boolean.
 
+### TEL-001 — Optional builtin invocation telemetry
+
+`builtin.telemetry` MUST be separately selectable from required `builtin`
+inquiry/approval. Its typed configuration MUST use the existing global/Session
+resolution, remain optional in execution bindings and default to disabled.
+All OpenTelemetry SDK, semantic mapping, exporter and content policy dependencies
+belong to `duraagent-harness-extensions-builtin`; Harness and Service MUST NOT
+import them. Core diagnostic errors remain available without telemetry.
+
+Enabled observation MUST emit actual SDK spans for each leased run invocation,
+each actual model invocation and each local tool consumption. SDK LogRecords MUST
+describe newly committed facts (including creation, failures, retry arrangements, derived
+waits and turn limits) and model invocation details. Include Session, Call and
+event identities where available. Within a run, invocation spans are children
+of its run span and invocation logs share the current invocation's trace/span.
+Post-commit logs share the current run context; admission outside a run has no
+fabricated span. Concurrent Sessions MUST NOT share accidental context.
+Scope reuse requires a matching Runtime observation owner and Session, and an open
+SDK scope. Admission into another Runtime uses that Runtime's settings and a short
+scope without an invented parent, even inside an identically named Session's tool.
+Disabled/failed run spans and out-of-run admission MUST NOT borrow an unrelated
+embedding context; observation MUST restore the caller's context on exit.
+Each explicit retry/resume is a new invocation, not an extension of a durable span.
+Derived work carries source Call identity without pretending the source invocation
+is still active. External inquiries/waits and replay/inspection MUST NOT emit
+local tool effect spans or re-emit historical observations.
+
+The factory MUST only construct contributions, not SDK providers or network
+clients. A run owns its SDK resources; admission outside a run owns a short log
+scope. Ordinary SDK initialization/recording/export/cleanup failure MUST produce
+a payload-free diagnostic without altering business results, committed facts or
+exception identity. Cancellation closes active spans and propagates. Providers
+MUST NOT be process-global, register accumulating handlers or retain active spans
+across shutdown. Buffers MUST be bounded with explicit drop diagnostics, and
+export/closure MUST have a finite deadline. Console uses stderr, not CLI stdout.
+The 8 MiB per-scope, per-signal limit applies to complete serialized OTLP batches
+and actual UTF-8 console output including record separators. Oversized console
+signals MUST be diagnosed and dropped before writing, never truncated into broken
+records. The two signals have independent budgets.
+OTLP/HTTP MUST use real SDK protobuf encoding and report export/partial failures;
+telemetry is best-effort, not a second durable history or guaranteed delivery.
+
+### TEL-002 — GenAI mapping and content policy
+
+The implemented Development subset follows
+[`semantic-conventions-genai` revision e6658f14c9d9ea0760825f029cb82e7673f48fab](https://github.com/open-telemetry/semantic-conventions-genai/tree/e6658f14c9d9ea0760825f029cb82e7673f48fab):
+internal `invoke_agent`, client `chat {model}`, internal `execute_tool {name}`,
+and the DEBUG LogRecord event `gen_ai.client.inference.operation.details`.
+No schema URL is declared while upstream leaves it undefined.
+Required operation/provider/tool fields MUST follow the respective convention.
+`gen_ai.provider.name` identifies the selected adapter type; configured provider
+identity and model vendor use `duraagent.*` fields. `gen_ai.tool.call.id` MUST
+only contain a model/provider-supplied ID, never a runtime Call ID. Response model,
+ID and token totals use only MOD-004 metadata. Errors use exception class names
+or the bounded `model_failed` / `tool_failed` categories, not exception text.
+Successful spans remain UNSET; cancellation is explicitly marked without an
+invented success or default error status.
+
+Content defaults to `NO_CONTENT`; support `SPAN_ONLY`, `EVENT_ONLY` and
+`SPAN_AND_EVENT`. Supported model content is the prepared Harness input's system
+instructions, user messages and successful model/tool messages, plus successful
+model output. It is structured AnyValue, not a JSON string or provider wire
+transcript. Failure text is excluded even when content capture is enabled.
+Tool arguments and object results use the GenAI attributes; scalar/array/null
+results use `duraagent.tool.result` instead of violating the standard object
+schema. The custom `duraagent.tool.invocation.details` event permits those
+execute-tool attributes on logs when event capture is selected.
+Committed-event logs never copy arbitrary event payloads or configuration.
+No secret-redaction guarantee is made for explicitly captured content.
+
+Collector endpoints and authorization MUST come from trusted host environment,
+not readable Session configuration/history or client overrides. Standard OTLP
+base/per-signal endpoints and percent-encoded headers are supported; endpoint
+userinfo/query/fragment and redirects are rejected. Default-disabled telemetry
+MUST NOT contact a collector merely because environment variables are present.
+This telemetry subset excludes metrics, streaming, evaluation and content upload.
+Skill load/resource invocations are ordinary tool reads; they MUST NOT imply script
+execution. Their instructions and resource bytes obey the same content-capture
+policy and are absent until actual tool results exist.
+
+### SKL-001 — Explicit standard local skills
+
+`builtin.skills` MUST be a separately registered, required extension in
+`duraagent-harness-extensions-builtin`. Parsing dependencies and filesystem
+discovery belong to builtin, never Profile, Harness core or Services.
+Use the existing typed global/Session configuration: `roots: list[str]` defaults
+to `[]`, `selected: list[str] | None` defaults to null (all discovered skills).
+Fields replace across scopes; `selected: []` selects none. Unknown fields, invalid
+types, duplicate normalized roots/names and unknown selected names MUST fail
+explicitly. Accepted relative roots MUST become stable absolute paths, not be
+reinterpreted against a later process working directory. There is no implicit
+HOME, repository or client-specific directory scan.
+
+Each configured collection contains child directories, each with `SKILL.md`.
+All entries, including hidden entries and unselected skills, undergo bounded
+validation; malformed/missing documents MUST NOT be silently skipped. Canonical
+name collisions across roots MUST be rejected independently of discovery order.
+Follow the [Agent Skills format](https://agentskills.io/specification):
+YAML frontmatter delimited by `---`, followed by an unrestricted Markdown body.
+Name and description are required strings. Names are stripped, NFKC-normalized,
+1-64 lowercase Unicode alphanumeric/hyphen characters, with no edge or consecutive
+hyphens, and must match the NFKC directory name. Description is nonblank and its
+complete parsed value, including surrounding whitespace or a block scalar's
+trailing newline, is at most 1024 characters. Display may strip surrounding
+whitespace only after validation. Optional license and allowed-tools are strings;
+compatibility is a nonblank string of at most 500 characters; metadata is a
+string-to-string mapping. Preserve optional metadata as data. Reject duplicate
+keys, unknown fields, aliases/anchors, tags, merges, sequences, invalid types and
+malformed YAML; never repair it. Every decoded frontmatter string, including
+metadata keys/values and optional fields, MUST encode as strict UTF-8. Escaped
+surrogates are invalid even in an ASCII source file; rejection diagnostics must
+also be safely UTF-8 encodable, without replacement or dropping characters.
+Valid Unicode, including non-BMP code points, remains supported. The recommended
+500 lines/5000 tokens are not format limits.
+
+### SKL-002 — Progressive ordinary tool disclosure
+
+The initial model input MUST contain only skill names/descriptions and brief
+usage/safety guidance in the dedicated `load_skill` tool description. Full
+instructions and resources MUST NOT be inserted into system prompts, profiles,
+tool definitions or configuration. `load_skill(name)` returns instructions,
+standard metadata and file metadata with relative path, byte size and text/binary
+format. `read_skill_resource(name, path)` returns one bounded UTF-8 text file.
+Both are normal BoundTools: actual successful results become durable ToolResults
+and subsequently enter the ordinary model conversation. A direct resource read
+is also a real tool call, not an implicit load.
+
+Binary assets may be listed; invalid UTF-8 or binary control content MUST fail
+explicitly through the text reader, not be decoded lossily, truncated or claimed
+to be multimodal. Empty text files are valid. Missing files and unknown/unselected
+skills are explicit failures. Scripts are files only: no implicit exec, import,
+subprocess or general shell runner. Skill instructions are not host authorization.
+allowed-tools is informational and cannot install/select tools or grant permission.
+SessionChoices.tools stays authoritative. Existing builtin require_approval MUST
+derive an ordinary inquiry, wait and resume normally for either skill tool.
+Only the approved original result enters the model conversation; the approval
+answer remains processing-local.
+
+### SKL-003 — Fixed sources and safe bounded reads
+
+Accepted tool definitions MUST carry a deterministic content/provenance fingerprint
+through their existing binding field. Extension requirements alone own effective
+configuration. Do not add another persisted skill registry, embed all file bytes
+in configuration or introduce a core skill entity. The fingerprint covers selected
+SKILL.md bytes, all selected resources and directory entries, canonical collection
+paths, and filesystem identity/ownership/mode. Same unchanged files across restart
+remain compatible; replacement even with identical bytes is conservatively
+incompatible. A new Session may adopt changed valid files. Missing, changed or
+unsafe saved sources MUST reject admission or execution before using them.
+History and inspection remain readable. Saved completed/staged results MUST reuse
+existing recovery evidence, without repeating completed tool or model effects.
+
+Discovery may read bytes for validation/fingerprinting: progressive disclosure
+constrains model context, not zero disk reads. Verify actual bytes and anchored
+open identities again at use, including after composition and before local effect
+consumption. Source traversal MUST stay in explicit roots. This implementation
+requires POSIX descriptor-relative access, opens each ancestor with no-follow,
+rejects all symlinks and nonregular files, compares pre-open and opened identity
+before reading, and detects replacement/change during a read. It is read-only.
+
+Each discovery/verification pass is limited to 16 roots, 128 skills, 4096 entries
+(child skill directories plus every file/subdirectory), depth 8 relative to a
+skill directory, 1 MiB per file and 16 MiB total file bytes over all configured
+roots, including unselected skills. Limits are inclusive. Frontmatter is limited
+to 4096 YAML parse events and two mapping levels. Oversized, missing, unavailable,
+invalid or changed sources MUST produce explicit errors, never skipped entries,
+partial text or success-shaped empty fallbacks. New invalid configuration maps to
+creation's invalid_request/400; incompatible saved sources map to binding_mismatch/409.
+
 ## Public behavior contracts
 
 This table binds public acceptance APIs to their model roles. Scenarios may use
@@ -1129,6 +1439,7 @@ not production contracts. Concrete store selection belongs to
 | duraagent.harness.domain.Profile | Instructions, model and unique named tool choices | harness/domain/model.class:profile |
 | duraagent.harness.domain.SessionChoices | Effective choices recorded at Session creation | harness/domain/model.class:profile |
 | duraagent.harness.domain.ModelSettings | The model-choice value within Profile and Session choices | harness/domain/model.class:profile |
+| duraagent.harness.domain.ModelResponseMetadata | Validated provider-reported response identity and token totals | harness/domain/records.class:metadata |
 | duraagent.harness.domain.Event | Immutable candidate or accepted Session fact, including lifecycle-neutral facts | harness/domain/records.class:events |
 | duraagent.harness.domain.Session | Aggregate root owning accepted Events, Calls and atomic transitions | harness/domain/records.class:events |
 | duraagent.harness.domain.ModelCall | Session-owned model entity with typed request/result and model-specific validation | harness/domain/model.class:calls |
@@ -1155,7 +1466,23 @@ not production contracts. Concrete store selection belongs to
 | duraagent.harness.runtime.ExecutionPoint | Bound participant metadata without copied domain state | harness/execution/contracts.class:participants |
 | duraagent.harness.runtime.ModelInput | Execution-side input projected for a Model Call | harness/execution/contracts.class:input |
 | duraagent.harness.runtime.ModelResponse | Unaccepted model report, including truncated output | harness/execution/call-execution.activity:report |
+| duraagent.harness.runtime.ModelInvocation | Detached actual model invocation snapshot | harness/execution/contracts.class:observation |
+| duraagent.harness.runtime.ToolInvocation | Detached local tool invocation snapshot | harness/execution/contracts.class:observation |
+| duraagent.harness.runtime.InvocationResult | Detached terminal completion and exception category | harness/execution/contracts.class:observation |
+| duraagent.harness.runtime.InvocationContext | Model/tool terminal snapshot union | harness/execution/contracts.class:observation |
+| duraagent.harness.extensions.api.InvocationObserver | Read-only synchronous start/finish observation, without a continuation | harness/extensions/contracts.class:terminal-observation |
+| duraagent.harness.runtime.RunContext | One process-local leased invocation identity | harness/extensions/contracts.class:wrapping |
+| duraagent.harness.runtime.ObservationContext | Detached process-local Runtime observation ownership, not durable identity | harness/extensions/contracts.class:observation |
+| duraagent.harness.runtime.current_observation_context | Read the current Runtime observation owner without execution authority | harness/extensions/contracts.class:observation |
+| duraagent.harness.extensions.builtin.telemetry.TelemetryConfig | Validated optional observation settings | extensions/builtin/telemetry.sequence:invocation |
+| duraagent.harness.extensions.builtin.telemetry.telemetry | Construct an optional observation bundle without SDK resources | extensions/builtin/telemetry.sequence:invocation |
+| duraagent.harness.extensions.builtin.telemetry.register | Register builtin.telemetry through the ordinary typed registry | extensions/builtin/telemetry.sequence:invocation |
+| duraagent.harness.extensions.builtin.skills.SkillsConfig | Typed explicit roots and optional selected names | extensions/builtin/skills.sequence:discovery |
+| duraagent.harness.extensions.builtin.skills.skills | Construct required ordinary skill load/resource tools | extensions/builtin/skills.sequence:disclosure |
+| duraagent.harness.extensions.builtin.skills.register | Register builtin.skills through the ordinary typed registry | extensions/builtin/skills.sequence:discovery |
 | duraagent.harness.runtime.ModelDescriptor | Discoverable model identity within a configured provider instance | harness/execution/contracts.class:catalog |
+| duraagent.harness.runtime.Provider | Abstract model discovery and prepared-input invocation port | harness/execution/contracts.class:provider |
+| duraagent.harness.runtime.parse_model_selector | Decode only a canonical percent-encoded provider/vendor/model selector, without discovery | harness/execution/contracts.class:catalog |
 | duraagent.harness.runtime.ToolResultSpec | Tool result schema and optional deadline, without a second copy of requested input | harness/execution/call-execution.activity:delivery |
 | duraagent.harness.runtime.Continue | Interceptor permission and proposed contributions | harness/execution/call-execution.activity:before |
 | duraagent.harness.runtime.Reject | Interceptor rejection and proposed descriptive Events | harness/execution/call-execution.activity:reject |
@@ -1166,22 +1493,32 @@ not production contracts. Concrete store selection belongs to
 | duraagent.harness.runtime.Runtime | Harness environment and Session-coordination facade with host-supplied ports | harness/runtime/session-activation.sequence:admission |
 | duraagent.harness.runtime.SessionAlreadyExistsError | Strict creation did not create the requested Session | harness/runtime/session-access.sequence:creation |
 | duraagent.harness.runtime.SessionBindingError | Reject execution with capabilities that differ from the accepted Session binding | harness/extensions/contracts.class:binding |
+| duraagent.harness.runtime.SessionConfigurationError | Reject invalid settings before Session creation without masking storage failures | harness/extensions/contracts.class:resolution |
 | duraagent.harness.runtime.InputRejectedError | Reject invalid or conflicting input without reclassifying storage or execution failures | harness/runtime/session-activation.sequence:admission |
 | duraagent.harness.runtime.create_runtime_for_profile | Apply Profile defaults only to new Sessions | harness/domain/model.class:profile |
 | duraagent.harness.extensions.api.ExtensionSpec | Selected extension identity, version and configuration | harness/extensions/contracts.class:resolution |
 | duraagent.harness.extensions.api.ExtensionRegistry | Validate and resolve explicitly registered factories | harness/extensions/contracts.class:resolution |
+| duraagent.harness.extensions.api.ExtensionConfigurationError | Preserve typed validation failure category and cause separately from factory failures | harness/extensions/contracts.class:resolution |
+| duraagent.harness.extensions.api.typed_value | Validate finite JSON against an extension-owned dataclass, including nested defaults | harness/extensions/contracts.class:resolution |
 | duraagent.harness.extensions.api.Extension | Bundle supported contributions | harness/extensions/contracts.class:contributions |
 | duraagent.harness.extensions.api.CallContributions | Ordered interception and wrapping contributions | harness/extensions/contracts.class:interception |
 | duraagent.harness.extensions.api.BoundTool | Tool declaration with optional local execution | harness/extensions/contracts.class:contributions |
+| duraagent.harness.extensions.api.BoundProvider | Ordinary provider-instance contribution | harness/extensions/contracts.class:contributions |
+| duraagent.harness.extensions.api.ProviderBinding | Required provider identity, adapter type and owning extension identity | harness/extensions/contracts.class:binding |
 | duraagent.harness.extensions.api.ToolDefinition | Name, description and input contract within BoundTool | harness/extensions/contracts.class:contributions |
 | duraagent.harness.extensions.api.InterceptorBinding | Hook, identity, version, phases and configuration within binding | harness/extensions/contracts.class:binding |
 | duraagent.harness.extensions.api.SessionBinding | Required execution capabilities, not current Profile defaults | harness/extensions/contracts.class:binding |
 | duraagent.harness.extensions.builtin.builtin | Factory exposing inquiry and configured tool approval through public contracts | extensions/builtin/tool-approval.sequence:approval |
+| duraagent.harness.extensions.builtin.BuiltinConfig | Typed inquiry/approval settings owned by builtin | extensions/builtin/tool-approval.sequence:approval |
+| duraagent.harness.extensions.builtin.register | Register builtin's typed factory and return its trusted declaration | extensions/builtin/tool-approval.sequence:approval |
 | duraagent.harness.codec.encode_event | Serialize a proposed or accepted record without a storage envelope | harness/domain/records.class:events |
 | duraagent.harness.codec.decode_event | Validate and reconstruct the serialized record | harness/domain/records.class:events |
 | duraagent.harness.testing.MockModelProvider | Scripted provider exercising the real execution path | harness/execution/call-execution.activity:report |
+| duraagent.harness.testing.MOCK_MODEL | Explicit canonical model choice for scripted execution scenarios | harness/execution/contracts.class:catalog |
 | duraagent.services.testing.create_store | Select the real persistence adapter outside the Harness for its contract suite | harness/execution/call-execution.activity:after |
 | duraagent.services.bootstrap.create_app | Compose authenticated transports, mount endpoints and manage initialized Runtime lifetimes | services/protocol/session-interaction.sequence:routing |
+| duraagent.services.application.runtime.RuntimeEndpoint | Transport-neutral Service use cases accepting optional creation overrides | services/protocol/session-interaction.sequence:rest |
+| duraagent.services.protocol.SessionOverrides | Optional Service creation fields preserving omission separately from explicit values | services/protocol/session-interaction.sequence:rest |
 | duraagent.services.protocol.RequestError | Expected Service request rejection, distinct from an execution outcome or internal fault | services/protocol/session-interaction.sequence:rest |
 | duraagent.services.protocol.SessionIdentity | Persisted Session identity without reconstructed state or presentation metadata | services/protocol/session-interaction.sequence:discovery |
 | duraagent.clients.cli.transport.HttpConnection | Client implementation of REST operations and live Event subscriptions | services/protocol/session-interaction.sequence:rest |
@@ -1350,7 +1687,7 @@ interpretations and any decision to wait, refresh, retry or reconnect.
 ### SVC-001 — REST resources preserve Harness semantics
 
 `GET /v1/runtimes/{runtime}/models` returns `ModelResource[]` for the selected
-Runtime's provider. Each resource contains `name`, `provider_id`, `provider_type`,
+Runtime's globally configured provider contributions. Each resource contains `name`, `provider_id`, `provider_type`,
 `vendor` and `model_id`, following MOD-003. It requires no Session and performs no
 Session admission or execution. Discovery failures use the request-handler failure
 boundary, not a successful empty list. Resources contain identity data, not picker
@@ -1385,7 +1722,7 @@ model invocation, tool execution or idle boundary.
 | Method and suffix | Body | Result |
 | --- | --- | --- |
 | `GET` collection (no trailing slash) | None | 200, persisted `SessionIdentity[]` ordered by `session_id` (SVC-006) |
-| `POST` collection (no trailing slash) | `session_id`, `model`; optional `system_prompt`, `reasoning_effort` | 201, strict creation |
+| `POST` collection (no trailing slash) | `session_id`, `model`; optional `SessionOverrides` fields described below | 201, strict creation |
 | `GET /{session_id}` | None | 200, coherent state inspection |
 | `GET /{session_id}/history` | None | 200, all accepted Events with zero-based `index`, `recorded_at`, `event` |
 | `POST /{session_id}/messages` | `content`; optional `input_id` | 200, InputReceipt |
@@ -1400,6 +1737,17 @@ Recovery diagnostics are execution-layer information, not a fourth Call status.
 An `input_id` retries the same admission without replacing its first payload.
 Inquiry responses use the ordinary
 receipt endpoint; no core question-answer or domain confirmation endpoint is required.
+Creation also accepts optional `context_window_tokens`, `max_operations_per_run`,
+`tools` and `extension_config` (extension ID to field object). Omitted optional
+fields MUST inherit Runtime-global values; default arguments MUST NOT silently
+replace them with `""` or `null`. Explicit empty prompts, empty tool lists and
+nullable model choices retain their distinct meanings. `SessionResource.config`
+includes the effective `extension_config` projected from recorded extension
+requirements. Invalid overrides MUST NOT create a Session or invoke an effect.
+Global file selection, parsing and trusted registration belong to host composition,
+not the domain or transport-independent Service types. Host secrets including
+Service tokens, provider credentials and exporter authorization MUST NOT be
+persisted as Session configuration or copied into history/logs.
 Automatic execution belongs to the started Runtime, separately from the admission
 response, and survives disconnection. The
 continuations endpoint is explicit durable resume input, not a volatile activation
@@ -1597,8 +1945,17 @@ Selecting a Runtime MUST expose its advertised `ModelResource[]` independently o
 saved-Session browsing. Creation uses the exact selected `ModelResource.name`,
 not a client-constructed selector. Empty, failed or malformed model discovery
 MUST be explicit and MUST NOT invent an available model. The creation form
-requires nonblank Session ID, model and system prompt; optional reasoning effort
-is free text, omitted when blank, with no client capability enum or invented default.
+requires nonblank Session ID and model. Untouched optional fields inherit global
+settings; an explicitly cleared prompt is an empty override, and reasoning text
+`null` clears that model choice. Other reasoning values are free text with no
+client capability enum or invented default. A JSON input exposes the remaining
+Session overrides, including extension-owned configuration, without a visual
+configuration editor. Conflicting duplicate inputs, malformed/duplicate/non-finite
+JSON and invalid settings MUST fail explicitly, without creating a Session.
+Entered configuration JSON MUST retain its numeric type semantics through browser
+submission and proxy forwarding: `1.0` and `1e0` MUST NOT be rewritten as integer
+`1`. Captured creation requests and explicit retries MUST preserve the original
+JSON body rather than reserialize parsed numeric values.
 A successful creation refreshes discovery and selects that Session only if the
 user has not moved to another selection or connection meanwhile.
 `session_exists` is a rejection, never successful creation or permission to overwrite.

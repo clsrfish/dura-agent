@@ -50,6 +50,13 @@ _REQUEST_SCHEMAS = {
             "model": _TEXT,
             "system_prompt": _TEXT,
             "reasoning_effort": _NULLABLE_TEXT,
+            "context_window_tokens": {"type": ["integer", "null"], "minimum": 1},
+            "max_operations_per_run": {"type": "integer", "minimum": 1},
+            "tools": {"type": ["array", "null"], "items": _TEXT, "uniqueItems": True},
+            "extension_config": {
+                "type": "object",
+                "additionalProperties": {"type": "object"},
+            },
         },
         ["session_id", "model"],
     ),

@@ -47,6 +47,8 @@ def test_harness_does_not_import_host_clients_or_concrete_adapters():
         "duraagent.clients",
         "sqlite3",
         "litellm",
+        "opentelemetry",
+        "yaml",
         "httpx",
         "aiohttp",
         "fastapi",
@@ -114,11 +116,35 @@ def test_builtin_does_not_depend_on_service_or_clients():
         path: sorted(
             name
             for name in names
-            if within(name, "duraagent.services") or within(name, "duraagent.clients")
+            if within(name, "duraagent.services")
+            or within(name, "duraagent.clients")
+            or within(name, "duraagent.harness.extensions.github_copilot")
+            or within(name, "litellm")
         )
         for path, names in imports.items()
     }
     assert not any(forbidden.values()), f"Builtin depends on host or clients: {forbidden}"
+
+
+@pytest.mark.requirement("ARC-001", "ARC-004", "MOD-003")
+@pytest.mark.architecture("Concrete extension", "Harness", "Infrastructure adapter")
+@pytest.mark.diagram("architecture/packages.component:dependencies")
+def test_copilot_extension_does_not_depend_on_service_clients_or_builtin():
+    """Given the provider package, when checking imports, then only depend inward on Harness."""
+    root = PACKAGES / (
+        "duraagent-harness-extensions-github-copilot/src/duraagent/harness/extensions/github_copilot"
+    )
+    imports = dependencies(root, "duraagent.harness.extensions.github_copilot")
+    forbidden = (
+        "duraagent.services",
+        "duraagent.clients",
+        "duraagent.harness.extensions.builtin",
+    )
+    violations = {
+        path: sorted(name for name in names if any(within(name, item) for item in forbidden))
+        for path, names in imports.items()
+    }
+    assert not any(violations.values()), f"Provider depends on outer packages: {violations}"
 
 
 @pytest.mark.requirement("ARC-002")
@@ -151,8 +177,16 @@ def test_service_and_protocol_do_not_import_outer_implementations():
     """Given Service and protocol imports, when checked, then dependencies stay inward."""
     imports = dependencies(SERVICE, "duraagent.services")
     assert not any(
-        within(name, "duraagent.clients") for names in imports.values() for name in names
-    ), "Service must not depend on a concrete Client"
+        within(name, "duraagent.clients")
+        or within(name, "litellm")
+        or within(name, "opentelemetry")
+        or (
+            within(name, "duraagent.harness.extensions")
+            and not within(name, "duraagent.harness.extensions.api")
+        )
+        for names in imports.values()
+        for name in names
+    ), "Service must not depend on a concrete Client or extension"
     for path, names in dependencies(PROTOCOL, "duraagent.services.protocol").items():
         forbidden = {
             name
@@ -174,6 +208,7 @@ def test_service_and_protocol_do_not_import_outer_implementations():
                     "json",
                     "jsonschema",
                     "litellm",
+                    "opentelemetry",
                 )
             )
         }
@@ -232,6 +267,7 @@ def test_clients_do_not_depend_on_harness_or_service_implementation_objects(root
             )
             or within(name, "sqlite3")
             or within(name, "litellm")
+            or within(name, "opentelemetry")
         )
         for path, names in imports.items()
     }

@@ -7,11 +7,17 @@ from threading import Barrier
 import pytest
 
 from duraagent.clients.cli import console
-from duraagent.harness.domain import ModelToolCall, ToolReportedEvent, ToolResponse, UserInputEvent
+from duraagent.harness.domain import (
+    ModelToolCall,
+    SessionChoices,
+    ToolReportedEvent,
+    ToolResponse,
+    UserInputEvent,
+)
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import ModelResponse, create_runtime
 from duraagent.harness.runtime._contracts import Admission
-from duraagent.harness.testing import MockModelProvider
+from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.application.runtime import RuntimeEndpoint
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from duraagent.services.protocol import RequestError
@@ -47,14 +53,18 @@ async def waiting(tmp_path, monkeypatch):
     runtime = create_runtime(
         store=store,
         tool_executions=store,
-        provider=provider,
-        extensions=(arithmetic_extension.arithmetic(), builtin(require_approval=("add",))),
+        extensions=(
+            arithmetic_extension.arithmetic(),
+            builtin(require_approval=("add",)),
+            provider.extension(),
+        ),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
     )
     await runtime.initialize()
     await runtime.start()
     endpoint = RuntimeEndpoint(runtime)
     try:
-        await endpoint.create(session_id="session", model="github-copilot/openai/model")
+        await endpoint.create(session_id="session", model="mock/vendor/model")
         assert (await endpoint.send(session_id="session", content="Add 2 and 3"))["created"]
         await runtime.wait_idle(session_id="session")
         session = await runtime.inspect(session_id="session")
@@ -196,7 +206,7 @@ async def test_receipt_retry_cannot_use_another_inputs_identity(waiting, report_
 async def test_receipt_for_another_session_is_not_admitted(waiting):
     runtime, store, _, _, inquiry = waiting
     endpoint = RuntimeEndpoint(runtime)
-    await endpoint.create(session_id="other", model="github-copilot/openai/model")
+    await endpoint.create(session_id="other", model="mock/vendor/model")
     with pytest.raises(RequestError) as caught:
         await endpoint.submit_tool_result(
             session_id="other",

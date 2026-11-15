@@ -12,6 +12,7 @@ from ._validation import Json, aware_time, finite_json, nonblank
 from .value_objects import (
     CallOrigin,
     ModelResponse,
+    ModelResponseMetadata,
     ModelToolCall,
     SessionBinding,
     SessionChoices,
@@ -173,6 +174,8 @@ class ModelResultEvent(FinalResultEvent):
     content: str | None = None
     error: str | None = None
     tool_calls: tuple[ModelToolCall, ...] = ()
+    stop_reason: str | None = None
+    metadata: ModelResponseMetadata = field(default_factory=ModelResponseMetadata)
 
     def __post_init__(self):
         super().__post_init__()
@@ -189,7 +192,13 @@ class ModelResultEvent(FinalResultEvent):
             raise ValueError("Invalid model tool call")
         if len({tool.tool_call_id for tool in self.tool_calls}) != len(self.tool_calls):
             raise ValueError("Duplicate tool call identities within a model response")
+        if self.stop_reason is not None:
+            nonblank(self.stop_reason, "model stop reason")
+        if not isinstance(self.metadata, ModelResponseMetadata):
+            raise ValueError("Model output metadata must be ModelResponseMetadata")
+        self.metadata.__post_init__()
         object.__setattr__(self, "tool_calls", deepcopy(tuple(self.tool_calls)))
+        object.__setattr__(self, "metadata", deepcopy(self.metadata))
 
 
 @dataclass(frozen=True, kw_only=True)

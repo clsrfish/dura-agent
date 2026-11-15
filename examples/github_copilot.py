@@ -2,10 +2,9 @@
 
 import argparse
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-
-from litellm.llms.github_copilot.authenticator import Authenticator
 
 from duraagent.harness.domain import (
     ModelResultEvent,
@@ -13,8 +12,9 @@ from duraagent.harness.domain import (
     ResumeRequestedEvent,
     SessionChoices,
 )
+from duraagent.harness.extensions.api import ExtensionRegistry
+from duraagent.harness.extensions.github_copilot import register
 from duraagent.harness.runtime import create_runtime
-from duraagent.services.infrastructure.llm.providers.github_copilot import GitHubCopilotProvider
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from examples.arithmetic import arithmetic
 
@@ -26,12 +26,17 @@ async def run(args):
         tools=("add",),
     )
     store = SqliteStore(location=args.store, now=lambda: datetime.now(UTC))
+    registry = ExtensionRegistry()
+    declaration = register(registry)
     runtime = create_runtime(
         default_session_config=choices,
-        provider=GitHubCopilotProvider(instance_id=args.provider_id),
         store=store,
         tool_executions=store,
         extensions=(arithmetic(),),
+        extension_registry=registry,
+        extension_specs=(
+            replace(declaration, config={"instances": [{"provider_id": args.provider_id}]}),
+        ),
     )
     await runtime.initialize()
     await runtime.start()
@@ -62,10 +67,9 @@ async def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--login", action="store_true", help="Run interactive GitHub Copilot authentication only"
-    )
-    parser.add_argument(
-        "--model", help="Exact instance/vendor/model name returned by dura-agent models"
+        "--model",
+        required=True,
+        help="Exact instance/vendor/model name returned by dura-agent models",
     )
     parser.add_argument("--provider-id", default="github-copilot")
     parser.add_argument("--store", type=Path, default=Path(".local/github-copilot-example"))
@@ -73,12 +77,6 @@ def main():
     parser.add_argument("--message", help="Omit to submit an explicit resume without a new prompt")
     parser.add_argument("--input-id", help="Stable identity when retrying input submission")
     args = parser.parse_args()
-    if args.login:
-        Authenticator().get_access_token()
-        print("GitHub Copilot sign-in completed; credentials are managed by LiteLLM.")
-        return
-    if not args.model:
-        parser.error("--model is required unless --login is used")
     asyncio.run(run(args))
 
 

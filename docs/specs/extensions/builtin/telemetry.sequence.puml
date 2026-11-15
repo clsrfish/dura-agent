@@ -1,0 +1,48 @@
+@startuml extensions_builtin_telemetry_sequence
+' @boundary builtin
+' @role GenAI telemetry
+' @role Content capture
+title Optional builtin telemetry - live invocation scope, not durable spans
+autonumber
+hide footbox
+participant "Harness\nrun / terminal / committed facts" as Harness
+participant "GenAI telemetry\nbuiltin.telemetry" as Telemetry
+participant "SDK\nowned providers and bounded memory exporters" as SDK
+participant "Host collector\nOTLP/HTTP" as Collector
+
+' @contract invocation TEL-001 TEL-002
+Harness -> Telemetry : run wrapper; Runtime observation owner,\nSession and run identities
+Telemetry -> SDK : allocate local providers; start invoke_agent span
+Harness -> Telemetry : terminal start; detached prepared model or local tool input
+Telemetry -> SDK : start child chat / execute_tool span\noptional structured Content capture
+Harness -> Harness : invoke terminal exactly once
+Harness -> Telemetry : detached result and/or exception category\nrejected response retains neutral metadata and stop reason
+Telemetry -> SDK : result metadata; correlated detail LogRecord\nend invocation span
+Harness -> Telemetry : already committed Event snapshot, including creation
+Telemetry -> SDK : payload-free structured LogRecord\ncurrent run context if available
+note over Harness, Telemetry
+  Short-circuit, Await, external inquiry and known result recovery:
+  no terminal observation or fabricated local effect span.
+  Admission outside a run uses a short log scope, without a fake span.
+  Reuse requires the same Runtime owner, Session and an open SDK scope.
+  Foreign Runtime admission retains its own settings and no parent.
+  Replay/inspect emits nothing.
+end note
+' @contract-end
+' @contract export TEL-001 TEL-002
+Telemetry -> SDK : on success/error/cancel: end run span\nflush and shut down owned providers
+Telemetry -> Collector : SDK protobuf traces/logs; finite total deadline\ntrusted host endpoint/authorization, no redirects
+Collector --> Telemetry : acknowledgement or diagnostic export failure
+Telemetry --> Harness : original result / original exception / cancellation
+note over Telemetry, SDK
+  Default disabled. No SDK providers or network in factories.
+  No global providers, root logging handlers or exporter threads.
+  8 MiB per signal for OTLP bytes and complete UTF-8 console output.
+  Oversized console signals are diagnosed and dropped before writing.
+  Best-effort delivery, not Session history.
+  NO_CONTENT / SPAN_ONLY / EVENT_ONLY / SPAN_AND_EVENT.
+  No metrics, streaming or evaluations in this subset.
+  Skill tools are ordinary reads, not script execution.
+end note
+' @contract-end
+@enduml

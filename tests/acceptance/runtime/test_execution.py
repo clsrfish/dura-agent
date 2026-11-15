@@ -27,7 +27,7 @@ from duraagent.harness.runtime import (
     SessionAlreadyExistsError,
     create_runtime_for_profile,
 )
-from duraagent.harness.testing import MockModelProvider
+from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 
 
 class InterceptorStub:
@@ -153,7 +153,7 @@ async def test_policy_reads_an_isolated_session_before_terminal_input_projection
     provider = MockModelProvider([response()])
     runtime, _ = await make_runtime(
         provider,
-        config=SessionChoices(system_prompt="Original"),
+        config=SessionChoices(model=MOCK_MODEL, system_prompt="Original"),
         extensions=(policy_extension(InterceptorStub(decide, phases=("before",))),),
     )
     await runtime.submit_message(session_id="session", content="Work")
@@ -176,7 +176,7 @@ async def test_terminal_provider_gets_prepared_input_and_cannot_derive_work(
 
     invocations = []
 
-    class Provider:
+    class Provider(MockModelProvider):
         async def complete(self, model_input, *, session_id, call_id):
             assert isinstance(model_input, ModelInput)
             history = await store.read_history(session_id=session_id)
@@ -199,7 +199,7 @@ async def test_terminal_provider_gets_prepared_input_and_cannot_derive_work(
                 )
             return ModelResponse(session_id=session_id, call_id=call_id, content="done")
 
-    runtime, store = await make_runtime(Provider())
+    runtime, store = await make_runtime(Provider([]))
     await runtime.submit_message(session_id="session", content="Original")
     if derive_in_provider:
         with pytest.raises((TypeError, ValueError)):
@@ -221,10 +221,10 @@ async def test_terminal_provider_gets_prepared_input_and_cannot_derive_work(
 @pytest.mark.diagram("harness/domain/model.class:profile")
 async def test_restore_keeps_creation_settings_and_rejects_changed_execution_binding(make_runtime):
     """Given a stored Session, when defaults change, then its original settings still apply."""
-    original = SessionChoices(max_operations_per_run=3, system_prompt="Original")
+    original = SessionChoices(model=MOCK_MODEL, max_operations_per_run=3, system_prompt="Original")
     runtime, _ = await make_runtime(MockModelProvider([]), config=original)
     await runtime.create_session(session_id="session", metadata={"title": "Original"})
-    changed = SessionChoices(max_operations_per_run=9, system_prompt="Changed")
+    changed = SessionChoices(model=MOCK_MODEL, max_operations_per_run=9, system_prompt="Changed")
     resumed, _ = await make_runtime(MockModelProvider([]), config=changed)
     restored = await resumed.restore(session_id="session")
     assert restored.config == original and restored.metadata == {"title": "Original"}
@@ -265,7 +265,7 @@ async def test_strict_creation_rejects_existence_before_execution_binding_mismat
     created = await original.create_session(session_id="session", metadata={"title": "Original"})
     other, _ = await make_runtime(
         MockModelProvider([]),
-        config=SessionChoices(system_prompt="Changed"),
+        config=SessionChoices(model=MOCK_MODEL, system_prompt="Changed"),
         extensions=(
             policy_extension(InterceptorStub(lambda session, call_id, point, report: Continue())),
         ),
@@ -322,12 +322,15 @@ async def test_profile_choices_initialize_sessions_without_owning_their_lifetime
     profile = Profile(
         name="assistant",
         system_prompt="Original instructions",
-        model=ModelSettings(name="original-model"),
+        model=ModelSettings(name="mock/vendor/original-model"),
     )
     store = make_store("profiles")
     provider = MockModelProvider([response()])
     original = create_runtime_for_profile(
-        store=store, tool_executions=store, provider=provider, profile=profile
+        store=store,
+        tool_executions=store,
+        profile=profile,
+        extensions=(provider.extension(),),
     )
     await original.initialize()
     first = await original.create_session(session_id="first")
@@ -339,7 +342,10 @@ async def test_profile_choices_initialize_sessions_without_owning_their_lifetime
     changed = replace(profile, system_prompt="New instructions")
     replacement_provider = MockModelProvider([response()])
     replacement = create_runtime_for_profile(
-        store=store, tool_executions=store, provider=replacement_provider, profile=changed
+        store=store,
+        tool_executions=store,
+        profile=changed,
+        extensions=(replacement_provider.extension(),),
     )
     await replacement.initialize()
     third = await replacement.create_session(session_id="third")
@@ -442,10 +448,10 @@ async def test_profile_tool_choices_change_new_sessions_but_not_restored_session
         return create_runtime_for_profile(
             store=store,
             tool_executions=store,
-            provider=provider,
-            profile=Profile(name="assistant", tools=choices),
+            profile=Profile(model=MOCK_MODEL, name="assistant", tools=choices),
             extension_registry=registry,
             extension_specs=(ExtensionSpec(id="tools", version="1"),),
+            extensions=(provider.extension(),),
         )
 
     original = runtime(("read",))

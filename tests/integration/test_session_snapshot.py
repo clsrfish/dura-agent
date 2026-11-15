@@ -7,8 +7,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from duraagent.harness.domain import SessionChoices
 from duraagent.harness.runtime import ModelResponse, create_runtime
-from duraagent.harness.testing import MockModelProvider
+from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.application.runtime import RuntimeEndpoint
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 
@@ -23,7 +24,8 @@ async def test_status_does_not_mix_old_history_with_a_newly_consumed_inbox(tmp_p
     writer = create_runtime(
         store=writer_store,
         tool_executions=writer_store,
-        provider=provider,
+        extensions=(provider.extension(),),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
     )
     await writer.initialize()
     await writer.submit_message(session_id="session", content="work", event_id="input")
@@ -31,7 +33,8 @@ async def test_status_does_not_mix_old_history_with_a_newly_consumed_inbox(tmp_p
     reader = create_runtime(
         store=reader_store,
         tool_executions=reader_store,
-        provider=MockModelProvider([]),
+        extensions=(MockModelProvider([]).extension(),),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
     )
     read_started = Event()
     read_history = reader_store._history
@@ -75,7 +78,8 @@ async def test_snapshot_inspection_is_read_only_and_does_not_take_execution_owne
     runtime = create_runtime(
         store=store,
         tool_executions=store,
-        provider=MockModelProvider([]),
+        extensions=(MockModelProvider([]).extension(),),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
     )
     await runtime.initialize()
     await runtime.create_session(session_id="session", metadata={"nested": {"value": "original"}})
@@ -127,7 +131,8 @@ async def test_snapshot_read_errors_close_the_connection_and_remain_faults(
     runtime = create_runtime(
         store=store,
         tool_executions=store,
-        provider=MockModelProvider([]),
+        extensions=(MockModelProvider([]).extension(),),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
     )
     await runtime.initialize()
     await runtime.create_session(session_id="session")

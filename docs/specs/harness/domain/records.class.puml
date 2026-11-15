@@ -21,6 +21,7 @@ skinparam ranksep 40
 ' @models ToolReportedEvent Input event
 ' @models CallAttemptFailedEvent Call attempt failure
 ' @models CallRetryScheduledEvent Retry arrangement
+' @models ModelResponseMetadata Model response metadata
 
 class Event <<event record>> {
   session_id: str
@@ -67,6 +68,14 @@ class ModelResultEvent <<event record>> {
   content: str?
   error: str?
   tool_calls: tuple[ModelToolCall, ...]
+  stop_reason: str?
+  metadata: ModelResponseMetadata
+}
+class ModelResponseMetadata <<reported value>> {
+  response_id: str?
+  model: str?
+  input_tokens: int?
+  output_tokens: int?
 }
 class ToolResultEvent <<event record>> {
   result: Json
@@ -129,6 +138,15 @@ ToolResponse ..> CallStartedEvent : same Session and call_id
 FinalResultEvent --|> CallEvent
 ModelResultEvent --|> FinalResultEvent
 ToolResultEvent --|> FinalResultEvent
+' @contract-end
+' @contract metadata MOD-004
+ModelResultEvent "1" *-- "1" ModelResponseMetadata
+note right of ModelResponseMetadata
+  Only actual reported values; absent is distinct from zero.
+  Strict text identities and nonnegative integer counts.
+  Preserved through report/finalization/codec/replay.
+  No SDK object, wire encoding or lifecycle semantics.
+end note
 ' @contract-end
 
 legend bottom

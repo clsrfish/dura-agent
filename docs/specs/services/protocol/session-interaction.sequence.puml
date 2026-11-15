@@ -38,13 +38,14 @@ end note
 ' @contract-end
 ' @contract catalog MOD-003 SVC-001
 Client -> Service : GET /v1/runtimes/{runtime}/models
-Service -> Runtime : query provider catalog without a Session
+Service -> Runtime : aggregate globally configured extension provider catalogs\nwithout a Session
 Runtime --> Service : model identities or discovery failure
 Service --> Client : ModelResource[] or explicit request-handler error
 ' @contract-end
 ' @contract rest SVC-001
 Client -> Service : REST resource operation + finite JSON body
 Service -> Service : validate declared request shape
+Service -> Service : for creation, retain omitted versus explicit values;\ninherit host globals and forward extension_config
 Service -> Runtime : delegate Harness operation
 Runtime --> Service : durable admission / resource / history\nor explicit request rejection
 Service --> Client : 201 / 200 data or 400 / 404 / 409 error\ntransport success != Call success
@@ -52,6 +53,8 @@ note over Service, Runtime
   Input responses confirm admission without waiting for execution.
   Queries expose configuration, version, current Calls and dispositions.
   No client display state or selected latest answer.
+  Effective extension settings are exposed from the fixed Session binding.
+  Configuration never selects imports or transports host credentials.
 end note
 ' @contract-end
 ' @contract resume SVC-001 RUN-006 RUN-011

@@ -6,11 +6,18 @@ skinparam shadowing false
 actor "Harness caller" as Caller
 participant Runtime
 participant "Storage port" as Store
+participant "Extension observation" as Observer
 
-' @contract creation RUN-008
+' @contract creation RUN-008 EXT-006
 Caller -> Runtime : create Session with choices and binding
+Runtime -> Runtime : resolve global defaults + explicit Session overrides;\nvalidate typed settings and compose this Session's capabilities
 Runtime -> Store : atomically create if absent
 Store --> Runtime : created / already exists
+opt authoritative creation succeeded
+  Runtime -> Store : read the newly committed creation entry
+  Runtime -> Observer : event_commit under this Runtime observation owner
+  Observer --> Runtime : best-effort observation; no rollback
+end
 Runtime --> Caller : created or restored Session;\nstrict creation rejects an existing identity
 ' @contract-end
 ' @contract inspection RUN-009
@@ -24,5 +31,7 @@ legend bottom
   These access operations do not start an execution turn.
   Inspection neither acquires execution authority nor requires a matching binding.
   Input admission and wake-up belong to Session activation.
+  Effective settings are fixed at creation; later global defaults cannot rewrite them.
+  Execution restoration reconstructs from accepted settings before checking required bindings.
 endlegend
 @enduml

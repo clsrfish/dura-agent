@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from duraagent.harness.codec import encode_event
-from duraagent.harness.domain import ModelToolCall, UserInputEvent
+from duraagent.harness.domain import ModelToolCall, SessionChoices, UserInputEvent
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import (
     ModelResponse,
@@ -16,7 +16,7 @@ from duraagent.harness.runtime import (
     SessionNotFoundError,
     create_runtime,
 )
-from duraagent.harness.testing import MockModelProvider
+from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.application.runtime import RuntimeEndpoint
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from duraagent.services.protocol import CreateSessionInput, RequestError, SendMessageInput
@@ -24,12 +24,18 @@ from examples import arithmetic as arithmetic_extension
 
 
 @pytest.fixture
-async def core(tmp_path):
+def provider(request):
+    return MockModelProvider(getattr(request, "param", []))
+
+
+@pytest.fixture
+async def core(tmp_path, provider):
     store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
     runtime = create_runtime(
         store=store,
         tool_executions=store,
-        provider=MockModelProvider([]),
+        extensions=(provider.extension(),),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
     )
     await runtime.initialize()
     await runtime.start()
@@ -66,7 +72,7 @@ async def test_missing_session_has_one_protocol_code_on_every_operation(core, me
     ("method", "arguments"),
     [
         ("create", {"model": ""}),
-        ("create", {"model": "github-copilot/openai/model", "system_prompt": 7}),
+        ("create", {"model": "mock/vendor/model", "system_prompt": 7}),
         ("send", {"content": 7}),
         ("send", {"content": "work", "input_id": ""}),
         ("resume", {"input_id": ""}),
@@ -104,23 +110,26 @@ async def test_inspection_and_resume_validate_the_session_identifier(core, metho
 
 async def test_duplicate_creation_is_a_conflict_not_a_reconfiguration(core):
     endpoint, _, store = core
-    await endpoint.create(session_id="session", model="github-copilot/openai/original")
+    await endpoint.create(session_id="session", model="mock/vendor/original")
     before = await store.read_history(session_id="session")
     with pytest.raises(RequestError) as caught:
-        await endpoint.create(session_id="session", model="github-copilot/openai/replacement")
+        await endpoint.create(session_id="session", model="mock/vendor/replacement")
     assert caught.value.code == "session_exists"
     assert await store.read_history(session_id="session") == before
 
 
 async def test_binding_mismatch_does_not_prevent_inspection_or_admit_input(core):
     endpoint, _, store = core
-    await endpoint.create(session_id="session", model="github-copilot/openai/model")
+    await endpoint.create(session_id="session", model="mock/vendor/model")
     differently_bound = RuntimeEndpoint(
         create_runtime(
             store=store,
             tool_executions=store,
-            provider=MockModelProvider([]),
-            extensions=(arithmetic_extension.arithmetic(),),
+            extensions=(
+                arithmetic_extension.arithmetic(),
+                MockModelProvider([]).extension(),
+            ),
+            default_session_config=SessionChoices(model=MOCK_MODEL),
         )
     )
     assert (await differently_bound.status(session_id="session"))["calls"] == []
@@ -140,7 +149,7 @@ async def test_binding_mismatch_does_not_prevent_inspection_or_admit_input(core)
 @pytest.mark.parametrize("operation", ["send", "submit_event", "submit_tool_result"])
 async def test_ingress_does_not_reclassify_corrupt_stored_state(core, monkeypatch, operation):
     endpoint, _, store = core
-    await endpoint.create(session_id="session", model="model")
+    await endpoint.create(session_id="session", model="mock/vendor/model")
     failure = ValueError("Invalid persisted aggregate")
     monkeypatch.setattr(store, "_session", Mock(side_effect=failure))
     arguments = {
@@ -163,7 +172,7 @@ async def test_invalid_prior_queued_input_is_not_reclassified_as_new_input_rejec
     core, monkeypatch
 ):
     endpoint, _, store = core
-    await endpoint.create(session_id="session", model="model")
+    await endpoint.create(session_id="session", model="mock/vendor/model")
     before = await store.read_history(session_id="session")
     with monkeypatch.context() as patch:
         patch.setattr(
@@ -180,7 +189,7 @@ async def test_invalid_prior_queued_input_is_not_reclassified_as_new_input_rejec
 
 async def test_unknown_execution_has_an_explicit_code(core):
     endpoint, _, store = core
-    await endpoint.create(session_id="session", model="github-copilot/openai/model")
+    await endpoint.create(session_id="session", model="mock/vendor/model")
     with pytest.raises(RequestError) as caught:
         await endpoint.submit_tool_result(
             session_id="session", call_id="call", result={"answer": True}
@@ -189,9 +198,9 @@ async def test_unknown_execution_has_an_explicit_code(core):
     assert await store.pending_inputs(session_id="session") == ()
 
 
-async def test_nondefinitive_model_report_cannot_be_exposed_as_a_final_result(core):
-    endpoint, runtime, store = core
-    runtime.provider = MockModelProvider(
+@pytest.mark.parametrize(
+    "provider",
+    [
         [
             ModelResponse(
                 session_id="template",
@@ -199,9 +208,13 @@ async def test_nondefinitive_model_report_cannot_be_exposed_as_a_final_result(co
                 content="partial",
                 stop_reason="length",
             ),
-        ]
-    )
-    await endpoint.create(session_id="session", model="github-copilot/openai/model")
+        ],
+    ],
+    indirect=True,
+)
+async def test_nondefinitive_model_report_cannot_be_exposed_as_a_final_result(core, provider):
+    endpoint, runtime, store = core
+    await endpoint.create(session_id="session", model="mock/vendor/model")
     assert (await endpoint.send(session_id="session", content="work"))["created"]
     with pytest.raises(ValueError, match="not definitive"):
         await runtime.wait_idle(session_id="session")
@@ -212,12 +225,12 @@ async def test_nondefinitive_model_report_cannot_be_exposed_as_a_final_result(co
     assert final["content"] is None
     assert "not definitive" in final["error"]
     assert await store.pending_inputs(session_id="session") == ()
-    assert len(runtime.provider.requests) == 1
+    assert len(provider.requests) == 1
 
 
 async def test_busy_run_stays_pending_and_keeps_both_inputs(core):
     endpoint, runtime, store = core
-    await endpoint.create(session_id="session", model="github-copilot/openai/model")
+    await endpoint.create(session_id="session", model="mock/vendor/model")
     await runtime.submit_message(session_id="session", content="work", event_id="input")
     assert await store.acquire_run(session_id="session", owner="other", lease_seconds=60)
     try:
@@ -230,7 +243,7 @@ async def test_busy_run_stays_pending_and_keeps_both_inputs(core):
 async def test_admission_does_not_wait_for_execution_authority(core, monkeypatch):
     endpoint, runtime, _ = core
     execute = AsyncMock(side_effect=RunLeaseLostError("Lease expired"))
-    await endpoint.create(session_id="session", model="model")
+    await endpoint.create(session_id="session", model="mock/vendor/model")
     monkeypatch.setattr(runtime, "wait_idle", execute)
     receipt = await endpoint.resume(session_id="session")
     assert receipt["created"]
@@ -255,9 +268,9 @@ async def test_internal_faults_and_cancellation_are_not_reclassified(core, monke
     assert caught.value is failure
 
 
-async def test_failed_execution_is_still_a_result_not_a_request_error(core):
-    endpoint, runtime, _ = core
-    runtime.provider = MockModelProvider(
+@pytest.mark.parametrize(
+    "provider",
+    [
         [
             ModelResponse(
                 session_id="template",
@@ -265,9 +278,13 @@ async def test_failed_execution_is_still_a_result_not_a_request_error(core):
                 outcome="failed",
                 error="Model declined",
             ),
-        ]
-    )
-    await endpoint.create(session_id="session", model="github-copilot/openai/model")
+        ],
+    ],
+    indirect=True,
+)
+async def test_failed_execution_is_still_a_result_not_a_request_error(core):
+    endpoint, runtime, _ = core
+    await endpoint.create(session_id="session", model="mock/vendor/model")
     report = await endpoint.send(session_id="session", content="work")
     assert report["created"]
     await runtime.wait_idle(session_id="session")
@@ -302,8 +319,12 @@ async def test_runtime_endpoint_returns_detached_json_data(tmp_path):
     runtime = create_runtime(
         store=store,
         tool_executions=store,
-        provider=provider,
-        extensions=(arithmetic_extension.arithmetic(), builtin(require_approval=("add",))),
+        extensions=(
+            arithmetic_extension.arithmetic(),
+            builtin(require_approval=("add",)),
+            provider.extension(),
+        ),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
     )
     await runtime.initialize()
     await runtime.start()
@@ -314,7 +335,7 @@ async def test_runtime_endpoint_returns_detached_json_data(tmp_path):
     assert await store.read_history(session_id="missing") == ()
     create_input: CreateSessionInput = {
         "session_id": "session",
-        "model": "github-copilot/openai/model",
+        "model": "mock/vendor/model",
     }
     created = await connection.create(**create_input)
     assert json.loads(json.dumps(created, allow_nan=False)) == created

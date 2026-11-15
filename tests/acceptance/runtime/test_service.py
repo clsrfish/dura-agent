@@ -15,7 +15,7 @@ from duraagent.clients.cli.transport import HttpConnection, ServiceError
 from duraagent.harness.codec import encode_event
 from duraagent.harness.domain import ModelToolCall
 from duraagent.harness.runtime import ModelDescriptor, ModelResponse
-from duraagent.harness.testing import MockModelProvider
+from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.bootstrap import create_app
 from duraagent.services.protocol import RequestError
 
@@ -107,6 +107,8 @@ async def test_model_catalog_routes_by_runtime_and_preserves_provider_instance_i
     for instance in ("personal", "work"):
         providers[instance] = MockModelProvider(
             [],
+            provider_id=instance,
+            provider_type="same-type",
             models=(
                 ModelDescriptor(
                     provider_id=instance,
@@ -197,7 +199,11 @@ async def test_real_cli_queries_models_without_session_or_harness_import(make_ru
         vendor="vendor",
         model_id="model",
     )
-    runtime, _ = await make_runtime(MockModelProvider([], models=(model,)))
+    runtime, _ = await make_runtime(
+        MockModelProvider(
+            [], models=(model,), provider_id=model.provider_id, provider_type=model.provider_type
+        )
+    )
     url = await serve({"main": runtime})
     process = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -252,7 +258,9 @@ async def test_continuation_admits_resume_and_streams_one_new_limit_notification
         ]
     )
     runtime, _ = await make_runtime(
-        provider, extensions=(external_tool,), config=SessionChoices(max_operations_per_run=1)
+        provider,
+        extensions=(external_tool,),
+        config=SessionChoices(model=MOCK_MODEL, max_operations_per_run=1),
     )
     await runtime.submit_message(session_id="session", content="Work")
     await runtime.run(session_id="session")
@@ -377,7 +385,7 @@ async def test_rest_resources_preserve_harness_creation_admission_and_final_resu
     provider = MockModelProvider([response()])
     runtime, _ = await make_runtime(provider)
     connection = client(await serve({runtime_id: runtime}), runtime_id)
-    created = await connection.create(session_id=session_id, model="provider-independent-model")
+    created = await connection.create(session_id=session_id, model="mock/vendor/model")
     assert set(created) == {
         "session_id",
         "version",
@@ -545,7 +553,7 @@ async def test_invalid_wire_requests_do_not_admit_input(make_runtime, serve, bod
     runtime, _ = await make_runtime(MockModelProvider([]))
     url = await serve({"main": runtime})
     connection = client(url)
-    await connection.create(session_id="session", model="test")
+    await connection.create(session_id="session", model="mock/vendor/model")
     before = await connection.history(session_id="session")
     async with (
         ClientSession() as http,
@@ -597,7 +605,7 @@ async def test_live_subscribers_share_new_events_without_replaying_history(make_
     runtime, _ = await make_runtime(provider)
     url = await serve({"main": runtime})
     first, second = client(url), client(url)
-    await first.create(session_id="session", model="test")
+    await first.create(session_id="session", model="mock/vendor/model")
     await first.send(session_id="session", content="before subscription")
     await runtime.wait_idle(session_id="session")
     before = await first.history(session_id="session")
@@ -623,7 +631,7 @@ async def test_reconnecting_client_pulls_missed_history_and_applies_only_new_pus
     """Given an offline client, when reconnecting, then it pulls history before applying pushes."""
     runtime, _ = await make_runtime(MockModelProvider([response("offline"), response("live")]))
     connection = client(await serve({"main": runtime}))
-    await connection.create(session_id="session", model="test")
+    await connection.create(session_id="session", model="mock/vendor/model")
     async with connection.events(session_id="session"):
         local = await connection.history(session_id="session")
     await connection.send(session_id="session", content="while disconnected")
@@ -650,7 +658,7 @@ async def test_client_deduplicates_history_and_live_overlap_without_losing_event
     """Given writes during catch-up, when merging pushes, then local state stays complete."""
     runtime, _ = await make_runtime(MockModelProvider([response("overlap"), response("live")]))
     connection = client(await serve({"main": runtime}))
-    await connection.create(session_id="session", model="test")
+    await connection.create(session_id="session", model="mock/vendor/model")
     before = await connection.history(session_id="session")
     async with connection.events(session_id="session") as stream:
         await connection.send(session_id="session", content="before history read")
@@ -678,7 +686,7 @@ async def test_subscription_publishes_admitted_facts_before_their_processing(mak
     runtime, store = await make_runtime(provider)
     url = await serve({"main": runtime})
     connection = client(url)
-    await connection.create(session_id="session", model="test")
+    await connection.create(session_id="session", model="mock/vendor/model")
     assert await store.acquire_run(session_id="session", owner="held", lease_seconds=60)
     try:
         async with (
@@ -711,7 +719,7 @@ async def test_live_subscription_rejects_query_parameters(make_runtime, serve, q
     """Given subscription query parameters, when connecting, then reject rather than replay."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     connection = client(await serve({"main": runtime}))
-    await connection.create(session_id="session", model="test")
+    await connection.create(session_id="session", model="mock/vendor/model")
     async with (
         ClientSession() as http,
         http.ws_connect(connection.session_url("session") + f"/events?{query}") as ws,
@@ -733,16 +741,16 @@ async def test_admission_returns_before_execution_and_client_disconnect_does_not
     entered, release = asyncio.Event(), asyncio.Event()
     requests = []
 
-    class Provider:
+    class Provider(MockModelProvider):
         async def complete(self, model_input, *, session_id, call_id):
             requests.append((model_input, session_id, call_id))
             entered.set()
             await release.wait()
             return ModelResponse(session_id=session_id, call_id=call_id, content="done")
 
-    runtime, _ = await make_runtime(Provider())
+    runtime, _ = await make_runtime(Provider([]))
     connection = client(await serve({"main": runtime}))
-    await connection.create(session_id="session", model="test")
+    await connection.create(session_id="session", model="mock/vendor/model")
     try:
         async with ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as http:
             async with asyncio.timeout(5):
@@ -779,7 +787,7 @@ async def test_internal_failure_is_logged_and_is_not_a_successful_response(
 
     runtime, store = await make_runtime(MockModelProvider([]))
     connection = client(await serve({"main": runtime}))
-    await connection.create(session_id="session", model="test")
+    await connection.create(session_id="session", model="mock/vendor/model")
     monkeypatch.setattr(
         store, "read_snapshot", AsyncMock(side_effect=ValueError("private diagnostic"))
     )
@@ -799,7 +807,7 @@ async def test_request_failure_is_visible_in_history_and_live_events_without_com
     provider = MockModelProvider([TimeoutError("Model request timed out")])
     runtime, _ = await make_runtime(provider)
     connection = client(await serve({"main": runtime}))
-    await connection.create(session_id="session", model="test")
+    await connection.create(session_id="session", model="mock/vendor/model")
     before = await connection.history(session_id="session")
     async with connection.events(session_id="session") as stream:
         receipt = await connection.send(session_id="session", content="Work")
@@ -891,7 +899,7 @@ async def test_real_cli_process_uses_service_without_loading_harness(make_runtim
     """Given a running Service, when a new CLI process inspects, then it uses only the wire."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     url = await serve({"main": runtime})
-    await client(url).create(session_id="session", model="test")
+    await client(url).create(session_id="session", model="mock/vendor/model")
     process = await asyncio.create_subprocess_exec(
         sys.executable,
         "-c",
@@ -912,4 +920,4 @@ async def test_real_cli_process_uses_service_without_loading_harness(make_runtim
             process.kill()
             await process.wait()
     assert process.returncode == 0, error.decode()
-    assert json.loads(output)["config"]["model"]["name"] == "test"
+    assert json.loads(output)["config"]["model"]["name"] == "mock/vendor/model"

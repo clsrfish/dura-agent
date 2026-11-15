@@ -28,6 +28,10 @@ MEMBERS = {
         "duraagent/harness/extensions/builtin",
         {"duraagent-harness"},
     ),
+    "duraagent-harness-extensions-github-copilot": (
+        "duraagent/harness/extensions/github_copilot",
+        {"duraagent-harness"},
+    ),
 }
 
 
@@ -150,6 +154,7 @@ def test_wheels_own_disjoint_files_and_declare_independent_dependencies(wheels):
                 assert not requirements
     assert "duraagent/harness/extensions/builtin/__init__.py" in owners
     assert "duraagent/harness/extensions/api/__init__.py" in owners
+    assert not any(name.startswith("duraagent/services/infrastructure/llm/") for name in owners)
 
 
 @pytest.mark.requirement("ARC-001", "ARC-004")
@@ -174,8 +179,11 @@ assert {item.metadata["Name"] for item in distributions()
 assert find_spec("duraagent.services") is None
 assert find_spec("duraagent.clients") is None
 assert find_spec("duraagent.harness.extensions.builtin") is None
+assert find_spec("duraagent.harness.extensions.github_copilot") is None
 assert find_spec("aiohttp") is None
 assert find_spec("litellm") is None
+assert find_spec("opentelemetry") is None
+assert find_spec("yaml") is None
 """,
     )
     cases = tmp_path / "harness-acceptance"
@@ -233,6 +241,7 @@ assert find_spec("duraagent.services.application") is None
 assert find_spec("aiohttp") is None
 assert find_spec("jsonschema") is None
 assert find_spec("duraagent.clients") is None
+assert find_spec("opentelemetry") is None
 """,
     )
     install(environment, wheels, "duraagent-clients-cli")
@@ -256,21 +265,91 @@ assert find_spec("litellm") is None
         environment,
         """
 from importlib.util import find_spec
-from duraagent.services.infrastructure.llm.providers.github_copilot import GitHubCopilotProvider
 from duraagent.services.bootstrap import create_app
 from duraagent.services.testing import create_store
-assert GitHubCopilotProvider().instance_id == "github-copilot"
 assert callable(create_app)
 assert callable(create_store)
-assert find_spec("litellm") is not None
-assert find_spec("httpx") is not None
+assert find_spec("litellm") is None
+assert find_spec("httpx") is None
 assert find_spec("duraagent.harness.extensions.builtin") is None
+assert find_spec("duraagent.harness.extensions.github_copilot") is None
+assert find_spec("opentelemetry") is None
 """,
     )
     run(str(environment), "-I", "-m", "duraagent.services", "--help", cwd=environment.parent)
 
 
-@pytest.mark.requirement("ARC-001", "ARC-004", "ARC-005")
+@pytest.mark.requirement("ARC-001", "ARC-004", "EXT-001", "EXT-002", "MOD-003")
+@pytest.mark.architecture("Concrete extension", "Harness")
+@pytest.mark.diagram("architecture/packages.component:dependencies")
+def test_provider_wheel_constructs_offline_without_service_clients_or_eager_sdk_loading(
+    wheels, environment
+):
+    """Given an isolated provider wheel, when registered and removed, then preserve Harness."""
+    install(environment, wheels, "duraagent-harness-extensions-github-copilot")
+    inspect(
+        environment,
+        """
+import sys
+from dataclasses import replace
+from importlib.util import find_spec
+from duraagent.harness.extensions.api import ExtensionRegistry
+from duraagent.harness.extensions.github_copilot import register
+import httpx
+def forbidden(*args, **kwargs):
+    raise AssertionError("Construction allocated a network client")
+httpx.AsyncClient = forbidden
+httpx.Client = forbidden
+registry = ExtensionRegistry()
+declaration = register(registry)
+configured = registry.configure(replace(declaration, config={"instances": [
+    {"provider_id": "work", "timeout": 10},
+    {"provider_id": "personal", "timeout": 45.0},
+]}))
+extension = registry.resolve(configured)
+assert [item.provider_id for item in extension.providers] == ["work", "personal"]
+assert [item.provider.timeout for item in extension.providers] == [10.0, 45.0]
+assert "litellm" not in sys.modules
+assert find_spec("litellm") is not None
+assert find_spec("duraagent.services") is None
+assert find_spec("duraagent.clients") is None
+assert find_spec("duraagent.harness.extensions.builtin") is None
+""",
+    )
+    run(
+        str(environment),
+        "-I",
+        "-m",
+        "duraagent.harness.extensions.github_copilot",
+        "--help",
+        cwd=environment.parent,
+    )
+    executable = environment.parent / (
+        "dura-agent-github-copilot.exe" if os.name == "nt" else "dura-agent-github-copilot"
+    )
+    run(str(executable), "--help", cwd=environment.parent)
+    run(
+        "uv",
+        "pip",
+        "uninstall",
+        "--python",
+        str(environment),
+        "duraagent-harness-extensions-github-copilot",
+        cwd=environment.parent,
+    )
+    inspect(
+        environment,
+        """
+from importlib.util import find_spec
+from duraagent.harness.extensions.api import BoundProvider, ExtensionRegistry
+from duraagent.harness.runtime import Runtime, Provider
+assert callable(ExtensionRegistry)
+assert find_spec("duraagent.harness.extensions.github_copilot") is None
+""",
+    )
+
+
+@pytest.mark.requirement("ARC-001", "ARC-004", "ARC-005", "TEL-001", "SKL-001", "SKL-002")
 @pytest.mark.architecture("Harness", "Concrete extension", "Builtin extension")
 @pytest.mark.diagram("architecture/packages.component:dependencies")
 def test_builtin_installs_without_service_and_can_be_removed_independently(wheels, environment):
@@ -283,8 +362,19 @@ from importlib.util import find_spec
 import duraagent
 import duraagent.harness
 import duraagent.harness.extensions
-from duraagent.harness.extensions.api import Extension
+from duraagent.harness.extensions.api import Extension, ExtensionRegistry
 from duraagent.harness.extensions.builtin import builtin
+from duraagent.harness.extensions.builtin.telemetry import register, telemetry, TelemetryConfig
+from duraagent.harness.extensions.builtin.skills import (
+    SkillsConfig, register as register_skills,
+)
+from duraagent.harness.runtime import RunContext, current_observation_context
+import asyncio
+import contextlib
+import io
+from pathlib import Path
+import tempfile
+import threading
 extension = builtin()
 assert isinstance(extension, Extension)
 assert any(tool.definition.name == "inquire" for tool in extension.tools)
@@ -293,7 +383,57 @@ assert duraagent.harness.__file__ is None
 assert duraagent.harness.extensions.__file__ is None
 assert find_spec("duraagent.services") is None
 assert find_spec("duraagent.clients") is None
-assert find_spec("aiohttp") is None
+assert find_spec("opentelemetry.sdk") is not None
+assert find_spec("duraagent.harness.extensions.github_copilot") is None
+assert find_spec("litellm") is None
+assert find_spec("yaml") is not None
+registry = ExtensionRegistry()
+spec = register(registry)
+assert registry.resolve(spec).bind_to_session is False
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory).resolve()
+    skill = root / "sample"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text(
+        "---\\nname: sample\\ndescription: Sample local task.\\n---\\nInstalled instructions.\\n"
+    )
+    (skill / "note.txt").write_text("Installed resource.")
+    spec = register_skills(registry)
+    from dataclasses import replace
+    configured = registry.configure(replace(spec, config={"roots": [str(root)]}))
+    extension = registry.resolve(configured)
+    assert extension.bind_to_session
+    assert "Installed instructions" not in str(extension.tools[0].definition)
+    async def load():
+        result = await extension.tools[0].handler(
+            extension.tools[0].arguments_type(name="sample"), session_id="s", call_id="c"
+        )
+        assert result["instructions"] == "Installed instructions.\\n"
+        assert result["resources"] == [
+            {"path": "note.txt", "bytes": 19, "format": "utf-8"}
+        ]
+    asyncio.run(load())
+threads = set(threading.enumerate())
+observer = telemetry(TelemetryConfig(enabled=True))
+failure = ValueError("private")
+async def execute(context):
+    assert current_observation_context() is None
+    raise failure
+out, err = io.StringIO(), io.StringIO()
+with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+    try:
+        asyncio.run(observer.run[0](RunContext(session_id="s"), execute))
+    except ValueError as error:
+        assert error is failure
+    else:
+        raise AssertionError("Observation replaced the invocation failure")
+assert out.getvalue() == ""
+assert "invoke_agent" in err.getvalue()
+assert "duraagent.run.failed" in err.getvalue()
+assert "chat model" not in err.getvalue()
+assert "private" not in err.getvalue()
+assert current_observation_context() is None
+assert set(threading.enumerate()) == threads
 """,
     )
     run(

@@ -7,7 +7,7 @@ import pytest
 
 from duraagent.harness.domain import ModelSettings, SessionChoices, SessionCreatedEvent
 from duraagent.harness.runtime import SessionAlreadyExistsError, create_runtime
-from duraagent.harness.testing import MockModelProvider
+from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.application.runtime import RuntimeEndpoint
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from duraagent.services.protocol import RequestError
@@ -23,7 +23,8 @@ async def test_concurrent_client_creation_has_one_winner(
     runtime = create_runtime(
         store=store,
         tool_executions=store,
-        provider=MockModelProvider([]),
+        extensions=(MockModelProvider([]).extension(),),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
     )
     await runtime.initialize()
     if shared_runtime:
@@ -33,8 +34,11 @@ async def test_concurrent_client_creation_has_one_winner(
         peer = create_runtime(
             store=peer_store,
             tool_executions=peer_store,
-            provider=MockModelProvider([]),
-            extensions=(arithmetic_extension.arithmetic(),),
+            extensions=(
+                arithmetic_extension.arithmetic(),
+                MockModelProvider([]).extension(),
+            ),
+            default_session_config=SessionChoices(model=MOCK_MODEL),
         )
         await peer.initialize()
     runtimes = [runtime, peer]
@@ -76,7 +80,7 @@ async def test_concurrent_client_creation_has_one_winner(
     for endpoint in endpoints:
         assert (await endpoint.status(session_id="same"))["config"] == succeeded[0]["config"]
     assert await store.pending_inputs(session_id="same") == ()
-    assert all(not runtime.provider.requests for runtime in runtimes)
+    assert all(not runtime.composition.providers["mock"].provider.requests for runtime in runtimes)
 
 
 async def test_storage_creation_reports_one_winner_across_independent_transactions(tmp_path):
@@ -112,7 +116,8 @@ async def test_strict_creation_does_not_change_default_idempotence_or_existing_l
     runtime = create_runtime(
         store=store,
         tool_executions=store,
-        provider=MockModelProvider([]),
+        extensions=(MockModelProvider([]).extension(),),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
     )
     await runtime.initialize()
     original = await runtime.create_session(
@@ -170,7 +175,8 @@ async def test_invalid_store_result_is_not_misreported_as_a_creation_conflict(
     runtime = create_runtime(
         store=store,
         tool_executions=store,
-        provider=MockModelProvider([]),
+        extensions=(MockModelProvider([]).extension(),),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
     )
     create = AsyncMock(return_value=invalid_result)
     monkeypatch.setattr(store, "create_session", create)
@@ -189,7 +195,8 @@ async def test_creation_faults_are_not_misreported_as_an_existing_session(
     runtime = create_runtime(
         store=store,
         tool_executions=store,
-        provider=MockModelProvider([]),
+        extensions=(MockModelProvider([]).extension(),),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
     )
     monkeypatch.setattr(store, "create_session", AsyncMock(side_effect=failure))
     with pytest.raises(type(failure)) as caught:

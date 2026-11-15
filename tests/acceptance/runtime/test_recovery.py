@@ -25,7 +25,7 @@ from duraagent.harness.runtime import (
     RunLeaseLostError,
     ToolResultSpec,
 )
-from duraagent.harness.testing import MockModelProvider
+from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 
 
 @dataclass(frozen=True)
@@ -345,7 +345,7 @@ async def test_operation_bound_splits_an_interaction_without_losing_work(make_ru
     runtime, _ = await make_runtime(
         provider,
         extensions=(tool_extension(handler=write),),
-        config=SessionChoices(max_operations_per_run=1),
+        config=SessionChoices(model=MOCK_MODEL, max_operations_per_run=1),
     )
     await runtime.submit_message(session_id="session", content="Write")
     await runtime.run(session_id="session")
@@ -612,11 +612,11 @@ async def test_interrupted_model_without_staged_output_can_resume_the_same_call(
         Extension(id="identity", version="1", model_call=CallContributions(wrappers=(identify,))),
     )
 
-    class InterruptedProvider:
+    class InterruptedProvider(MockModelProvider):
         async def complete(self, model_input, *, session_id, call_id):
             raise asyncio.CancelledError
 
-    runtime, _ = await make_runtime(InterruptedProvider(), extensions=extensions)
+    runtime, _ = await make_runtime(InterruptedProvider([]), extensions=extensions)
     await runtime.submit_message(session_id="session", content="Work")
     with pytest.raises(asyncio.CancelledError):
         await runtime.run(session_id="session")
@@ -772,7 +772,9 @@ async def test_execution_derivation_survives_restart_without_restarting_or_reaut
     )
     initial = MockModelProvider([model_result(tool=True)])
     runtime, _ = await make_runtime(
-        initial, extensions=extensions, config=SessionChoices(max_operations_per_run=2)
+        initial,
+        extensions=extensions,
+        config=SessionChoices(model=MOCK_MODEL, max_operations_per_run=2),
     )
     await runtime.submit_message(session_id="session", content="Write after inspection")
     await runtime.run(session_id="session")
@@ -979,7 +981,7 @@ async def test_completed_derivation_resumes_the_same_idempotent_execution_after_
     runtime, _ = await make_runtime(
         MockModelProvider([model_result(tool=True)]),
         extensions=extensions,
-        config=SessionChoices(max_operations_per_run=2),
+        config=SessionChoices(model=MOCK_MODEL, max_operations_per_run=2),
     )
     await runtime.submit_message(session_id="session", content="Write")
     await runtime.run(session_id="session")
@@ -1067,7 +1069,7 @@ async def test_receipt_arriving_after_a_read_miss_prevents_expiry_or_execution(
             tool_extension(handler=write if race == "claim" else None, expires_at=expires),
         ),
         store=ConcurrentReceiptStore(make_store()),
-        config=SessionChoices(max_operations_per_run=3),
+        config=SessionChoices(model=MOCK_MODEL, max_operations_per_run=3),
     )
     await runtime.submit_message(session_id="session", content="Write")
     await runtime.run(session_id="session")
@@ -1175,14 +1177,14 @@ async def test_retry_restores_intent_identity_and_input_without_repeating_known_
 
     invocations = []
 
-    class Provider:
+    class Provider(MockModelProvider):
         async def complete(self, model_input, *, session_id, call_id):
             invocations.append((model_input, session_id, call_id))
             if len(invocations) == 1:
                 raise TimeoutError("Model request timed out")
             return ModelResponse(session_id=session_id, call_id=call_id, content="recovered")
 
-    provider = Provider()
+    provider = Provider([])
     runtime, store = await make_runtime(provider)
     await runtime.submit_message(session_id="session", content="Original")
     with pytest.raises(TimeoutError, match="timed out"):
@@ -1405,7 +1407,7 @@ async def test_definitive_model_failure_records_attempt_even_when_report_wins(
     """Given an invocation error, when a valid report races it, then preserve that report."""
     from duraagent.harness.domain import CallAttemptFailedEvent, ModelReportedEvent
 
-    class Provider:
+    class Provider(MockModelProvider):
         calls = 0
 
         async def complete(self, model_input, *, session_id, call_id):
@@ -1421,7 +1423,7 @@ async def test_definitive_model_failure_records_attempt_even_when_report_wins(
                 )
             raise ValueError("invalid invocation")
 
-    provider = Provider()
+    provider = Provider([])
     runtime, _ = await make_runtime(provider)
     await runtime.submit_message(session_id="session", content="Work")
     with pytest.raises(ValueError, match="invalid invocation"):
@@ -1544,7 +1546,7 @@ async def test_report_admitted_inside_wrapper_prevents_terminal_invocation(
     runtime, store = await make_runtime(
         provider,
         extensions=(tool_extension(handler=write), wrapper),
-        config=SessionChoices(max_operations_per_run=1 if kind == "model" else 3),
+        config=SessionChoices(model=MOCK_MODEL, max_operations_per_run=1 if kind == "model" else 3),
     )
     await runtime.submit_message(session_id="session", content="Work")
     if retry:
@@ -1857,7 +1859,7 @@ async def test_completed_claim_preserves_the_current_advancement_budget(
         provider,
         extensions=(tool_extension(handler=write),),
         store=ConcurrentCompletion(make_store()),
-        config=SessionChoices(max_operations_per_run=2),
+        config=SessionChoices(model=MOCK_MODEL, max_operations_per_run=2),
     )
     await runtime.submit_message(session_id="session", content="Work")
     await runtime.run(session_id="session")

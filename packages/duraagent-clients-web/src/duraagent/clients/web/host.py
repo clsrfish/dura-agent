@@ -58,7 +58,7 @@ def _unique_pairs(items):
     return value
 
 
-def _write_body(body: str, operation: str) -> dict:
+def _validate_write_body(body: str, operation: str) -> None:
     value = json.loads(body, object_pairs_hook=_unique_pairs)
     # Reject non-finite numbers at any depth, including overflowing JSON exponents.
     json.dumps(value, allow_nan=False)
@@ -69,23 +69,43 @@ def _write_body(body: str, operation: str) -> dict:
             or value["outcome"] not in ("succeeded", "failed")
         ):
             raise ValueError("Invalid receipt body")
-        return value
+        return
     required, optional = {
-        "create": ({"session_id", "model"}, {"system_prompt", "reasoning_effort"}),
+        "create": (
+            {"session_id", "model"},
+            {
+                "system_prompt",
+                "reasoning_effort",
+                "context_window_tokens",
+                "max_operations_per_run",
+                "tools",
+                "extension_config",
+            },
+        ),
         "send": ({"content"}, {"input_id"}),
         "resume": (set(), {"input_id"}),
     }[operation]
-    if (
-        not isinstance(value, dict)
-        or not required <= value.keys() <= required | optional
-        or any(
-            not isinstance(item, str)
-            and not (key in {"input_id", "reasoning_effort"} and item is None)
-            for key, item in value.items()
-        )
-    ):
+    if not isinstance(value, dict) or not required <= value.keys() <= required | optional:
         raise ValueError("Invalid request body")
-    return value
+    for key, item in value.items():
+        if key == "extension_config":
+            valid = isinstance(item, dict) and all(
+                isinstance(config, dict) for config in item.values()
+            )
+        elif key == "tools":
+            valid = item is None or (
+                isinstance(item, list) and all(isinstance(name, str) for name in item)
+            )
+        elif key in {"context_window_tokens", "max_operations_per_run"}:
+            valid = (type(item) is int and item > 0) or (
+                key == "context_window_tokens" and item is None
+            )
+        elif key in {"input_id", "reasoning_effort"}:
+            valid = item is None or isinstance(item, str)
+        else:
+            valid = isinstance(item, str)
+        if not valid:
+            raise ValueError("Invalid request body")
 
 
 def _error(status: int, code: str, message: str) -> web.Response:
@@ -179,7 +199,8 @@ def create_app(service_url: str = "http://127.0.0.1:8765") -> web.Application:
             if request.headers.get("Content-Encoding", "identity") != "identity":
                 return _error(415, "invalid_request", "Compressed requests are not supported")
             try:
-                body = _write_body(await request.text(), operation)
+                body = await request.read()
+                _validate_write_body(body.decode("utf-8"), operation)
             except (ValueError, LookupError, RecursionError):
                 return _error(400, "invalid_request", "Invalid request body")
         path = "/v1/runtimes"
@@ -198,8 +219,12 @@ def create_app(service_url: str = "http://127.0.0.1:8765") -> web.Application:
             async with request.app[_HTTP].request(
                 method,
                 target,
-                json=body,
-                headers={"Authorization": authorization, "Accept": "application/json"},
+                data=body,
+                headers={
+                    "Authorization": authorization,
+                    "Accept": "application/json",
+                    **({"Content-Type": "application/json"} if body is not None else {}),
+                },
                 allow_redirects=False,
             ) as response:
                 if 300 <= response.status < 400:

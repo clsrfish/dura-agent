@@ -16,6 +16,7 @@ duraagent-clients-cli = { workspace = true }
 duraagent-clients-web = { workspace = true }
 duraagent-harness = { workspace = true }
 duraagent-harness-extensions-builtin = { workspace = true }
+duraagent-harness-extensions-github-copilot = { workspace = true }
 duraagent-services = { workspace = true }
 duraagent-services-protocol = { workspace = true }
 
@@ -26,6 +27,7 @@ dev = [
     "duraagent-services-protocol",
     "duraagent-clients-cli",
     "duraagent-harness-extensions-builtin",
+    "duraagent-harness-extensions-github-copilot",
     "duraagent-clients-web",
     "hatchling>=1.27",
     "pytest>=8.3",

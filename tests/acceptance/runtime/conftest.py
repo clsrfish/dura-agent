@@ -7,8 +7,10 @@ from datetime import UTC, datetime
 import pytest
 from aiohttp.test_utils import TestServer
 
+from duraagent.harness.domain import SessionChoices
 from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
 from duraagent.harness.runtime import create_runtime
+from duraagent.harness.testing import MOCK_MODEL
 from duraagent.services.bootstrap import create_app
 from duraagent.services.testing import create_store
 
@@ -103,9 +105,8 @@ def make_runtime(make_store):
         runtime = create_runtime(
             store=storage,
             tool_executions=storage,
-            provider=provider,
-            extensions=extensions,
-            default_session_config=config,
+            extensions=(*extensions, provider.extension()),
+            default_session_config=SessionChoices(model=MOCK_MODEL) if config is None else config,
         )
         await runtime.initialize()
         return (runtime, storage)

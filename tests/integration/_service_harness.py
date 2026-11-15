@@ -15,10 +15,11 @@ from aiohttp.test_utils import TestServer
 
 from duraagent.clients import cli
 from duraagent.clients.cli.transport import HttpConnection, ServiceError
+from duraagent.harness.extensions.api import ExtensionRegistry
+from duraagent.harness.extensions.github_copilot.auth import main as provider_main
 from duraagent.harness.runtime import create_runtime
 from duraagent.services import bootstrap
 from duraagent.services.bootstrap import create_app
-from duraagent.services.infrastructure.llm.providers.github_copilot import GitHubCopilotProvider
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from duraagent.services.protocol import RequestError
 
@@ -31,19 +32,23 @@ def main(argv=None):
     parser.add_argument("--extension", action="append", default=[])
     host, arguments = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
     if arguments == ["login"]:
-        return bootstrap.main(["login"])
+        return provider_main(["login"])
     args = cli.parser().parse_args(arguments)
 
     async def invoke():
-        extensions = (
-            () if args.command in {"status", "history"} else bootstrap._extensions(host.extension)
+        registry, declarations = (
+            (ExtensionRegistry(), ())
+            if args.command in {"status", "history"}
+            else bootstrap._extensions(
+                [*host.extension, "duraagent.harness.extensions.github_copilot:register"]
+            )
         )
         store = SqliteStore(location=host.store, now=lambda: datetime.now(UTC))
         runtime = create_runtime(
             store=store,
             tool_executions=store,
-            provider=GitHubCopilotProvider(),
-            extensions=extensions,
+            extension_registry=registry,
+            extension_specs=declarations,
         )
         await runtime.initialize()
         async with TestServer(create_app({"main": runtime}, token=TOKEN)) as server:

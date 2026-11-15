@@ -16,7 +16,7 @@ from duraagent.harness.extensions.api import (
 )
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import Await, Continue, ModelResponse, create_runtime
-from duraagent.harness.testing import MockModelProvider
+from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from examples.arithmetic import arithmetic
 
@@ -85,9 +85,8 @@ async def test_wrapper_points_keep_same_keys_and_results_independent_across_rest
         runtime = create_runtime(
             store=store,
             tool_executions=store,
-            provider=provider,
-            extensions=extensions,
-            default_session_config=SessionChoices(max_operations_per_run=1),
+            extensions=(*extensions, provider.extension()),
+            default_session_config=SessionChoices(model=MOCK_MODEL, max_operations_per_run=1),
         )
         if turn == 0:
             await runtime.submit_message(session_id="session", content="Work")
@@ -143,8 +142,11 @@ async def test_wrapper_cannot_impersonate_another_bound_point(tmp_path):
     runtime = create_runtime(
         store=store,
         tool_executions=store,
-        provider=MockModelProvider([]),
-        extensions=(extension,),
+        extensions=(
+            extension,
+            MockModelProvider([]).extension(),
+        ),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
     )
     await runtime.initialize()
     await runtime.submit_message(session_id="session", content="Work")
@@ -181,7 +183,13 @@ async def test_after_interceptor_corruption_cannot_replace_staged_output(tmp_pat
     store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
     provider = MockModelProvider([response("Original")])
     runtime = create_runtime(
-        store=store, tool_executions=store, provider=provider, extensions=(extension,)
+        store=store,
+        tool_executions=store,
+        extensions=(
+            extension,
+            provider.extension(),
+        ),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
     )
     await runtime.initialize()
     await runtime.submit_message(session_id="session", content="Work")
@@ -209,8 +217,11 @@ async def test_observer_corruption_and_failure_cannot_replace_committed_output(t
     runtime = create_runtime(
         store=store,
         tool_executions=store,
-        provider=provider,
-        extensions=(Extension(id="observer", version="1", event_commit=(corrupt,)),),
+        extensions=(
+            Extension(id="observer", version="1", event_commit=(corrupt,)),
+            provider.extension(),
+        ),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
     )
     await runtime.initialize()
     await runtime.submit_message(session_id="session", content="Work")
@@ -228,9 +239,12 @@ async def test_approval_works_with_an_explicit_inquiry_capability_selection(tmp_
     runtime = create_runtime(
         store=store,
         tool_executions=store,
-        provider=provider,
-        extensions=(arithmetic(), builtin(require_approval=("add",))),
-        default_session_config=SessionChoices(tools=("add", "inquire")),
+        extensions=(
+            arithmetic(),
+            builtin(require_approval=("add",)),
+            provider.extension(),
+        ),
+        default_session_config=SessionChoices(model=MOCK_MODEL, tools=("add", "inquire")),
     )
     await runtime.initialize()
     await runtime.submit_message(session_id="session", content="Add")

@@ -16,8 +16,8 @@ from duraagent.harness.domain import (
     UserInputEvent,
 )
 from duraagent.harness.extensions.builtin import builtin
-from duraagent.harness.runtime import ModelResponse, create_runtime
-from duraagent.harness.testing import MockModelProvider
+from duraagent.harness.runtime import ModelResponse, SessionBindingError, create_runtime
+from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.application.runtime import RuntimeEndpoint
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from duraagent.services.protocol import RequestError
@@ -72,17 +72,19 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(
     runtime = create_runtime(
         store=store,
         tool_executions=store,
-        provider=provider,
-        extensions=(arithmetic_extension.arithmetic(), builtin(require_approval=("add",))),
+        extensions=(
+            arithmetic_extension.arithmetic(),
+            builtin(require_approval=("add",)),
+            provider.extension(),
+        ),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
     )
     await runtime.initialize()
     await host(runtime)
     connection = RuntimeEndpoint(runtime)
     assert (
         await cli.execute(
-            cli.parser().parse_args(
-                ["create", "shared", "--model", "github-copilot/openai/cli-model"]
-            ),
+            cli.parser().parse_args(["create", "shared", "--model", "mock/vendor/cli-model"]),
             connection,
         )
         == 0
@@ -135,7 +137,7 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(
     assert (await runtime.inspect(session_id="shared")).history[:-1] == before
     assert len([event for event in before if isinstance(event, ToolResultEvent)]) == 2
     initialize.assert_awaited_once()
-    assert runtime.provider is provider and runtime.store is store
+    assert runtime.composition.providers["mock"].provider is provider and runtime.store is store
 
 
 async def test_clients_can_choose_session_models_without_mutating_shared_defaults(
@@ -148,7 +150,12 @@ async def test_clients_can_choose_session_models_without_mutating_shared_default
             ModelResponse(session_id="template", call_id="template", content="two"),
         ]
     )
-    runtime = create_runtime(store=store, tool_executions=store, provider=provider)
+    runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        extensions=(provider.extension(),),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
+    )
     await runtime.initialize()
     await host(runtime)
     connection = RuntimeEndpoint(runtime)
@@ -158,7 +165,7 @@ async def test_clients_can_choose_session_models_without_mutating_shared_default
                 "create",
                 "cli",
                 "--model",
-                "github-copilot/openai/cli-model",
+                "mock/vendor/cli-model",
                 "--system-prompt",
                 "CLI instructions",
             ]
@@ -167,7 +174,7 @@ async def test_clients_can_choose_session_models_without_mutating_shared_default
     )
     await connection.create(
         session_id="api",
-        model="github-copilot/openai/api-model",
+        model="mock/vendor/api-model",
         system_prompt="API instructions",
     )
     await connection.send(session_id="api", content="API input")
@@ -176,21 +183,21 @@ async def test_clients_can_choose_session_models_without_mutating_shared_default
     await runtime.wait_idle(session_id="cli")
     capsys.readouterr()
     assert [(request.model.name, request.system_prompt) for request in provider.requests] == [
-        ("github-copilot/openai/api-model", "API instructions"),
-        ("github-copilot/openai/cli-model", "CLI instructions"),
+        ("mock/vendor/api-model", "API instructions"),
+        ("mock/vendor/cli-model", "CLI instructions"),
     ]
-    assert runtime.defaults == SessionChoices()
+    assert runtime.defaults == SessionChoices(
+        model=MOCK_MODEL,
+    )
     await runtime.create_session(
         session_id="api",
         config=SessionChoices(model=ModelSettings(name="replacement")),
     )
-    assert (
-        await runtime.inspect(session_id="api")
-    ).config.model.name == "github-copilot/openai/api-model"
+    assert (await runtime.inspect(session_id="api")).config.model.name == "mock/vendor/api-model"
     with pytest.raises(ValueError, match="not available"):
         await runtime.create_session(
             session_id="invalid",
-            config=SessionChoices(tools=("missing",)),
+            config=SessionChoices(model=MOCK_MODEL, tools=("missing",)),
         )
     assert await store.read_history(session_id="invalid") == ()
 
@@ -200,14 +207,23 @@ async def test_shared_runtime_inspection_does_not_require_execution_binding(tmp_
     writer = create_runtime(
         store=store,
         tool_executions=store,
-        provider=MockModelProvider([]),
-        extensions=(arithmetic_extension.arithmetic(), builtin(require_approval=("add",))),
+        extensions=(
+            arithmetic_extension.arithmetic(),
+            builtin(require_approval=("add",)),
+            MockModelProvider([]).extension(),
+        ),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
     )
     await writer.initialize()
     await writer.create_session(session_id="bound")
-    reader = create_runtime(store=store, tool_executions=store, provider=MockModelProvider([]))
+    reader = create_runtime(
+        store=store,
+        tool_executions=store,
+        extensions=(MockModelProvider([]).extension(),),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
+    )
     assert (await RuntimeEndpoint(reader).status(session_id="bound"))["session_id"] == "bound"
-    with pytest.raises(ValueError, match="binding"):
+    with pytest.raises(SessionBindingError):
         await reader.restore(session_id="bound")
 
 
@@ -223,7 +239,12 @@ async def test_cli_and_python_clients_target_multiple_runtimes_with_the_same_ses
                 ModelResponse(session_id="template", call_id="template", content=f"CLI {name}"),
             ]
         )
-        runtime = create_runtime(store=store, tool_executions=store, provider=provider)
+        runtime = create_runtime(
+            store=store,
+            tool_executions=store,
+            extensions=(provider.extension(),),
+            default_session_config=SessionChoices(model=MOCK_MODEL),
+        )
         await runtime.initialize()
         await host(runtime)
         runtimes[name], providers[name] = runtime, provider
@@ -235,7 +256,7 @@ async def test_cli_and_python_clients_target_multiple_runtimes_with_the_same_ses
                         "create",
                         "same-session",
                         "--model",
-                        f"github-copilot/openai/{name}",
+                        f"mock/vendor/{name}",
                         "--system-prompt",
                         name,
                     ]
@@ -280,10 +301,12 @@ async def test_cli_and_python_clients_target_multiple_runtimes_with_the_same_ses
         ]
         assert len(providers[name].requests) == 2
         assert all(
-            request.model.name == f"github-copilot/openai/{name}" and request.system_prompt == name
+            request.model.name == f"mock/vendor/{name}" and request.system_prompt == name
             for request in providers[name].requests
         )
-        assert runtime.defaults == SessionChoices()
+        assert runtime.defaults == SessionChoices(
+            model=MOCK_MODEL,
+        )
 
     for name in ("right", "left"):
         runtime = runtimes[name]
@@ -325,11 +348,12 @@ async def test_inquiry_routing_uses_target_runtime_not_session_id_alone(tmp_path
         runtime = create_runtime(
             store=store,
             tool_executions=store,
-            provider=provider,
-            extensions=(arithmetic_extension.arithmetic(), builtin(require_approval=("add",))),
-            default_session_config=SessionChoices(
-                model=ModelSettings(name=f"github-copilot/openai/{name}")
+            extensions=(
+                arithmetic_extension.arithmetic(),
+                builtin(require_approval=("add",)),
+                provider.extension(),
             ),
+            default_session_config=SessionChoices(model=ModelSettings(name=f"mock/vendor/{name}")),
         )
         await runtime.initialize()
         await host(runtime)

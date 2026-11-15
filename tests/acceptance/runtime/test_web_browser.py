@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -13,9 +14,11 @@ from aiohttp.test_utils import TestServer
 from playwright.async_api import async_playwright, expect
 
 from duraagent.clients.web import create_app
-from duraagent.harness.domain import ModelToolCall, SessionChoices
-from duraagent.harness.runtime import ModelDescriptor, ModelResponse
-from duraagent.harness.testing import MockModelProvider
+from duraagent.harness.domain import ModelSettings, ModelToolCall, SessionChoices
+from duraagent.harness.extensions.api import Extension, ExtensionRegistry, ExtensionSpec
+from duraagent.harness.extensions.builtin import register as register_builtin
+from duraagent.harness.runtime import ModelDescriptor, ModelResponse, create_runtime
+from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 
 TOKEN = "test-only-service-token-not-a-credential"
 UNSAFE = (
@@ -396,6 +399,267 @@ async def fill_creation(page, identity="new"):
     await page.get_by_label("System prompt", exact=True).fill("Be deterministic.")
 
 
+@pytest.mark.requirement("MOD-003", "EXT-001", "EXT-003", "WEB-004", "SVC-001")
+@pytest.mark.diagram("clients/web/browse.sequence:write")
+async def test_browser_selects_a_contributed_provider_and_executes_its_session_configuration(
+    make_store,
+    serve,
+    browser_page,
+):
+    """Given two provider instances, when browser creation overrides one, then execution uses it."""
+    from test_provider_extensions import answer, configured, registration
+
+    attempts = []
+    runtime = await configured(make_store(), registry=registration(attempts=attempts))
+    url = await serve({"main": runtime})
+    page = browser_page
+    async with running_web(url) as address:
+        await choose_runtime(page, address)
+        await expect(page.get_by_label("Model", exact=True).locator("option")).to_have_count(3)
+        await page.get_by_label("New Session ID", exact=True).fill("selected-provider")
+        await page.get_by_label("Model", exact=True).select_option(label="personal/vendor/model")
+        await page.get_by_label("Configuration overrides (JSON)", exact=True).fill(
+            json.dumps(
+                {
+                    "extension_config": {
+                        "models": {
+                            "instances": [
+                                {"provider_id": "personal", "label": "browser-session"},
+                            ]
+                        }
+                    }
+                }
+            )
+        )
+        await page.get_by_role("button", name="Create Session", exact=True).click()
+        await expect(page.locator("#selected")).to_have_text("selected-provider")
+        assert attempts == []
+        await page.get_by_label("User message", exact=True).fill("Use the selected provider")
+        await page.get_by_role("button", name="Send message", exact=True).click()
+        await expect(page.locator("#history")).to_contain_text("browser-session")
+        saved = await runtime.restore(session_id="selected-provider")
+        assert answer(saved) == {
+            "provider_id": "personal",
+            "label": "browser-session",
+            "model": "personal/vendor/model",
+        }
+        assert len(attempts) == 1 and attempts[0][0].provider_id == "personal"
+
+
+@pytest.mark.requirement("WEB-004", "SES-001", "EXT-001", "PRO-002")
+@pytest.mark.diagram("clients/web/browse.sequence:write")
+async def test_browser_configuration_inherits_globals_and_rejects_invalid_overrides(
+    make_store,
+    serve,
+    browser_page,
+):
+    """Given host defaults, when creating, then distinguish absent and explicit values."""
+    store = make_store()
+    registry = ExtensionRegistry()
+    register_builtin(registry)
+    provider = MockModelProvider(
+        [], models=(MODEL,), provider_id=MODEL.provider_id, provider_type=MODEL.provider_type
+    )
+    runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        default_session_config=SessionChoices(
+            system_prompt="global prompt",
+            max_operations_per_run=7,
+            model=ModelSettings(reasoning_effort="high", context_window_tokens=4096),
+        ),
+        extension_registry=registry,
+        extension_specs=(
+            ExtensionSpec(
+                id="builtin",
+                version="1",
+                config={"require_approval": ["delete"]},
+            ),
+        ),
+        extensions=(provider.extension(),),
+    )
+    await runtime.initialize()
+    url = await serve({"main": runtime})
+    page = browser_page
+    requests = []
+    page.on(
+        "request",
+        lambda request: requests.append(request) if "/api/create?" in request.url else None,
+    )
+    async with running_web(url) as address:
+        await choose_runtime(page, address)
+        await page.get_by_label("New Session ID", exact=True).fill("inherited")
+        await page.get_by_label("Model", exact=True).select_option(label=MODEL.name)
+        overrides = page.get_by_label("Configuration overrides (JSON)", exact=True)
+        for raw, message in (
+            ("[]", "must be a JSON object"),
+            ('{"max_operations_per_run":1e999}', "finite JSON"),
+            ('{"max_operations_per_run":9007199254740993}', "exact range"),
+            ('{"tools":[],"tools":null}', "Duplicate configuration field"),
+            (
+                '{"extension_config":{"builtin":{"require_approval":[],"require_approval":[]}}}',
+                "Duplicate configuration field",
+            ),
+            ('{"unknown":true}', "Unknown configuration"),
+        ):
+            await overrides.fill(raw)
+            await page.get_by_role("button", name="Create Session", exact=True).click()
+            await expect(page.locator("#create-status")).to_contain_text(message)
+        assert requests == [] and await store.list_sessions() == ()
+        await overrides.fill("")
+        await page.get_by_role("button", name="Create Session", exact=True).click()
+        await expect(page.locator("#selected")).to_have_text("inherited")
+        assert requests[-1].post_data_json == {"session_id": "inherited", "model": MODEL.name}
+        inherited = await runtime.restore(session_id="inherited")
+        assert inherited.config.system_prompt == "global prompt"
+        assert inherited.config.model.reasoning_effort == "high"
+        assert inherited.config.max_operations_per_run == 7
+        assert next(
+            item.config for item in inherited.binding.extensions if item.id == "builtin"
+        ) == {"require_approval": ["delete"]}
+
+        await page.get_by_label("New Session ID", exact=True).fill("overridden")
+        await page.get_by_label("System prompt", exact=True).fill("temporary")
+        await page.get_by_label("System prompt", exact=True).fill("")
+        await page.get_by_label("Reasoning effort (optional)", exact=True).fill("null")
+        await overrides.fill(
+            json.dumps(
+                {
+                    "extension_config": {"builtin": {"require_approval": []}},
+                    "max_operations_per_run": 2,
+                    "context_window_tokens": None,
+                    "tools": [],
+                }
+            )
+        )
+        await page.get_by_role("button", name="Create Session", exact=True).click()
+        await expect(page.locator("#selected")).to_have_text("overridden")
+        explicit = await runtime.restore(session_id="overridden")
+        assert explicit.config.system_prompt == ""
+        assert explicit.config.model.reasoning_effort is None
+        assert explicit.config.model.context_window_tokens is None
+        assert explicit.config.max_operations_per_run == 2 and explicit.config.tools == ()
+        assert next(
+            item.config for item in explicit.binding.extensions if item.id == "builtin"
+        ) == {"require_approval": []}
+        assert (await runtime.restore(session_id="inherited")).history == inherited.history
+        assert provider.requests == []
+
+
+@dataclass(frozen=True)
+class FloatConfiguration:
+    value: float = 0.5
+    values: list[float] = field(default_factory=list)
+    nested: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class IntegerConfiguration:
+    value: int = 2
+    values: list[int] = field(default_factory=list)
+    nested: dict[str, int] = field(default_factory=dict)
+
+
+@pytest.mark.parametrize("number", ["1.0", "1e0", "-0.0", "9007199254740992.0"])
+@pytest.mark.parametrize(
+    "settings_type,expected_status", [(FloatConfiguration, 201), (IntegerConfiguration, 400)]
+)
+@pytest.mark.requirement("WEB-004", "WEB-005", "EXT-001", "SES-001")
+@pytest.mark.diagram("clients/web/browse.sequence:write", "clients/web/browse.sequence:retry")
+async def test_browser_preserves_exact_configuration_number_types_and_retry_body(
+    make_store, serve, browser_page, settings_type, expected_status, number
+):
+    """Given exact numeric JSON, when creating and retrying, then retain raw Service semantics."""
+    selected = ExtensionRegistry()
+
+    async def forward(context, call_next):
+        return await call_next(context)
+
+    selected.register(
+        "numeric",
+        "1",
+        settings_type,
+        lambda settings: Extension(id="numeric", version="1", run=(forward,)),
+    )
+    store = make_store()
+    provider = MockModelProvider(
+        [], models=(MODEL,), provider_id=MODEL.provider_id, provider_type=MODEL.provider_type
+    )
+    runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        extension_registry=selected,
+        extension_specs=(ExtensionSpec(id="numeric", version="1"),),
+        extensions=(provider.extension(),),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
+    )
+    await runtime.initialize()
+    url = await serve({"main": runtime})
+    raw = (
+        '{\n "extension_config": {"numeric": {"value": '
+        + number
+        + ', "values": ['
+        + number
+        + '], "nested": {"value": '
+        + number
+        + "}}}\n}"
+    )
+    raw_request = json.dumps({"session_id": "http", "model": MODEL.name})[:-1] + "," + raw[1:]
+    async with (
+        ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as client,
+        client.post(
+            url + "/v1/runtimes/main/sessions",
+            data=raw_request,
+            headers={"Content-Type": "application/json"},
+        ) as response,
+    ):
+        assert response.status == expected_status
+
+    page = browser_page
+    requests, statuses = [], []
+
+    async def lose_first(route):
+        requests.append(route.request.post_data)
+        response = await route.fetch()
+        statuses.append(response.status)
+        if len(requests) == 1:
+            await route.abort("connectionreset")
+        else:
+            await route.fulfill(response=response)
+
+    await page.route("**/api/create?**", lose_first)
+    async with running_web(url) as address:
+        await choose_runtime(page, address)
+        await fill_creation(page, "browser")
+        await page.get_by_label("Configuration overrides (JSON)", exact=True).fill(raw)
+        await page.locator("#create").click()
+        await expect(page.locator("#create-status")).to_contain_text("Result unknown")
+        assert statuses == [expected_status]
+        assert raw[1:-1] in requests[0]
+        await expect(page.locator("#configuration-overrides")).to_be_disabled()
+        assert number in await page.locator("#create-payload").inner_text()
+        before = await store.read_history(session_id="browser")
+        if expected_status == 201:
+            saved = await runtime.inspect(session_id="browser")
+            values = next(item.config for item in saved.binding.extensions if item.id == "numeric")
+            assert type(values["value"]) is float
+            assert type(values["values"][0]) is float
+            assert type(values["nested"]["value"]) is float
+        else:
+            assert before == ()
+        await page.get_by_role("button", name="Refresh", exact=True).click()
+        await expect(page.locator("#runtime")).to_be_enabled()
+        await page.get_by_role("button", name="Retry original creation", exact=True).click()
+        await expect(page.locator("#create-status")).to_contain_text(
+            "session_exists" if expected_status == 201 else "invalid_request"
+        )
+        await expect(page.locator("#create-status")).to_have_attribute("data-state", "unknown")
+        assert requests == [requests[0], requests[0]]
+        assert statuses == [expected_status, 409 if expected_status == 201 else 400]
+        assert await store.read_history(session_id="browser") == before
+        assert provider.requests == []
+
+
 async def wait_for_event(runtime, identity, name, count=1):
     async with asyncio.timeout(10):
         while True:
@@ -415,6 +679,8 @@ async def test_browser_creates_with_advertised_model_and_sends_without_double_ad
     provider = MockModelProvider(
         [ModelResponse(session_id="template", call_id="template", content="deterministic answer")],
         models=(MODEL,),
+        provider_id=MODEL.provider_id,
+        provider_type=MODEL.provider_type,
     )
     runtime, _ = await make_runtime(provider)
     url = await serve({"a/研究%": runtime})
@@ -540,7 +806,11 @@ async def test_browser_uncertain_creation_conflict_is_never_success_or_overwrite
     make_runtime, serve, browser_page
 ):
     """Given a created Session with a lost response, when retried, then show session_exists."""
-    runtime, _ = await make_runtime(MockModelProvider([], models=(MODEL,)))
+    runtime, _ = await make_runtime(
+        MockModelProvider(
+            [], models=(MODEL,), provider_id=MODEL.provider_id, provider_type=MODEL.provider_type
+        )
+    )
     url = await serve({"main": runtime})
     page = browser_page
     requests = []
@@ -557,9 +827,14 @@ async def test_browser_uncertain_creation_conflict_is_never_success_or_overwrite
     async with running_web(url) as address:
         await choose_runtime(page, address)
         await fill_creation(page, "..")
+        await page.get_by_label("Configuration overrides (JSON)", exact=True).fill(
+            '{"max_operations_per_run":3}'
+        )
         await page.locator("#create").click()
         await expect(page.locator("#create-status")).to_contain_text("Result unknown")
+        await expect(page.locator("#configuration-overrides")).to_be_disabled()
         before = await runtime.restore(session_id="..")
+        assert before.config.max_operations_per_run == 3
         await page.get_by_role("button", name="Retry original creation", exact=True).click()
         await expect(page.locator("#create-status")).to_contain_text("session_exists")
         await expect(page.locator("#create-status")).to_have_attribute("data-state", "unknown")
@@ -571,6 +846,7 @@ async def test_browser_uncertain_creation_conflict_is_never_success_or_overwrite
         after = await runtime.restore(session_id="..")
         assert before.history == after.history
         assert requests[0] == requests[1]
+        assert requests[0]["max_operations_per_run"] == 3
         await page.get_by_role("button", name="Refresh", exact=True).click()
         await page.get_by_label("Saved Session", exact=True).select_option(label="..")
         await expect(page.locator("#selected")).to_have_text("..")
@@ -683,7 +959,9 @@ async def test_browser_requires_explicit_resume_at_each_turn_limit(
         ]
     )
     runtime, _ = await make_runtime(
-        provider, extensions=(external_tool,), config=SessionChoices(max_operations_per_run=1)
+        provider,
+        extensions=(external_tool,),
+        config=SessionChoices(model=MOCK_MODEL, max_operations_per_run=1),
     )
     await runtime.submit_message(session_id="saved", content="Work")
     await runtime.run(session_id="saved")
@@ -732,6 +1010,8 @@ async def test_late_write_results_cannot_change_new_target_or_connection(
     provider = MockModelProvider(
         [ModelResponse(session_id="template", call_id="template", content="done")],
         models=(MODEL,),
+        provider_id=MODEL.provider_id,
+        provider_type=MODEL.provider_type,
     )
     runtime, _ = await make_runtime(provider)
     other, _ = await make_runtime(MockModelProvider([]), store=make_store("other"))
@@ -863,7 +1143,11 @@ async def test_model_discovery_survives_session_selection_but_not_runtime_switch
     make_runtime, make_store, serve, browser_page
 ):
     """Given delayed models, when changing selection, then scope the reply to its Runtime."""
-    runtime, _ = await make_runtime(MockModelProvider([], models=(MODEL,)))
+    runtime, _ = await make_runtime(
+        MockModelProvider(
+            [], models=(MODEL,), provider_id=MODEL.provider_id, provider_type=MODEL.provider_type
+        )
+    )
     other, _ = await make_runtime(MockModelProvider([]), store=make_store("other"))
     await runtime.create_session(session_id="saved")
     url = await serve({"main": runtime, "other": other})
@@ -911,7 +1195,11 @@ async def test_creation_uses_service_value_validation_and_preserves_rejected_fie
     make_runtime, serve, browser_page
 ):
     """Given invalid creation values, when submitting, then reject without losing the form."""
-    runtime, _ = await make_runtime(MockModelProvider([], models=(MODEL,)))
+    runtime, _ = await make_runtime(
+        MockModelProvider(
+            [], models=(MODEL,), provider_id=MODEL.provider_id, provider_type=MODEL.provider_type
+        )
+    )
     url = await serve({"main": runtime})
     page = browser_page
     writes = []
@@ -930,11 +1218,11 @@ async def test_creation_uses_service_value_validation_and_preserves_rejected_fie
         await expect(page.locator("#new-session")).to_have_value("new")
         await expect(page.locator("#system-prompt")).to_have_value("Be deterministic.")
         await page.get_by_role("button", name="Edit creation", exact=True).click()
-        await page.get_by_label("Reasoning effort (optional)", exact=True).fill("")
+        await page.get_by_label("Reasoning effort (optional)", exact=True).fill("null")
         await page.locator("#create").click()
         await expect(page.locator("#selected")).to_have_text("new")
         assert len(writes) == 2
-        assert "reasoning_effort" not in writes[1].post_data_json
+        assert writes[1].post_data_json["reasoning_effort"] is None
         await page.route(
             "**/api/sessions?**",
             lambda route: route.fulfill(
@@ -1047,6 +1335,8 @@ async def test_write_success_during_directory_refresh_restores_all_selectors(
         MockModelProvider(
             [ModelResponse(session_id="template", call_id="template", content="done")],
             models=(MODEL,),
+            provider_id=MODEL.provider_id,
+            provider_type=MODEL.provider_type,
         )
     )
     await runtime.create_session(session_id="saved")

@@ -34,7 +34,8 @@ const configuration = (value) => object(value) && text(value.system_prompt)
   && integer(value.max_operations_per_run) && nullable(value.tools, (v) => array(v, text))
   && object(value.model) && text(value.model.name)
   && nullable(value.model.reasoning_effort, text)
-  && nullable(value.model.context_window_tokens, integer);
+  && nullable(value.model.context_window_tokens, integer)
+  && object(value.extension_config) && Object.values(value.extension_config).every(object);
 const resource = (value) => object(value) && text(value.session_id) && integer(value.version)
   && configuration(value.config) && object(value.metadata)
   && array(value.pending_inputs, reference) && array(value.calls, call);
@@ -53,7 +54,7 @@ const models = (value) => array(value, (item) => object(item)
 
 function creationState() {
   if (!creations.has(runtimeId)) creations.set(runtimeId, {
-    session_id: "", model: null, system_prompt: "", reasoning_effort: "",
+    session_id: "", model: null, system_prompt: null, reasoning_effort: null, configuration: "",
     models: [], modelMessage: "Select a Runtime to discover models.", attempt: null,
   });
   return creations.get(runtimeId);
@@ -76,7 +77,7 @@ function renderAttempt(prefix, attempt) {
   byId(`${prefix}-status`).textContent = attempt?.message || "";
   byId(`${prefix}-status`).dataset.state = attempt?.uncertain ? "unknown" : attempt?.state || "";
   byId(`${prefix}-payload`).hidden = !attempt;
-  byId(`${prefix}-payload`).textContent = attempt ? JSON.stringify(attempt.request, null, 2) : "";
+  byId(`${prefix}-payload`).textContent = attempt ? requestJSON(attempt.request) : "";
   byId(`retry-${prefix}`).hidden = !attempt || !["unknown", "rejected"].includes(attempt.state);
   byId(`edit-${prefix}`).hidden = !attempt || !["unknown", "rejected"].includes(attempt.state);
 }
@@ -90,16 +91,17 @@ function renderWrites() {
     const state = creationState();
     const locked = state.attempt && state.attempt.state !== "accepted";
     byId("new-session").value = state.session_id;
-    byId("system-prompt").value = state.system_prompt;
-    byId("reasoning").value = state.reasoning_effort;
+    byId("system-prompt").value = state.system_prompt ?? "";
+    byId("reasoning").value = state.reasoning_effort ?? "";
+    byId("configuration-overrides").value = state.configuration;
     options(byId("model"), state.models, "Select a model", state.model);
     byId("model-status").textContent = state.modelMessage;
-    for (const id of ["new-session", "system-prompt", "reasoning"]) byId(id).disabled = Boolean(locked);
+    for (const id of ["new-session", "system-prompt", "reasoning", "configuration-overrides"]) byId(id).disabled = Boolean(locked);
     byId("model").disabled = Boolean(locked) || state.models.length === 0;
     byId("create").disabled = Boolean(locked) || !state.models.includes(state.model);
     renderAttempt("create", state.attempt);
   } else {
-    for (const id of ["new-session", "system-prompt", "reasoning"]) byId(id).value = "";
+    for (const id of ["new-session", "system-prompt", "reasoning", "configuration-overrides"]) byId(id).value = "";
     options(byId("model"), [], "Select a model", null);
     renderAttempt("create", null);
   }
@@ -471,9 +473,9 @@ function inquiryUI(entry) {
         }
         return item;
       });
-      entry.attempt = attempt("answer", { ...entry.parameters }, {
+      entry.attempt = attempt("answer", { ...entry.parameters }, JSON.stringify({
         outcome: "succeeded", result: { answer: value },
-      });
+      }));
       entry.error = "";
       submit(entry, entry.attempt);
     } catch (error) {
@@ -527,7 +529,7 @@ function renderInquiries() {
       ui.state.textContent = entry.error || entry.attempt?.message || "";
       ui.state.dataset.state = entry.attempt?.uncertain ? "unknown" : entry.attempt?.state || "";
       ui.payload.hidden = !entry.attempt;
-      ui.payload.textContent = entry.attempt ? JSON.stringify(entry.attempt.request, null, 2) : "";
+      ui.payload.textContent = entry.attempt ? requestJSON(entry.attempt.request) : "";
       ui.retry.hidden = !["unknown", "rejected"].includes(entry.attempt?.state);
       ui.edit.hidden = !available || entry.attempt?.state !== "rejected" || entry.attempt.uncertain;
       if (ui.row.parentNode !== container) container.append(ui.row);
@@ -817,18 +819,14 @@ async function run(load, { manualSnapshot = false, preserveInquiryDrafts = false
   }
 }
 
-function freezeJSON(value) {
-  if (value && typeof value === "object") {
-    Object.values(value).forEach(freezeJSON);
-    Object.freeze(value);
-  }
-  return value;
+function requestJSON({ operation, parameters, body }) {
+  return `{\n  "operation": ${JSON.stringify(operation)},\n  "parameters": ${JSON.stringify(parameters)},\n  "payload": ${body}\n}`;
 }
 
-function attempt(operation, parameters, payload) {
+function attempt(operation, parameters, body) {
   return {
     request: Object.freeze({
-      operation, parameters: Object.freeze(parameters), payload: freezeJSON(payload),
+      operation, parameters: Object.freeze(parameters), body,
     }),
     state: "pending", uncertain: false, message: "", serial: 0, controller: null,
   };
@@ -837,7 +835,8 @@ function attempt(operation, parameters, payload) {
 async function submit(entry, pending) {
   const serial = ++pending.serial;
   const selectedAtStart = selectionVersion;
-  const { operation, parameters, payload } = pending.request;
+  const { operation, parameters, body } = pending.request;
+  const payload = JSON.parse(body);
   pending.state = "pending";
   pending.message = (pending.uncertain ? "Result unknown from an earlier attempt. Retrying…" : "Submitting…")
     + " Switching or disconnecting does not cancel Service admission.";
@@ -849,7 +848,7 @@ async function submit(entry, pending) {
     const response = await fetch(`/api/${operation}?${new URLSearchParams(parameters)}`, {
       method: "POST",
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify(payload), signal: pending.controller.signal,
+      body, signal: pending.controller.signal,
       cache: "no-store", credentials: "omit", redirect: "error",
     });
     value = await response.json();
@@ -907,16 +906,47 @@ function newInput(operation) {
   if (state.attempt && state.attempt.state !== "accepted") return;
   const payload = { input_id: crypto.randomUUID() };
   if (operation === "send") payload.content = state.draft;
-  state.attempt = attempt(operation, { runtime: runtimeId, session: sessionId }, payload);
+  state.attempt = attempt(operation, { runtime: runtimeId, session: sessionId }, JSON.stringify(payload));
   state.warning = false;
   submit(state, state.attempt);
 }
 
-byId("create-form").addEventListener("input", () => {
-  const state = creationState();
-  state.session_id = byId("new-session").value;
-  state.system_prompt = byId("system-prompt").value;
-  state.reasoning_effort = byId("reasoning").value;
+function creationOverrides(draft) {
+  if (!draft.trim()) return { value: {}, source: "{}" };
+  const value = JSON.parse(draft);
+  if (!object(value)) throw new Error("Configuration overrides must be a JSON object");
+  const tokens = draft.match(/"(?:\\[\s\S]|[^"\\])*"|[{}[\]:]|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g) || [];
+  const keys = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const item = tokens[index];
+    if (item === "{") keys.push(new Set());
+    else if (item === "[") keys.push(null);
+    else if (item === "}" || item === "]") keys.pop();
+    else if (item.startsWith('"') && tokens[index + 1] === ":") {
+      const name = JSON.parse(item);
+      if (keys.at(-1).has(name)) throw new Error(`Duplicate configuration field: ${name}`);
+      keys.at(-1).add(name);
+    } else if (/^-?\d/.test(item)) {
+      if (!Number.isFinite(Number(item))) throw new Error("Use finite JSON numbers");
+      if (!/[.eE]/.test(item) && !Number.isSafeInteger(Number(item))) {
+        throw new Error("Use integers within the browser's exact range");
+      }
+    }
+  }
+  const allowed = ["extension_config", "tools", "max_operations_per_run",
+    "context_window_tokens", "system_prompt", "reasoning_effort"];
+  if (Object.keys(value).some((key) => !allowed.includes(key))) {
+    throw new Error("Unknown configuration override field");
+  }
+  return { value, source: draft.trim() };
+}
+
+byId("create-form").addEventListener("input", (event) => {
+  const field = {
+    "new-session": "session_id", "system-prompt": "system_prompt",
+    "reasoning": "reasoning_effort", "configuration-overrides": "configuration",
+  }[event.target.id];
+  if (field) creationState()[field] = event.target.value;
 });
 byId("model").addEventListener("change", () => {
   creationState().model = byId("model").selectedOptions[0].textContent;
@@ -927,13 +957,28 @@ byId("create-form").addEventListener("submit", (event) => {
   if (!token || runtimeId === null) return;
   const state = creationState();
   if ((state.attempt && state.attempt.state !== "accepted") || !state.models.includes(state.model)) return;
-  if (!state.session_id.trim() || !state.system_prompt.trim()) {
-    byId("create-status").textContent = "Session ID and system prompt must be nonblank.";
+  if (!state.session_id.trim()) {
+    byId("create-status").textContent = "Session ID must be nonblank.";
     return;
   }
-  const payload = { session_id: state.session_id, model: state.model, system_prompt: state.system_prompt };
-  if (state.reasoning_effort !== "") payload.reasoning_effort = state.reasoning_effort;
-  state.attempt = attempt("create", { runtime: runtimeId }, payload);
+  let body;
+  try {
+    const overrides = creationOverrides(state.configuration);
+    const payload = { session_id: state.session_id, model: state.model };
+    for (const field of ["system_prompt", "reasoning_effort"]) {
+      if (state[field] === null) continue;
+      if (Object.hasOwn(overrides.value, field)) throw new Error(`Set ${field} in only one input`);
+      payload[field] = field === "reasoning_effort" && state[field] === "null" ? null : state[field];
+    }
+    const fields = JSON.stringify(payload);
+    // Preserve validated numeric tokens such as 1.0 instead of serializing JS numbers.
+    body = Object.keys(overrides.value).length
+      ? `${fields.slice(0, -1)},${overrides.source.slice(1)}` : fields;
+  } catch (error) {
+    byId("create-status").textContent = error.message;
+    return;
+  }
+  state.attempt = attempt("create", { runtime: runtimeId }, body);
   submit(state, state.attempt);
 });
 byId("message").addEventListener("input", () => { inputState().draft = byId("message").value; });

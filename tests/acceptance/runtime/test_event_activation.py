@@ -11,7 +11,7 @@ from duraagent.harness.domain import (
     UserInputEvent,
 )
 from duraagent.harness.runtime import ModelResponse
-from duraagent.harness.testing import MockModelProvider
+from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 
 
 def response(content="done"):
@@ -137,7 +137,9 @@ async def test_exhausted_turn_requires_new_input_not_a_notification_or_activatio
         ]
     )
     runtime, _ = await make_runtime(
-        provider, extensions=(external_tool,), config=SessionChoices(max_operations_per_run=1)
+        provider,
+        extensions=(external_tool,),
+        config=SessionChoices(model=MOCK_MODEL, max_operations_per_run=1),
     )
     await runtime.create_session(session_id="session")
     await start_runtime(runtime, idle_retention=0.1 if residency == "reclaimed" else 60)
@@ -228,7 +230,7 @@ async def test_limit_commit_interruption_cannot_duplicate_notice_or_reset_budget
     previous, _ = await make_runtime(
         provider,
         extensions=(external_tool,),
-        config=SessionChoices(max_operations_per_run=1),
+        config=SessionChoices(model=MOCK_MODEL, max_operations_per_run=1),
         store=InterruptedLimit(make_store()),
     )
     await previous.submit_message(session_id="session", content="Work")
@@ -329,7 +331,7 @@ async def test_arrival_racing_with_turn_limit_preserves_next_turn_eligibility(
     provider = MockModelProvider([response("first"), response("second")])
     store = ArrivingEvent(make_store())
     runtime, _ = await make_runtime(
-        provider, store=store, config=SessionChoices(max_operations_per_run=1)
+        provider, store=store, config=SessionChoices(model=MOCK_MODEL, max_operations_per_run=1)
     )
     await runtime.create_session(session_id="session")
     await start_runtime(runtime)
@@ -361,14 +363,14 @@ async def test_duplicate_activation_across_runtimes_has_one_effective_owner(
     delegate = MockModelProvider([response()])
     calls = []
 
-    class HeldProvider:
+    class HeldProvider(MockModelProvider):
         async def complete(self, model_input, *, session_id, call_id):
             calls.append(call_id)
             entered.set()
             await release.wait()
             return await delegate.complete(model_input, session_id=session_id, call_id=call_id)
 
-    provider = HeldProvider()
+    provider = HeldProvider([])
     first, _ = await make_runtime(provider)
     second, _ = await make_runtime(provider)
     await first.create_session(session_id="session")
@@ -451,7 +453,9 @@ async def test_tool_report_event_reactivates_evicted_external_wait(
         ]
     )
     runtime, store = await make_runtime(
-        provider, extensions=(external_tool,), config=SessionChoices(max_operations_per_run=2)
+        provider,
+        extensions=(external_tool,),
+        config=SessionChoices(model=MOCK_MODEL, max_operations_per_run=2),
     )
     await runtime.create_session(session_id="session")
     await start_runtime(runtime, idle_retention=0.1)
@@ -566,7 +570,7 @@ async def test_startup_recovers_remaining_turn_budget_even_when_inbox_is_empty(
     previous, store = await make_runtime(
         MockModelProvider([proposal]),
         extensions=(external_tool,),
-        config=SessionChoices(max_operations_per_run=2),
+        config=SessionChoices(model=MOCK_MODEL, max_operations_per_run=2),
         store=InterruptedTurn(make_store()),
     )
     await previous.submit_message(session_id="session", content="Work")

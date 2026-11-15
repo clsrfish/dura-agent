@@ -64,6 +64,10 @@ SESSION_SCHEMA = object_schema(
                 ),
                 "max_operations_per_run": {"type": "integer"},
                 "tools": {"type": ["array", "null"], "items": TEXT},
+                "extension_config": {
+                    "type": "object",
+                    "additionalProperties": {"type": "object"},
+                },
             }
         ),
         "metadata": {"type": "object"},

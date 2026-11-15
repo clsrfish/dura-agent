@@ -143,6 +143,7 @@ def snapshot():
             },
             "max_operations_per_run": 16,
             "tools": None,
+            "extension_config": {},
         },
         "metadata": {},
         "pending_inputs": [],
@@ -228,8 +229,6 @@ async def test_session_directory_requires_unique_identity_resources(payload):
             {
                 "session_id": "session",
                 "model": "github-copilot/openai/model",
-                "system_prompt": "",
-                "reasoning_effort": None,
             },
         ),
         (

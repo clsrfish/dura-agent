@@ -12,6 +12,7 @@ class ExtensionSpec <<declaration>> {
 }
 class ExtensionRegistry {
   register(identity, version, config_type, factory): void
+  configure(declaration: ExtensionSpec): ExtensionSpec
   resolve(declaration: ExtensionSpec): Extension
   resolve_all(declarations: tuple[ExtensionSpec, ...]): tuple[Extension, ...]
 }
@@ -20,6 +21,7 @@ class Extension <<bundle>> {
   version: str
   config: dict[str, Json]
   tools: tuple[BoundTool, ...]
+  providers: tuple[BoundProvider, ...]
   model_call: CallContributions
   tool_call: CallContributions
   run: tuple[Wrapper, ...]
@@ -28,15 +30,19 @@ class Extension <<bundle>> {
 }
 class Composition {
   tools: dict[str, BoundTool]
+  providers: dict[str, BoundProvider]
   interceptors: dict[str, list[Interceptor]]
   wrappers: dict[str, list[tuple[str, Wrapper]]]
+  observers: dict[str, list[InvocationObserver]]
   binding: SessionBinding
   __init__(extensions: tuple[Extension, ...]): void
 }
 class SessionBinding <<execution requirements>> {
   tools: tuple[ToolDefinition, ...]
+  providers: tuple[ProviderBinding, ...]
   interceptors: tuple[InterceptorBinding, ...]
   extensions: tuple[ExtensionRequirement, ...]
+  matches(other: SessionBinding): bool
   execution_points(hook): tuple[str, ...]
 }
 class BoundTool {
@@ -45,9 +51,20 @@ class BoundTool {
   handler: Callable[[T, session_id, call_id], Awaitable[Json]]?
   prepare: Callable[[T], Awaitable[ToolResultSpec]]?
 }
+class BoundProvider {
+  provider_id: str
+  provider_type: str
+  provider: Provider
+}
+class ProviderBinding {
+  provider_id: str
+  provider_type: str
+  extension_id: str
+}
 class CallContributions {
   interceptors: tuple[Interceptor, ...]
   wrappers: tuple[Wrapper, ...]
+  invocation: tuple[InvocationObserver, ...]
 }
 class Interceptor <<protocol>> {
   id: str
@@ -58,9 +75,14 @@ class Interceptor <<protocol>> {
 }
 class Wrapper <<callable type alias>> {
 }
+class InvocationObserver <<callable type alias>> {
+}
 class RunContext {
   session_id: str
   run_id: str
+}
+class ObservationContext <<read-only snapshot>> {
+  runtime_id: str
 }
 class HistoryEntry {
   event: Event
@@ -75,10 +97,23 @@ ExtensionRegistry --> Extension : calls registered factory with validated config
 ' @contract contributions EXT-002
 Composition --> Extension : combines in\ndeclaration order
 Extension "1" o-- "0..*" BoundTool : tools
+Extension "1" o-- "0..*" BoundProvider : providers
+BoundProvider --> Provider : implements the abstract port
 Extension "1" *-- "2" CallContributions : model and tool points
 ' @contract-end
 ' @contract binding EXT-003
-Composition --> SessionBinding : fixes execution\nrequirements
+Composition --> SessionBinding : records effective settings\nand required execution contracts
+SessionBinding "1" *-- "0..*" ProviderBinding : fixed identities, types and owners
+note right of SessionBinding
+  Each extension record retains identity, version, config and required.
+  Optional observation records are excluded from execution comparison.
+  Saved config is the input to per-Session factory reconstruction.
+  Provider identities/types/owners, tools, interceptors and required order must still match.
+  ProviderBinding.extension_id references its owning required provider extension.
+  Version and configuration remain solely in that extension's requirement.
+  Providers cannot opt out of binding.
+  No second copy of extension config in Session choices.
+end note
 ' @contract-end
 ' @contract interception EXT-004 EXT-008 EXT-009
 CallContributions "1" o-- "0..*" Interceptor : before / after
@@ -93,6 +128,26 @@ Wrapper ..> RunContext : leased execution attempt
 ' @role EventObserver
 Extension --> Wrapper : post-commit\nobservation role
 Wrapper ..> HistoryEntry : already committed Event
+Wrapper ..> ObservationContext : current_observation_context()
+note right of ObservationContext
+  One process-local owner per Runtime, never durable identity.
+  Bound for run and post-commit observation, reset on every exit.
+  Sharing Session IDs or Extension objects does not share ownership.
+  No configuration, persistence, export or execution authority.
+end note
+' @contract-end
+
+' @contract terminal-observation EXT-010
+CallContributions "1" o-- "0..*" InvocationObserver : actual terminal only
+InvocationObserver ..> ModelInvocation : isolated input
+InvocationObserver ..> ToolInvocation : isolated input
+InvocationObserver ..> InvocationResult : isolated completion
+note right of InvocationObserver
+  No terminal continuation or execution authority.
+  Synchronous start returns a synchronous finish callback.
+  Ordinary callback failures are diagnosed and isolated.
+  No required execution binding for observation alone.
+end note
 ' @contract-end
 
 note bottom of Interceptor

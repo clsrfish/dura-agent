@@ -133,10 +133,13 @@ class ExtensionRequirement:
     version: str
     config: dict[str, Json] = field(default_factory=dict)
     points: tuple[str, ...] = ()
+    required: bool = True
 
     def __post_init__(self):
         nonblank(self.id, "extension identity")
         nonblank(self.version, "extension version")
+        if not isinstance(self.config, dict) or type(self.required) is not bool:
+            raise ValueError("Invalid extension configuration or requirement")
         finite_json(self.config)
         object.__setattr__(self, "config", deepcopy(self.config))
         object.__setattr__(self, "points", tuple(self.points))
@@ -148,8 +151,21 @@ class ExtensionRequirement:
 
 
 @dataclass(frozen=True, kw_only=True)
+class ProviderBinding:
+    provider_id: str
+    provider_type: str
+    extension_id: str
+
+    def __post_init__(self):
+        nonblank(self.provider_id, "provider identity")
+        nonblank(self.provider_type, "provider type")
+        nonblank(self.extension_id, "provider extension identity")
+
+
+@dataclass(frozen=True, kw_only=True)
 class SessionBinding:
     tools: tuple[ToolDefinition, ...] = ()
+    providers: tuple[ProviderBinding, ...] = ()
     interceptors: tuple[InterceptorBinding, ...] = ()
     extensions: tuple[ExtensionRequirement, ...] = ()
 
@@ -160,15 +176,34 @@ class SessionBinding:
             raise ValueError("Invalid bound interceptor")
         if len({tool.name for tool in self.tools}) != len(self.tools):
             raise ValueError("Duplicate bound tools")
+        if any(not isinstance(provider, ProviderBinding) for provider in self.providers):
+            raise ValueError("Invalid bound provider")
+        if len({provider.provider_id for provider in self.providers}) != len(self.providers):
+            raise ValueError("Duplicate bound providers")
         if len({(rule.hook, rule.id) for rule in self.interceptors}) != len(self.interceptors):
             raise ValueError("Duplicate bound interceptors")
         if any(not isinstance(value, ExtensionRequirement) for value in self.extensions):
             raise ValueError("Invalid execution requirement")
-        for name in ("tools", "interceptors", "extensions"):
+        if len({value.id for value in self.extensions}) != len(self.extensions):
+            raise ValueError("Duplicate extension requirements")
+        provider_extensions = {
+            item.id for item in self.extensions if item.required and "providers" in item.points
+        }
+        if any(provider.extension_id not in provider_extensions for provider in self.providers):
+            raise ValueError("Bound providers require an owning required provider extension")
+        for name in ("tools", "providers", "interceptors", "extensions"):
             object.__setattr__(self, name, deepcopy(tuple(getattr(self, name))))
 
     def matches(self, other: SessionBinding) -> bool:
-        return json_equal(self, other)
+        return (
+            json_equal(self.tools, other.tools)
+            and json_equal(self.providers, other.providers)
+            and json_equal(self.interceptors, other.interceptors)
+            and json_equal(
+                tuple(item for item in self.extensions if item.required),
+                tuple(item for item in other.extensions if item.required),
+            )
+        )
 
     def interceptor(self, hook: str, identity: str) -> InterceptorBinding:
         for rule in self.interceptors:
@@ -179,7 +214,12 @@ class SessionBinding:
     def execution_points(self, hook: str) -> tuple[str, ...]:
         return (
             "execution",
-            *(point for extension in self.extensions for point in extension.execution_points(hook)),
+            *(
+                point
+                for extension in self.extensions
+                if extension.required
+                for point in extension.execution_points(hook)
+            ),
         )
 
 
@@ -241,6 +281,24 @@ class ToolResponse:
 
 
 @dataclass(frozen=True, kw_only=True)
+class ModelResponseMetadata:
+    response_id: str | None = None
+    model: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+
+    def __post_init__(self):
+        for name in ("response_id", "model"):
+            value = getattr(self, name)
+            if value is not None:
+                nonblank(value, name)
+        for name in ("input_tokens", "output_tokens"):
+            value = getattr(self, name)
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError(f"{name} must be a nonnegative integer when reported")
+
+
+@dataclass(frozen=True, kw_only=True)
 class ModelResponse:
     session_id: str
     call_id: str
@@ -249,6 +307,7 @@ class ModelResponse:
     error: str | None = None
     tool_calls: tuple[ModelToolCall, ...] = ()
     stop_reason: str | None = None
+    metadata: ModelResponseMetadata = field(default_factory=ModelResponseMetadata)
 
     def __post_init__(self):
         self._validated_output()
@@ -278,4 +337,6 @@ class ModelResponse:
             content=self.content,
             error=self.error,
             tool_calls=self.tool_calls,
+            stop_reason=self.stop_reason,
+            metadata=self.metadata,
         )

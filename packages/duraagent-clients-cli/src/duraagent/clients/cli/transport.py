@@ -2,7 +2,7 @@
 
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing, asynccontextmanager
-from typing import NoReturn, Protocol, cast, get_args
+from typing import NoReturn, Protocol, Unpack, cast, get_args
 from urllib.parse import quote
 
 from aiohttp import ClientSession, ClientTimeout, TraceConfig, WSMessage, WSMsgType
@@ -18,6 +18,7 @@ from duraagent.services.protocol import (
     RequestError,
     RequestErrorCode,
     SessionIdentity,
+    SessionOverrides,
     SessionResource,
 )
 
@@ -44,8 +45,7 @@ class Connection(Protocol):
         *,
         session_id: str,
         model: str,
-        system_prompt: str = "",
-        reasoning_effort: str | None = None,
+        **overrides: Unpack[SessionOverrides],
     ) -> SessionResource: ...
 
     async def send(
@@ -195,8 +195,7 @@ class HttpConnection:
         *,
         session_id: str,
         model: str,
-        system_prompt: str = "",
-        reasoning_effort: str | None = None,
+        **overrides: Unpack[SessionOverrides],
     ) -> SessionResource:
         return cast(
             SessionResource,
@@ -206,8 +205,7 @@ class HttpConnection:
                 body={
                     "session_id": session_id,
                     "model": model,
-                    "system_prompt": system_prompt,
-                    "reasoning_effort": reasoning_effort,
+                    **overrides,
                 },
             ),
         )

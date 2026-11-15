@@ -3,7 +3,7 @@ import json
 import runpy
 from argparse import Namespace
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
@@ -11,9 +11,11 @@ from pathlib import Path
 import httpx
 import pytest
 
+from duraagent.harness.codec import decode_event, encode_event
 from duraagent.harness.domain import (
     CallOrigin,
     CallStartedEvent,
+    ModelResponseMetadata,
     ModelResultEvent,
     ModelSettings,
     ModelToolCall,
@@ -22,12 +24,20 @@ from duraagent.harness.domain import (
     ToolResultEvent,
     UserInputEvent,
 )
-from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
-from duraagent.harness.runtime import ModelDescriptor, ModelInput, create_runtime
-from duraagent.services.infrastructure.llm.providers.github_copilot import (
+from duraagent.harness.extensions.api import (
+    BoundTool,
+    CallContributions,
+    Extension,
+    ExtensionRegistry,
+    ToolDefinition,
+)
+from duraagent.harness.extensions.github_copilot import _extension as extension_module
+from duraagent.harness.extensions.github_copilot import github_copilot, register
+from duraagent.harness.extensions.github_copilot._provider import (
     GitHubCopilotProvider,
     _wire_id,
 )
+from duraagent.harness.runtime import ModelDescriptor, ModelInput, create_runtime
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 
 MODEL = "github-copilot/openai/gpt-4.1"
@@ -41,6 +51,65 @@ TOOL = ToolDefinition(
         "additionalProperties": False,
     },
 )
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"instances": []},
+        {"instances": None},
+        {"instances": [{"provider_id": ""}]},
+        {"instances": [{"provider_id": "work"}, {"provider_id": "work"}]},
+        {"instances": [{"provider_id": "work", "timeout": True}]},
+        {"instances": [{"provider_id": "work", "timeout": 0}]},
+        {"instances": [{"provider_id": "work", "timeout": -1.0}]},
+        {"instances": [{"provider_id": "work", "timeout": "30"}]},
+        {"instances": [{"provider_id": "work", "timeout": float("inf")}]},
+        {"instances": [{"provider_id": "work", "credential": "not-a-real-token"}]},
+        {"credentials": "not-a-real-token"},
+    ],
+)
+def test_invalid_provider_configuration_is_rejected_before_any_adapter_construction(
+    config, monkeypatch
+):
+    def forbidden(**kwargs):
+        pytest.fail("Invalid configuration reached an adapter constructor")
+
+    monkeypatch.setattr(extension_module, "GitHubCopilotProvider", forbidden)
+    registry = ExtensionRegistry()
+    declaration = register(registry)
+    with pytest.raises(ValueError) as caught:
+        registry.resolve_all((replace(declaration, config=config),))
+    assert "not-a-real-token" not in str(caught.value)
+
+
+def test_typed_multiple_instance_configuration_constructs_only_stateless_adapters(monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("Factory allocated a network client")
+
+    monkeypatch.setattr(httpx, "Client", forbidden)
+    monkeypatch.setattr(httpx, "AsyncClient", forbidden)
+    registry = ExtensionRegistry()
+    declaration = register(registry)
+    extension = registry.resolve(
+        replace(
+            declaration,
+            config={
+                "instances": [
+                    {"provider_id": "work", "timeout": 10},
+                    {"provider_id": "personal", "timeout": 45.0},
+                ]
+            },
+        )
+    )
+    assert extension.config == {
+        "instances": [
+            {"provider_id": "work", "timeout": 10},
+            {"provider_id": "personal", "timeout": 45.0},
+        ]
+    }
+    assert [item.provider_id for item in extension.providers] == ["work", "personal"]
+    assert [item.provider.timeout for item in extension.providers] == [10.0, 45.0]
 
 
 def model_entry(model="gpt-4.1", vendor="OpenAI", **fields):
@@ -821,9 +890,84 @@ async def test_real_litellm_serialization_over_mock_http(litellm, monkeypatch, r
         assert result.tool_calls[0].arguments == {"value": 2}
         assert result.stop_reason == reason
         assert result.definitive == (reason == "tool_calls")
+        assert result.metadata == ModelResponseMetadata(
+            response_id="offline-response", model="gpt-4.1", input_tokens=1, output_tokens=1
+        )
     assert len(requests) == 1
     assert requests[0]["messages"][0]["role"] == "system"
     assert requests[0]["tools"][0]["function"]["name"] == "add"
+
+
+@pytest.mark.parametrize(
+    "original",
+    [
+        {"choices": [{"finish_reason": "stop"}]},
+        {
+            "choices": [{"finish_reason": "stop"}],
+            "id": "actual",
+            "model": "actual",
+            "usage": {"prompt_tokens": 0, "completion_tokens": 9},
+        },
+        {
+            "stop_reason": "end_turn",
+            "id": "anthropic-id",
+            "model": "actual",
+            "usage": {
+                "input_tokens": 10,
+                "cache_read_input_tokens": 4,
+                "cache_creation_input_tokens": 2,
+                "output_tokens": 8,
+            },
+        },
+    ],
+)
+async def test_metadata_comes_from_original_provider_response_not_sdk_defaults(
+    litellm, monkeypatch, original
+):
+    async def complete(**kwargs):
+        kwargs["logger_fn"](
+            {"log_event_type": "post_api_call", "original_response": json.dumps(original)}
+        )
+        return output(litellm)
+
+    monkeypatch.setattr(litellm, "acompletion", complete)
+    result = await GitHubCopilotProvider().complete(
+        model_input(), session_id="session", call_id="current"
+    )
+    assert result.metadata.response_id == original.get("id")
+    assert result.metadata.model == original.get("model")
+    if "usage" not in original:
+        assert result.metadata.input_tokens is None and result.metadata.output_tokens is None
+    elif "stop_reason" in original:
+        assert result.metadata.input_tokens == 16 and result.metadata.output_tokens == 8
+    else:
+        assert result.metadata.input_tokens == 0 and result.metadata.output_tokens == 9
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"id": 1},
+        {"model": ""},
+        {"usage": []},
+        {"usage": {"prompt_tokens": True}},
+        {"usage": {"completion_tokens": -1}},
+        {"usage": {"completion_tokens": 1.5}},
+    ],
+)
+async def test_malformed_provider_metadata_is_rejected_without_coercion(
+    litellm, monkeypatch, metadata
+):
+    async def complete(**kwargs):
+        original = {"choices": [{"finish_reason": "stop"}], **metadata}
+        kwargs["logger_fn"]({"log_event_type": "post_api_call", "original_response": original})
+        return output(litellm)
+
+    monkeypatch.setattr(litellm, "acompletion", complete)
+    with pytest.raises(ValueError):
+        await GitHubCopilotProvider().complete(
+            model_input(), session_id="session", call_id="current"
+        )
 
 
 @dataclass(frozen=True)
@@ -855,8 +999,10 @@ async def test_runtime_keeps_tool_execution_and_recovery_ownership(
             default_session_config=choices,
             store=store,
             tool_executions=store,
-            provider=GitHubCopilotProvider(),
-            extensions=(extension,),
+            extensions=(
+                extension,
+                github_copilot(),
+            ),
         )
 
     responses.append(
@@ -892,6 +1038,89 @@ async def test_runtime_keeps_tool_execution_and_recovery_ownership(
             "outcome": "succeeded",
             "result": 3,
         }
+
+
+@pytest.mark.parametrize("reason", ["stop", "length", "content_filter"])
+async def test_real_litellm_response_evidence_survives_runtime_rejection_and_reconstruction(
+    litellm, monkeypatch, tmp_path, reason
+):
+    requests, outcomes, effects = [], [], []
+    metadata = ModelResponseMetadata(
+        response_id="actual-response", model="reported-model", input_tokens=0, output_tokens=7
+    )
+
+    async def send(client, request, **kwargs):
+        assert request.url.host == "api.githubcopilot.com"
+        requests.append(request)
+        message = {"role": "assistant", "content": "unaccepted-partial-content"}
+        if reason != "stop":
+            message["tool_calls"] = wire_calls()
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "id": metadata.response_id,
+                "object": "chat.completion",
+                "created": 1,
+                "model": metadata.model,
+                "choices": [{"index": 0, "finish_reason": reason, "message": message}],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 7, "total_tokens": 7},
+            },
+        )
+
+    async def add(arguments, **kwargs):
+        effects.append(arguments.value)
+        return arguments.value + 1
+
+    def observe(context):
+        return outcomes.append
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    store = SqliteStore(location=tmp_path / "store", now=lambda: datetime.now(UTC))
+    extensions = (
+        github_copilot(),
+        Extension(
+            id="arithmetic",
+            version="1",
+            tools=(BoundTool(definition=TOOL, arguments_type=Arguments, handler=add),),
+        ),
+        Extension(id="observe", version="1", model_call=CallContributions(invocation=(observe,))),
+    )
+
+    def runtime():
+        return create_runtime(
+            store=store,
+            tool_executions=store,
+            extensions=extensions,
+            default_session_config=SessionChoices(model=ModelSettings(name=MODEL)),
+        )
+
+    first = runtime()
+    await first.initialize()
+    await first.submit_message(session_id="s", content="work")
+    if reason == "stop":
+        await first.run(session_id="s")
+    else:
+        with pytest.raises(ValueError, match="Execution report is not definitive"):
+            await first.run(session_id="s")
+    rebuilt = runtime()
+    session = await rebuilt.restore(session_id="s")
+    final = next(event for event in session.history if isinstance(event, ModelResultEvent))
+    assert len(requests) == len(outcomes) == 1 and effects == []
+    assert final.metadata == outcomes[0].report.metadata == metadata
+    assert final.stop_reason == outcomes[0].report.stop_reason == reason
+    assert decode_event(encode_event(final)) == final
+    assert not any(isinstance(event, ToolCallRequestEvent) for event in session.history)
+    if reason != "stop":
+        assert final.outcome == outcomes[0].report.outcome == "failed"
+        assert final.content is outcomes[0].report.content is None
+        assert final.tool_calls == outcomes[0].report.tool_calls == ()
+        assert outcomes[0].error_type is not None and not outcomes[0].cancelled
+        assert "unaccepted-partial-content" not in encode_event(final) + repr(outcomes)
+    else:
+        assert final.outcome == "succeeded" and outcomes[0].error_type is None
+    await rebuilt.run(session_id="s")
+    assert len(requests) == len(outcomes) == 1
 
 
 async def test_context_cannot_mix_session_owners(completion):
@@ -1001,7 +1230,15 @@ async def test_host_provider_identity_does_not_depend_on_runtime_names(litellm, 
 
     locations = {name: tmp_path / name for name in ("left", "right")}
     for _ in range(2):
-        runtimes = await create_runtimes(locations, provider_id="team")
+        registry = ExtensionRegistry()
+        declaration = register(registry)
+        runtimes = await create_runtimes(
+            locations,
+            extension_registry=registry,
+            extension_specs=(
+                replace(declaration, config={"instances": [{"provider_id": "team"}]}),
+            ),
+        )
         for runtime in runtimes.values():
             models = await runtime.models()
             assert [model.name for model in models] == [
@@ -1011,14 +1248,19 @@ async def test_host_provider_identity_does_not_depend_on_runtime_names(litellm, 
             await runtime.close()
 
 
-def test_login_is_separate_and_does_not_print_the_credential(litellm, monkeypatch, capsys):
+def test_login_is_separate_and_does_not_print_the_credential(
+    litellm, monkeypatch, capsys, tmp_path
+):
     from litellm.llms.github_copilot.authenticator import Authenticator
 
-    monkeypatch.setattr(Authenticator, "get_access_token", lambda self: "offline-login-token")
-    monkeypatch.setattr("sys.argv", ["github_copilot.py", "--login"])
-    runpy.run_path(
-        str(Path(__file__).resolve().parents[2] / "examples" / "github_copilot.py"),
-        run_name="__main__",
-    )
+    from duraagent.harness.extensions.github_copilot.auth import main
+
+    def login(self):
+        Path(self.access_token_file).write_text("offline-login-token")
+        return "offline-login-token"
+
+    monkeypatch.setattr(Authenticator, "get_access_token", login)
+    assert main(["login"]) == 0
     output = capsys.readouterr().out
-    assert "sign-in completed" in output and "offline-login-token" not in output
+    assert json.loads(output) == {"authentication": "cached", "model_access_verified": False}
+    assert "offline-login-token" not in output

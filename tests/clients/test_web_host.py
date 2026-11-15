@@ -228,6 +228,36 @@ async def test_exact_write_mappings_validate_bodies_before_forwarding():
         assert len(received) == before
 
 
+async def test_creation_proxy_preserves_exact_json_request_bytes_on_retries():
+    received = []
+    body = (
+        b'{\n "session_id": "numeric", "model": "chosen", '
+        b'"extension_config": {"numeric": {"value": 1.0, '
+        b'"values": [1e0, -0.0, 1.2300e+00], "text": "\\u0031.0"}}\n}'
+    )
+
+    async def upstream(request):
+        assert request.content_type == "application/json"
+        received.append(await request.read())
+        return web.json_response({"accepted": True}, status=201)
+
+    service = web.Application()
+    service.router.add_post("/v1/runtimes/main/sessions", upstream)
+    async with (
+        TestServer(service) as target,
+        TestServer(create_app(str(target.make_url("/")))) as host,
+        ClientSession() as http,
+    ):
+        for _ in range(2):
+            async with http.post(
+                host.make_url("/api/create?runtime=main"),
+                data=body,
+                headers={**HEADERS, "Content-Type": "application/json"},
+            ) as response:
+                assert response.status == 201
+    assert received == [body, body]
+
+
 @pytest.mark.parametrize("operation", ["send", "answer"])
 async def test_writes_preserve_request_authority_and_reject_cross_origin_and_redirects(operation):
     received, leaked = [], []

@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from duraagent.harness.runtime import ModelDescriptor, create_runtime
+from duraagent.harness.runtime import ModelDescriptor, create_runtime, parse_model_selector
 from duraagent.harness.testing import MockModelProvider
 
 
@@ -44,6 +44,12 @@ def test_model_identity_separates_instance_vendor_and_model_without_separator_co
     assert descriptor().name != descriptor(provider_id="personal").name
     assert descriptor().name != descriptor(vendor="another-vendor").name
     assert descriptor().name != descriptor(model_id="another-model").name
+    for model in models:
+        assert parse_model_selector(model.name) == (
+            model.provider_id,
+            model.vendor,
+            model.model_id,
+        )
 
 
 @pytest.mark.requirement("MOD-003")
@@ -61,30 +67,44 @@ def test_model_coordinates_require_nonblank_text(field, value):
 @pytest.mark.diagram("harness/execution/contracts.class:catalog")
 def test_runtime_discovers_current_models_without_storage_or_completion():
     """Given a changing catalog, when queried, then return current models without Session access."""
-    versions = [(descriptor(),), (descriptor(provider_id="personal"),), ()]
+    versions = [(descriptor(),), (descriptor(model_id="new-model"),), ()]
 
     class Catalog(MockModelProvider):
         async def models(self):
             return versions.pop(0)
 
-    provider = Catalog([])
+    provider = Catalog([], provider_id="work", provider_type="provider")
     runtime = create_runtime(
-        provider=provider, store=Mock(spec_set=[]), tool_executions=Mock(spec_set=[])
+        store=Mock(spec_set=[]),
+        tool_executions=Mock(spec_set=[]),
+        extensions=(provider.extension(),),
     )
     assert asyncio.run(runtime.models()) == (descriptor(),)
-    assert asyncio.run(runtime.models()) == (descriptor(provider_id="personal"),)
+    assert asyncio.run(runtime.models()) == (descriptor(model_id="new-model"),)
     assert asyncio.run(runtime.models()) == ()
     assert provider.requests == []
 
 
 @pytest.mark.requirement("MOD-003")
-@pytest.mark.parametrize("catalog", [(descriptor(), descriptor()), ("not a descriptor",)])
+@pytest.mark.parametrize(
+    "catalog",
+    [
+        (descriptor(), descriptor()),
+        ("not a descriptor",),
+        (descriptor(provider_id="foreign"),),
+        (descriptor(provider_type="foreign"),),
+    ],
+)
 def test_runtime_rejects_malformed_or_duplicate_catalogs(catalog):
     """Given invalid discovery output, when queried, then fail rather than select an entry."""
     runtime = create_runtime(
-        provider=MockModelProvider([], models=catalog),
         store=Mock(spec_set=[]),
         tool_executions=Mock(spec_set=[]),
+        extensions=(
+            MockModelProvider(
+                [], models=catalog, provider_id="work", provider_type="provider"
+            ).extension(),
+        ),
     )
     with pytest.raises((ValueError, TypeError)):
         asyncio.run(runtime.models())
@@ -100,10 +120,35 @@ def test_discovery_failure_is_not_an_empty_catalog():
             raise failure
 
     runtime = create_runtime(
-        provider=Catalog([]),
         store=Mock(spec_set=[]),
         tool_executions=Mock(spec_set=[]),
+        extensions=(Catalog([]).extension(),),
     )
     with pytest.raises(ConnectionError) as caught:
         asyncio.run(runtime.models())
     assert caught.value is failure
+
+
+@pytest.mark.requirement("MOD-003")
+@pytest.mark.parametrize(
+    "selector",
+    [
+        "default",
+        "provider/model",
+        "provider/vendor/model/extra",
+        "provider//model",
+        "provider/vendor/",
+        "provider/%20/model",
+        "provider/vendor/%ff",
+        "provider/vendor/%",
+        "provider/vendor/a%2fb",
+        "provider/vendor/%6Dodel",
+        "provider/vendor/a b",
+        "provider/vendor/a+b",
+        "provider/vendor/\N{GREEK SMALL LETTER ALPHA}",
+    ],
+)
+def test_noncanonical_model_selectors_are_rejected_without_discovery(selector):
+    """Given a malformed or alternate spelling, when decoded, then reject it rather than alias."""
+    with pytest.raises(ValueError):
+        parse_model_selector(selector)

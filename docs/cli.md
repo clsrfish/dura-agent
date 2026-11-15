@@ -31,6 +31,7 @@ and version, and a `src/duraagent/...` import tree:
 | `duraagent-clients-cli` | `duraagent.clients.cli` |
 | `duraagent-clients-web` | `duraagent.clients.web` (local browser) |
 | `duraagent-harness-extensions-builtin` | `duraagent.harness.extensions.builtin` |
+| `duraagent-harness-extensions-github-copilot` | `duraagent.harness.extensions.github_copilot` |
 
 `uv sync --locked` installs the development group and workspace members as editable
 packages. Workspace source mappings resolve local development dependencies; the
@@ -45,8 +46,12 @@ uv build --package duraagent-harness-extensions-builtin
 Wheels and source distributions are written to `dist/`; building does not publish.
 Install selected wheels into a separate environment using `pip install --find-links
 dist PACKAGE_NAME`, or the equivalent `uv pip install` command. The CLI needs only
-the protocol distribution and its transport dependencies. The Service includes
-GitHub Copilot support and installs its HTTP and LiteLLM dependencies directly.
+the protocol distribution and its transport dependencies. The Service has no
+mandatory provider dependency. Install `duraagent-harness-extensions-github-copilot`
+separately for the Copilot adapter, its HTTP/LiteLLM dependencies and login command.
+Install `duraagent-harness-extensions-builtin` for inquiry/approval, separately
+selected Agent Skills and the OpenTelemetry observer; only that wheel owns the
+YAML parser, OTel SDK and OTLP encoding/HTTP dependencies.
 
 The Web distribution includes a local host and browser assets; it depends only
 on aiohttp and consumes the public Service JSON resources without installing the
@@ -69,7 +74,7 @@ uv run pytest tests/acceptance/test_distribution.py
 
 ```bash
 uv sync --locked
-uv run dura-agent-service login
+uv run dura-agent-github-copilot login
 ```
 
 Login runs on the host synchronously, saves GitHub Copilot credentials through LiteLLM
@@ -88,23 +93,28 @@ export DURA_AGENT_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsaf
 uv run dura-agent-service \
   --runtime "main=$HOME/.local/share/dura-agent/main" \
   --runtime "research=$HOME/.local/share/dura-agent/research" \
-  --extension duraagent.harness.extensions.builtin:builtin \
+  --extension duraagent.harness.extensions.github_copilot:register \
+  --extension duraagent.harness.extensions.builtin:register \
   serve
 ```
 
 The Service listens on `127.0.0.1:8765`; `--port` changes its port.
-`--provider-id` sets the configured provider instance's stable ID (default
-`github-copilot`). The hosted Runtimes share that instance. Use distinct IDs for
-independent provider configurations, including separate hosts/accounts; keep an ID
-unchanged across restarts. An ID is a namespace, not a credential or authentication
-selector: the stock host uses the credentials selected by `GITHUB_COPILOT_TOKEN_DIR`.
-Embedded hosts can construct `GitHubCopilotProvider(instance_id="work")` directly.
+The registered Copilot extension contributes a `github-copilot` provider instance
+by default. Configure its typed `instances` list to select stable IDs and timeouts.
+Use distinct IDs for independent configurations and keep IDs unchanged across
+restarts. IDs are namespaces, not credential or account selectors: all Copilot
+instances in this single-user process use the SDK credentials selected by
+`GITHUB_COPILOT_TOKEN_DIR`. See the
+[provider guide](../packages/duraagent-harness-extensions-github-copilot/README.md)
+for configuration and embedding through ordinary contributions.
 Without `--runtime`, it mounts `main` at `~/.local/share/dura-agent`.
 Runtime names must be unique. Each path selects a real SQLite store; deliberately
 using the same path also shares that store's Sessions and execution authority.
 Prefer absolute paths: relative paths resolve from the process working directory,
 so changing directories before a restart can silently select a different store.
-Host extensions are trusted `MODULE:FACTORY` functions returning Harness Extensions.
+Host extensions are trusted `MODULE:REGISTER` functions. A registration function
+receives an `ExtensionRegistry`, registers a typed configuration dataclass and
+factory, and returns the selected `ExtensionSpec`. Clients cannot select imports.
 The host initializes and starts Runtime instances once, before accepting requests.
 It automatically activates eligible persisted work on startup and after Event
 admission, retaining idle instances temporarily before reclaiming them.
@@ -117,6 +127,248 @@ The Service is a local, single-authority baseline. The token grants access to al
 mounted Runtimes. Multi-user authorization, remote TLS deployment and cross-origin
 UI hosting are not provided. Browser requests must be same-origin; native clients
 use Bearer authentication. Do not expose this listener as an unauthenticated proxy.
+
+## Global and Session configuration
+
+`dura-agent-service --config /absolute/path/config.json ... serve` reads one
+explicit UTF-8 JSON file before initializing storage. Relative paths are resolved
+from the process working directory; `~` is expanded. With no `--config`, no file
+or configuration environment variable is read: use the built-in Session defaults
+and the registered extensions' schema/declaration defaults. The same global
+defaults apply to every Runtime mounted by that process.
+
+```json
+{
+  "session": {
+    "system_prompt": "Answer briefly.",
+    "model": {
+      "name": "github-copilot/openai/REPLACE_WITH_A_REAL_MODEL",
+      "reasoning_effort": "high",
+      "context_window_tokens": null
+    },
+    "max_operations_per_run": 16,
+    "tools": null
+  },
+  "extensions": {
+    "github-copilot": {
+      "instances": [
+        {"provider_id": "github-copilot", "timeout": 30.0}
+      ]
+    },
+    "builtin": {
+      "require_approval": ["delete"]
+    }
+  }
+}
+```
+
+Only `session` and `extensions` are allowed at the root, both optional objects.
+The `session` fields are exactly those shown; individual fields may be omitted.
+The global `model` object uses `ModelSettings` defaults for omitted fields.
+`extensions` maps trusted, host-selected extension IDs to configuration objects.
+Select Copilot and builtin with their explicit `--extension ...:register` flags.
+Another registered
+extension must actually supply the guarded `delete` tool.
+
+Missing/unreadable files, malformed JSON, duplicate keys, unknown fields or
+extensions, invalid types and non-finite numbers fail explicitly. There is no
+fallback to a partially accepted file. Booleans do not satisfy integer fields.
+Factories validate their own ranges and invariants through their typed dataclass.
+API tokens, provider credentials and exporter authorization are host secrets, not
+Session configuration fields; they must not appear in this file or in overrides.
+Effective settings are retained in readable Session history, not a secret store.
+
+At Session creation, extension schema/declaration defaults are overridden by
+global fields and then `extension_config` fields. Each supplied field replaces
+the whole previous value: lists do not append; dictionaries and nested objects
+do not recursively merge with the lower layer. Omitted fields inherit. An empty
+extension object `{}` overrides no fields; an empty list/dictionary *field*
+replaces that field. A replaced nested typed object fills its omitted members
+from its schema defaults, not from the previous global object. Explicit `null`
+is a value only where the owning schema allows it.
+
+CLI/Service creation still requires an explicit model name. Optional creation
+settings inherit globals unless actually supplied:
+
+```bash
+dura-agent create inherited --model "$MODEL"
+dura-agent create scoped --model "$MODEL" \
+  --system-prompt '' --reasoning-effort null --context-window-tokens null \
+  --max-operations-per-run 8 --tools '["inquire","delete"]' \
+  --extension-config '{"builtin":{"require_approval":[]}}'
+```
+
+`--tools '[]'` selects no model-visible tools; `--tools null` selects all available
+tools. Reasoning effort `null` and context-window `null` clear those values.
+An omitted `--system-prompt` inherits, while `--system-prompt ''` explicitly clears
+it. REST creation uses the same optional field names; `extension_config` must be
+an object, never `null`. Web JSON overrides use that same input shape.
+
+Settings are fixed at creation, not hot-reloaded. Changing the file or rebuilding a
+Runtime with new defaults affects new Sessions only. Existing execution is
+recomposed from its accepted extension configurations and identity/version
+requirements. The host must still select and register compatible implementations;
+missing required extensions, changed tools/interceptors or execution ordering
+fail before admission or effects. Optional observation settings are recorded but
+do not block execution recovery: compatible registered observers reuse saved
+settings; absent observers can be removed, and incompatible optional settings are
+skipped with a diagnostic. Newly added observers use current host settings.
+
+For local Agent Skills, additionally select
+`--extension duraagent.harness.extensions.builtin.skills:register`. Its global
+file section is, for example:
+
+```json
+{
+  "extensions": {
+    "builtin.skills": {
+      "roots": ["/absolute/path/skill-collection"],
+      "selected": null
+    }
+  }
+}
+```
+
+Each collection contains child directories with standard `SKILL.md` documents.
+There is no implicit scan. Roots are normalized to absolute paths when accepted;
+prefer absolute configuration paths because new relative overrides still use the
+Service's working directory, not the CLI's or browser's. Skill paths do not expand
+`~`. POSIX descriptor-relative access is required, with no symlinks in any path
+component. Selection replaces the global list: null means all, `[]` means none.
+
+```bash
+dura-agent create analysis --model "$MODEL" \
+  --tools '["load_skill","read_skill_resource","inquire"]' \
+  --extension-config '{"builtin.skills":{"selected":["local-analysis"]},"builtin":{"require_approval":["load_skill","read_skill_resource"]}}'
+```
+
+Select the ordinary builtin registration too when using inquiry/approval. Web
+creation accepts the identical `extension_config` and `tools` fields in its JSON
+overrides. Skill metadata cannot grant permissions or override those choices.
+Actual tool results, not system-prompt changes, disclose instructions and UTF-8
+resources. Scripts are only readable files. Changed/unavailable saved sources
+reject admission with binding_mismatch/409; malformed new selection is
+invalid_request/400. History remains readable. See the
+[Skills guide](../packages/duraagent-harness-extensions-builtin/README.md#agent-skills)
+for format, resource limits and recovery.
+Restoration validates all required declarations before invoking any factory.
+Factory implementation faults are not invalid client settings; optional factory
+failures retain their cause in diagnostics. Conflicting reconstructed capabilities
+are reported as binding mismatches before admission.
+
+For embedding, pass `extension_specs` and `extension_registry` to `create_runtime`
+or `create_runtime_for_profile`, and `extension_config` to `Runtime.create_session`.
+`default_session_config=SessionChoices(...)` supplies global core defaults; an
+explicit `config=SessionChoices(...)` at creation is a complete core selection,
+not a partial dictionary. Each Session has its own resolved composition; a Runtime
+does not swap a shared global config while executing. Direct `extensions=(...)`
+remains useful for fixed, already-composed capabilities, but cannot accept
+schema-based overrides or reconstruct different settings from a factory.
+
+## Optional GenAI traces and logs
+
+Add `--extension duraagent.harness.extensions.builtin.telemetry:register`
+to the Service command. Telemetry is separate from required inquiry/approval and
+defaults to disabled. For example, merge this into the explicit `--config` file:
+
+```json
+{
+  "extensions": {
+    "builtin.telemetry": {
+      "enabled": true,
+      "exporter": "otlp_http",
+      "capture_content": "NO_CONTENT"
+    }
+  }
+}
+```
+
+Set `OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318` in the host environment
+for a local collector. Endpoint/header settings are intentionally not accepted
+in readable Session configuration. Alternatively, `exporter: "console"` emits
+SDK records to stderr with no collector. CLI creation can override supported
+fields using `--extension-config '{"builtin.telemetry":{"enabled":false}}'`.
+Existing Sessions reuse accepted settings; adding/removing this nonbinding
+observer does not relax provider or tool binding checks.
+
+The observer emits live run/model/local-tool spans and post-commit logs. It does
+not replay historical telemetry, keep live spans across restart or treat external
+inquiry waiting as a local effect. Content capture is off unless explicitly
+selected. See the [builtin telemetry guide](../packages/duraagent-harness-extensions-builtin/README.md#optional-opentelemetry)
+for all four content modes, Development semantic-convention revision, host-only
+authorization, bounded best-effort delivery and ownership/cleanup limits.
+
+### Compose providers, approved Skills and telemetry
+
+Install the Copilot and builtin wheels in the Service environment and the CLI/Web
+wheels in the client environment as described above. Run
+`dura-agent-github-copilot login` separately on the host. For an existing, valid
+POSIX skill collection, a combined host configuration can be:
+
+```json
+{
+  "extensions": {
+    "github-copilot": {
+      "instances": [{"provider_id": "work", "timeout": 30.0}]
+    },
+    "builtin": {
+      "require_approval": ["load_skill", "read_skill_resource"]
+    },
+    "builtin.skills": {
+      "roots": ["/absolute/path/skill-collection"],
+      "selected": null
+    },
+    "builtin.telemetry": {
+      "enabled": true,
+      "exporter": "otlp_http",
+      "service_name": "dura-agent",
+      "capture_content": "NO_CONTENT"
+    }
+  }
+}
+```
+
+With the Service token set and a local OTLP/HTTP collector listening:
+
+```bash
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+dura-agent-service \
+  --runtime "main=$HOME/.local/share/dura-agent/main" \
+  --config /absolute/path/config.json \
+  --extension duraagent.harness.extensions.github_copilot:register \
+  --extension duraagent.harness.extensions.builtin:register \
+  --extension duraagent.harness.extensions.builtin.skills:register \
+  --extension duraagent.harness.extensions.builtin.telemetry:register \
+  serve
+```
+
+In the client environment, run `dura-agent models` and set `MODEL` to an exact
+advertised selector. Create with `dura-agent create analysis --model "$MODEL"`;
+the Session inherits all four extension configurations. To explicitly capture
+model/tool content for a different Session, add
+`--extension-config '{"builtin.telemetry":{"capture_content":"SPAN_AND_EVENT"}}'`
+to its creation command. Use the same JSON under `extension_config` in Web
+creation overrides. Content capture can include sensitive prompts and resources.
+Start `dura-agent-web --service-url http://127.0.0.1:8765 --port 8766` separately;
+CLI and Web can send messages, answer approval inquiries and read the same history.
+`allowed-tools` never grants permission, and reading a script never executes it.
+
+Restart with the same store and unchanged bound skill sources to resume pending
+approvals. New global defaults affect only new Sessions, even if an older Session
+is waiting for approval. Changed or removed old skill sources still reject new
+admission; history remains readable. After a Web process restart/page reload,
+re-enter the token and explicitly select the saved Session. Collector failures
+are diagnosed without retrying model/tool effects; history reads do not re-export
+past telemetry.
+
+The repository's installed acceptance exercises this composition with fresh
+wheels, separate host/client environments, real Chrome, deterministic test-only
+providers and a loopback collector, without a Copilot login or paid requests:
+
+```bash
+DURA_WEB_TEST_BROWSER_CHANNEL=chrome LITELLM_LOCAL_MODEL_COST_MAP=True \
+  uv run --no-sync pytest tests/acceptance/runtime/test_installed_product.py
+```
 
 ## Web browser
 
@@ -139,8 +391,16 @@ clears authority, selection and displayed data.
 ### Create, send and answer
 
 Choose an advertised model in **Create Session**, then supply a nonblank Session
-ID and system prompt. Optional reasoning effort is passed as free text, without
-client-defined defaults or capability enums. The exact advertised model name is
+ID. Untouched system-prompt and reasoning inputs inherit global settings. Editing
+then clearing the prompt explicitly selects an empty prompt; enter `null` in
+reasoning effort to clear its global value. Other reasoning text is passed without
+client-defined defaults or capability enums. **Configuration overrides (JSON)**
+accepts `extension_config`, `tools`, `max_operations_per_run`,
+`context_window_tokens`, `system_prompt` and `reasoning_effort`; do not specify
+the same field in both JSON and its dedicated input. Configuration JSON numeric
+tokens such as `1.0` and `1e0` reach the Service unchanged; they are not coerced to
+integer `1`. The captured creation body is also retained exactly for retries.
+The exact advertised model name is
 sent to the Service. Success refreshes the directory and selects the new Session
 unless you have switched targets. Empty/failed model discovery is explicit and
 disables creation without preventing saved-Session browsing.
@@ -294,8 +554,8 @@ uv run dura-agent resume demo
 
 `python -m duraagent.clients.cli` provides the same client commands.
 The CLI has no store, provider, extension-loading or login responsibilities.
-It accepts provider-independent model names; the host's provider determines
-which names it supports. Global routing options precede the command:
+It accepts canonical model names; the Session's provider contribution determines
+which vendor/model it supports. Global routing options precede the command:
 
 ```bash
 uv run dura-agent --url http://127.0.0.1:8765 --runtime research \
@@ -326,7 +586,8 @@ and storage failures remain errors rather than an empty list. The Python client'
 `await connection.sessions()` returns the same list. Listing requires the running
 Service, not direct client access to the store.
 
-`models` performs `GET /v1/runtimes/{runtime}/models`, without creating a Session.
+`models` performs `GET /v1/runtimes/{runtime}/models`, aggregating the host's
+globally configured provider contributions without creating a Session.
 Copy a returned `name` into `create --model`. For example:
 
 ```json
@@ -353,6 +614,14 @@ fail explicitly instead of falling back. Discovery and completion share the same
 request limiter across instances, including `Retry-After` cooldowns.
 Authentication, transport and malformed-catalog failures are errors, not empty lists.
 Discovery never rewrites persisted Session choices, and replay does not contact the provider.
+Creation retains the opaque model choice without a discovery request. At invocation,
+malformed/noncanonical selectors and unknown provider IDs fail before a Provider
+is called; the selected Provider validates vendor/model availability. No first-entry,
+adapter-type or alternate-provider fallback is used. The saved extension configuration
+and required provider identities/types/extension ownership govern restored Sessions,
+even after global defaults change. Moving a provider to another extension rejects
+restoration and admission, even if its selector is unchanged. A Session override
+replaces an extension's entire `instances` list.
 
 Service URL, Runtime name and Session identity together address work. The same
 Client may select different targets on successive operations; multiple Clients

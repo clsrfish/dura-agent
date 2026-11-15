@@ -21,6 +21,7 @@ from .events import (
 from .repositories import SessionRepository
 from .value_objects import (
     CallOrigin,
+    ModelResponseMetadata,
     ModelSettings,
     ModelToolCall,
     Profile,
@@ -39,6 +40,7 @@ __all__ = [
     "ModelCall",
     "ModelCallRequestEvent",
     "ModelReportedEvent",
+    "ModelResponseMetadata",
     "ModelResultEvent",
     "ModelSettings",
     "ModelToolCall",

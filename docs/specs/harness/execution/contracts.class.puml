@@ -80,20 +80,39 @@ class ExecutionPoint <<bound value>> {
   phase: str
   point: str
 }
+class ModelInvocation <<observation snapshot>> {
+  request: ModelCallRequestEvent
+  model_input: ModelInput
+  provider_id: str
+  provider_type: str
+}
+class ToolInvocation <<observation snapshot>> {
+  request: ToolCallRequestEvent
+  definition: ToolDefinition
+  model_tool_call_id: str?
+}
+class InvocationResult <<observation completion>> {
+  report: Report?
+  error_type: str?
+  cancelled: bool
+}
 
 ' @contract input MOD-001 MOD-002
 SessionExecution --> ModelInput : constructs from Session facts\nwith prepare_model_input()
 ' @contract-end
 ' @contract catalog MOD-003
 Provider --> ModelDescriptor : queries currently available models
+Runtime --> Composition : aggregates provider catalogs without Session access
 note right of ModelDescriptor
   name = encoded instance / encoded vendor / encoded model.
   Configured instance ID is stable and distinct from provider type.
   No Session access, invocation, default selection or silent fallback.
+  Reject descriptors attributed to a different provider ID or type.
 end note
 ' @contract-end
 ' @contract provider MOD-002 RUN-010
-SessionExecution --> Provider : invoke after committed start
+SessionExecution --> Composition : resolve canonical selector's provider ID\nfrom the accepted Session capabilities
+SessionExecution --> Provider : invoke exact instance after committed start
 Provider --> ModelInput : translate into external protocol
 note right of Provider
   No Session, ExecutionPoint or derived-work return.
@@ -128,6 +147,19 @@ end note
 ' @contract recovery RUN-003
 SessionExecution --> ToolExecutions : reads execution evidence
 ToolExecutions --> ToolExecution : claims and records effects
+' @contract-end
+' @contract observation EXT-010
+SessionExecution --> ModelInvocation : snapshot at actual Provider boundary
+SessionExecution --> ToolInvocation : snapshot at actual local handler boundary
+SessionExecution --> InvocationResult : terminal result and/or exception class\nthen unwind observers
+note right of InvocationResult
+  Observers receive separate copies, not the terminal continuation.
+  No shared mutable input/result, authority or exception text.
+  Ordinary callback failure cannot skip or repeat terminal work.
+  Known results, Await and external waits bypass this boundary.
+  Rejected nondefinitive responses retain metadata and stop reason,
+  without partial content, tool proposals or successful finalization.
+end note
 ' @contract-end
 
 legend bottom

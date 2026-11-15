@@ -1,0 +1,20 @@
+[project]
+name = "duraagent-harness-extensions-github-copilot"
+version = "0.1.0"
+description = "GitHub Copilot provider extension for the DuraAgent Harness"
+requires-python = ">=3.12"
+dependencies = [
+    "duraagent-harness>=0.1.0,<0.2",
+    "httpx[socks]>=0.28.1",
+    "litellm[mcp]>=1.108.2,<1.109",
+]
+
+[project.scripts]
+dura-agent-github-copilot = "duraagent.harness.extensions.github_copilot.auth:main"
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/duraagent"]

@@ -11,12 +11,13 @@ component "Harness\nduraagent.harness" as Harness <<duraagent-harness>>
 component "Service protocol\nduraagent.services.protocol" as Protocol <<duraagent-services-protocol>>
 package "Service\nduraagent.services" as Service <<duraagent-services>> {
   component "Service\napplication / interfaces / bootstrap" as Host
-  component "Infrastructure adapter\nstorage.sqlite / llm.providers.github_copilot" as Adapter
+  component "Infrastructure adapter\nstorage.sqlite" as Adapter
 }
 component "Client\nduraagent.clients.cli" as CLI <<duraagent-clients-cli>>
 component "Client\nduraagent.clients.web" as Web <<duraagent-clients-web>>
 package "Concrete extension" {
-  component "Builtin extension\ninquiry / tool approval" as Builtin <<duraagent-harness-extensions-builtin>>
+  component "Builtin extension\ninquiry / tool approval / skills / optional telemetry" as Builtin <<duraagent-harness-extensions-builtin>>
+  component "Concrete extension\nGitHub Copilot provider / login" as Copilot <<duraagent-harness-extensions-github-copilot>>
 }
 
 ' @contract dependencies ARC-004
@@ -25,9 +26,10 @@ Host --> Protocol : versioned dependency
 CLI --> Protocol : versioned dependency
 Web ..> Protocol : consumes public JSON data contracts\nbrowser-owned validation; no Python import
 Adapter --> Harness : implements ports
+Copilot --> Harness : ordinary typed provider contributions\nowns HTTP and LiteLLM dependencies
 ' @contract-end
 ' @contract builtin ARC-005
-Builtin --> Harness : public derivation and execution contracts\nno reverse dependency
+Builtin --> Harness : ordinary tools, derivation and observation contracts\nowns YAML parser, local skill reads, OTel SDK and OTLP
 ' @contract-end
 
 note bottom of Web
@@ -36,9 +38,10 @@ note bottom of Web
   Discovery, Session/history reads, creation and explicit inputs.
 end note
 legend bottom
-  Stereotypes identify the six published distributions; the uv root is development-only.
+  Stereotypes identify the seven published distributions; the uv root is development-only.
   Shared namespace parents use PEP 420; distributions own disjoint files.
   Harness and protocol do not install the host, clients or concrete extensions.
   SQLite and GitHub Copilot are current adapter choices, not core architecture requirements.
+  Service has no mandatory concrete provider dependency or provider-specific login.
 endlegend
 @enduml

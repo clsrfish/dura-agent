@@ -34,4 +34,5 @@ def test_workspace_is_virtual_and_resolves_independent_distribution_members():
         "duraagent-clients-cli",
         "duraagent-clients-web",
         "duraagent-harness-extensions-builtin",
+        "duraagent-harness-extensions-github-copilot",
     }

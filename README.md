@@ -3,8 +3,8 @@
 DuraAgent is a local, single-user agent platform with durable Session history,
 recoverable execution, a CLI and a browser client. The Service owns execution and
 SQLite storage; clients connect to it over REST and WebSocket. The independent
-Harness library owns agent execution, while extensions supply tools and approval
-rules. Closing a client does not stop work in the Service.
+Harness library owns agent execution, while extensions supply model providers,
+tools and approval rules. Closing a client does not stop work in the Service.
 
 Run the Service and Web host locally; remote/multi-user deployment and a process
 supervisor are not provided. Storage uses a development format without automatic
@@ -40,7 +40,8 @@ uv pip install --python "$ENVS/service/bin/python" \
   "$WHEELS"/duraagent_harness-*.whl \
   "$WHEELS"/duraagent_services_protocol-*.whl \
   "$WHEELS"/duraagent_services-*.whl \
-  "$WHEELS"/duraagent_harness_extensions_builtin-*.whl
+  "$WHEELS"/duraagent_harness_extensions_builtin-*.whl \
+  "$WHEELS"/duraagent_harness_extensions_github_copilot-*.whl
 uv pip install --python "$ENVS/client/bin/python" \
   "$WHEELS"/duraagent_services_protocol-*.whl \
   "$WHEELS"/duraagent_clients_cli-*.whl \
@@ -56,10 +57,10 @@ are required.
 
 ## Run the Service and clients
 
-Authenticate the **Service** with GitHub Copilot (this does not verify model access):
+Authenticate the **GitHub Copilot extension** on the host (this does not verify model access):
 
 ```bash
-dura-agent-service login
+dura-agent-github-copilot login
 ```
 
 This saves model-provider credentials through LiteLLM, independently of any login
@@ -71,8 +72,8 @@ all Runtimes in this Service, not GitHub or the model provider.
 export DURA_AGENT_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
 export DURA_STORE="$HOME/.local/share/dura-agent/main"
 dura-agent-service --runtime "main=$DURA_STORE" \
-  --provider-id github-copilot \
-  --extension duraagent.harness.extensions.builtin:builtin serve
+  --extension duraagent.harness.extensions.github_copilot:register \
+  --extension duraagent.harness.extensions.builtin:register serve
 ```
 
 Keep the API token private, at least 32 characters long, and available to the
@@ -85,7 +86,7 @@ dura-agent-web --service-url http://127.0.0.1:8765 --port 8766
 ```
 
 Open **http://127.0.0.1:8766**, enter the API token, connect and select `main`.
-Choose an advertised model, create a Session with an ID and system prompt, and
+Choose an advertised model, create a Session with an ID and optional system prompt, and
 send a message. The browser displays live facts and any builtin inquiry forms.
 An accepted message is not a completed execution.
 
@@ -102,10 +103,48 @@ dura-agent status demo
 dura-agent history demo
 ```
 
-`builtin()` supplies inquiry only. Tool approval requires a trusted extension
-factory or embedded host composing `builtin(require_approval=(...))`; the stock
-command has no flag for those parameters. Repository `examples/` are not installed
-modules. See [extension composition](packages/duraagent-harness-extensions-builtin/README.md).
+The builtin extension supplies inquiry and configurable tool approval. Start the
+Service with `--config /absolute/path/config.json` to load global Session and
+extension defaults. No configuration file is searched when that option is omitted.
+CLI creation accepts `--extension-config '{"builtin":{"require_approval":["delete"]}}'`;
+the Web creation form accepts the same mapping under `extension_config` in
+**Configuration overrides (JSON)**. The guarded tool must come from another trusted
+host extension; builtin does not implement `delete`.
+
+The same builtin wheel supplies a **separate, optional** OpenTelemetry observer.
+Select it with
+`--extension duraagent.harness.extensions.builtin.telemetry:register` and set
+`{"extensions":{"builtin.telemetry":{"enabled":true,"exporter":"console"}}}`
+in the global file to emit SDK traces/logs to stderr. Telemetry and content
+capture are disabled by default. For OTLP/HTTP, use `exporter: "otlp_http"` and
+host-only collector environment settings, never credentials in the JSON file.
+See the [telemetry guide](packages/duraagent-harness-extensions-builtin/README.md#optional-opentelemetry)
+for local collector setup and Session overrides.
+
+The builtin wheel also supports **explicit local Agent Skills**. Select
+`--extension duraagent.harness.extensions.builtin.skills:register` and configure
+`{"extensions":{"builtin.skills":{"roots":["/absolute/path/skill-collection"]}}}`.
+The collection contains skill directories with standard `SKILL.md` files.
+Ordinary `load_skill` and `read_skill_resource` tools disclose instructions and
+UTF-8 resources only when called. No directory is auto-discovered and no script
+is automatically executed. Existing Sessions reject changed bound sources.
+See the [Skills guide](packages/duraagent-harness-extensions-builtin/README.md#agent-skills)
+for selection, approval, POSIX file constraints and limits.
+
+The Service has no built-in model provider or SDK dependency. Select the Copilot
+extension explicitly as above; it contributes the `github-copilot` instance by
+default. Its typed `instances` configuration supports multiple stable IDs and
+per-instance timeouts. See the [provider guide](packages/duraagent-harness-extensions-github-copilot/README.md)
+for global and Session overrides, authentication and embedding.
+
+Schema defaults are overridden by global values, then Session values. Omitted
+creation fields inherit globals; explicit empty lists or nullable values are not
+treated as omission. Accepted settings remain fixed across restart and later
+default changes. Configuration is visible in Session history: never put API tokens,
+provider credentials or exporter authorization in it. See
+[scoped configuration](docs/cli.md#global-and-session-configuration) for the file
+format, replacement rules and trusted registration. Repository `examples/` are
+not installed modules.
 
 ## Stop, restart and recover
 

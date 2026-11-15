@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from duraagent.harness.extensions.api import (
     BoundTool,
     Extension,
+    ExtensionRegistry,
+    ExtensionSpec,
     ToolDefinition,
 )
 
@@ -13,6 +15,16 @@ from duraagent.harness.extensions.api import (
 class AddArguments:
     left: int
     right: int
+
+
+@dataclass(frozen=True)
+class ArithmeticConfig:
+    pass
+
+
+def register(registry: ExtensionRegistry) -> ExtensionSpec:
+    registry.register("arithmetic", "1", ArithmeticConfig, lambda config: arithmetic())
+    return ExtensionSpec(id="arithmetic", version="1")
 
 
 async def add(arguments: AddArguments, *, session_id: str, call_id: str) -> int:

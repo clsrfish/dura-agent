@@ -20,7 +20,7 @@ from duraagent.harness.extensions.api import (
     ToolDefinition,
 )
 from duraagent.harness.runtime import Continue, ModelResponse, create_runtime_for_profile
-from duraagent.harness.testing import MockModelProvider
+from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 
 
 @dataclass(frozen=True)
@@ -349,8 +349,10 @@ async def test_all_execution_points_keep_policy_order_and_wrapper_nesting(make_r
     expected += ["run:b:exit", "run:a:exit"]
     assert trace == expected
     assert {
-        item.id for item in (await runtime.restore(session_id="session")).binding.extensions
-    } == {"a", "b"}
+        item.id
+        for item in (await runtime.restore(session_id="session")).binding.extensions
+        if item.required
+    } == {"a", "b", "provider:mock"}
     assert (await runtime.restore(session_id="session")).active_call is None
 
 
@@ -424,13 +426,14 @@ async def test_profile_selected_events_keep_interceptor_origin(make_runtime):
     runtime = create_runtime_for_profile(
         store=store,
         tool_executions=store,
-        provider=MockModelProvider([result()]),
         profile=Profile(
             name="assistant",
             system_prompt="Work",
+            model=MOCK_MODEL,
         ),
         extension_specs=(ExtensionSpec(id="bundle", version="1"),),
         extension_registry=registry,
+        extensions=(MockModelProvider([result()]).extension(),),
     )
     await runtime.initialize()
     await runtime.submit_message(session_id="session", content="Work")
@@ -439,8 +442,8 @@ async def test_profile_selected_events_keep_interceptor_origin(make_runtime):
     event = session.contributed_events[0]
     assert event.origin_id == "usage-policy" and event.origin_version == "1"
     assert event.phase == "after" and event.value == {"limit": 3}
-    assert session.binding.extensions[0].id == "bundle"
-    assert session.binding.extensions[0].config == {"limit": 3}
+    configured = next(item for item in session.binding.extensions if item.id == "bundle")
+    assert configured.config == {"limit": 3}
     assert session.history[-2] == event and isinstance(session.history[-1], ModelResultEvent)
 
 
@@ -565,7 +568,7 @@ async def test_observer_failure_is_reported_without_rewriting_events_or_replayin
     session = await runtime.restore(session_id="session")
     assert session.history[-1].content == "done"
     assert "observer unavailable" in caplog.text
-    assert session.binding.extensions == ()
+    assert not next(item for item in session.binding.extensions if item.id == "observer").required
     prior = list(observed)
     replacement_observed = []
 

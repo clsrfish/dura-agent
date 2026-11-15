@@ -1,4 +1,4 @@
-"""Service process composition and host-side GitHub Copilot authentication."""
+"""Service process composition with explicitly registered host extensions."""
 
 import argparse
 import hmac
@@ -9,19 +9,24 @@ import os
 import sqlite3
 import sys
 from collections.abc import Mapping
-from contextlib import redirect_stdout
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
 from aiohttp import web
-from litellm.llms.github_copilot.authenticator import Authenticator
 
-from duraagent.harness.extensions.api import Extension
+from duraagent.harness.domain import ModelSettings, SessionChoices
+from duraagent.harness.domain._validation import Json, finite_json
+from duraagent.harness.extensions.api import (
+    Extension,
+    ExtensionRegistry,
+    ExtensionSpec,
+    typed_value,
+)
 from duraagent.harness.runtime import Runtime, create_runtime
 from duraagent.services.protocol import RequestError, RequestErrorCode
 
 from .application.runtime import RuntimeEndpoint
-from .infrastructure.llm.providers.github_copilot import GitHubCopilotProvider
 from .infrastructure.storage.sqlite import SqliteStore
 from .interfaces.endpoints import Endpoints
 
@@ -102,71 +107,102 @@ def create_app(runtimes: Mapping[str, Runtime], *, token: str) -> web.Applicatio
     return app
 
 
-def _extensions(specifications: list[str]) -> tuple[Extension, ...]:
-    extensions = []
+def _configuration(path: Path | None) -> tuple[SessionChoices, dict[str, dict[str, Json]]]:
+    if path is None:
+        return SessionChoices(), {}
+
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError(f"Duplicate configuration field: {key}")
+            result[key] = value
+        return result
+
+    data = json.loads(path.expanduser().read_text(encoding="utf-8"), object_pairs_hook=pairs)
+    finite_json(data)
+    if not isinstance(data, dict) or not data.keys() <= {"session", "extensions"}:
+        raise ValueError("Configuration must contain only session and extensions objects")
+    session = data.get("session", {})
+    extensions = data.get("extensions", {})
+    if (
+        not isinstance(session, dict)
+        or not isinstance(extensions, dict)
+        or any(not isinstance(value, dict) for value in extensions.values())
+    ):
+        raise ValueError("Session and extension configurations must be JSON objects")
+    if "model" in session:
+        session["model"] = typed_value(ModelSettings, session["model"])
+    try:
+        choices = replace(SessionChoices(), **session)
+    except TypeError as error:
+        raise ValueError("Unknown Session configuration fields") from error
+    return choices, extensions
+
+
+def _extensions(
+    specifications: list[str],
+    configuration: dict[str, dict[str, Json]] | None = None,
+) -> tuple[ExtensionRegistry, tuple[ExtensionSpec, ...]]:
+    registry = ExtensionRegistry()
+    declarations = []
     for specification in specifications:
         module, separator, name = specification.partition(":")
         if not separator or not module or not name:
-            raise ValueError("An extension must identify MODULE:FACTORY")
-        factory = getattr(importlib.import_module(module), name, None)
-        if not callable(factory):
-            raise ValueError(f"Extension factory is not callable: {specification}")
-        extension = factory()
-        if not isinstance(extension, Extension):
-            raise ValueError(f"Factory must return an Extension: {specification}")
-        extensions.append(extension)
-    return tuple(extensions)
+            raise ValueError("An extension must identify MODULE:REGISTER")
+        register = getattr(importlib.import_module(module), name, None)
+        if not callable(register):
+            raise ValueError(f"Extension registration is not callable: {specification}")
+        declaration = register(registry)
+        if not isinstance(declaration, ExtensionSpec):
+            raise ValueError(f"Registration must return an ExtensionSpec: {specification}")
+        declarations.append(declaration)
+    configuration = {} if configuration is None else configuration
+    if not configuration.keys() <= {item.id for item in declarations}:
+        raise ValueError("Global configuration selects an unknown extension")
+    return registry, tuple(
+        registry.configure(replace(item, config={**item.config, **configuration.get(item.id, {})}))
+        for item in declarations
+    )
 
 
 async def create_runtimes(
     locations: Mapping[str, Path],
     *,
     extensions: tuple[Extension, ...] = (),
-    provider_id: str = "github-copilot",
+    extension_specs: tuple[ExtensionSpec, ...] = (),
+    extension_registry: ExtensionRegistry | None = None,
+    default_session_config: SessionChoices | None = None,
 ) -> dict[str, Runtime]:
     runtimes = {}
-    provider = GitHubCopilotProvider(instance_id=provider_id)
     for name, location in locations.items():
         store = SqliteStore(location=location, now=lambda: datetime.now(UTC))
         runtime = create_runtime(
             store=store,
             tool_executions=store,
-            provider=provider,
             extensions=extensions,
+            extension_specs=extension_specs,
+            extension_registry=extension_registry,
+            default_session_config=default_session_config,
         )
         await runtime.initialize()
         runtimes[name] = runtime
     return runtimes
 
 
-def login() -> None:
-    authenticator = Authenticator()
-    with redirect_stdout(sys.stderr):
-        authenticator.get_access_token()
-    token_file = Path(authenticator.access_token_file)
-    if not token_file.is_file() or token_file.stat().st_size == 0:
-        raise OSError(
-            "GitHub Copilot credentials were not saved; check the LiteLLM token directory"
-        )
-    print(json.dumps({"authentication": "cached", "model_access_verified": False}))
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", action="append", default=[], metavar="NAME=STORE_DIRECTORY")
-    parser.add_argument("--extension", action="append", default=[], metavar="MODULE:FACTORY")
-    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--extension", action="append", default=[], metavar="MODULE:REGISTER")
     parser.add_argument(
-        "--provider-id",
-        default="github-copilot",
-        help="Stable identity of this configured GitHub Copilot provider instance",
+        "--config",
+        type=Path,
+        help="Explicit global JSON configuration file; omitted means schema defaults",
     )
-    parser.add_argument("command", choices=("serve", "login"))
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("command", choices=("serve",))
     args = parser.parse_args(argv)
     try:
-        if args.command == "login":
-            login()
-            return 0
         token = os.environ.get("DURA_AGENT_TOKEN", "")
         if len(token) < 32:
             raise ValueError("Set DURA_AGENT_TOKEN to a random secret of at least 32 characters")
@@ -178,12 +214,16 @@ def main(argv: list[str] | None = None) -> int:
             locations[name] = Path(path).expanduser()
         if not locations:
             locations["main"] = Path.home() / ".local" / "share" / "dura-agent"
-        extensions = _extensions(args.extension)
+        defaults, extension_config = _configuration(args.config)
+        registry, declarations = _extensions(args.extension, extension_config)
 
         async def application():
             return create_app(
                 await create_runtimes(
-                    locations, extensions=extensions, provider_id=args.provider_id
+                    locations,
+                    extension_specs=declarations,
+                    extension_registry=registry,
+                    default_session_config=defaults,
                 ),
                 token=token,
             )

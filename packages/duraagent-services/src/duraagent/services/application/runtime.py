@@ -5,15 +5,14 @@ from __future__ import annotations
 import json
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from functools import wraps
 from types import CoroutineType
-from typing import Any
+from typing import Any, Unpack
 
 from duraagent.harness.codec import decode_event, encode_event
 from duraagent.harness.domain import (
-    ModelSettings,
     ResumeRequestedEvent,
-    SessionChoices,
     ToolReportedEvent,
     ToolResponse,
     UserInputEvent,
@@ -26,6 +25,7 @@ from duraagent.harness.runtime import (
     Runtime,
     SessionAlreadyExistsError,
     SessionBindingError,
+    SessionConfigurationError,
     SessionNotFoundError,
 )
 from duraagent.services.protocol.contracts import (
@@ -36,6 +36,7 @@ from duraagent.services.protocol.contracts import (
     Outcome,
     RequestError,
     SessionIdentity,
+    SessionOverrides,
     SessionResource,
 )
 
@@ -53,6 +54,8 @@ def _operation[**P, R](
             raise RequestError(code="session_exists", message=str(error)) from error
         except SessionBindingError as error:
             raise RequestError(code="binding_mismatch", message=str(error)) from error
+        except SessionConfigurationError as error:
+            raise RequestError(code="invalid_request", message=str(error)) from error
         except RunLeaseLostError as error:
             raise RequestError(code="execution_conflict", message=str(error)) from error
 
@@ -105,18 +108,38 @@ class RuntimeEndpoint:
         *,
         session_id: str,
         model: str,
-        system_prompt: str = "",
-        reasoning_effort: str | None = None,
+        **overrides: Unpack[SessionOverrides],
     ) -> SessionResource:
         with _request_values():
             nonblank(session_id, "session_id")
-            choices = SessionChoices(
-                model=ModelSettings(name=model, reasoning_effort=reasoning_effort),
-                system_prompt=system_prompt,
+            if not overrides.keys() <= SessionOverrides.__optional_keys__:
+                raise ValueError("Unknown Session configuration fields")
+            if "extension_config" in overrides and not isinstance(
+                overrides["extension_config"], dict
+            ):
+                raise ValueError("Extension configuration must be a JSON object")
+            defaults = self._runtime.defaults
+            choices = replace(
+                defaults,
+                model=replace(
+                    defaults.model,
+                    name=model,
+                    **{
+                        key: value
+                        for key, value in overrides.items()
+                        if key in {"reasoning_effort", "context_window_tokens"}
+                    },
+                ),
+                **{
+                    key: value
+                    for key, value in overrides.items()
+                    if key in {"system_prompt", "max_operations_per_run", "tools"}
+                },
             )
         await self._runtime.create_session(
             session_id=session_id,
             config=choices,
+            extension_config=overrides.get("extension_config"),
             exist_ok=False,
         )
         return await self._snapshot(session_id)
@@ -227,6 +250,7 @@ class RuntimeEndpoint:
                 },
                 "max_operations_per_run": config.max_operations_per_run,
                 "tools": list(config.tools) if config.tools is not None else None,
+                "extension_config": {item.id: item.config for item in session.binding.extensions},
             },
             "metadata": session.metadata,
             "pending_inputs": [

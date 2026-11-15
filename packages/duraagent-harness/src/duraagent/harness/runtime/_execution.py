@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
+from dataclasses import replace
 
 from duraagent.harness.domain import (
     CallAttemptFailedEvent,
@@ -15,6 +17,7 @@ from duraagent.harness.domain import (
     ModelCall,
     ModelCallRequestEvent,
     ModelReportedEvent,
+    ModelResultEvent,
     ResumeRequestedEvent,
     Session,
     ToolCall,
@@ -29,7 +32,7 @@ from duraagent.harness.domain.events import CallRequestEvent, Event
 from duraagent.harness.domain.repositories import HistoryEntry
 from duraagent.harness.domain.value_objects import ToolResultSpec
 from duraagent.harness.extensions.api._composition import Composition
-from duraagent.harness.extensions.api._contracts import BoundTool, Wrapper
+from duraagent.harness.extensions.api._contracts import BoundTool, InvocationObserver, Wrapper
 from duraagent.harness.extensions.api._registry import typed_value
 
 from ._contracts import (
@@ -37,19 +40,39 @@ from ._contracts import (
     Continue,
     Decision,
     ExecutionPoint,
+    InvocationContext,
+    InvocationResult,
+    ModelInvocation,
     ModelResponse,
-    Provider,
+    ObservationContext,
     ReceiptPendingError,
     Reject,
     Report,
     RunLeaseLostError,
     SessionVersionConflictError,
     StagedResult,
+    ToolInvocation,
+    parse_model_selector,
 )
 from ._model_input import prepare_model_input
+from ._observation import _bind_observation_context
 from ._ports import RuntimeStore, ToolExecutions
+from ._providers import resolve_provider
 
 logger = logging.getLogger(__name__)
+
+
+class _IncompleteModelResponse(ValueError):
+    def __init__(self, report: ModelResponse):
+        super().__init__("Execution report is not definitive")
+        self.report = ModelResponse(
+            session_id=report.session_id,
+            call_id=report.call_id,
+            outcome="failed",
+            error=str(self),
+            metadata=report.metadata,
+            stop_reason=report.stop_reason,
+        )
 
 
 async def _invoke(
@@ -78,7 +101,9 @@ async def _invoke(
     return await step(0, context)
 
 
-async def _observe_event(composition: Composition, entry: HistoryEntry) -> None:
+async def _observe_event(
+    composition: Composition, entry: HistoryEntry, *, context: ObservationContext
+) -> None:
     async def publish(index: int, envelope: object) -> object:
         wrappers = composition.wrappers["event_commit"]
         if index == len(wrappers):
@@ -89,10 +114,53 @@ async def _observe_event(composition: Composition, entry: HistoryEntry) -> None:
 
         return await wrappers[index][1](envelope, next_observer)
 
+    with _bind_observation_context(context):
+        try:
+            await publish(0, deepcopy(entry))
+        except Exception:
+            logger.exception("Post-commit observer failed")
+
+
+async def _observe_invocation[T: Report](
+    context: InvocationContext,
+    observers: list[InvocationObserver],
+    terminal: Callable[[], Awaitable[T]],
+) -> T:
+    completions: list[Callable[[InvocationResult], None]] = []
+    outcome = InvocationResult()
     try:
-        await publish(0, deepcopy(entry))
-    except Exception:
-        logger.exception("Post-commit observer failed")
+        for observer in observers:
+            try:
+                completion = observer(deepcopy(context))
+                if not callable(completion):
+                    raise TypeError("Invocation observer must return a completion callback")
+                completions.append(completion)
+            except Exception as error:
+                logger.warning(
+                    "Invocation observer initialization failed (%s)", type(error).__name__
+                )
+        report = await terminal()
+        outcome = InvocationResult(report=report)
+        return report
+    except BaseException as error:
+        outcome = InvocationResult(
+            report=error.report if isinstance(error, _IncompleteModelResponse) else None,
+            error_type=f"{type(error).__module__}.{type(error).__qualname__}",
+            cancelled=isinstance(error, asyncio.CancelledError),
+        )
+        raise
+    finally:
+        cancellation: asyncio.CancelledError | None = None
+        for completion in reversed(completions):
+            try:
+                completion(deepcopy(outcome))
+            except asyncio.CancelledError as error:
+                if cancellation is None:
+                    cancellation = error
+            except Exception as error:
+                logger.warning("Invocation observer completion failed (%s)", type(error).__name__)
+        if cancellation is not None and not outcome.cancelled:
+            raise cancellation
 
 
 class SessionExecution:
@@ -101,17 +169,17 @@ class SessionExecution:
         *,
         store: RuntimeStore,
         tool_executions: ToolExecutions,
-        provider: Provider,
         composition: Composition,
         restore: Callable[[], Awaitable[Session]],
         lease_seconds: float,
+        observation_context: ObservationContext,
     ):
         self.store = store
         self.tool_executions = tool_executions
-        self.provider = provider
         self.composition = composition
         self._restore = restore
         self.lease_seconds = lease_seconds
+        self.observation_context = observation_context
 
     async def run(self, session_id: str, owner: str) -> None:
         while True:
@@ -322,6 +390,7 @@ class SessionExecution:
                 None,
             )
             produced: ModelResponse | None = None
+            rejected: ModelResponse | None = None
             invoked = False
             boundary_error: Exception | None = None
 
@@ -350,15 +419,36 @@ class SessionExecution:
                     session,
                     tuple(tool.definition for tool in self.composition.tools.values()),
                 )
-                response = await self.provider.complete(
-                    model_input, session_id=session.session_id, call_id=call.request.call_id
+                provider = resolve_provider(self.composition.providers, model_input.model.name)
+                binding = self.composition.providers[
+                    parse_model_selector(model_input.model.name)[0]
+                ]
+
+                async def complete() -> ModelResponse:
+                    nonlocal rejected
+                    response = await provider.complete(
+                        model_input, session_id=session.session_id, call_id=request.call_id
+                    )
+                    if not isinstance(response, ModelResponse):
+                        raise TypeError("The terminal Provider must return a ModelResponse")
+                    response = revalidated(response)
+                    self._check_report_owner(response, call)
+                    if not response.definitive:
+                        error = _IncompleteModelResponse(response)
+                        rejected = error.report
+                        raise error
+                    return response
+
+                response = await _observe_invocation(
+                    ModelInvocation(
+                        request=request,
+                        model_input=model_input,
+                        provider_id=binding.provider_id,
+                        provider_type=binding.provider_type,
+                    ),
+                    self.composition.observers["model_call"],
+                    complete,
                 )
-                if not isinstance(response, ModelResponse):
-                    raise TypeError("The terminal Provider must return a ModelResponse")
-                response = revalidated(response)
-                self._check_report_owner(response, call)
-                if not response.definitive:
-                    raise ValueError("Execution report is not definitive")
                 produced = deepcopy(response)
                 return response
 
@@ -382,17 +472,25 @@ class SessionExecution:
                     report = revalidated(report)
                     self._check_report_owner(report, call)
                     if not report.definitive:
-                        raise ValueError("Execution report is not definitive")
+                        raise _IncompleteModelResponse(report)
             except Exception as error:
                 if boundary_error is not None:
                     raise
+                if rejected is None and isinstance(error, _IncompleteModelResponse):
+                    rejected = error.report
                 if produced is not None:
                     await self._receive(session, produced, owner)
-                elif isinstance(error, ConnectionError | TimeoutError):
+                elif rejected is None and isinstance(error, ConnectionError | TimeoutError):
                     await self._attempt_failed(call, owner, error)
                 else:
                     try:
-                        await self._fail(session, call, owner, str(error) or type(error).__name__)
+                        await self._fail(
+                            session,
+                            call,
+                            owner,
+                            str(error) or type(error).__name__,
+                            model_report=rejected,
+                        )
                     except ReceiptPendingError:
                         await self._attempt_failed(call, owner, error)
                         logger.warning(
@@ -578,11 +676,29 @@ class SessionExecution:
                 raise ValueError("Tool report requires an accepted start")
 
     async def _fail(
-        self, session: Session, call: ModelCall | ToolCall, owner: str, reason: str
+        self,
+        session: Session,
+        call: ModelCall | ToolCall,
+        owner: str,
+        reason: str,
+        *,
+        model_report: ModelResponse | None = None,
     ) -> Session:
         while True:
             try:
                 facts = session.failure_results(call.request.call_id, reason)
+                if model_report is not None:
+                    facts = tuple(
+                        replace(
+                            fact,
+                            metadata=model_report.metadata,
+                            stop_reason=model_report.stop_reason,
+                        )
+                        if isinstance(fact, ModelResultEvent)
+                        and fact.call_id == call.request.call_id
+                        else fact
+                        for fact in facts
+                    )
                 current = session.call(call.request.call_id)
                 if current.start is not None:
                     facts = (
@@ -701,16 +817,38 @@ class SessionExecution:
             invoked = True
             if tool.handler is None:
                 raise TypeError("Local consumption requires a handler")
-            value = await tool.handler(
-                self._arguments(tool, request),
-                session_id=session.session_id,
-                call_id=request.call_id,
+
+            async def perform() -> ToolResponse:
+                assert tool.handler is not None
+                value = await tool.handler(
+                    self._arguments(tool, request),
+                    session_id=session.session_id,
+                    call_id=request.call_id,
+                )
+                matches_schema(value, result_spec.result_schema)
+                return ToolResponse(
+                    session_id=session.session_id,
+                    call_id=request.call_id,
+                    result=value,
+                )
+
+            origin = request.origin
+            source = session.calls.get(origin.call_id) if origin is not None else None
+            model_tool_call_id = (
+                origin.key
+                if origin is not None
+                and (origin.status, origin.point) == ("completed", "result")
+                and isinstance(source, ModelCall)
+                else None
             )
-            matches_schema(value, result_spec.result_schema)
-            response = ToolResponse(
-                session_id=session.session_id,
-                call_id=request.call_id,
-                result=value,
+            response = await _observe_invocation(
+                ToolInvocation(
+                    request=request,
+                    definition=tool.definition,
+                    model_tool_call_id=model_tool_call_id,
+                ),
+                self.composition.observers["tool_call"],
+                perform,
             )
             produced = deepcopy(response)
             return response
@@ -868,4 +1006,4 @@ class SessionExecution:
         return await self._restore()
 
     async def _observe(self, entry: HistoryEntry) -> None:
-        await _observe_event(self.composition, entry)
+        await _observe_event(self.composition, entry, context=self.observation_context)
