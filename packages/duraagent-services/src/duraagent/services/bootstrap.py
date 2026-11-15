@@ -7,7 +7,6 @@ import json
 import logging
 import os
 import sqlite3
-import sys
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -237,5 +236,5 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
     except (ModuleNotFoundError, ValueError, LookupError, OSError, sqlite3.Error) as error:
-        print(f"error: {str(error) or type(error).__name__}", file=sys.stderr)
+        logger.error("error: %s", str(error) or type(error).__name__)
         return 1

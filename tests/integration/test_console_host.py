@@ -1,5 +1,7 @@
 import asyncio
 import json
+import logging
+import os
 import select
 import signal
 import subprocess
@@ -87,6 +89,58 @@ async def final_history(connection):
     )
 
 
+@pytest.mark.parametrize(
+    ("module", "arguments", "message"),
+    [
+        (
+            "duraagent.clients.cli",
+            ["models"],
+            "Connection requires an HTTP(S) URL, Runtime name and token",
+        ),
+        (
+            "duraagent.services",
+            ["serve"],
+            "Set DURA_AGENT_TOKEN to a random secret of at least 32 characters",
+        ),
+        (
+            "duraagent.clients.web",
+            ["--service-url", "file:///invalid"],
+            "--service-url must be an HTTP(S) origin without credentials or a path",
+        ),
+    ],
+)
+def test_command_errors_remain_on_stderr_without_logging_configuration(module, arguments, message):
+    result = subprocess.run(
+        [sys.executable, "-m", module, *arguments],
+        env={**os.environ, "DURA_AGENT_TOKEN": "", "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == f"error: {message}\n"
+
+
+@pytest.mark.parametrize(
+    ("failure", "level", "message", "code"),
+    [
+        (KeyboardInterrupt(), logging.WARNING, "Interrupted", 130),
+        (ValueError("Invalid runtime"), logging.ERROR, "error: Invalid runtime", 1),
+        (TimeoutError(), logging.ERROR, "error: TimeoutError", 1),
+    ],
+)
+def test_example_failures_are_logged_with_original_exit_codes(
+    failure, level, message, code, tmp_path, monkeypatch, capsys, caplog
+):
+    run = AsyncMock(side_effect=failure)
+    monkeypatch.setattr(shared_runtime, "run", run)
+    assert shared_runtime.main(["--runtime", f"left={tmp_path}"]) == code
+    assert caplog.record_tuples == [(shared_runtime.__name__, level, message)]
+    assert capsys.readouterr() == ("", "")
+    run.assert_awaited_once_with({"left": tmp_path})
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX asynchronous pipes")
 def test_host_console_entrypoint_keeps_distinct_stores_and_restores_after_restart(tmp_path):
     arguments = [
@@ -143,7 +197,8 @@ def test_idle_host_exits_on_interrupt_without_a_blocked_input_thread(tmp_path):
             assert ready and process.stderr.read(6) == b"dura> "
             process.send_signal(signal.SIGINT)
             assert process.wait(timeout=5) == 130
-            assert b"Interrupted" in process.stderr.read()
+            assert process.stderr.read() == b"Interrupted\n"
+            assert process.stdout.read() == b""
         finally:
             process.stdin.close()
             if process.poll() is None:

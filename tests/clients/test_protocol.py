@@ -1,13 +1,14 @@
 import argparse
 import json
+import logging
 import os
 import subprocess
 import sys
 from copy import deepcopy
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
-from aiohttp import web
+from aiohttp import ClientConnectionError, web
 from aiohttp.test_utils import TestServer
 from jsonschema import Draft202012Validator, ValidationError
 
@@ -300,6 +301,40 @@ async def test_protocol_errors_are_not_replaced_by_success_output(capsys):
     with pytest.raises(LookupError, match="Unknown Session"):
         await cli.execute(cli.parser().parse_args(["resume", "missing"]), connection)
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RequestError(code="session_not_found", message="Unknown Session"),
+        ServiceError("HTTP 500: Internal service failure"),
+        ClientConnectionError("Connection lost"),
+        ValueError("Invalid response"),
+        ValidationError("Invalid resource"),
+        OSError("Socket unavailable"),
+        TimeoutError(),
+    ],
+)
+async def test_cli_request_failures_are_logged_without_success_output(
+    failure, monkeypatch, capsys, caplog
+):
+    connection = Mock(spec_set=Connection)
+    connection.models.side_effect = failure
+    monkeypatch.setattr(cli, "HttpConnection", Mock(return_value=connection))
+    assert await cli.run(cli.parser().parse_args(["models"])) == 1
+    assert caplog.record_tuples == [
+        (cli.__name__, logging.ERROR, f"error: {str(failure) or type(failure).__name__}")
+    ]
+    assert capsys.readouterr() == ("", "")
+    connection.models.assert_awaited_once_with()
+
+
+def test_cli_interrupt_preserves_exit_code(monkeypatch, capsys):
+    run = AsyncMock(side_effect=KeyboardInterrupt)
+    monkeypatch.setattr(cli, "run", run)
+    assert cli.main(["models"]) == 130
+    run.assert_awaited_once()
+    assert capsys.readouterr() == ("", "")
 
 
 @pytest.mark.parametrize("command", ["login", "unsupported"])

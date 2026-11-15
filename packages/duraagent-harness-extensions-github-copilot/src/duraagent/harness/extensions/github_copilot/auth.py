@@ -2,9 +2,12 @@
 
 import argparse
 import json
+import logging
 import sys
 from contextlib import redirect_stdout
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 
 def login() -> None:
@@ -29,5 +32,5 @@ def main(argv: list[str] | None = None) -> int:
         login()
         return 0
     except (ValueError, LookupError, OSError) as error:
-        print(f"error: {str(error) or type(error).__name__}", file=sys.stderr)
+        logger.error("error: %s", str(error) or type(error).__name__)
         return 1

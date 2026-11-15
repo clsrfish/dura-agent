@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -512,7 +513,9 @@ def test_create_inspect_and_idle_resume_do_not_authenticate_or_invoke_models(
 
 
 @pytest.mark.parametrize("saved", [True, False])
-def test_login_is_synchronous_and_requires_saved_credentials(invoke, store, monkeypatch, saved):
+def test_login_is_synchronous_and_requires_saved_credentials(
+    invoke, store, monkeypatch, caplog, saved
+):
     def login(self):
         with pytest.raises(RuntimeError, match="no running event loop"):
             asyncio.get_running_loop()
@@ -526,10 +529,19 @@ def test_login_is_synchronous_and_requires_saved_credentials(invoke, store, monk
     if saved:
         assert code == 0 and report["authentication"] == "cached"
         assert not report["model_access_verified"]
+        assert caplog.records == []
     else:
-        assert code == 1 and report is None and "not saved" in error
+        assert code == 1 and report is None
+        assert caplog.record_tuples == [
+            (
+                "duraagent.harness.extensions.github_copilot.auth",
+                logging.ERROR,
+                "error: GitHub Copilot credentials were not saved; "
+                "check the LiteLLM token directory",
+            )
+        ]
     assert "offline-test-credential" not in str(report) + error
-    assert "Device authorization instructions" in error
+    assert error == "Device authorization instructions\n"
     assert not store.path.exists()
 
 

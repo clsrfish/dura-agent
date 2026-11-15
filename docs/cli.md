@@ -695,7 +695,8 @@ The builtin approval interceptor accepts only a boolean answer. Equivalent
 receipt retries reuse the first admission; conflicting results are rejected.
 Generic external input uses the protocol's `submit_event` operation.
 
-Commands print JSON on stdout and errors on stderr. Exit codes:
+Commands print JSON on stdout and report errors through standard Python logging
+(stderr by default). Exit codes:
 `0` confirms successful admission or resource retrieval, not successful agent
 execution; `1` reports a request/transport error. Background execution errors are
 observable in history and current Call data, not the admission exit code;
@@ -758,9 +759,10 @@ quit
 ```
 
 The reusable `console.run(connections, commands)` selects a Service connection
-per command. Request, service and connection errors are printed on stderr without
-closing the console or retrying the command. Inspect Session state before retrying
-a mutation whose outcome is uncertain. The Service logs the underlying exception.
+per command. Request, service and connection errors use standard Python logging
+(stderr by default) without closing the console or retrying the command. Inspect
+Session state before retrying a mutation whose outcome is uncertain. The Service
+logs the underlying exception.
 `terminal_commands()` supplies cancellable POSIX pipe input or a
 redirected file; other hosts can supply their own asynchronous command stream.
 After sending, inspect for a started `inquire` Call before submitting its receipt.

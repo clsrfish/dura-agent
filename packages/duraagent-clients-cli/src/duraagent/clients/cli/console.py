@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import shlex
 import stat
@@ -14,6 +15,8 @@ from duraagent.clients import cli
 from duraagent.services.protocol import RequestError
 
 from .transport import Connection, ServiceError
+
+logger = logging.getLogger(__name__)
 
 
 async def terminal_commands() -> AsyncGenerator[str, None]:
@@ -72,7 +75,7 @@ async def run(connections: Mapping[str, Connection], commands: AsyncIterable[str
             if name not in connections:
                 raise ValueError(f"Unknown Runtime endpoint: {name!r}; use runtimes")
         except ValueError as error:
-            print(f"error: {error}", file=sys.stderr)
+            logger.error("error: %s", error)
             continue
         try:
             args = parser.parse_args(arguments)
@@ -81,4 +84,4 @@ async def run(connections: Mapping[str, Connection], commands: AsyncIterable[str
         try:
             await cli.execute(args, connections[name])
         except (RequestError, ServiceError, ClientError, OSError) as error:
-            print(f"error: {str(error) or type(error).__name__}", file=sys.stderr)
+            logger.error("error: %s", str(error) or type(error).__name__)

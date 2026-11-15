@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import runpy
 from argparse import Namespace
 from copy import deepcopy
@@ -32,7 +33,7 @@ from duraagent.harness.extensions.api import (
     ToolDefinition,
 )
 from duraagent.harness.extensions.github_copilot import _extension as extension_module
-from duraagent.harness.extensions.github_copilot import github_copilot, register
+from duraagent.harness.extensions.github_copilot import auth, github_copilot, register
 from duraagent.harness.extensions.github_copilot._provider import (
     GitHubCopilotProvider,
     _wire_id,
@@ -1249,18 +1250,38 @@ async def test_host_provider_identity_does_not_depend_on_runtime_names(litellm, 
 
 
 def test_login_is_separate_and_does_not_print_the_credential(
-    litellm, monkeypatch, capsys, tmp_path
+    litellm, monkeypatch, capsys, caplog, tmp_path
 ):
     from litellm.llms.github_copilot.authenticator import Authenticator
-
-    from duraagent.harness.extensions.github_copilot.auth import main
 
     def login(self):
         Path(self.access_token_file).write_text("offline-login-token")
         return "offline-login-token"
 
     monkeypatch.setattr(Authenticator, "get_access_token", login)
-    assert main(["login"]) == 0
-    output = capsys.readouterr().out
-    assert json.loads(output) == {"authentication": "cached", "model_access_verified": False}
-    assert "offline-login-token" not in output
+    assert auth.main(["login"]) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out) == {"authentication": "cached", "model_access_verified": False}
+    assert "offline-login-token" not in output.out
+    assert output.err == "" and caplog.records == []
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ValueError("Invalid authentication response"),
+        LookupError("Missing authentication data"),
+        OSError("Credentials unavailable"),
+        TimeoutError(),
+    ],
+)
+def test_login_failures_are_logged_without_success_output(failure, monkeypatch, capsys, caplog):
+    def login():
+        raise failure
+
+    monkeypatch.setattr(auth, "login", login)
+    assert auth.main(["login"]) == 1
+    assert caplog.record_tuples == [
+        (auth.__name__, logging.ERROR, f"error: {str(failure) or type(failure).__name__}")
+    ]
+    assert capsys.readouterr() == ("", "")

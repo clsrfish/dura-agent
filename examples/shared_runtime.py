@@ -2,9 +2,9 @@
 
 import argparse
 import asyncio
+import logging
 import secrets
 import sqlite3
-import sys
 from collections.abc import AsyncIterator, Mapping
 from contextlib import aclosing, asynccontextmanager
 from datetime import UTC, datetime
@@ -21,6 +21,8 @@ from duraagent.harness.runtime import RunLeaseLostError, Runtime, create_runtime
 from duraagent.services.bootstrap import create_app
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from examples.arithmetic import arithmetic
+
+logger = logging.getLogger(__name__)
 
 
 async def create_runtimes(locations: Mapping[str, Path]) -> dict[str, Runtime]:
@@ -88,10 +90,10 @@ def main(argv: list[str] | None = None) -> int:
         asyncio.run(run(locations))
         return 0
     except KeyboardInterrupt:
-        print("Interrupted", file=sys.stderr)
+        logger.warning("Interrupted")
         return 130
     except (ValueError, LookupError, OSError, sqlite3.Error, RunLeaseLostError) as error:
-        print(f"error: {str(error) or type(error).__name__}", file=sys.stderr)
+        logger.error("error: %s", str(error) or type(error).__name__)
         return 1
 
 

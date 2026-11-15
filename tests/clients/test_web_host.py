@@ -1,14 +1,16 @@
 """Client-owned transport regressions; no Service or Harness implementation imports."""
 
 import asyncio
+import logging
 import time
+from unittest.mock import Mock
 
 import pytest
 from aiohttp import ClientSession, WSMsgType, WSServerHandshakeError, web
 from aiohttp.test_utils import TestServer
 from yarl import URL
 
-from duraagent.clients.web import create_app
+from duraagent.clients.web import create_app, host
 from duraagent.clients.web.host import MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES
 
 TOKEN = "test-only-service-token-not-a-credential"
@@ -30,6 +32,21 @@ HEADERS = {"Authorization": f"Bearer {TOKEN}"}
 def test_upstream_is_one_explicit_http_origin(url):
     with pytest.raises(ValueError):
         create_app(url)
+
+
+def test_web_startup_validation_is_logged_before_starting_server(monkeypatch, capsys, caplog):
+    run_app = Mock()
+    monkeypatch.setattr(host.web, "run_app", run_app)
+    assert host.main(["--service-url", "file:///invalid"]) == 1
+    assert caplog.record_tuples == [
+        (
+            host.__name__,
+            logging.ERROR,
+            "error: --service-url must be an HTTP(S) origin without credentials or a path",
+        )
+    ]
+    assert capsys.readouterr() == ("", "")
+    run_app.assert_not_called()
 
 
 async def test_proxy_forwards_only_exact_read_operations_and_encodes_identities():

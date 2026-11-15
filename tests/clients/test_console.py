@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import sys
 from unittest.mock import Mock
@@ -43,21 +44,44 @@ async def test_console_selects_an_endpoint_on_every_command(capsys):
 @pytest.mark.parametrize(
     ("line", "message"),
     [
-        ("left send same 'unterminated", "No closing quotation"),
-        ("missing status same", "Unknown Runtime endpoint"),
-        ("left", "required"),
-        ("left receipt same call start NaN", "error:"),
-        ("left login", "invalid choice"),
-        ("left resume absent", "Unknown Session"),
+        ("left send same 'unterminated", "error: No closing quotation"),
+        ("missing status same", "error: Unknown Runtime endpoint: 'missing'; use runtimes"),
+        ("left resume absent", "error: [session_not_found] Unknown Session"),
     ],
 )
-async def test_command_errors_are_visible_and_do_not_disconnect_client(line, message, capsys):
+async def test_command_errors_are_logged_and_do_not_disconnect_client(
+    line, message, capsys, caplog
+):
     endpoint = Mock(spec_set=Connection)
     endpoint.resume.side_effect = RequestError(code="session_not_found", message="Unknown Session")
     endpoint.status.return_value = {"session_id": "same"}
     await console.run({"left": endpoint}, commands(line, "left status same"))
     output = capsys.readouterr()
-    assert message in output.err
+    assert caplog.record_tuples == [(console.__name__, logging.ERROR, message)]
+    assert output.err == ""
+    assert json.loads(output.out) == {"session_id": "same"}
+    endpoint.status.assert_awaited_once_with(session_id="same")
+    endpoint.send.assert_not_called()
+    endpoint.submit_tool_result.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("line", "message"),
+    [
+        ("left", "required"),
+        ("left receipt same call start NaN", "error:"),
+        ("left login", "invalid choice"),
+    ],
+)
+async def test_argument_errors_use_stderr_and_do_not_disconnect_client(
+    line, message, capsys, caplog
+):
+    endpoint = Mock(spec_set=Connection)
+    endpoint.status.return_value = {"session_id": "same"}
+    await console.run({"left": endpoint}, commands(line, "left status same"))
+    output = capsys.readouterr()
+    assert "usage:" in output.err and message in output.err
+    assert caplog.records == []
     assert json.loads(output.out) == {"session_id": "same"}
     endpoint.status.assert_awaited_once_with(session_id="same")
     endpoint.send.assert_not_called()
@@ -82,7 +106,7 @@ async def test_blank_help_and_eof_do_not_call_the_core(capsys):
         TimeoutError(),
     ],
 )
-async def test_transport_errors_leave_console_available_without_retry(failure, capsys):
+async def test_transport_errors_leave_console_available_without_retry(failure, capsys, caplog):
     endpoint = Mock(spec_set=Connection)
     endpoint.send.side_effect = failure
     endpoint.status.return_value = {"session_id": "same"}
@@ -91,7 +115,10 @@ async def test_transport_errors_leave_console_available_without_retry(failure, c
         commands("left send same message", "left status same", "quit"),
     )
     output = capsys.readouterr()
-    assert f"error: {str(failure) or type(failure).__name__}" in output.err
+    assert caplog.record_tuples == [
+        (console.__name__, logging.ERROR, f"error: {str(failure) or type(failure).__name__}")
+    ]
+    assert output.err == ""
     assert json.loads(output.out) == {"session_id": "same"}
     endpoint.send.assert_awaited_once_with(session_id="same", content="message", input_id=None)
     endpoint.status.assert_awaited_once_with(session_id="same")
@@ -109,7 +136,8 @@ async def test_terminal_input_handles_eof_without_closing_host_stdin(tmp_path, m
         monkeypatch.setattr(sys, "stdin", stream)
         assert [line async for line in console.terminal_commands()] == ["left status same"]
         assert not stream.closed
-    assert capsys.readouterr().out == ""
+    output = capsys.readouterr()
+    assert output.out == "" and output.err == "dura> dura> "
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX asynchronous pipes")

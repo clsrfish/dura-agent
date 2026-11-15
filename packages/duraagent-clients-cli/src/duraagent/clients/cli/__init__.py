@@ -5,8 +5,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
-import sys
 
 from aiohttp import ClientError
 from jsonschema import ValidationError
@@ -15,6 +15,8 @@ from duraagent.services.protocol import Json, RequestError
 
 from ._wire import load_json
 from .transport import Connection, HttpConnection, ServiceError
+
+logger = logging.getLogger(__name__)
 
 
 def _json_value(text: str) -> Json:
@@ -158,7 +160,7 @@ async def run(args: argparse.Namespace) -> int:
         )
         return await execute(args, connection)
     except (RequestError, ServiceError, ClientError, ValueError, ValidationError, OSError) as error:
-        print(f"error: {str(error) or type(error).__name__}", file=sys.stderr)
+        logger.error("error: %s", str(error) or type(error).__name__)
         return 1
 
 

@@ -3,7 +3,7 @@
 import argparse
 import asyncio
 import json
-import sys
+import logging
 from importlib.resources import files
 from urllib.parse import quote
 
@@ -19,6 +19,8 @@ from aiohttp import (
     web,
 )
 from yarl import URL
+
+logger = logging.getLogger(__name__)
 
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_REQUEST_BYTES = 1024 * 1024
@@ -400,5 +402,5 @@ def main(argv: list[str] | None = None) -> int:
         web.run_app(app, host="127.0.0.1", port=args.port, access_log=None)
         return 0
     except (ValueError, OSError) as error:
-        print(f"error: {error}", file=sys.stderr)
+        logger.error("error: %s", error)
         return 1
