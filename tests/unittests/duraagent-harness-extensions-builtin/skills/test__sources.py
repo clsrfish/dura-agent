@@ -1,23 +1,34 @@
-"""Strict local document parsing, bounded discovery and descriptor-safe resource reads."""
+"""Tests for _sources.py."""
 
 import os
 
 import pytest
 
-from duraagent.harness.extensions.builtin.skills import SkillsConfig
+from duraagent.harness.extensions.builtin.skills import SkillsConfig, skills
 from duraagent.harness.extensions.builtin.skills import _sources as sources
-from tests._support.skill_documents import FULLWIDTH_SAMPLE, write_skill
+from tests._support.skill_documents import FULLWIDTH_SAMPLE, invoke, write_skill
 
 
-def test_duplicate_roots_names_and_nfkc_collisions_are_rejected(tmp_path):
-    root = tmp_path / "root"
-    write_skill(root, "sample")
-    second = tmp_path / "second"
-    write_skill(second, FULLWIDTH_SAMPLE)
-    with pytest.raises(ValueError, match="Duplicate canonical"):
-        SkillsConfig(roots=[str(root), str(second)])
-    with pytest.raises(ValueError, match="Duplicate skill collection"):
-        SkillsConfig(roots=[str(root), str(root / ".")])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/SKILL.md",
+        "../SKILL.md",
+        "a/../../x",
+        "a//b",
+        "./SKILL.md",
+        "a\\b",
+        "a/\0",
+        "a/",
+        "",
+        "a/" * 8 + "b",
+    ],
+)
+async def test_reject_traversal_and_noncanonical_resource_paths(tmp_path, path):
+    write_skill(tmp_path)
+    extension = skills(SkillsConfig(roots=[str(tmp_path)]))
+    with pytest.raises(ValueError, match="relative path"):
+        await invoke(extension, "read_skill_resource", name="sample", path=path)
 
 
 @pytest.mark.parametrize(
@@ -125,19 +136,24 @@ def test_change_during_read_is_detected(tmp_path, monkeypatch):
         SkillsConfig(roots=[str(tmp_path)])
 
 
-def test_actual_root_and_skill_count_limits(tmp_path):
-    roots = [tmp_path / f"root-{index}" for index in range(sources.MAX_ROOTS + 1)]
-    for root in roots:
-        root.mkdir()
-    SkillsConfig(roots=[str(root) for root in roots[:-1]])
-    with pytest.raises(ValueError):
-        SkillsConfig(roots=[str(root) for root in roots])
+def test_actual_skill_count_limit(tmp_path):
+    root = tmp_path / "root-0"
+    root.mkdir()
     for index in range(sources.MAX_SKILLS):
-        write_skill(roots[0], f"skill-{index}")
-    SkillsConfig(roots=[str(roots[0])])
-    write_skill(roots[0], "overflow")
+        write_skill(root, f"skill-{index}")
+    SkillsConfig(roots=[str(root)])
+    write_skill(root, "overflow")
     with pytest.raises(ValueError, match="128 skills"):
-        SkillsConfig(roots=[str(roots[0])])
+        SkillsConfig(roots=[str(root)])
+
+
+def test_canonical_name_collisions_are_rejected(tmp_path):
+    root = tmp_path / "root"
+    write_skill(root, "sample")
+    second = tmp_path / "second"
+    write_skill(second, FULLWIDTH_SAMPLE)
+    with pytest.raises(ValueError, match="Duplicate canonical"):
+        SkillsConfig(roots=[str(root), str(second)])
 
 
 def test_actual_entry_limit(tmp_path):

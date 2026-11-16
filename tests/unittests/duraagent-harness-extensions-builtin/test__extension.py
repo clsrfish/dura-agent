@@ -1,4 +1,4 @@
-"""Focused tests for the independently packaged builtin extension."""
+"""Tests for _extension.py."""
 
 import pytest
 

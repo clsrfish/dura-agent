@@ -1,4 +1,4 @@
-"""Strict local document parsing, bounded discovery and descriptor-safe resource reads."""
+"""Tests for __init__.py."""
 
 from dataclasses import asdict
 
@@ -6,15 +6,9 @@ import pytest
 
 from duraagent.harness.extensions.api import ExtensionRegistry, ExtensionSpec, typed_value
 from duraagent.harness.extensions.builtin.skills import SkillsConfig, register, skills
+from duraagent.harness.extensions.builtin.skills import _sources as sources
 from duraagent.harness.runtime import SessionBindingError
-from tests._support.skill_documents import write_skill
-
-
-async def invoke(extension, tool_name, **arguments):
-    tool = next(tool for tool in extension.tools if tool.definition.name == tool_name)
-    return await tool.handler(
-        typed_value(tool.arguments_type, arguments), session_id="s", call_id="c"
-    )
+from tests._support.skill_documents import invoke, write_skill
 
 
 def test_config_is_typed_canonical_and_snapshot_is_not_saved(tmp_path, monkeypatch):
@@ -92,28 +86,6 @@ async def test_activation_resources_optional_data_binary_and_scripts_are_read_on
     }
 
 
-@pytest.mark.parametrize(
-    "path",
-    [
-        "/SKILL.md",
-        "../SKILL.md",
-        "a/../../x",
-        "a//b",
-        "./SKILL.md",
-        "a\\b",
-        "a/\0",
-        "a/",
-        "",
-        "a/" * 8 + "b",
-    ],
-)
-async def test_reject_traversal_and_noncanonical_resource_paths(tmp_path, path):
-    write_skill(tmp_path)
-    extension = skills(SkillsConfig(roots=[str(tmp_path)]))
-    with pytest.raises(ValueError, match="relative path"):
-        await invoke(extension, "read_skill_resource", name="sample", path=path)
-
-
 async def test_unknown_and_unselected_names_and_missing_resources_are_explicit(tmp_path):
     write_skill(tmp_path, "first")
     write_skill(tmp_path, "second")
@@ -160,3 +132,19 @@ async def test_bound_version_detects_bytes_entries_provenance_and_permission_cha
         await invoke(extension, "load_skill", name="sample")
     newer = skills(SkillsConfig(roots=[str(tmp_path)]))
     assert newer.tools[0].definition.binding != extension.tools[0].definition.binding
+
+
+def test_actual_root_count_limit(tmp_path):
+    roots = [tmp_path / f"root-{index}" for index in range(sources.MAX_ROOTS + 1)]
+    for root in roots:
+        root.mkdir()
+    SkillsConfig(roots=[str(root) for root in roots[:-1]])
+    with pytest.raises(ValueError):
+        SkillsConfig(roots=[str(root) for root in roots])
+
+
+def test_duplicate_roots_are_rejected(tmp_path):
+    root = tmp_path / "root"
+    write_skill(root, "sample")
+    with pytest.raises(ValueError, match="Duplicate skill collection"):
+        SkillsConfig(roots=[str(root), str(root / ".")])

@@ -1,3 +1,5 @@
+"""Tests for _wire.py."""
+
 import pytest
 from jsonschema import Draft202012Validator, ValidationError
 

@@ -1,4 +1,4 @@
-"""Typed telemetry configuration rejects invalid values before exporter construction."""
+"""Tests for _config.py."""
 
 from dataclasses import replace
 
@@ -7,9 +7,8 @@ import pytest
 from duraagent.harness.extensions.api import ExtensionRegistry
 from duraagent.harness.extensions.builtin.telemetry import register
 
-pytestmark = pytest.mark.contract
 
-
+@pytest.mark.contract
 @pytest.mark.parametrize(
     "config",
     [

@@ -1,4 +1,4 @@
-"""Execution input projection from accepted domain facts."""
+"""Tests for _model_input.py."""
 
 from dataclasses import replace
 
@@ -19,9 +19,8 @@ from duraagent.harness.domain import (
 from duraagent.harness.extensions.api import InterceptorBinding, SessionBinding, ToolDefinition
 from duraagent.harness.runtime import ModelInput, prepare_model_input
 
-pytestmark = pytest.mark.contract
 
-
+@pytest.mark.contract
 @pytest.mark.requirement("MOD-001", "MOD-002", "DEP-002", "DEP-003")
 @pytest.mark.terms("Model Call", "Derivation")
 @pytest.mark.mechanism("ModelInput")
@@ -86,6 +85,7 @@ def test_conversation_input_excludes_processing_local_output(
     assert source.call_id not in session.calls
 
 
+@pytest.mark.contract
 @pytest.mark.requirement("MOD-001")
 def test_processing_local_model_requires_an_explicit_prompt(policy_session):
     """Given local model work without a task, when preparing input, then reject it."""
@@ -98,6 +98,7 @@ def test_processing_local_model_requires_an_explicit_prompt(policy_session):
         prepare_model_input(child, session, ())
 
 
+@pytest.mark.contract
 @pytest.mark.requirement("CAL-002", "MOD-002")
 @pytest.mark.parametrize("changes", [{"prompt": "Different work"}, {"event_id": "another-request"}])
 def test_model_preparation_cannot_substitute_a_committed_derived_request(policy_session, changes):
@@ -114,6 +115,7 @@ def test_model_preparation_cannot_substitute_a_committed_derived_request(policy_
     assert prepare_model_input(child, session, ()).prompt == "Original work"
 
 
+@pytest.mark.contract
 @pytest.mark.requirement("MOD-002")
 @pytest.mark.parametrize(
     "fault",
@@ -196,6 +198,7 @@ def test_model_input_requires_a_complete_unambiguous_conversation(finish_model, 
     assert ModelInput(events=(proposed, tool, receipt)).events == (proposed, tool, receipt)
 
 
+@pytest.mark.contract
 @pytest.mark.requirement("MOD-002")
 @pytest.mark.diagram("harness/execution/call-execution.activity:before")
 def test_derived_result_and_later_input_do_not_change_fixed_model_input(
@@ -220,6 +223,7 @@ def test_derived_result_and_later_input_do_not_change_fixed_model_input(
     assert not session.calls[parent.call_id].waiting
 
 
+@pytest.mark.contract
 @pytest.mark.requirement("PRO-002", "MOD-001")
 @pytest.mark.parametrize("choices", [None, (), ("search",), ("search", "read")])
 def test_model_catalog_respects_recorded_tool_choices(make_session, choices):

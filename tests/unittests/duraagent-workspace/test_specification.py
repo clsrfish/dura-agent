@@ -499,7 +499,7 @@ def test_structural_requirement_links_cannot_substitute_for_behavioral_acceptanc
     cases = {f"{path}::test_check": {"requirement": {"SES-001"}}}
     with pytest.raises(AssertionError, match="Missing behavioral acceptance"):
         assert_requirement_coverage({"SES-001"}, cases)
-    cases["unittests/duraagent-harness/domain/aggregate_roots/test_session.py::test_behavior"] = {
+    cases["unittests/duraagent-harness/domain/test_aggregate_roots.py::test_behavior"] = {
         "requirement": {"SES-001"},
         "contract": True,
     }

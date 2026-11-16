@@ -18,13 +18,39 @@ Skills/telemetry delivery conditions. Related component and browser checks keep
 their integration or system home; scenarios are not copied between levels.
 
 Owners use the full distribution names from `packages/`. `duraagent-workspace`
-owns repository/build checks; `system` owns cross-package workflows. Unit paths
-mirror the package's internal modules, omitting `src/duraagent/...`; for example,
-builtin `skills/_document.py` maps to
-`unittests/duraagent-harness-extensions-builtin/skills/test_document.py`.
-Use `test_init.py` for `__init__.py` and omit a private module's leading underscore.
-Large module suites may have a target-named directory containing focused files.
-Only create projects containing actual tests.
+owns repository/build checks; `system` owns cross-package workflows.
+
+Unit tests map one-to-one to the Python source files they exercise. Each
+distribution's test root corresponds to its innermost owned package root under
+`src/duraagent/...`; preserve all directories below that root. Prefix the exact
+source filename with `test_`, retaining every underscore:
+
+| Source relative to the owned package root | Unit path below `tests/unittests/` |
+| --- | --- |
+| Harness `domain/aggregate_roots.py` | `duraagent-harness/domain/test_aggregate_roots.py` |
+| Harness `runtime/_model_input.py` | `duraagent-harness/runtime/test__model_input.py` |
+| builtin `skills/_document.py` | `duraagent-harness-extensions-builtin/skills/test__document.py` |
+| builtin `skills/__init__.py` | `duraagent-harness-extensions-builtin/skills/test___init__.py` |
+| CLI `__init__.py` | `duraagent-clients-cli/test___init__.py` |
+
+Keep all cases for a source file in that one test file, not in separate thematic
+files or a directory named after the module. Split mixed-module suites by their
+primary asserted behavior, including parameter cases when their behaviors have
+different owners. Collaborators and fixtures may come from other modules.
+Public re-exports do not change ownership: use the defining implementation's
+path, while retaining public imports for contract scenarios. Do not replace
+behavior assertions with internal-structure checks or create empty test files
+for untested modules.
+
+Workspace Python targets mirror repository paths:
+`examples/shared_runtime.py` maps to
+`duraagent-workspace/examples/test_shared_runtime.py`, and
+`tools/test_projects.py` to `duraagent-workspace/tools/test_test_projects.py`.
+The existing workspace `test_dependencies.py`, `test_specification.py` and
+`test_workspace.py` are narrow exceptions for repository-wide import directions,
+specification/UML resources and workspace/distribution manifests respectively;
+they do not claim a single production Python target. This exception does not
+apply to ordinary module unit tests. Only create projects containing actual tests.
 
 ## Run
 
@@ -43,7 +69,7 @@ uv run --no-sync python tools/test_projects.py -- --collect-only -q
 # One project, or one file in that project, uses pytest directly.
 uv run --no-sync pytest tests/integration/duraagent-services
 uv run --no-sync pytest \
-  tests/unittests/duraagent-harness-extensions-builtin/skills/test_document.py
+  tests/unittests/duraagent-harness-extensions-builtin/skills/test__document.py
 ```
 
 Running `pytest` from inside a project also works. Do not pass several projects

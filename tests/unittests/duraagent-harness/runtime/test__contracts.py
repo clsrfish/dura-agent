@@ -1,4 +1,4 @@
-"""Runtime value contracts validate without Session execution."""
+"""Tests for _contracts.py."""
 
 from itertools import product
 
@@ -7,9 +7,8 @@ import pytest
 from duraagent.harness.runtime import Await, parse_model_selector
 from tests._support.model_catalog import descriptor
 
-pytestmark = pytest.mark.contract
 
-
+@pytest.mark.contract
 @pytest.mark.requirement("EXT-008", "DEP-003")
 def test_await_requires_at_least_one_derived_request():
     """Given a processing decision, when no work is proposed, then it cannot suspend progress."""
@@ -17,6 +16,7 @@ def test_await_requires_at_least_one_derived_request():
         Await(calls=())
 
 
+@pytest.mark.contract
 @pytest.mark.requirement("MOD-003")
 @pytest.mark.mechanism("ModelDescriptor")
 @pytest.mark.diagram("harness/execution/contracts.class:catalog")
@@ -44,6 +44,7 @@ def test_model_identity_separates_instance_vendor_and_model_without_separator_co
         )
 
 
+@pytest.mark.contract
 @pytest.mark.requirement("MOD-003")
 @pytest.mark.mechanism("ModelDescriptor")
 @pytest.mark.parametrize("field", ["provider_id", "provider_type", "vendor", "model_id"])
@@ -54,6 +55,7 @@ def test_model_coordinates_require_nonblank_text(field, value):
         descriptor(**{field: value})
 
 
+@pytest.mark.contract
 @pytest.mark.requirement("MOD-003")
 @pytest.mark.parametrize(
     "selector",

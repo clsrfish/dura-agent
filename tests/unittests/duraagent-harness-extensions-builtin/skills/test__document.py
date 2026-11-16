@@ -1,4 +1,4 @@
-"""Strict local document parsing, bounded discovery and descriptor-safe resource reads."""
+"""Tests for _document.py."""
 
 import json
 from dataclasses import asdict

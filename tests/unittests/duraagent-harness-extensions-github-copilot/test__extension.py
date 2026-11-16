@@ -1,3 +1,5 @@
+"""Tests for _extension.py."""
+
 from dataclasses import replace
 
 import httpx

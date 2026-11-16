@@ -1,0 +1,59 @@
+"""Tests for _composition.py."""
+
+from dataclasses import replace
+
+import pytest
+
+from duraagent.harness.codec import decode_event, encode_event
+from duraagent.harness.domain import Session, SessionCreatedEvent
+from duraagent.harness.extensions.api import Extension, ProviderBinding
+from duraagent.harness.runtime import SessionConfigurationError
+from tests._support.model_catalog import contribution, runtime
+
+
+@pytest.mark.contract
+@pytest.mark.requirement("MOD-003", "EXT-002", "EXT-003")
+@pytest.mark.mechanism("BoundProvider", "ProviderBinding", "Composition")
+@pytest.mark.diagram(
+    "harness/extensions/contracts.class:contributions",
+    "harness/extensions/contracts.class:binding",
+)
+def test_provider_contributions_are_required_and_round_trip_as_detached_session_bindings():
+    """Given declared providers, when persisted, then retain their identities, types and owners."""
+    extension = Extension(
+        id="models", version="2", config={"limit": 4}, providers=(contribution(),)
+    )
+    binding = runtime(extension).composition.binding
+    created = SessionCreatedEvent(session_id="session", binding=binding)
+    restored = Session.replay((decode_event(encode_event(created)),))
+    assert restored.binding.providers == (
+        ProviderBinding(provider_id="work", provider_type="adapter", extension_id="models"),
+    )
+    assert restored.binding.extensions[0].required
+    assert restored.binding.extensions[0].points == ("providers",)
+    binding.extensions[0].config["limit"] = 99
+    assert restored.binding.extensions[0].config == {"limit": 4}
+    assert not restored.binding.matches(
+        runtime(
+            replace(extension, providers=(contribution(provider_type="different"),))
+        ).composition.binding
+    )
+
+
+@pytest.mark.contract
+@pytest.mark.requirement("MOD-003", "EXT-002")
+@pytest.mark.parametrize("within_bundle", [False, True])
+def test_duplicate_provider_ids_are_rejected_even_across_adapter_types(within_bundle):
+    """Given colliding instance names, when composed, then no adapter is silently preferred."""
+    first = contribution()
+    second = contribution(provider_type="different")
+    extensions = (
+        (Extension(id="one", version="1", providers=(first, second)),)
+        if within_bundle
+        else (
+            Extension(id="one", version="1", providers=(first,)),
+            Extension(id="two", version="1", providers=(second,)),
+        )
+    )
+    with pytest.raises(SessionConfigurationError, match="Duplicate provider"):
+        runtime(*extensions)
