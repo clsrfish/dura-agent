@@ -67,7 +67,7 @@ The addition tool used by repository examples and integration tests lives in
 Check independent installation, the isolated Harness contracts and extension removal:
 
 ```bash
-uv run pytest tests/acceptance/test_distribution.py
+uv run --no-sync pytest tests/system/duraagent-workspace/test_distribution.py
 ```
 
 ## Start the Service
@@ -367,7 +367,7 @@ providers and a loopback collector, without a Copilot login or paid requests:
 
 ```bash
 DURA_WEB_TEST_BROWSER_CHANNEL=chrome LITELLM_LOCAL_MODEL_COST_MAP=True \
-  uv run --no-sync pytest tests/acceptance/runtime/test_installed_product.py
+  uv run --no-sync pytest tests/acceptance/system/test_recovery.py
 ```
 
 ## Web browser
@@ -487,7 +487,7 @@ upstream deadline and 16 MiB response limit; exceeding either fails explicitly.
 The browser's write wait is also bounded at 20 seconds. Model discovery is
 Runtime-scoped and is not cancelled by choosing a saved Session.
 
-### Local host and acceptance
+### Local host and tests
 
 The Web client needs no Node build, CDN or model credentials. Its token stays in
 page memory and is discarded on reload/disconnect. Trust the local Web process
@@ -500,20 +500,23 @@ fragment. The [Web package guide](../packages/duraagent-clients-web/README.md#tr
 lists exact operation mappings, request validation, authority isolation and
 transport bounds. The Service needs no authentication changes or CORS exceptions.
 
-The browser acceptance uses real loopback Service/storage plus deterministic
+The browser system tests use real loopback Service/storage plus deterministic
 providers and Chromium; it does not call real models:
 
 ```bash
 uv sync --locked
 uv run --no-sync playwright install chromium
 LITELLM_LOCAL_MODEL_COST_MAP=True uv run --no-sync pytest -q \
-  tests/clients/test_web_host.py tests/acceptance/runtime/test_web_browser.py \
-  tests/acceptance/runtime/test_web_inquiry.py tests/test_web_package.py
+  tests/unittests/duraagent-clients-web
+LITELLM_LOCAL_MODEL_COST_MAP=True uv run --no-sync pytest -q \
+  tests/integration/duraagent-clients-web
+LITELLM_LOCAL_MODEL_COST_MAP=True uv run --no-sync pytest -q \
+  tests/system/duraagent-clients-web
 ```
 
 The Linux CI matrix installs Chromium and its system dependencies with
 `uv run --no-sync playwright install --with-deps chromium` after `uv sync --locked`
-and before acceptance tests in each Python job. The Python package alone does
+and before test projects in each Python job. The Python package alone does
 not include browser binaries.
 
 On hosts unsupported by Playwright's bundled Chromium (such as macOS 13 with
@@ -534,8 +537,11 @@ plus page reload without persisted token or drafts.
 
 ```bash
 LITELLM_LOCAL_MODEL_COST_MAP=True uv run --no-sync pytest -q \
-  tests/acceptance/runtime/test_installed_product.py
+  tests/acceptance/system/test_recovery.py
 ```
+
+Each command above targets one independent pytest project. For all levels,
+classification and aggregate commands, see the [test guide](../tests/README.md).
 
 ## Use the CLI from another process
 

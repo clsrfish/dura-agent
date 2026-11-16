@@ -1,0 +1,172 @@
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from jsonschema import Draft202012Validator, ValidationError
+
+from duraagent.clients.cli._wire import (
+    MODELS_SCHEMA,
+    SESSIONS_SCHEMA,
+)
+from duraagent.clients.cli.transport import HttpConnection, ServiceError
+from duraagent.services.protocol import RequestError
+
+
+@pytest.mark.parametrize("transport", ["http", "websocket"])
+@pytest.mark.parametrize(
+    ("code", "status"),
+    [
+        ("unauthorized", 401),
+        ("runtime_not_found", 404),
+        ("invalid_request", 400),
+        ("session_not_found", 404),
+        ("session_exists", 409),
+        ("binding_mismatch", 409),
+        ("execution_conflict", 409),
+    ],
+)
+async def test_service_errors_survive_each_client_transport(transport, code, status):
+    async def reject(request):
+        error = {"code": code, "message": "Rejected"}
+        if transport == "http":
+            return web.json_response({"error": error}, status=status)
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        await ws.send_json({"type": "error", "error": error})
+        await ws.close(code=1008)
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/v1/runtimes/main/sessions/session", reject)
+    app.router.add_get("/v1/runtimes/main/sessions/session/events", reject)
+    async with TestServer(app) as server:
+        connection = HttpConnection(str(server.make_url("/")), runtime="main", token="test")
+        with pytest.raises(RequestError) as caught:
+            if transport == "http":
+                await connection.status(session_id="session")
+            else:
+                async with connection.events(session_id="session"):
+                    pytest.fail("A rejected subscription must not become ready")
+        assert caught.value.code == code and caught.value.message == "Rejected"
+
+
+@pytest.mark.parametrize(
+    "initial",
+    [
+        {"type": "checkpoint", "cursor": True},
+        {"type": "checkpoint", "cursor": -2},
+        {"type": "checkpoint", "cursor": "0"},
+        {"type": "checkpoint"},
+        {"type": "event", "item": {}},
+        [],
+    ],
+)
+async def test_live_subscription_requires_a_valid_initial_checkpoint(initial):
+    async def events(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json(timeout=5)
+        await ws.send_json(initial)
+        await ws.close()
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/v1/runtimes/main/sessions/session/events", events)
+    async with TestServer(app) as server:
+        connection = HttpConnection(str(server.make_url("/")), runtime="main", token="test-token")
+        with pytest.raises(ServiceError):
+            async with connection.events(session_id="session"):
+                pytest.fail("Invalid checkpoint must not establish subscription readiness")
+
+
+@pytest.mark.parametrize(
+    ("kind", "position", "message"),
+    [
+        ("event", 7, "not contiguous"),
+        ("event", 5, "not contiguous"),
+        ("checkpoint", 6, "checkpoint skips history"),
+        ("checkpoint", True, "checkpoint skips history"),
+        ("unknown", 5, "Unknown WebSocket envelope"),
+    ],
+)
+async def test_live_client_rejects_gaps_duplicates_and_invalid_checkpoints(kind, position, message):
+    async def events(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json(timeout=5)
+        await ws.send_json({"type": "checkpoint", "cursor": 5})
+        frame = {"type": kind, "cursor": position}
+        if kind == "event":
+            frame = {
+                "type": "event",
+                "item": {
+                    "index": position,
+                    "recorded_at": "2026-01-01T00:00:00+00:00",
+                    "event": {"version": 1, "record": {"type": "UserInputEvent", "fields": {}}},
+                },
+            }
+        await ws.send_json(frame)
+        await ws.close()
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/v1/runtimes/main/sessions/session/events", events)
+    async with TestServer(app) as server:
+        connection = HttpConnection(str(server.make_url("/")), runtime="main", token="test-token")
+        async with connection.events(session_id="session") as stream:
+            with pytest.raises(ServiceError, match=message):
+                await anext(stream)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        ["github-copilot/openai/model"],
+        [{"name": "github-copilot/openai/model"}],
+        [{"name": "x", "provider_id": "", "provider_type": "p", "vendor": "v", "model_id": "m"}],
+    ],
+)
+async def test_model_catalog_requires_complete_identity_resources(payload):
+    with pytest.raises(ValidationError):
+        Draft202012Validator(MODELS_SCHEMA).validate(payload)
+
+    async def models(request):
+        return web.json_response(payload)
+
+    app = web.Application()
+    app.router.add_get("/v1/runtimes/main/models", models)
+    async with TestServer(app) as server:
+        connection = HttpConnection(str(server.make_url("/")), runtime="main", token="test-token")
+        with pytest.raises(ValidationError):
+            await connection.models()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"sessions": []},
+        ["session"],
+        [{}],
+        [{"session_id": None}],
+        [{"session_id": 1}],
+        [{"session_id": ""}],
+        [{"session_id": " \n\t"}],
+        [{"session_id": "session", "state": "idle"}],
+        [{"session_id": "session"}, {"session_id": "session"}],
+    ],
+)
+async def test_session_directory_requires_unique_identity_resources(payload):
+    with pytest.raises(ValidationError):
+        Draft202012Validator(SESSIONS_SCHEMA).validate(payload)
+
+    async def sessions(request):
+        return web.json_response(payload)
+
+    app = web.Application()
+    app.router.add_get("/v1/runtimes/main/sessions", sessions)
+    async with TestServer(app) as server:
+        connection = HttpConnection(str(server.make_url("/")), runtime="main", token="test-token")
+        with pytest.raises(ValidationError):
+            await connection.sessions()

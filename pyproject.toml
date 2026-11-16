@@ -38,19 +38,7 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-asyncio_mode = "auto"
-pythonpath = ["."]
 testpaths = ["tests"]
-addopts = "--strict-markers"
-markers = [
-    "acceptance: observable behavior satisfying documented delivery criteria through public APIs",
-    "requirement(*ids): trace a test or structural check to documented requirements",
-    "terms(*names): domain vocabulary exercised by a behavior scenario",
-    "diagram(*regions): diagram contract regions exercised by a behavior scenario",
-    "mechanism(*names): execution or extension contracts exercised by a behavior scenario",
-    "builtin(*names): concrete builtin capability vocabulary exercised by a behavior scenario",
-    "architecture(*names): product boundary vocabulary covered by a test or dependency check",
-]
 
 [tool.ruff]
 target-version = "py312"
@@ -63,7 +51,7 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 known-first-party = ["duraagent"]
 
 [tool.pyright]
-include = ["packages", "examples"]
+include = ["packages", "examples", "tools/test_projects.py"]
 pythonVersion = "3.12"
 typeCheckingMode = "basic"
 venvPath = "."

@@ -151,5 +151,5 @@ Install the resulting wheel independently with:
 uv pip install dist/duraagent_clients_web-0.1.0-py3-none-any.whl
 ```
 
-See [browser acceptance](../../docs/cli.md#local-host-and-acceptance) for commands
+See [browser system tests](../../docs/cli.md#local-host-and-tests) for commands
 that exercise the host and installed assets.

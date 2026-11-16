@@ -1,4 +1,4 @@
-name: Core acceptance
+name: Core validation
 
 on:
   push:
@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  acceptance:
+  tests:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -36,13 +36,11 @@ jobs:
         run: uv run --no-sync playwright install --with-deps chromium
       - name: Check formatting and lint
         run: |
-          uv run --no-sync ruff format --check packages tests examples
-          uv run --no-sync ruff check packages tests examples
+          uv run --no-sync ruff format --check packages tests examples tools/test_projects.py
+          uv run --no-sync ruff check packages tests examples tools/test_projects.py
       - name: Check types
         run: uv run --no-sync pyright
-      - name: Run behavioral and installed-product acceptance
-        run: uv run --no-sync pytest -q -m acceptance
-      - name: Run structural checks and implementation regressions
-        run: uv run --no-sync pytest -q -m "not acceptance"
+      - name: Run independent pytest projects at every test level
+        run: uv run --no-sync python tools/test_projects.py
       - name: Build distributions
         run: uv build --all-packages

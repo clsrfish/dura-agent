@@ -165,5 +165,6 @@ Enter the token again and select the saved Session to retrieve durable history;
 inspect it before resending an uncertain input. There is no persistent outbox.
 
 See the [operations guide](docs/cli.md) for authentication, errors, receipts,
-storage limits, recovery semantics and browser acceptance commands, and the
+storage limits, recovery semantics and browser test commands, the
+[test guide](tests/README.md) for independent pytest projects, and the
 [specification](docs/specs/ubiquitous-language.md) for the contracts.

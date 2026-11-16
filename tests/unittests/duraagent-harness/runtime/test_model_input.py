@@ -1,0 +1,233 @@
+"""Execution input projection from accepted domain facts."""
+
+from dataclasses import replace
+
+import pytest
+
+from duraagent.harness.domain import (
+    CallOrigin,
+    ContributedEvent,
+    ModelCallRequestEvent,
+    ModelSettings,
+    ModelToolCall,
+    SessionChoices,
+    ToolCallRequestEvent,
+    ToolResponse,
+    ToolResultEvent,
+    UserInputEvent,
+)
+from duraagent.harness.extensions.api import InterceptorBinding, SessionBinding, ToolDefinition
+from duraagent.harness.runtime import ModelInput, prepare_model_input
+
+pytestmark = pytest.mark.contract
+
+
+@pytest.mark.requirement("MOD-001", "MOD-002", "DEP-002", "DEP-003")
+@pytest.mark.terms("Model Call", "Derivation")
+@pytest.mark.mechanism("ModelInput")
+@pytest.mark.diagram(
+    "harness/execution/call-execution.activity:delivery",
+    "harness/execution/contracts.class:input",
+)
+def test_conversation_input_excludes_processing_local_output(
+    make_session, start_model, finish_model
+):
+    """Given local and extension results, when conversation input is prepared, then exclude them."""
+    settings = ModelSettings(name="model", reasoning_effort="high", context_window_tokens=4096)
+    config = SessionChoices(max_operations_per_run=16, system_prompt="Work", model=settings)
+    source = ModelCallRequestEvent(session_id="session")
+    message = UserInputEvent(session_id="session", content="Original")
+    binding = SessionBinding(
+        interceptors=(
+            InterceptorBinding(hook="model_call", id="policy", version="1", phases=("before",)),
+        )
+    )
+    session = make_session(message, source, config=config, binding=binding)
+    derived = session.calls[source.call_id].derive(
+        ModelCallRequestEvent(session_id="session", prompt="Research separately"),
+        point="policy",
+        key="research",
+    )
+    session = session.accept(derived)
+    tools = (ToolDefinition(name="read", description="Read", input_schema={}),)
+    child_input = prepare_model_input(derived, session, tools)
+    assert child_input.events == ()
+    assert child_input.prompt == "Research separately"
+    assert child_input.model == settings
+    assert child_input.tools == tools and child_input.system_prompt == "Work"
+    parent_result = finish_model(source, content="Conversation answer")
+    session = session.accept(
+        start_model(derived),
+        finish_model(derived),
+        ContributedEvent(
+            session_id="session",
+            call_id=source.call_id,
+            origin_id="policy",
+            origin_version="1",
+            hook="model_call",
+            phase="before",
+            name="note",
+            value="not conversation",
+        ),
+        start_model(source),
+        parent_result,
+    )
+    assert session.quiescent and session.calls == {}
+    followup = UserInputEvent(session_id="session", content="Follow-up")
+    request = ModelCallRequestEvent(session_id="session")
+    session = session.accept(
+        followup, request, UserInputEvent(session_id="session", content="Too late for this call")
+    )
+    root_input = prepare_model_input(request, session, tools)
+    assert root_input.events == (message, parent_result, followup)
+    assert root_input.prompt is None and root_input.model == settings
+    assert root_input.tools == tools
+    assert parent_result in session.history and parent_result.tool_calls == ()
+    assert source.call_id not in session.calls
+
+
+@pytest.mark.requirement("MOD-001")
+def test_processing_local_model_requires_an_explicit_prompt(policy_session):
+    """Given local model work without a task, when preparing input, then reject it."""
+    session, source = policy_session
+    child = session.calls[source.call_id].derive(
+        ModelCallRequestEvent(session_id="session"), point="policy", key="work"
+    )
+    session = session.accept(child)
+    with pytest.raises(ValueError):
+        prepare_model_input(child, session, ())
+
+
+@pytest.mark.requirement("CAL-002", "MOD-002")
+@pytest.mark.parametrize("changes", [{"prompt": "Different work"}, {"event_id": "another-request"}])
+def test_model_preparation_cannot_substitute_a_committed_derived_request(policy_session, changes):
+    """Given derived work, when its request is substituted, then preparation rejects it."""
+    session, source = policy_session
+    child = session.calls[source.call_id].derive(
+        ModelCallRequestEvent(session_id="session", prompt="Original work"),
+        point="policy",
+        key="research",
+    )
+    session = session.accept(child)
+    with pytest.raises(ValueError):
+        prepare_model_input(replace(child, **changes), session, ())
+    assert prepare_model_input(child, session, ()).prompt == "Original work"
+
+
+@pytest.mark.requirement("MOD-002")
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "mixed-sessions",
+        "duplicate-event",
+        "missing-result",
+        "unmatched-result",
+        "missing-request",
+        "unmatched-origin",
+        "duplicate-request",
+        "duplicate-result",
+        "early-model",
+        "changed-arguments",
+        "changed-name",
+        "local-request",
+        "duplicate-model",
+        "unknown",
+    ],
+)
+def test_model_input_requires_a_complete_unambiguous_conversation(finish_model, fault):
+    """Given malformed conversation events, when preparing model input, then reject them."""
+    request = ModelCallRequestEvent(session_id="session")
+    proposed = finish_model(
+        request, tool_calls=(ModelToolCall(tool_call_id="read", name="read", arguments={}),)
+    )
+    receipt = ToolResultEvent(
+        session_id="session",
+        call_id="tool-call",
+        outcome="succeeded",
+        result="value",
+    )
+    tool = ToolCallRequestEvent(
+        session_id="session",
+        call_id=receipt.call_id,
+        name="read",
+        arguments={},
+        origin=CallOrigin(call_id=request.call_id, status="completed", point="result", key="read"),
+    )
+    message = UserInputEvent(session_id="session", content="Hello")
+    events = {
+        "mixed-sessions": (message, UserInputEvent(session_id="foreign", content="Other")),
+        "duplicate-event": (message, message),
+        "missing-result": (proposed,),
+        "unmatched-result": (receipt,),
+        "missing-request": (proposed, receipt),
+        "unmatched-origin": (
+            proposed,
+            replace(tool, origin=replace(tool.origin, call_id="another-model")),
+            receipt,
+        ),
+        "duplicate-request": (
+            proposed,
+            tool,
+            replace(tool, call_id="another-tool", event_id="another-request"),
+            receipt,
+        ),
+        "duplicate-result": (proposed, tool, receipt, replace(receipt, event_id="another-result")),
+        "early-model": (proposed, tool, finish_model(request), receipt),
+        "changed-arguments": (proposed, replace(tool, arguments={"key": "other"}), receipt),
+        "changed-name": (proposed, replace(tool, name="write"), receipt),
+        "local-request": (
+            proposed,
+            replace(tool, origin=replace(tool.origin, status="executing", point="execution")),
+            receipt,
+        ),
+        "duplicate-model": (proposed, tool, receipt, finish_model(request)),
+        "unknown": (
+            proposed,
+            ToolResponse(
+                session_id="session",
+                call_id="tool-call",
+                outcome="unknown",
+                result="Maybe",
+            ),
+        ),
+    }[fault]
+    with pytest.raises(ValueError):
+        ModelInput(events=events)
+    assert ModelInput(events=(proposed, tool, receipt)).events == (proposed, tool, receipt)
+
+
+@pytest.mark.requirement("MOD-002")
+@pytest.mark.diagram("harness/execution/call-execution.activity:before")
+def test_derived_result_and_later_input_do_not_change_fixed_model_input(
+    policy_session, start_model, finish_model
+):
+    """Given a prepared Call, when later input arrives, then its pinned input remains unchanged."""
+    session, parent = policy_session
+    prepared = prepare_model_input(parent, session, ())
+    derived = session.calls[parent.call_id].derive(
+        ModelCallRequestEvent(session_id="session", prompt="Inspect"),
+        point="policy",
+        key="inspect",
+    )
+    session = session.accept(
+        derived,
+        UserInputEvent(session_id="session", content="For the next call"),
+        start_model(derived),
+        finish_model(derived),
+    )
+    resumed = prepare_model_input(parent, session, ())
+    assert resumed == prepared
+    assert not session.calls[parent.call_id].waiting
+
+
+@pytest.mark.requirement("PRO-002", "MOD-001")
+@pytest.mark.parametrize("choices", [None, (), ("search",), ("search", "read")])
+def test_model_catalog_respects_recorded_tool_choices(make_session, choices):
+    """Given recorded tool choices, when preparing input, then only that ordered catalog is used."""
+    request = ModelCallRequestEvent(session_id="session")
+    session = make_session(request, config=SessionChoices(tools=choices))
+    tools = tuple(ToolDefinition(name=name) for name in ("read", "search"))
+    prepared = prepare_model_input(request, session, tools)
+    assert tuple(tool.name for tool in prepared.tools) == (
+        ("read", "search") if choices is None else choices
+    )

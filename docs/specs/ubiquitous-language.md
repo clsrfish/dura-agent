@@ -2,8 +2,8 @@
 
 This is the normative vocabulary and behavioral baseline for dura-agent.
 **MUST** and **MUST NOT** express required behavior. This document specifies the
-target model; behavior is verified by `tests/acceptance`, with separate architecture
-and documentation checks, not assumed from structural agreement.
+target model; behavior is verified by explicitly marked contract scenarios across
+the [test projects](../../tests/README.md), not assumed from structural agreement.
 Requirement IDs identify semantics, not an implementation or compatibility promise.
 
 The product has three boundaries: an infrastructure-independent **Harness**, a
@@ -52,10 +52,11 @@ decisions and interactions; scenarios demonstrate conformance. The
 | [Builtin Skills](extensions/builtin/skills.sequence.puml) | Explicit local catalog, progressive tool disclosure and fixed source binding |
 | [Service interaction](services/protocol/session-interaction.sequence.puml) | Authentication, resource routing, live Events and transport failures |
 | [Web browsing and inputs](clients/web/browse.sequence.puml) | Independent local client, explicit input admission/retry and page-owned authority/selection |
-| [`tests/acceptance/`](../../tests/acceptance/) | Observable Harness, Runtime, Service and installed-distribution behavior against delivery criteria |
-| [`tests/architecture/`](../../tests/architecture/) | Package dependency directions |
-| [`tests/test_workspace.py`](../../tests/test_workspace.py) | Workspace and build configuration checks |
-| [`tests/test_specification.py`](../../tests/test_specification.py) | Static checks for vocabulary, UML and requirement traceability; structural agreement is not behavioral acceptance |
+| [Test projects](../../tests/README.md) | Independent unit, integration, system and consumer acceptance projects; contract evidence is independent of level |
+| [`tests/acceptance/system/`](../../tests/acceptance/system/) | Installed-product acceptance goals: durable approval/recovery and agreement between independent clients |
+| [Dependency checks](../../tests/unittests/duraagent-workspace/test_dependencies.py) | Package dependency directions |
+| [Workspace checks](../../tests/unittests/duraagent-workspace/test_workspace.py) | Workspace and build configuration |
+| [Specification checks](../../tests/unittests/duraagent-workspace/test_specification.py) | Vocabulary, UML and requirement traceability; structural agreement is not behavioral evidence |
 
 Diagram paths express ownership; filenames express a topic and diagram type:
 `<owner>/<topic>.<class|state|activity|sequence|component>.puml`.
@@ -1428,7 +1429,7 @@ creation's invalid_request/400; incompatible saved sources map to binding_mismat
 
 ## Public behavior contracts
 
-This table binds public acceptance APIs to their model roles. Scenarios may use
+This table binds public behavioral-contract APIs to their model roles. Scenarios may use
 aliases and module-qualified imports, but not implementation-internal modules.
 Test-local data, provider/interceptor doubles and forwarding fault injectors are
 not production contracts. Concrete store selection belongs to
@@ -2133,25 +2134,27 @@ authority MUST discover saved Sessions and their durable history. Restarting onl
 the Web process does not clear an already loaded page's memory. Process acceptance
 MUST clean up its own hosts and report startup/exit failures without logging tokens.
 
-## Executable acceptance and change discipline
+## Executable contracts and change discipline
 
-### GOV-001 — Traceable acceptance criteria and supporting checks
+### GOV-001 — Traceable behavioral contracts and supporting checks
 
-Acceptance tests establish whether the delivered component or product satisfies
-the numbered behavioral requirements. They are not necessarily end-to-end or UI
-tests: a library consumer can exercise the public Harness API directly, while a
-Service consumer can use its network endpoints. Group scenarios by the capability
-being accepted, not by the internal function used to implement it.
+Behavioral contract scenarios establish conformance to the numbered requirements.
+Their purpose is independent of test level: a pure domain rule can be a unit test,
+real Runtime/storage cooperation an integration test, and an installed client
+workflow a system test. Acceptance tests establish explicit consumer acceptance
+goals against documented delivery criteria. Public APIs, requirement markers and
+multiple components alone do not make a scenario an acceptance test.
 
 Every numbered requirement MUST have independently authored evidence tagged
 `@pytest.mark.requirement("ID")`; every referenced ID must exist. Every behavioral
-requirement (outside ARC/GOV) MUST have a scenario in `tests/acceptance/`, whose
-modules carry `pytest.mark.acceptance`. Architecture and documentation references
-alone cannot satisfy behavioral acceptance. ARC requirements use dependency checks
-and, where applicable, installation or public-boundary acceptance; GOV requirements
-use documentation checks.
+requirement (outside ARC/GOV) MUST have a scenario explicitly marked
+`pytest.mark.contract`, on the module or test function, at its appropriate level.
+Architecture and documentation references alone cannot satisfy behavioral
+evidence. ARC requirements use dependency checks and, where applicable,
+installation or public-boundary contracts; GOV requirements use documentation
+checks. Structural checks MUST NOT claim the contract marker.
 
-Each acceptance scenario states the relevant precondition, consumer action and
+Each contract scenario states the relevant precondition, consumer action and
 observable outcome. Derive assertions from vocabulary, ownership and numbered
 rules, not incidental implementation behavior. Check rejected operations leave
 accepted state intact, and check restart, identity and external effects where the
@@ -2163,7 +2166,7 @@ Scenarios may adapt to a new implementation without prescribing its inheritance,
 backing fields, freezing mechanism or private layout. Construct inputs through
 public APIs; object corruption that bypasses constructors belongs to defensive
 implementation regressions. Unmodeled internal types need not have globally unique
-names. Acceptance failures remain failures: no skips, expected failures or
+names. Contract failures remain failures: no skips, expected failures or
 test-local replacement implementations. Structural checks establish dependency or
 documentation consistency, not behavior. Review definitions, guards and recovery
 branches against linked assertions, including rejections; traceability alone does
@@ -2171,24 +2174,28 @@ not establish acceptance.
 
 | Location | Evidence |
 | --- | --- |
-| `tests/acceptance/harness/` | Library-consumer acceptance using only Harness public contracts |
-| `tests/acceptance/conftest.py` | Shared Harness-only fixtures, reusable in isolated-wheel acceptance |
-| `tests/acceptance/runtime/` | Runtime, extension, repository and Service acceptance with concrete SQLite and loopback transports |
-| `tests/acceptance/runtime/conftest.py` | Concrete storage and network fixtures, unavailable to sibling suites |
-| `tests/acceptance/test_distribution.py` | Delivered wheel contents, installation, coexistence, independent use and removal |
-| `tests/architecture/` | Package-level import dependency directions |
-| `tests/test_workspace.py` | Workspace and build configuration checks |
-| `tests/test_specification.py` | Static consistency checks for vocabulary, requirements, public contracts and diagrams |
-| `tests/harness/`, `tests/services/`, `tests/clients/`, `tests/integration/` | Component and integration regressions, including defensive validation of corrupted objects |
+| `tests/unittests/<distribution>/` | Isolated modules and domain rules, including public contracts and defensive regressions |
+| `tests/integration/<owner>/` | Real component cooperation, including Runtime, extension, SQLite and transport contracts |
+| `tests/system/<owner>/` | Complete browser, process and installed-distribution flows |
+| `tests/acceptance/system/` | Explicit installed-product recovery and composed-capability acceptance goals |
+| `tests/unittests/duraagent-workspace/` | Package dependency, workspace/build and specification consistency checks |
+| `tests/_support/harness.py` | Shared pure Harness fixtures, unchanged in isolated-wheel execution |
+| `tests/_support/runtime.py` | Concrete storage/network fixtures imported only by projects that require them |
 
-Discover nested modules and fixtures recursively, identifying scenarios and
-diagrams by relative path rather than basename. The isolated Harness wheel runs
-the same pure scenarios and shared fixtures outside the checkout. Concrete
-persistence/network cases also exercise integration, but remain acceptance tests
-when their purpose is to verify delivery criteria. Implementation regressions may
-inspect private details but do not thereby become normative requirements.
-Client-only tests remain independent of Harness/Service implementation; process
-helpers live beside integration callers.
+Each kind/owner directory is an independent pytest project. The root runner
+aggregates separate pytest processes; recursive collection does not merge nested
+pytest configurations. See the [test guide](../../tests/README.md) for owner names,
+unit target mapping, fixture boundaries and commands.
+
+Discover contract evidence recursively across projects, identifying scenarios and
+diagrams by relative path rather than basename. Public-import and no-bypass
+checks include each contract's helpers, project-local fixtures and copied process
+workers. The isolated Harness wheel runs the same pure contract scenarios and
+shared fixtures outside the checkout, with no outer package fixtures or source
+imports. Implementation regressions may inspect private details but do not
+thereby become normative evidence; platform guards on non-contract process tests
+remain intact. Client-only tests remain independent of Harness/Service
+implementation. Shared process helpers use explicit support imports.
 
 Each vocabulary term must justify at least one rule, appear in a diagram as a
 class, state or explicit role, and have scenarios covering all its requirements.
@@ -2220,28 +2227,29 @@ previews. Annotations provide traceability, not generated semantics.
 
 ### Validation
 
-Use the affected suite from the evidence table for focused changes. Full validation:
+Use the affected project from the evidence table for focused changes. Full validation:
 
 ```bash
-uv run pytest
-uv run pyright
-uv run ruff format --check packages tests examples
-uv run ruff check packages tests examples
+uv run --no-sync python tools/test_projects.py
+uv run --no-sync pyright
+uv run --no-sync ruff format --check packages tests examples tools/test_projects.py
+uv run --no-sync ruff check packages tests examples tools/test_projects.py
 uv build --all-packages
 ```
 
-`pytest -m acceptance` selects behavioral and installed-product acceptance;
-`pytest -m "not acceptance"` selects the supporting checks and implementation
-regressions. Both are required for full validation. Requirement markers provide
-traceability across these suites, not a second test classification.
+All test levels are required for full validation. Within a project,
+`pytest -m contract` selects normative behavioral evidence; `-m acceptance`
+selects only consumer acceptance scenarios. Requirement markers provide
+traceability, not a test-level classification. A project with no selected cases
+keeps pytest's nonzero empty-selection result.
 State-sequence scenarios compare
 every valid prefix and replay with an independent oracle, including invalid batch
-prefixes. Distribution acceptance uses isolated installs constrained by `uv.lock`
+prefixes. Distribution system tests use isolated installs constrained by `uv.lock`
 and never invokes a model. Process-recovery regressions interrupt real workers at
 admission, staging, effects and commits, then reopen SQLite using a deterministic
 lease clock; they do not prove power-loss durability or external exactly-once effects.
 
-The `Core acceptance` workflow runs locked installation, static checks, the suite
+The `Core validation` workflow runs locked installation, static checks, every project
 and distribution builds on Python 3.12 and 3.13. Behavior changes require an explicit
 specification decision and aligned UML/scenarios; refactoring does not justify
 weakening requirements. New concepts need definitions, ownership, lifecycle and evidence.

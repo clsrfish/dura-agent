@@ -1,0 +1,29 @@
+import os
+import subprocess
+import sys
+
+
+def test_client_imports_without_core_implementations():
+    script = """
+import sys
+for module in (
+    'duraagent.harness',
+    'duraagent.harness.runtime', 'duraagent.harness.domain', 'duraagent.services.infrastructure',
+    'duraagent.harness.extensions', 'duraagent.harness.codec', 'duraagent.harness.testing',
+    'duraagent.services.application.runtime', 'duraagent.harness.bootstrap', 'litellm',
+    'duraagent.services.bootstrap', 'duraagent.services.interfaces',
+):
+    sys.modules[module] = None
+from duraagent.clients import cli
+from duraagent.clients.cli import console
+assert cli.parser().parse_args(['status', 'session']).command == 'status'
+assert callable(console.run)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env={**os.environ, "PYTHONPATH": ""},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
