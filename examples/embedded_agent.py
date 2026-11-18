@@ -1,4 +1,4 @@
-"""Opt-in GitHub Copilot conversation with a durable Session."""
+"""Embed the Harness directly, using SQLite storage and the Copilot model provider."""
 
 import argparse
 import asyncio
@@ -69,8 +69,8 @@ def main():
         help="Exact instance/vendor/model name returned by dura-agent models",
     )
     parser.add_argument("--provider-id", default="github-copilot")
-    parser.add_argument("--store", type=Path, default=Path(".local/github-copilot-example"))
-    parser.add_argument("--session", default="github-copilot-example")
+    parser.add_argument("--store", type=Path, default=Path(".local/embedded-agent-example"))
+    parser.add_argument("--session", default="embedded-agent-example")
     parser.add_argument("--message", help="Omit to submit an explicit resume without a new prompt")
     parser.add_argument("--input-id", help="Stable identity when retrying input submission")
     args = parser.parse_args()

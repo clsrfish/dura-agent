@@ -1,10 +1,11 @@
 from argparse import Namespace
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from duraagent.harness.domain import ModelResultEvent, ResumeRequestedEvent
-from examples import github_copilot
+from examples import embedded_agent
 
 
 @pytest.mark.parametrize("message", ["Hello", None])
@@ -17,7 +18,7 @@ async def test_example_runs_a_conversation_without_local_tools(
     runtime = AsyncMock()
     runtime.restore.return_value = session
     create = Mock(return_value=runtime)
-    monkeypatch.setattr(github_copilot, "create_runtime", create)
+    monkeypatch.setattr(embedded_agent, "create_runtime", create)
     args = Namespace(
         model="github-copilot/openai/model",
         provider_id="github-copilot",
@@ -27,7 +28,7 @@ async def test_example_runs_a_conversation_without_local_tools(
         input_id="input",
     )
 
-    await github_copilot.run(args)
+    await embedded_agent.run(args)
 
     configuration = create.call_args.kwargs
     assert configuration.get("extensions", ()) == ()
@@ -49,3 +50,21 @@ async def test_example_runs_a_conversation_without_local_tools(
     runtime.wait_idle.assert_awaited_once_with(session_id="demo")
     runtime.close.assert_awaited_once()
     assert capsys.readouterr() == ("Hello\n", "")
+
+
+def test_entrypoint_uses_embedded_agent_defaults(monkeypatch):
+    run = AsyncMock()
+    monkeypatch.setattr(embedded_agent, "run", run)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["embedded_agent", "--model", "github-copilot/openai/model", "--message", "Hello"],
+    )
+
+    embedded_agent.main()
+
+    run.assert_awaited_once()
+    args = run.await_args.args[0]
+    assert args.store == Path(".local/embedded-agent-example")
+    assert args.session == "embedded-agent-example"
+    assert args.provider_id == "github-copilot"
+    assert args.message == "Hello"

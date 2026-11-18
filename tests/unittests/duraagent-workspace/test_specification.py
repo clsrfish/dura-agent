@@ -8,7 +8,8 @@ import pytest
 
 from tests._support.paths import ROOT, TESTS
 
-SPEC = ROOT / "docs" / "specs" / "ubiquitous-language.md"
+SPEC = ROOT / "docs" / "ubiquitous-language.md"
+DIAGRAM_ROOT = ROOT / "docs" / "specs"
 CHECKS = TESTS / "unittests" / "duraagent-workspace"
 STRUCTURAL = tuple(
     CHECKS / name
@@ -609,9 +610,11 @@ def test_vocabulary_and_diagrams_have_requirement_aligned_behavioral_evidence():
     execution = vocabulary(text, requirements, heading="Execution mechanism")
     architecture = vocabulary(text, requirements, heading="Architecture vocabulary")
     builtin = vocabulary(text, requirements, heading="Builtin extension vocabulary")
-    files = diagrams(SPEC.parent)
+    files = diagrams(DIAGRAM_ROOT)
     links = set(re.findall(r"\]\(([^()]+\.puml)\)", text))
-    assert {name + ".puml" for name in files} == links, "Document and diagram inventory disagree"
+    assert {path.relative_to(SPEC.parent).as_posix() for path in files.values()} == links, (
+        "Document and diagram inventory disagree"
+    )
     regions = {}
     vocabularies = {
         "domain": terms,
@@ -724,7 +727,7 @@ def test_implementation_realizes_the_specified_model_surface():
     """Given the target model, when checking source, then expose missing types and members."""
     harness = ROOT / "packages/duraagent-harness/src/duraagent/harness"
     assert_code_model(
-        {name: path.read_text() for name, path in diagrams(SPEC.parent).items()},
+        {name: path.read_text() for name, path in diagrams(DIAGRAM_ROOT).items()},
         (path.read_text() for path in harness.rglob("*.py")),
     )
 
@@ -749,7 +752,7 @@ def test_only_diagram_types_require_unambiguous_source_definitions(duplicate):
 @pytest.mark.requirement("GOV-001")
 def test_diagram_annotations_preserve_the_complete_editor_preview():
     """Given diagram annotations, when an editor locates the diagram, then no content is cut off."""
-    files = diagrams(SPEC.parent)
+    files = diagrams(DIAGRAM_ROOT)
     assert files
     identities = []
     for path in files.values():

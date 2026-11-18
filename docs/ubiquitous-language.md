@@ -3,7 +3,7 @@
 This is the normative vocabulary and behavioral baseline for dura-agent.
 **MUST** and **MUST NOT** express required behavior. This document specifies the
 target model; behavior is verified by explicitly marked contract scenarios across
-the [test projects](../../tests/README.md), not assumed from structural agreement.
+the [test projects](../tests/README.md), not assumed from structural agreement.
 Requirement IDs identify semantics, not an implementation or compatibility promise.
 
 The product has three boundaries: an infrastructure-independent **Harness**, a
@@ -25,38 +25,37 @@ WEB-001–WEB-009; desktop UI is outside this baseline.
 ## Reading the specification
 
 Numbered requirements are the behavioral authority. UML explains structure,
-decisions and interactions; scenarios demonstrate conformance. The
-[CLI guide](../cli.md) covers installation and operation.
+decisions and interactions; scenarios demonstrate conformance.
 
 | Representation | Purpose |
 | --- | --- |
 | This document | Definitions, ownership, invariants and required behavior |
-| [Logical architecture](architecture/layers.component.puml) | Product ownership and abstract dependency directions, without selected implementations |
-| [Current package composition](architecture/packages.component.puml) | Distribution dependencies, concrete adapters and the local Web client |
-| [Domain entities](harness/domain/model.class.puml) | Session ownership, independent ModelCall/ToolCall and derivation relationships |
-| [Domain records](harness/domain/records.class.puml) | Session facts, reports, attempts, requests, starts and final results |
-| [Call state machine](harness/domain/call.state.puml) | Call status, derived blocking and mandatory final results |
-| [Session progression](harness/domain/session-progress.activity.puml) | Domain work selection, derivation, result recipients and conversation continuation |
-| [Derivation collaboration](harness/domain/derivation.sequence.puml) | A domain interaction: propose work, accept facts, settle local descendants and read results |
-| [Session execution](harness/execution/session-execution.activity.puml) | Drive one bounded turn using domain decisions and durable attempt accounting |
-| [Execution contracts](harness/execution/contracts.class.puml) | Execution responsibilities, durable turn/report/effect values and infrastructure port operations |
-| [Call execution](harness/execution/call-execution.activity.puml) | Apply Interceptor, execute, stage reports and commit final results |
-| [Result commitment](harness/execution/result-commit.sequence.puml) | Staging before after-interception, atomic facts plus acknowledgement, then observation |
-| [Execution recovery](harness/execution/execution-recovery.activity.puml) | Choose a re-entry point from durable evidence after interruption |
-| [Session access](harness/runtime/session-access.sequence.puml) | Creation and read-only coherent inspection, not execution |
-| [Session activation](harness/runtime/session-activation.sequence.puml) | Durable ingress, wake-up, idle retention and restart discovery |
-| [Extension contracts](harness/extensions/contracts.class.puml) | Core extension interfaces and permitted contributions |
-| [Extension composition](harness/extensions/composition.activity.puml) | Resolve, validate and assemble capabilities without executing Calls |
-| [Builtin tool approval](extensions/builtin/tool-approval.sequence.puml) | Concrete inquiry-based approval using the generic mechanisms |
-| [Builtin telemetry](extensions/builtin/telemetry.sequence.puml) | Invocation-scoped SDK spans, committed-event logs and bounded export |
-| [Builtin Skills](extensions/builtin/skills.sequence.puml) | Explicit local catalog, progressive tool disclosure and fixed source binding |
-| [Service interaction](services/protocol/session-interaction.sequence.puml) | Authentication, resource routing, live Events and transport failures |
-| [Web browsing and inputs](clients/web/browse.sequence.puml) | Independent local client, explicit input admission/retry and page-owned authority/selection |
-| [Test projects](../../tests/README.md) | Independent unit, integration, system and consumer acceptance projects; contract evidence is independent of level |
-| [`tests/acceptance/system/`](../../tests/acceptance/system/) | Installed-product acceptance goals: durable approval/recovery and agreement between independent clients |
-| [Dependency checks](../../tests/unittests/duraagent-workspace/test_dependencies.py) | Package dependency directions |
-| [Workspace checks](../../tests/unittests/duraagent-workspace/test_workspace.py) | Workspace and build configuration |
-| [Specification checks](../../tests/unittests/duraagent-workspace/test_specification.py) | Vocabulary, UML and requirement traceability; structural agreement is not behavioral evidence |
+| [Logical architecture](specs/architecture/layers.component.puml) | Product ownership and abstract dependency directions, without selected implementations |
+| [Current package composition](specs/architecture/packages.component.puml) | Distribution dependencies, concrete adapters and the local Web client |
+| [Domain entities](specs/harness/domain/model.class.puml) | Session ownership, independent ModelCall/ToolCall and derivation relationships |
+| [Domain records](specs/harness/domain/records.class.puml) | Session facts, reports, attempts, requests, starts and final results |
+| [Call state machine](specs/harness/domain/call.state.puml) | Call status, derived blocking and mandatory final results |
+| [Session progression](specs/harness/domain/session-progress.activity.puml) | Domain work selection, derivation, result recipients and conversation continuation |
+| [Derivation collaboration](specs/harness/domain/derivation.sequence.puml) | A domain interaction: propose work, accept facts, settle local descendants and read results |
+| [Session execution](specs/harness/execution/session-execution.activity.puml) | Drive one bounded turn using domain decisions and durable attempt accounting |
+| [Execution contracts](specs/harness/execution/contracts.class.puml) | Execution responsibilities, durable turn/report/effect values and infrastructure port operations |
+| [Call execution](specs/harness/execution/call-execution.activity.puml) | Apply Interceptor, execute, stage reports and commit final results |
+| [Result commitment](specs/harness/execution/result-commit.sequence.puml) | Staging before after-interception, atomic facts plus acknowledgement, then observation |
+| [Execution recovery](specs/harness/execution/execution-recovery.activity.puml) | Choose a re-entry point from durable evidence after interruption |
+| [Session access](specs/harness/runtime/session-access.sequence.puml) | Creation and read-only coherent inspection, not execution |
+| [Session activation](specs/harness/runtime/session-activation.sequence.puml) | Durable ingress, wake-up, idle retention and restart discovery |
+| [Extension contracts](specs/harness/extensions/contracts.class.puml) | Core extension interfaces and permitted contributions |
+| [Extension composition](specs/harness/extensions/composition.activity.puml) | Resolve, validate and assemble capabilities without executing Calls |
+| [Builtin tool approval](specs/extensions/builtin/tool-approval.sequence.puml) | Concrete inquiry-based approval using the generic mechanisms |
+| [Builtin telemetry](specs/extensions/builtin/telemetry.sequence.puml) | Invocation-scoped SDK spans, committed-event logs and bounded export |
+| [Builtin Skills](specs/extensions/builtin/skills.sequence.puml) | Explicit local catalog, progressive tool disclosure and fixed source binding |
+| [Service interaction](specs/services/protocol/session-interaction.sequence.puml) | Authentication, resource routing, live Events and transport failures |
+| [Web browsing and inputs](specs/clients/web/browse.sequence.puml) | Independent local client, explicit input admission/retry and page-owned authority/selection |
+| [Test projects](../tests/README.md) | Independent unit, integration, system and consumer acceptance projects; contract evidence is independent of level |
+| [`tests/acceptance/system/`](../tests/acceptance/system/) | Installed-product acceptance goals: durable approval/recovery and agreement between independent clients |
+| [Dependency checks](../tests/unittests/duraagent-workspace/test_dependencies.py) | Package dependency directions |
+| [Workspace checks](../tests/unittests/duraagent-workspace/test_workspace.py) | Workspace and build configuration |
+| [Specification checks](../tests/unittests/duraagent-workspace/test_specification.py) | Vocabulary, UML and requirement traceability; structural agreement is not behavioral evidence |
 
 Diagram paths express ownership; filenames express a topic and diagram type:
 `<owner>/<topic>.<class|state|activity|sequence|component>.puml`.
@@ -2184,7 +2183,7 @@ not establish acceptance.
 
 Each kind/owner directory is an independent pytest project. The root runner
 aggregates separate pytest processes; recursive collection does not merge nested
-pytest configurations. See the [test guide](../../tests/README.md) for owner names,
+pytest configurations. See the [test guide](../tests/README.md) for owner names,
 unit target mapping, fixture boundaries and commands.
 
 Discover contract evidence recursively across projects, identifying scenarios and
