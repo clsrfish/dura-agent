@@ -13,10 +13,11 @@ import pytest
 from duraagent.clients.cli import console
 from duraagent.harness.domain import ModelToolCall
 from duraagent.harness.extensions.api import BoundProvider, Extension, ExtensionSpec
-from duraagent.harness.runtime import ModelResponse
+from duraagent.harness.extensions.builtin import builtin
+from duraagent.harness.runtime import ModelResponse, create_runtime
 from duraagent.harness.testing import MockModelProvider
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
-from examples import arithmetic as arithmetic_extension
+from tests._support import local_tools
 from tests._support.paths import ROOT
 from tests._support.shared_runtime_example import shared_runtime
 
@@ -193,7 +194,15 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
 ):
     entered, release = asyncio.Event(), asyncio.Event()
     effects, initialized = [], []
-    initialize, add = SqliteStore.initialize, arithmetic_extension.add
+    initialize, add = SqliteStore.initialize, local_tools.add
+
+    def create_test_runtime(**kwargs):
+        return create_runtime(
+            **{
+                **kwargs,
+                "extensions": (local_tools.extension(), builtin(require_approval=("add",))),
+            }
+        )
 
     async def initialize_store(store):
         initialized.append(store.path)
@@ -206,7 +215,8 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
         return await add(arguments, session_id=session_id, call_id=call_id)
 
     monkeypatch.setattr(SqliteStore, "initialize", initialize_store)
-    monkeypatch.setattr(arithmetic_extension, "add", controlled_add)
+    monkeypatch.setattr(local_tools, "add", controlled_add)
+    monkeypatch.setattr(shared_runtime, "create_runtime", create_test_runtime)
     providers = [
         MockModelProvider(
             [
@@ -334,3 +344,4 @@ async def test_provider_failure_over_http_keeps_console_and_host_available(
     assert inspected == await connections["left"].status(session_id="same")
     assert inspected["calls"] == []
     assert len(provider.requests) == 1
+    assert tuple(tool.name for tool in provider.requests[0].tools) == ("inquire",)

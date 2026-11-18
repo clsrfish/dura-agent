@@ -1,4 +1,4 @@
-"""Opt-in GitHub Copilot example with a durable Session and one local tool."""
+"""Opt-in GitHub Copilot conversation with a durable Session."""
 
 import argparse
 import asyncio
@@ -16,14 +16,12 @@ from duraagent.harness.extensions.api import ExtensionRegistry
 from duraagent.harness.extensions.github_copilot import register
 from duraagent.harness.runtime import create_runtime
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
-from examples.arithmetic import arithmetic
 
 
 async def run(args):
     choices = SessionChoices(
         model=ModelSettings(name=args.model),
-        system_prompt="Use the add tool for addition, then explain the result briefly.",
-        tools=("add",),
+        system_prompt="Answer briefly.",
     )
     store = SqliteStore(location=args.store, now=lambda: datetime.now(UTC))
     registry = ExtensionRegistry()
@@ -32,7 +30,6 @@ async def run(args):
         default_session_config=choices,
         store=store,
         tool_executions=store,
-        extensions=(arithmetic(),),
         extension_registry=registry,
         extension_specs=(
             replace(declaration, config={"instances": [{"provider_id": args.provider_id}]}),

@@ -13,7 +13,7 @@ from duraagent.harness.domain import ModelToolCall, ToolResultEvent
 from duraagent.harness.extensions.builtin import register
 from duraagent.harness.extensions.github_copilot._provider import GitHubCopilotProvider
 from duraagent.harness.runtime import ModelResponse
-from examples import arithmetic as arithmetic_extension
+from tests._support import local_tools
 from tests._support.service_harness import main
 
 
@@ -50,7 +50,7 @@ def run() -> int:
             ),
         )
 
-    original_add = arithmetic_extension.add
+    original_add = local_tools.add
 
     async def add(arguments, *, session_id, call_id):
         record("tool", left=arguments.left, right=arguments.right)
@@ -61,7 +61,7 @@ def run() -> int:
 
     with (
         patch.object(GitHubCopilotProvider, "complete", complete),
-        patch.object(arithmetic_extension, "add", add),
+        patch.object(local_tools, "add", add),
         patch.object(httpx.Client, "send", no_network),
         patch.object(httpx.AsyncClient, "send", no_network),
     ):

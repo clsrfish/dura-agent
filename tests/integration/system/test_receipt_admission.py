@@ -22,19 +22,19 @@ from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.application.runtime import RuntimeEndpoint
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from duraagent.services.protocol import RequestError
-from examples import arithmetic as arithmetic_extension
+from tests._support import local_tools
 
 
 @pytest.fixture
 async def waiting(tmp_path, monkeypatch):
     effects = []
-    add = arithmetic_extension.add
+    add = local_tools.add
 
     async def counted_add(arguments, *, session_id, call_id):
         effects.append((arguments.left, arguments.right))
         return await add(arguments, session_id=session_id, call_id=call_id)
 
-    monkeypatch.setattr(arithmetic_extension, "add", counted_add)
+    monkeypatch.setattr(local_tools, "add", counted_add)
     store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
     provider = MockModelProvider(
         [
@@ -55,7 +55,7 @@ async def waiting(tmp_path, monkeypatch):
         store=store,
         tool_executions=store,
         extensions=(
-            arithmetic_extension.arithmetic(),
+            local_tools.extension(),
             builtin(require_approval=("add",)),
             provider.extension(),
         ),

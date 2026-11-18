@@ -61,8 +61,6 @@ to require approval; `builtin()` alone provides inquiry.
 If Session tool choices are explicit, include `inquire` as well as approved
 tools. See the [builtin guide](../packages/duraagent-harness-extensions-builtin/README.md)
 for its configuration and host interaction.
-The addition tool used by repository examples and integration tests lives in
-`examples/arithmetic.py`; it is not an independently distributed package.
 
 Check independent installation, the isolated Harness contracts and extension removal:
 
@@ -748,7 +746,7 @@ uv run python -m examples.shared_runtime \
 
 This example owns a loopback Service on an ephemeral port and a console in the
 same process. They still communicate over real HTTP with a private generated
-host token. Each instance has the approval-gated arithmetic example mounted:
+host token. Each instance provides the Copilot model extension and builtin inquiry:
 
 ```text
 runtimes
@@ -756,10 +754,9 @@ left models
 left create demo --model github-copilot/openai/<your-chat-model>
 right create demo --model github-copilot/openai/<your-chat-model>
 left sessions
-left send demo "Use add to calculate 2 + 3" --input-id first
+left send demo "Hello" --input-id first
 left status demo
 right status demo
-left receipt demo <inquiry-call-id> '{"answer":true}'
 left history demo
 quit
 ```
@@ -771,7 +768,8 @@ Session state before retrying a mutation whose outcome is uncertain. The Service
 logs the underlying exception.
 `terminal_commands()` supplies cancellable POSIX pipe input or a
 redirected file; other hosts can supply their own asynchronous command stream.
-After sending, inspect for a started `inquire` Call before submitting its receipt.
+If the model asks a question through `inquire`, inspect the started Call and use
+`left receipt demo <inquiry-call-id> '{"answer":"your answer"}'` to reply.
 Do not immediately quit if this example's host should keep executing.
 The example chooses to close its owned Service when its console exits. This
 composition choice does not make ordinary Client connections own the Service.

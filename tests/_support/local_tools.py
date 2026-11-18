@@ -1,4 +1,4 @@
-"""Local tool fixture shared by examples and integration tests."""
+"""Test-only local tool for execution, approval and recovery scenarios."""
 
 from dataclasses import dataclass
 
@@ -18,22 +18,22 @@ class AddArguments:
 
 
 @dataclass(frozen=True)
-class ArithmeticConfig:
+class LocalToolsConfig:
     pass
 
 
 def register(registry: ExtensionRegistry) -> ExtensionSpec:
-    registry.register("arithmetic", "1", ArithmeticConfig, lambda config: arithmetic())
-    return ExtensionSpec(id="arithmetic", version="1")
+    registry.register("test-local-tools", "1", LocalToolsConfig, lambda config: extension())
+    return ExtensionSpec(id="test-local-tools", version="1")
 
 
 async def add(arguments: AddArguments, *, session_id: str, call_id: str) -> int:
     return arguments.left + arguments.right
 
 
-def arithmetic() -> Extension:
+def extension() -> Extension:
     return Extension(
-        id="arithmetic",
+        id="test-local-tools",
         version="1",
         tools=(
             BoundTool(

@@ -11,7 +11,7 @@ from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.application.runtime import RuntimeEndpoint
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from duraagent.services.protocol import RequestError
-from examples import arithmetic as arithmetic_extension
+from tests._support import local_tools
 
 
 @pytest.mark.parametrize("shared_runtime", [True, False])
@@ -35,7 +35,7 @@ async def test_concurrent_client_creation_has_one_winner(
             store=peer_store,
             tool_executions=peer_store,
             extensions=(
-                arithmetic_extension.arithmetic(),
+                local_tools.extension(),
                 MockModelProvider([]).extension(),
             ),
             default_session_config=SessionChoices(model=MOCK_MODEL),

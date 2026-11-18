@@ -20,7 +20,6 @@ from duraagent.harness.extensions.github_copilot import register
 from duraagent.harness.runtime import RunLeaseLostError, Runtime, create_runtime
 from duraagent.services.bootstrap import create_app
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
-from examples.arithmetic import arithmetic
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +33,7 @@ async def create_runtimes(locations: Mapping[str, Path]) -> dict[str, Runtime]:
         runtime = create_runtime(
             store=store,
             tool_executions=store,
-            extensions=(arithmetic(), builtin(require_approval=("add",))),
+            extensions=(builtin(),),
             extension_registry=registry,
             extension_specs=(declaration,),
         )

@@ -18,7 +18,7 @@ from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import Await, Continue, ModelResponse, create_runtime
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
-from examples.arithmetic import arithmetic
+from tests._support import local_tools
 
 
 def response(content="", *, tool=False):
@@ -74,7 +74,7 @@ async def test_wrapper_points_keep_same_keys_and_results_independent_across_rest
         version="1",
         **{f"{family}_call": CallContributions(wrappers=(wrapper(0), wrapper(1)))},
     )
-    extensions = (arithmetic(), checks)
+    extensions = (local_tools.extension(), checks)
     scripted = [response("result-0"), response("result-1"), response("done")]
     if family == "tool":
         scripted.insert(0, response(tool=True))
@@ -240,7 +240,7 @@ async def test_approval_works_with_an_explicit_inquiry_capability_selection(tmp_
         store=store,
         tool_executions=store,
         extensions=(
-            arithmetic(),
+            local_tools.extension(),
             builtin(require_approval=("add",)),
             provider.extension(),
         ),

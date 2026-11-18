@@ -35,7 +35,7 @@ def application(tmp_path):
                 "--store",
                 str(store.path.parent),
                 "--extension",
-                "examples.arithmetic:register",
+                "tests._support.local_tools:register",
                 "--extension",
                 factory,
                 *arguments,

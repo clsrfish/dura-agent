@@ -20,7 +20,7 @@ from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.application.runtime import RuntimeEndpoint
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from duraagent.services.protocol import CreateSessionInput, RequestError, SendMessageInput
-from examples import arithmetic as arithmetic_extension
+from tests._support import local_tools
 
 
 @pytest.fixture
@@ -126,7 +126,7 @@ async def test_binding_mismatch_does_not_prevent_inspection_or_admit_input(core)
             store=store,
             tool_executions=store,
             extensions=(
-                arithmetic_extension.arithmetic(),
+                local_tools.extension(),
                 MockModelProvider([]).extension(),
             ),
             default_session_config=SessionChoices(model=MOCK_MODEL),
@@ -312,7 +312,7 @@ async def test_runtime_endpoint_returns_detached_json_data(tmp_path):
         store=store,
         tool_executions=store,
         extensions=(
-            arithmetic_extension.arithmetic(),
+            local_tools.extension(),
             builtin(require_approval=("add",)),
             provider.extension(),
         ),
