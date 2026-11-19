@@ -1,5 +1,3 @@
-"""Tests for entities.py."""
-
 from contextlib import suppress
 from dataclasses import replace
 from datetime import timedelta

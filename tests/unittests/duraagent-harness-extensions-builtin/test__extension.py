@@ -1,5 +1,3 @@
-"""Tests for _extension.py."""
-
 import pytest
 
 from duraagent.harness.extensions.builtin import builtin

@@ -1,5 +1,3 @@
-"""Tests for events.py."""
-
 from dataclasses import replace
 from datetime import timedelta
 

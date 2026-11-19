@@ -1,5 +1,3 @@
-"""Tests for _sdk.py."""
-
 import asyncio
 import gc
 import json

@@ -1,5 +1,3 @@
-"""Tests for _composition.py."""
-
 from dataclasses import replace
 
 import pytest

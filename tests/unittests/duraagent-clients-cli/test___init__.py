@@ -1,5 +1,3 @@
-"""Tests for __init__.py."""
-
 import argparse
 import json
 import logging

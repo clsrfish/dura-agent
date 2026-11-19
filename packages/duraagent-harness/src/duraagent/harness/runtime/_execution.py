@@ -90,8 +90,7 @@ async def _invoke(
             async def call_next(proposed: object) -> object:
                 if not json_equal(proposed, baseline):
                     raise ValueError("Wrapper changed fixed invocation input")
-                result = await step(index + 1, proposed)
-                return result
+                return await step(index + 1, proposed)
 
             result = await wrappers[index][1](current, call_next)
         if not json_equal(current, baseline):

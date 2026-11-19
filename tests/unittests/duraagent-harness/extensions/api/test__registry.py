@@ -1,5 +1,3 @@
-"""Tests for _registry.py."""
-
 import asyncio
 from dataclasses import dataclass, field, replace
 

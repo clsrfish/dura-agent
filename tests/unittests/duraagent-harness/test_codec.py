@@ -1,5 +1,3 @@
-"""Tests for codec.py."""
-
 import json
 from dataclasses import replace
 

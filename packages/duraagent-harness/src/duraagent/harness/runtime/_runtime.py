@@ -454,7 +454,7 @@ def create_runtime_for_profile(
     extension_registry: ExtensionRegistry | None = None,
 ) -> Runtime:
     profile = revalidated(profile)
-    runtime = create_runtime(
+    return create_runtime(
         store=store,
         tool_executions=tool_executions,
         extensions=extensions,
@@ -464,4 +464,3 @@ def create_runtime_for_profile(
             system_prompt=profile.system_prompt, model=profile.model, tools=profile.tools
         ),
     )
-    return runtime

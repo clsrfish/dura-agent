@@ -10,7 +10,7 @@ from tests._support.paths import ROOT
 @pytest.mark.requirement("ARC-004")
 @pytest.mark.diagram("architecture/packages.component:dependencies")
 def test_workspace_is_virtual_and_resolves_independent_distribution_members():
-    """Given the uv workspace, when resolving members, then each has independent metadata."""
+    """Check that each uv workspace member declares its own package metadata."""
     manifest = tomllib.loads((ROOT / "pyproject.toml").read_text())
     settings = manifest["tool"]["uv"]
     assert settings["package"] is False

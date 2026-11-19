@@ -50,7 +50,7 @@ async def terminal_commands() -> AsyncGenerator[str, None]:
 
 
 async def run(connections: Mapping[str, Connection], commands: AsyncIterable[str]) -> None:
-    """Consume commands without constructing, initializing or stopping any Runtime."""
+    """Run commands against named connections; their lifetimes belong to the caller."""
     if not connections:
         raise ValueError("The console requires at least one Runtime endpoint")
     parser = cli.parser()

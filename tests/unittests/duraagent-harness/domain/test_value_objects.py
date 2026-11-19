@@ -1,5 +1,3 @@
-"""Tests for value_objects.py."""
-
 from dataclasses import replace
 from datetime import timedelta
 

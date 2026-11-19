@@ -1,5 +1,3 @@
-"""Tests for _contracts.py."""
-
 from dataclasses import replace
 
 import pytest

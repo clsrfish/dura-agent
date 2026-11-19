@@ -1,5 +1,3 @@
-"""Tests for _validation.py."""
-
 from dataclasses import replace
 from urllib import request as urllib_request
 

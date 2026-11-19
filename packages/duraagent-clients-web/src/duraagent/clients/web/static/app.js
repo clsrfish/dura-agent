@@ -670,8 +670,8 @@ function loadDetails(request, retries = 0) {
       current.buffer = [];
       current.events = events;
       renderDetails(snapshot, events, parameters.session);
-      status(events.length ? "ready" : "empty", "Loaded Session resource and ordered history. Observation is read-only.");
-      streamStatus("live", "History caught up; receiving new facts. Connection state is not Call execution state.");
+      status(events.length ? "ready" : "empty", "Loaded Session resource and history.");
+      streamStatus("live", "History caught up; receiving updates.");
       if (current.resourceDirty) scheduleResource();
     } catch (error) {
       if (active()) failure(error, error.state === "unavailable");

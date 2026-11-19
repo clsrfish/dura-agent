@@ -1,5 +1,3 @@
-"""Tests for _providers.py."""
-
 import asyncio
 from unittest.mock import Mock
 

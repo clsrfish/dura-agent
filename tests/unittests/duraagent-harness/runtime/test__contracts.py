@@ -1,5 +1,3 @@
-"""Tests for _contracts.py."""
-
 from itertools import product
 
 import pytest

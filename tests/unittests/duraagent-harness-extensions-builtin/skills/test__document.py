@@ -1,5 +1,3 @@
-"""Tests for _document.py."""
-
 import json
 from dataclasses import asdict
 

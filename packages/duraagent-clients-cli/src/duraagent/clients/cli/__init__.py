@@ -1,4 +1,4 @@
-"""Command-line input/output through client connections to Service operations."""
+"""Connect to a DuraAgent Service from the command line."""
 
 from __future__ import annotations
 
@@ -70,7 +70,7 @@ def parser() -> argparse.ArgumentParser:
         "--extension-config",
         default=argparse.SUPPRESS,
         type=_json_value,
-        help='Session overrides as JSON, e.g. {"builtin":{"require_approval":["add"]}}',
+        help='Session overrides as JSON, e.g. {"builtin":{"require_approval":[]}}',
     )
     send = commands.add_parser("send", help="Durably admit a message without waiting for execution")
     send.add_argument("session")
@@ -78,14 +78,14 @@ def parser() -> argparse.ArgumentParser:
     send.add_argument("--input-id", help="Stable identity for idempotent submission")
     for name, help_text in (
         ("resume", "Continue existing work without submitting a new message"),
-        ("status", "Inspect configuration, current Calls and pending input dispositions"),
+        ("status", "View Session configuration, Calls and pending inputs"),
         ("history", "Read accepted Event history"),
     ):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("session")
         if name == "resume":
             command.add_argument("--input-id", help="Stable identity for idempotent resume")
-    receipt = commands.add_parser("receipt", help="Submit a result for an external Call start")
+    receipt = commands.add_parser("receipt", help="Submit an external tool result")
     receipt.add_argument("session")
     receipt.add_argument("call_id")
     receipt.add_argument(
@@ -100,7 +100,7 @@ def _print(value: object) -> None:
 
 
 async def execute(args: argparse.Namespace, connection: Connection) -> int:
-    """Use a selected protocol endpoint; no core ownership or permanent binding."""
+    """Run one command through the supplied connection."""
     if args.command == "models":
         _print(await connection.models())
         return 0

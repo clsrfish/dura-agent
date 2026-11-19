@@ -1,5 +1,3 @@
-"""Tests for _model_input.py."""
-
 from dataclasses import replace
 
 import pytest

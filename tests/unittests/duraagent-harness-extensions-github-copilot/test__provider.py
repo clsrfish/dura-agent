@@ -1,5 +1,3 @@
-"""Tests for _provider.py."""
-
 import asyncio
 import json
 from copy import deepcopy

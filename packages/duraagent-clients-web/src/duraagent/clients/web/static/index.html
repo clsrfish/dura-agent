@@ -9,7 +9,7 @@
 </head>
 <body>
   <header>
-    <div><h1>DuraAgent <span>Sessions</span></h1><p>Create Sessions, submit inputs and inspect their complete history.</p></div>
+    <div><h1>DuraAgent <span>Sessions</span></h1><p>Send messages and follow Session history.</p></div>
     <span class="badge">Local client</span>
   </header>
   <main>
@@ -24,7 +24,7 @@
       <p class="hint">Token stays in this page's memory only. Disconnect or reload to clear it. Use only a trusted local Web host.</p>
     </section>
     <p id="status" role="status" aria-live="polite" data-state="disconnected">Disconnected. Enter a Service token.</p>
-    <p class="hint">Writes are not cancelled by switching or disconnecting. Unresolved requests and drafts stay only in this page's memory; reconnect and select the original target to inspect or retry them. Reload discards them.</p>
+    <p class="hint">Switching Sessions or disconnecting does not cancel submitted requests. Reconnect to the original Session to check or retry them. Reloading clears drafts and retry details.</p>
     <div class="layout">
       <aside aria-label="Resource selection">
         <label for="runtime">Runtime</label>
@@ -32,7 +32,7 @@
         <label for="session">Saved Session</label>
         <select id="session" disabled><option value="">Select a Session</option></select>
         <button id="refresh" type="button" disabled>Refresh</button>
-        <p class="hint">Refresh reloads the directory and selected resources. It never starts or resumes work.</p>
+        <p class="hint">Refresh updates the Session list and view without starting or resuming work.</p>
         <p id="stream-status" aria-live="polite" data-state="stopped">stopped: Select a Session to observe new facts.</p>
         <button id="reconnect" type="button" disabled>Reconnect observation</button>
         <button id="stop-stream" type="button" disabled>Stop observation</button>
@@ -46,13 +46,13 @@
             <select id="model" required disabled></select>
             <label for="system-prompt">System prompt</label>
             <textarea id="system-prompt" rows="3"></textarea>
-            <p class="hint">Leave untouched to inherit the global prompt. Clearing an edited prompt explicitly selects an empty prompt.</p>
+            <p class="hint">Leave untouched to use the global prompt. Clear an edited prompt to use an empty one.</p>
             <label for="reasoning">Reasoning effort (optional)</label>
             <input id="reasoning">
-            <p class="hint">Leave untouched to inherit the global effort; enter null to clear it.</p>
+            <p class="hint">Leave untouched to use the global setting; enter null to clear it.</p>
             <label for="configuration-overrides">Configuration overrides (JSON)</label>
             <textarea id="configuration-overrides" rows="4" spellcheck="false"></textarea>
-            <p class="hint">Optional fields: extension_config, tools, max_operations_per_run, context_window_tokens, system_prompt, reasoning_effort. For example: {"extension_config":{"builtin":{"require_approval":["add"]}}}. Values are saved in Session history; never enter credentials.</p>
+            <p class="hint">Fields: extension_config, tools, max_operations_per_run, context_window_tokens, system_prompt, reasoning_effort. Example: {"extension_config":{"builtin":{"require_approval":[]}}}. Settings are saved in history; never enter credentials.</p>
             <button id="create" type="submit">Create Session</button>
           </form>
           <p id="create-status" aria-live="polite"></p>
@@ -74,25 +74,25 @@
               <button id="resume" type="button">Resume</button>
             </div>
           </form>
-          <p class="hint">A receipt confirms admission, not execution completion. Resume is explicit; reaching a turn limit never resumes automatically.</p>
+          <p class="hint">An accepted input may still be running. Use Resume to continue after a turn limit.</p>
           <p id="input-status" aria-live="polite"></p>
           <pre id="input-payload" hidden></pre>
           <button id="retry-input" type="button" hidden>Retry original input</button>
           <button id="edit-input" type="button" hidden>Edit as new input</button>
-          <p id="new-input-warning" class="hint" hidden>A new input uses a new ID and may duplicate an earlier uncertain input. Retry original input instead to preserve its identity.</p>
+          <p id="new-input-warning" class="hint" hidden>A new input gets a new ID and may repeat work already accepted. Use Retry original input to keep the same ID.</p>
         </section>
         <section id="inquiry-panel" hidden aria-label="Inquiry answers">
           <h3>Inquiry answers</h3>
-          <p class="hint">Answer the inquiry Call, never its parent. Text mode sends a string; JSON mode can send boolean true or false. Only the Service's builtin approval rule decides whether a guarded tool runs.</p>
+          <p class="hint">These answers go to the inquiry, not its parent Call. Use Text for strings or JSON for values such as true and false. The Service applies tool approval rules.</p>
           <p id="inquiry-notice"></p>
           <div id="inquiries"></div>
         </section>
         <div id="resource" hidden>
           <h3>Session resource</h3>
-          <p>Public configuration, version, metadata, pending inputs and current-work Calls.</p>
+          <p>Configuration, version, metadata, pending inputs and current Calls.</p>
           <pre id="snapshot"></pre>
           <h3>History <span id="count"></span></h3>
-          <p class="hint">Ordered by accepted position. Resource and history are separate reads, not an atomic pair.</p>
+          <p class="hint">Events appear in accepted order. The Session resource and history are fetched separately and may reflect different moments.</p>
           <ol id="history"></ol>
         </div>
       </section>

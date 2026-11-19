@@ -1,5 +1,3 @@
-"""Tests for __init__.py."""
-
 from dataclasses import asdict
 
 import pytest

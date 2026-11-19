@@ -1,5 +1,3 @@
-"""Tests for _config.py."""
-
 from dataclasses import replace
 
 import pytest

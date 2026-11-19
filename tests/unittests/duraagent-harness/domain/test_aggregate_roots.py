@@ -1,5 +1,3 @@
-"""Tests for aggregate_roots.py."""
-
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace

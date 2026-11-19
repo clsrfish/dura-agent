@@ -464,7 +464,7 @@ def assert_public_imports(tree, declarations):
 
 @pytest.mark.requirement("GOV-001")
 def test_requirements_have_evidence_and_behavior_requires_acceptance():
-    """Given requirements, when tracing evidence, then structural checks cannot replace behavior."""
+    """Require behavioral evidence for each behavior requirement, beyond structural checks."""
     declared = re.findall(r"^### ([A-Z]+-\d{3})\b", SPEC.read_text(), re.MULTILINE)
     assert declared and len(declared) == len(set(declared)), "Requirement IDs must be unique"
     assert_requirement_coverage(set(declared), evidence())
@@ -472,7 +472,7 @@ def test_requirements_have_evidence_and_behavior_requires_acceptance():
 
 @pytest.mark.requirement("GOV-001")
 def test_standalone_checks_do_not_collect_unrelated_root_tests(tmp_path):
-    """Given a standalone check, when collecting evidence, then ignore unrelated root tests."""
+    """Collect evidence from the selected check without collecting unrelated root tests."""
     check = tmp_path / "test_specification.py"
     check.write_text(
         "import pytest\n"
@@ -496,7 +496,7 @@ def test_standalone_checks_do_not_collect_unrelated_root_tests(tmp_path):
     ],
 )
 def test_structural_requirement_links_cannot_substitute_for_behavioral_acceptance(path):
-    """Given only a structural reference, when a behavior needs acceptance, then report the gap."""
+    """Report missing behavioral evidence when only structural checks reference a requirement."""
     cases = {f"{path}::test_check": {"requirement": {"SES-001"}}}
     with pytest.raises(AssertionError, match="Missing behavioral acceptance"):
         assert_requirement_coverage({"SES-001"}, cases)
@@ -511,7 +511,7 @@ def test_structural_requirement_links_cannot_substitute_for_behavioral_acceptanc
 @pytest.mark.parametrize("kind", ["unittests", "integration", "system", "acceptance"])
 @pytest.mark.parametrize("contract", [False, True])
 def test_contract_evidence_depends_on_explicit_purpose_not_directory(tmp_path, kind, contract):
-    """Given any test level, when evidence is classified, then only a contract marker counts."""
+    """Classify behavior evidence by its contract marker, independently of test level."""
     directory = tmp_path / kind / "owner"
     directory.mkdir(parents=True)
     marker = "pytestmark = pytest.mark.contract\n" if contract else ""
@@ -540,7 +540,7 @@ def test_contract_evidence_depends_on_explicit_purpose_not_directory(tmp_path, k
     ],
 )
 def test_contract_guards_follow_fixture_helpers_and_copied_workers(tmp_path, source):
-    """Given extracted or copied support, when contracts are checked, then retain all guards."""
+    """Apply contract checks to extracted helpers and copied worker code."""
     project = tmp_path / "unittests" / "owner"
     project.mkdir(parents=True)
     (project / "pytest.ini").write_text("[pytest]\n")
@@ -569,7 +569,7 @@ def test_contract_guards_follow_fixture_helpers_and_copied_workers(tmp_path, sou
 
 @pytest.mark.requirement("GOV-001")
 def test_contract_marker_must_describe_the_scenario_not_a_parameter_or_string():
-    """Given marker-like input data, when discovering contracts, then do not invent evidence."""
+    """Ignore contract-marker text in parameters and strings during evidence discovery."""
     tree = ast.parse(
         "import pytest\n"
         "text = 'pytest.mark.contract'\n"
@@ -591,7 +591,7 @@ def test_contract_marker_must_describe_the_scenario_not_a_parameter_or_string():
 def test_structural_evidence_still_requires_complete_valid_requirement_links(
     requirements, references, error
 ):
-    """Given structural criteria, when tracing them, then retain missing and unknown ID checks."""
+    """Reject missing and unknown requirement references in structural evidence."""
     cases = {"unittests/duraagent-workspace/test_check.py::test_check": {"requirement": references}}
     if error is None:
         assert_requirement_coverage(requirements, cases)
@@ -602,7 +602,7 @@ def test_structural_evidence_still_requires_complete_valid_requirement_links(
 
 @pytest.mark.requirement("GOV-001")
 def test_vocabulary_and_diagrams_have_requirement_aligned_behavioral_evidence():
-    """Given three independent representations, when linked, then names and evidence agree."""
+    """Check that vocabulary, UML and scenario references agree."""
     text = SPEC.read_text()
     requirements = set(re.findall(r"^### ([A-Z]+-\d{3})\b", text, re.MULTILINE))
     terms = vocabulary(text, requirements)
@@ -724,7 +724,7 @@ def assert_code_model(sources, code_sources):
 
 @pytest.mark.requirement("GOV-001")
 def test_implementation_realizes_the_specified_model_surface():
-    """Given the target model, when checking source, then expose missing types and members."""
+    """Report specified model types and members missing from the implementation."""
     harness = ROOT / "packages/duraagent-harness/src/duraagent/harness"
     assert_code_model(
         {name: path.read_text() for name, path in diagrams(DIAGRAM_ROOT).items()},
@@ -735,7 +735,7 @@ def test_implementation_realizes_the_specified_model_surface():
 @pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize("duplicate", ["Helper", "Session"])
 def test_only_diagram_types_require_unambiguous_source_definitions(duplicate):
-    """Given repeated class names, when linking a diagram, then unrelated helpers do not matter."""
+    """Require unique definitions for modeled types while allowing repeated helper names."""
     sources = {"harness/domain/model.class": "class Session {\naccept(): Session\n}\n"}
     code = [
         "class Session:\n    def accept(self): pass\n",
@@ -751,7 +751,7 @@ def test_only_diagram_types_require_unambiguous_source_definitions(duplicate):
 
 @pytest.mark.requirement("GOV-001")
 def test_diagram_annotations_preserve_the_complete_editor_preview():
-    """Given diagram annotations, when an editor locates the diagram, then no content is cut off."""
+    """Ensure annotation text cannot truncate an editor's PlantUML preview."""
     files = diagrams(DIAGRAM_ROOT)
     assert files
     identities = []
@@ -763,7 +763,7 @@ def test_diagram_annotations_preserve_the_complete_editor_preview():
 
 @pytest.mark.requirement("GOV-001")
 def test_nested_diagrams_with_matching_basenames_keep_distinct_anchors(tmp_path):
-    """Given matching diagram basenames, when discovered recursively, then retain both owners."""
+    """Keep distinct diagram identities for matching filenames in different directories."""
     source = (
         "@startuml example\n"
         "' @contract relationship SES-001\n"
@@ -794,7 +794,7 @@ def test_nested_diagrams_with_matching_basenames_keep_distinct_anchors(tmp_path)
     "concrete", ["Inquiry tool", "Tool approval", "SQLite", "Copilot", "builtin"]
 )
 def test_core_diagrams_cannot_embed_concrete_capabilities(concrete):
-    """Given an implementation detail in a core view, when validating scope, then reject it."""
+    """Reject concrete implementation details in core diagram views."""
     with pytest.raises(AssertionError, match="Concrete capability"):
         assert_diagram_scope("harness/execution/call-execution.activity", f":Use {concrete};")
 
@@ -802,7 +802,7 @@ def test_core_diagrams_cannot_embed_concrete_capabilities(concrete):
 @pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize("name", ["harness-call-progress", "harness/runtime/call-progress"])
 def test_diagram_names_require_ownership_and_type(name):
-    """Given an ambiguous diagram name, when validating its path, then require owner and type."""
+    """Require diagram paths to identify their owner and notation type."""
     with pytest.raises(AssertionError, match="Diagram needs"):
         assert_diagram_scope(name, "")
 
@@ -819,7 +819,7 @@ def test_diagram_names_require_ownership_and_type(name):
     ],
 )
 def test_harness_views_have_explicit_responsibility_owners(name):
-    """Given execution under runtime or an unknown owner, when checking scope, then reject it."""
+    """Reject execution diagrams under runtime and diagrams under unknown owners."""
     with pytest.raises(AssertionError, match=r"execution belongs|Unknown Harness responsibility"):
         assert_diagram_scope(name, "")
 
@@ -838,7 +838,7 @@ def test_harness_views_have_explicit_responsibility_owners(name):
     ],
 )
 def test_diagram_requirements_preserve_domain_and_coordination_boundaries(name, requirement):
-    """Given a misplaced responsibility, when tracing its requirements, then reject the diagram."""
+    """Reject diagrams whose requirements belong to another responsibility."""
     with pytest.raises(AssertionError, match=r"pure domain behavior|must delegate"):
         assert_requirement_ownership(name, {"region": {requirement}})
 
@@ -854,7 +854,7 @@ def test_diagram_requirements_preserve_domain_and_coordination_boundaries(name, 
     ],
 )
 def test_diagram_type_suffix_matches_its_notation(kind, notation, source):
-    """Given a typed diagram name, when its notation differs, then reject the mislabeled view."""
+    """Reject a diagram whose notation differs from its filename's type suffix."""
     if kind == notation:
         assert_diagram_type(f"harness/domain/example.{kind}", source)
     else:
@@ -882,7 +882,7 @@ def test_diagram_type_suffix_matches_its_notation(kind, notation, source):
     ],
 )
 def test_behavioral_views_reuse_declared_model_members(reference, error):
-    """Given structural members, when behavior references drift, then reject the mismatched view."""
+    """Reject behavioral references that disagree with declared structural members."""
     model = model_members(
         {
             "harness/domain/model.class": (
@@ -915,7 +915,7 @@ def test_behavioral_views_reuse_declared_model_members(reference, error):
     [":Select eligible work;", '\' ""ModelCall.request""\n:Select eligible work;'],
 )
 def test_activity_regions_can_describe_behavior_without_code_references(body):
-    """Given a prose activity, when checking references, then no code member is required."""
+    """Allow prose-only activities without code-member references."""
     model = model_members(
         {"harness/domain/model.class": "class ModelCall {\nrequest: ModelCallRequestEvent\n}"}
     )
@@ -932,14 +932,14 @@ def test_activity_regions_can_describe_behavior_without_code_references(body):
     ],
 )
 def test_model_members_have_one_structural_definition(source, error):
-    """Given duplicate structural definitions, when views are linked, then reject ambiguity."""
+    """Reject duplicate structural definitions across diagram views."""
     with pytest.raises(AssertionError, match=error):
         model_members({"harness/domain/model.class": source})
 
 
 @pytest.mark.requirement("GOV-001")
 def test_execution_members_cannot_leak_into_domain_behavior():
-    """Given an execution port, when used as a domain action, then reject the ownership leak."""
+    """Reject domain actions that reference execution-port members."""
     model = model_members(
         {"harness/execution/contracts.class": "class RuntimeStore {\nappend(events): void\n}"}
     )
@@ -952,7 +952,7 @@ def test_execution_members_cannot_leak_into_domain_behavior():
 
 @pytest.mark.requirement("GOV-001")
 def test_builtin_capabilities_are_not_core_extension_interfaces():
-    """Given a builtin capability in a core contract view, when cross-checked, then reject it."""
+    """Reject builtin capabilities in core contract views."""
     with pytest.raises(AssertionError, match="undefined vocabulary term"):
         diagram_regions(
             "harness/extensions/contracts.class",
@@ -973,7 +973,7 @@ def test_builtin_capabilities_are_not_core_extension_interfaces():
     ["' @endcontract", "' @ENDCONTRACT", "' @startcontract", "' prefix @StartContract"],
 )
 def test_preview_boundary_collisions_in_comments_are_rejected(annotation):
-    """Given a boundary-like comment, when checked, then reject it before preview truncation."""
+    """Reject comments that the editor would mistake for PlantUML delimiters."""
     source = f"@startuml example\nSession --> Call\n{annotation}\nCall --> Event\n@enduml\n"
     with pytest.raises(AssertionError, match="Preview boundary collision"):
         assert_preview_boundaries(source)
@@ -981,7 +981,7 @@ def test_preview_boundary_collisions_in_comments_are_rejected(annotation):
 
 @pytest.mark.requirement("GOV-001")
 def test_nested_scenarios_with_matching_filenames_keep_distinct_evidence(tmp_path):
-    """Given nested suites with matching names, when discovering contracts, then neither is lost."""
+    """Retain evidence from nested suites with matching filenames."""
     for directory, requirement in (("harness", "ARC-001"), ("integration", "ARC-002")):
         folder = tmp_path / directory
         folder.mkdir()
@@ -1014,7 +1014,7 @@ def test_nested_scenarios_with_matching_filenames_keep_distinct_evidence(tmp_pat
 def test_scenario_discovery_requires_described_nonduplicate_requirement_evidence(
     tmp_path, decorator, description
 ):
-    """Given incomplete scenario metadata, when discovering evidence, then reject the scenario."""
+    """Reject scenarios with missing descriptions or invalid requirement references."""
     (tmp_path / "test_contract.py").write_text(
         f"import pytest\n{decorator}\ndef test_behavior():\n    {description}\n    assert True\n"
     )
@@ -1039,7 +1039,7 @@ def test_scenario_discovery_requires_described_nonduplicate_requirement_evidence
     ],
 )
 def test_diagram_drift_is_rejected(text, message):
-    """Given an unlinked behavior or undeclared concept, when checked, then acceptance fails."""
+    """Reject unlinked behavior and undeclared concepts."""
     with pytest.raises(AssertionError, match=message):
         diagram_regions("domain", text, {"CAL-001"}, {"Session", "Call"})
 
@@ -1048,7 +1048,7 @@ def test_diagram_drift_is_rejected(text, message):
 @pytest.mark.parametrize("marker", ["terms", "mechanism", "architecture", "builtin", "diagram"])
 @pytest.mark.parametrize("fault", ["missing-case", "unknown-name", "unrelated-rule"])
 def test_traceability_drift_is_rejected(marker, fault):
-    """Given broken scenario evidence, when vocabulary or diagram links are checked, then reject."""
+    """Reject vocabulary and diagram links with missing scenario evidence."""
     definitions = {"name": {"CAL-001"}}
     cases = {"scenario": {"requirement": {"CAL-001"}, marker: {"name"}}}
     message = "missing scenario evidence"
@@ -1067,7 +1067,7 @@ def test_traceability_drift_is_rejected(marker, fault):
 @pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize("fault", ["duplicate", "unjustified"])
 def test_vocabulary_requires_unique_justified_concepts(fault):
-    """Given a cosmetic synonym or unsupported concept, when vocabulary is checked, then reject."""
+    """Reject vocabulary synonyms and concepts without requirement support."""
     text = "## Ubiquitous language\n| Call | Requested work. | CAL-001 |\n"
     text += (
         "| call | Another spelling. | CAL-001 |\n"
@@ -1080,7 +1080,7 @@ def test_vocabulary_requires_unique_justified_concepts(fault):
 
 @pytest.mark.requirement("GOV-001")
 def test_extension_interfaces_cannot_silently_become_domain_terms():
-    """Given an application class, when put into a domain diagram, then the boundary rejects it."""
+    """Reject application classes in domain diagrams."""
     with pytest.raises(AssertionError, match="undefined vocabulary term"):
         diagram_regions("domain", "class ExtensionRegistry", {"EXT-001"}, {"Session", "Call"})
     with pytest.raises(AssertionError, match="Unknown diagram boundary"):
@@ -1092,7 +1092,7 @@ def test_extension_interfaces_cannot_silently_become_domain_terms():
     "declaration", ["component Client", "interface Service", "package Harness"]
 )
 def test_architecture_concepts_cannot_silently_become_domain_terms(declaration):
-    """Given a product component, when placed in a domain diagram, then reject the boundary."""
+    """Reject product components in domain diagrams."""
     with pytest.raises(AssertionError, match="undefined vocabulary term"):
         diagram_regions("domain", declaration, {"ARC-001"}, {"Session", "Call"})
     assert diagram_boundary("' @boundary architecture") == "architecture"
@@ -1112,7 +1112,7 @@ def test_architecture_concepts_cannot_silently_become_domain_terms(declaration):
     ],
 )
 def test_module_parameter_and_aliased_bypasses_are_rejected(source):
-    """Given a non-decorator bypass, when checked, then it cannot count as evidence."""
+    """Reject bypassed contract checks even when the bypass is not a decorator."""
     with pytest.raises(AssertionError, match="Acceptance bypass"):
         assert_no_bypass(ast.parse(source))
 
@@ -1128,7 +1128,7 @@ def test_module_parameter_and_aliased_bypasses_are_rejected(source):
     ],
 )
 def test_test_code_cannot_silently_define_the_production_model(source):
-    """Given an undeclared API or implementation dependency, when linked, then reject it."""
+    """Reject undeclared APIs and implementation imports in contract evidence."""
     with pytest.raises(AssertionError):
         assert_public_imports(
             ast.parse(source),
@@ -1149,7 +1149,7 @@ def test_test_code_cannot_silently_define_the_production_model(source):
     ],
 )
 def test_public_contract_imports_do_not_prescribe_spelling_or_local_member_names(source):
-    """Given equivalent public imports or local members, when checked, then accept their syntax."""
+    """Accept equivalent public import syntax and references to local members."""
     assert_public_imports(
         ast.parse(source),
         {"duraagent.harness.domain.Session": "harness/domain/records.class:events"},
@@ -1165,7 +1165,7 @@ def test_public_contract_imports_do_not_prescribe_spelling_or_local_member_names
     ],
 )
 def test_public_contracts_need_a_role_and_real_model_anchor(row):
-    """Given an unjustified declaration, when inspected, then reject the public contract."""
+    """Reject public contract declarations without supporting requirements."""
     with pytest.raises(AssertionError, match="Unmodeled public contract"):
         public_contracts(
             "## Public behavior contracts\n" + row,

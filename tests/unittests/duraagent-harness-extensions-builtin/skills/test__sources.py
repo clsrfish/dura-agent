@@ -1,5 +1,3 @@
-"""Tests for _sources.py."""
-
 import os
 
 import pytest
