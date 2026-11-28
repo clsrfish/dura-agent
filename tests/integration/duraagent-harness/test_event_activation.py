@@ -10,7 +10,7 @@ from duraagent.harness.domain import (
     ToolResponse,
     UserInputEvent,
 )
-from duraagent.harness.runtime import ModelResponse
+from duraagent.harness.runtime import InputRejectedError, ModelResponse
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 
 
@@ -103,6 +103,73 @@ async def test_event_admission_automatically_progresses_within_turn_budget(
         lambda view: view.state == "idle",
     )
     assert len(provider.requests) == 1
+
+
+@pytest.mark.requirement("SES-006", "EVT-003", "RUN-001")
+@pytest.mark.terms("Session", "Agent Inbox")
+@pytest.mark.diagram(
+    "harness/domain/model.class:inbox",
+    "harness/runtime/session-activation.sequence:admission",
+)
+async def test_agent_inboxes_are_session_owned_across_processing_and_restart(make_runtime):
+    """Given two Sessions, when processing inputs, then keep their Inboxes isolated."""
+    provider = MockModelProvider([response("first done"), response("second done")])
+    runtime, store = await make_runtime(provider)
+    for session_id in ("first", "second"):
+        await runtime.create_session(session_id=session_id)
+        _, pending = await runtime.inspect_state(session_id=session_id)
+        assert pending == ()
+
+    first = UserInputEvent(session_id="first", event_id="shared-id", content="First work")
+    second = UserInputEvent(session_id="second", event_id="shared-id", content="Second work")
+    assert (await runtime.submit_event(first)).created
+    untouched = await runtime.inspect_state(session_id="second")
+    assert untouched[1] == ()
+    assert not any(isinstance(event, UserInputEvent) for event in untouched[0].history)
+    assert (await runtime.submit_event(second)).created
+
+    snapshots = {
+        session_id: await store.read_snapshot(session_id=session_id)
+        for session_id in ("first", "second")
+    }
+    readiness = await store.pending_sessions()
+    with pytest.raises(InputRejectedError):
+        await store.enqueue(session_id="first", item=second)
+    assert await store.pending_sessions() == readiness
+    for event in (first, second):
+        assert await store.read_snapshot(session_id=event.session_id) == snapshots[event.session_id]
+        session, pending = await runtime.inspect_state(session_id=event.session_id)
+        assert pending == (event,)
+        assert session.history.count(event) == 1
+    assert provider.requests == []
+
+    await runtime.run(session_id="first")
+    completed_first, pending = await runtime.inspect_state(session_id="first")
+    assert pending == () and completed_first.quiescent
+    assert completed_first.history.count(first) == 1
+    assert completed_first.history[-1].content == "first done"
+    assert await store.read_snapshot(session_id="second") == snapshots["second"]
+
+    await runtime.close()
+    runtime, store = await make_runtime(provider)
+    restored_first, pending = await runtime.inspect_state(session_id="first")
+    assert restored_first.history == completed_first.history and pending == ()
+    assert await store.read_snapshot(session_id="second") == snapshots["second"]
+    for event in (first, second):
+        duplicate = await runtime.submit_event(event)
+        assert not duplicate.created and duplicate.item == event
+    assert await store.pending_inputs(session_id="first") == ()
+    assert await store.pending_inputs(session_id="second") == (second,)
+
+    await runtime.run(session_id="second")
+    completed_second, pending = await runtime.inspect_state(session_id="second")
+    assert pending == () and completed_second.quiescent
+    assert completed_second.history.count(second) == 1
+    assert completed_second.history[-1].content == "second done"
+    assert all(event.session_id == "second" for event in completed_second.history)
+    assert (await runtime.restore(session_id="first")).history == completed_first.history
+    assert len(provider.requests) == 2
+    await runtime.close()
 
 
 @pytest.mark.requirement("RUN-006", "RUN-011", "RUN-012", "EVT-003")

@@ -32,7 +32,7 @@ decisions and interactions; scenarios demonstrate conformance.
 | This document | Definitions, ownership, invariants and required behavior |
 | [Logical architecture](specs/architecture/layers.component.puml) | Product ownership and abstract dependency directions, without selected implementations |
 | [Current package composition](specs/architecture/packages.component.puml) | Distribution dependencies, concrete adapters and the local Web client |
-| [Domain entities](specs/harness/domain/model.class.puml) | Session ownership, independent ModelCall/ToolCall and derivation relationships |
+| [Domain entities](specs/harness/domain/model.class.puml) | Session ownership of its Agent Inbox, independent ModelCall/ToolCall and derivation relationships |
 | [Domain records](specs/harness/domain/records.class.puml) | Session facts, reports, attempts, requests, starts and final results |
 | [Call state machine](specs/harness/domain/call.state.puml) | Call status, derived blocking and mandatory final results |
 | [Session progression](specs/harness/domain/session-progress.activity.puml) | Domain work selection, derivation, result recipients and conversation continuation |
@@ -157,8 +157,10 @@ or asynchronous execution machinery. Runtime MUST NOT depend on test drivers.
 These dependency directions are repository-wide architecture contracts, not
 domain behavior or a fixed inventory of classes in particular source files.
 The domain MUST own the Session repository contract; infrastructure implements it.
-Runtime storage extends that contract with execution-specific operations, without
-moving inboxes, leases or tool execution ledgers into the domain.
+Runtime storage extends that contract with execution-specific operations. Agent
+Inbox ownership and admission semantics belong to the domain; its storage,
+processing dispositions and activation machinery remain execution concerns,
+alongside leases and tool execution ledgers.
 Importing a package creates no database, starts no work and performs no network access.
 Schema references resolve locally; domain validation does not retrieve remote resources.
 
@@ -266,7 +268,8 @@ do not belong in this vocabulary.
 | Term | Definition and boundary | Required by |
 | --- | --- | --- |
 | Profile | Reusable instructions and choices of model and available tools. It describes how a Session should work; it is not an ongoing interaction. | PRO-001, PRO-002 |
-| Session | The event-sourced aggregate owning a continuing interaction, its fixed agreements, complete facts and current work. One instance represents one immutable version; historical ownership does not require resident historical Call entities. | SES-001, PRO-002, CAL-001 |
+| Session | The Agent Session: the event-sourced aggregate owning a continuing interaction, its Agent Inbox, fixed agreements, complete facts and current work. One instance represents one immutable version; historical ownership does not require resident historical Call entities. | SES-001, SES-006, PRO-002, CAL-001 |
+| Agent Inbox | The Session-owned receiving boundary for all inputs addressed to that agent interaction. Every Session has exactly one, including when empty or idle; receipt is distinct from processing and does not establish Call completion. It is not a shared Runtime mailbox or a second history. | SES-006 |
 | Event | An immutable, identified Session fact. An uncommitted candidate has no durable authority. A fact may leave Call lifecycle fields unchanged while extending history and advancing the Session version. | EVT-001, EVT-004, SES-002 |
 | Input event | An Event recording admitted user input, an execution report or an external notification. Admission records the fact and pending processing together; receipt is not final completion. | EVT-003, RUN-001 |
 | Current work | The Calls and relationships of the unfinished processing segment, including completed Calls still needed within it. It is derived from Session facts, not a second source of truth. | SES-005 |
@@ -321,6 +324,15 @@ temporary wrappers interpreting fragments of history. Calls have no independent
 repository. Each Call owns its lifecycle rules; Session owns ordering, cross-Call
 relationships, quiescence and atomic acceptance.
 
+Each Agent Session owns exactly one Agent Inbox. The Inbox belongs to the Session,
+not to its Runtime residency, a Client connection, a Call or an input source.
+It unifies user input, explicit resume, execution reports and external notifications
+for that Session. Its accepted inputs are facts in the Session's complete history;
+pending processing is not a separate stream of non-domain messages. The Inbox is
+a domain concept, not an independent aggregate or a requirement for a queue object
+inside each immutable `Session` version. Runtime ports and infrastructure implement
+its durable admission, processing dispositions and activation.
+
 The aggregate, client timeline and ModelInput are different interpretations of
 the same facts. A record need not change Call status to belong to the domain.
 Neither current-work retirement nor model-input filtering deletes history.
@@ -358,7 +370,7 @@ call MUST have a nonempty identity before its output can be committed.
 Every input to execution MUST be an Event with a stable identity: user input,
 model output, tool output and external-system notifications. Report payloads may
 remain value objects, but they MUST NOT use an untracked non-event admission path.
-Transport-specific commands normalize into the same event ingress.
+Transport-specific commands normalize into the addressed Session's Agent Inbox.
 
 Ingress MUST validate ownership, source authority, identity and applicable fixed
 result constraints before durable admission or activation. It may read persisted
@@ -366,10 +378,11 @@ state and reuse domain validation without executing the Session. Invalid admissi
 MUST leave history, pending work and readiness unchanged.
 
 Admission MUST atomically record the normalized Input event in Session history,
-its pending-processing disposition and recoverable activation intent. All admitted
-inputs are domain facts; an inbox is delivery metadata, not a classification of
-non-domain events. The same payload need not be stored twice. Processing MUST NOT
-append that input a second time. Processing-generated facts and acknowledgement
+its pending-processing disposition and recoverable activation intent. All inputs
+admitted through the Agent Inbox are domain facts; queue rows and delivery metadata
+implement the Inbox rather than define its meaning. The same payload need not be
+stored twice. Processing MUST NOT append that input a second time.
+Processing-generated facts and acknowledgement
 MUST commit atomically; an admitted input that cannot be acted on MUST receive an
 explicit durable disposition, not disappear or retry forever.
 
@@ -467,6 +480,28 @@ Quiescence is derived, not a separately written Session status, cleanup Event,
 turn entity or runtime-idle signal. Approval waits, delayed retry, external
 receipts, exhausted turn budgets, shutdown and eviction MUST NOT retire work.
 History and the original model-request boundaries remain available after retirement.
+
+### SES-006 — Session-owned Agent Inbox
+
+Every Agent Session MUST own exactly one logical Agent Inbox from creation,
+including when it has no inputs. `Session` and Agent Session name the same aggregate.
+The Inbox MUST share its owner's Session identity and lifetime; it MUST NOT be
+shared between Sessions or recreated as a different Inbox on activation or restart.
+
+All Input events addressed to a Session MUST enter its Agent Inbox under EVT-003.
+Input ownership, receipt identity and pending processing MUST be isolated by Session:
+admitting, retrying or acknowledging an input in one Inbox MUST NOT modify another
+Session's Inbox or history. The same event identity in different Sessions MUST NOT
+cause cross-Session deduplication. An input whose Session differs from the addressed
+Inbox MUST be rejected without changing either Session.
+
+Receipt MUST durably establish the Input event in the owning Session's history
+before processing. Acknowledgement removes the pending-processing obligation,
+not the receipt fact or its deduplication identity. An empty Inbox does not imply
+Session completion or absence of current work. Idle retention, process restart and
+current-work retirement MUST preserve Inbox ownership and any pending inputs.
+RUN-001, RUN-002 and RUN-012 define the durable mechanisms; they do not make the
+Agent Inbox a Runtime-owned mailbox or a second Event history.
 
 ## Profile and binding requirements
 
@@ -786,15 +821,15 @@ The stable `RUN-*` identifiers cover both roles; they are not directory names.
 
 ### RUN-001 — Durable event admission
 
-Admitted Input events MUST survive a new Runtime instance in the complete Session
-stream, even before execution processes them. Retrying the same
-event identity MUST be idempotent and preserve the first accepted payload.
+Input events admitted through a Session's Agent Inbox MUST survive a new Runtime
+instance in the complete Session stream, even before execution processes them.
+Retrying the same event identity MUST be idempotent and preserve the first accepted payload.
 Admission MUST retain event identity even after consumption. Call identity
 and event identity are distinct: several events may relate to one execution.
 Admitted input and reports MUST NOT be confused with committed Call completion.
 
-External inquiry answers use ordinary tool-report Input events (RUN-007), not a
-separate core answer inbox or question command. Admission MUST atomically leave
+External inquiry answers use ordinary tool-report Input events in the same Agent
+Inbox (RUN-007), not a separate core answer mailbox or question command. Admission MUST atomically leave
 recoverable activation intent; a volatile notification alone is insufficient.
 
 ### RUN-002 — Atomic final commitment
@@ -803,7 +838,7 @@ Execution output MUST enter the same durable Event admission path before
 post-execution interception. Staging references the already recorded report;
 the executing Session version MUST include its receipt fact without completing
 the Call. Final
-commitment MUST atomically include contributed Events, the Final result and inbox
+commitment MUST atomically include contributed Events, the Final result and Agent Inbox
 acknowledgement. Failed commitment MUST NOT leave partial final events or convert
 a persistence failure into an execution failure.
 
@@ -964,8 +999,8 @@ interval without new activity. Idle instances MUST NOT busy-retry pending extern
 execution starts. Retention uses the infrastructure clock and is renewed by activity.
 
 Reclamation removes only process-local execution state. It MUST NOT close the
-Session, delete history/inbox/evidence, cancel waiting Calls, clear the exhausted
-turn boundary or alter Call identity. A later new Input event activates a
+Session, delete its history, Agent Inbox or execution evidence, cancel waiting Calls,
+clear the exhausted turn boundary or alter Call identity. A later new Input event activates a
 restored instance. Host shutdown releases
 execution resources while preserving durable work; startup performs RUN-011.
 Idle/active/absent are runtime observations, never new Session or Call statuses.
@@ -1453,7 +1488,7 @@ not production contracts. Concrete store selection belongs to
 | duraagent.harness.domain.TurnLimitReachedEvent | Persisted user-facing notification of an exhausted turn, never a self-activation input | harness/runtime/session-activation.sequence:limit |
 | duraagent.harness.domain.ModelReportedEvent | Input event carrying a model report, not a Final result | harness/runtime/session-activation.sequence:admission |
 | duraagent.harness.domain.ToolReportedEvent | Input event carrying a Tool response, not a Final result | harness/runtime/session-activation.sequence:admission |
-| duraagent.harness.domain.ExternalInputEvent | Source-named external notification admitted through the same inbox | harness/runtime/session-activation.sequence:admission |
+| duraagent.harness.domain.ExternalInputEvent | Source-named external notification admitted through the owning Session's Agent Inbox | harness/runtime/session-activation.sequence:admission |
 | duraagent.harness.domain.ModelCallRequestEvent | Model variant of Call request | harness/domain/records.class:request |
 | duraagent.harness.domain.ToolCallRequestEvent | Tool variant of Call request, preserving its sole source relationship in origin | harness/domain/records.class:request |
 | duraagent.harness.domain.ModelToolCall | Model-supplied tool call ID, name and arguments, scoped to its response | harness/domain/records.class:proposal |
@@ -1612,7 +1647,7 @@ under MOD-003; it takes no Session or Call argument.
 | Runtime API | Contract |
 | --- | --- |
 | `models()` | Query and validate provider model identities without Session access, under MOD-003 |
-| `submit_event(event)` | Durable Input-event admission under EVT-003 and RUN-001 |
+| `submit_event(event)` | Admit to the Agent Inbox identified by `event.session_id` under SES-006, EVT-003 and RUN-001 |
 | `submit_message`, `submit_tool_result` | Typed conveniences over that ingress |
 | `initialize()` | Initialize storage without execution |
 | `start(idle_retention=...)`, `close()` | Idempotent host-owned activation lifecycle; nonnegative retention in seconds |
@@ -1630,13 +1665,15 @@ lifetime independently of client connections; hosts authorize external notificat
 `SessionRepository` owns atomic creation and detached committed-history reads;
 an absent Session has empty history. `HistoryEntry` contains `index`, `recorded_at`
 and `event`. `RuntimeStore` extends that port; `ToolExecutions` records effect evidence.
+The Agent Inbox is implemented through the existing Session-scoped operations below,
+not a separately created mailbox, independent repository or additional public API.
 
 | Operations | Contract |
 | --- | --- |
 | `create_session(event=...)` | Return whether creation won atomically (RUN-008) |
 | `list_sessions()` | Return all persisted Session IDs as a unique tuple in ascending, case-sensitive lexical order, without replay or activation (SVC-006) |
 | `read_snapshot` | Coherent `SessionSnapshot(history, pending_inputs)` (RUN-009) |
-| `enqueue(item=...)`, `pending_inputs`, `read_response` | Atomic history admission, pending disposition and readiness; report payload access (RUN-001, RUN-007) |
+| `enqueue(item=...)`, `pending_inputs`, `read_response` | The addressed Session's Agent Inbox: atomic history admission, pending disposition and readiness; report payload access (SES-006, RUN-001, RUN-007) |
 | `stage_result(response=...)`, `staged_result` | Admit a report once, then retain its pending acknowledgement handle (RUN-002) |
 | `append(events=..., expected_next_index=..., consume_result=..., consume_inputs=...)` | Atomic new facts, optional report acknowledgement and ordinary input dispositions under the execution fence; never reappend admitted inputs (SES-002, RUN-002) |
 | `acquire_run`, `release_run` | Execution authority (RUN-005) |

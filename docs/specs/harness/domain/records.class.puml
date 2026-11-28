@@ -105,7 +105,8 @@ ToolReportedEvent "1" *-- "1" ToolResponse
 note bottom of ModelReportedEvent
   Receipt is a Session fact before after processing.
   It does not set the Call's final result.
-  Inbox/staging track processing, not another event history.
+  The Session's Agent Inbox receives inputs; staging tracks processing.
+  Neither introduces another event history.
 end note
 ' @contract-end
 ' @contract process EVT-004 EVT-005

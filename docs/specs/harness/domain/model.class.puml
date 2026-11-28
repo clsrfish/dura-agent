@@ -1,5 +1,5 @@
 @startuml harness_domain_model_class
-title Domain entities - Session owns independent ModelCall and ToolCall
+title Domain ownership - Session owns its Agent Inbox and independent Calls
 top to bottom direction
 skinparam classAttributeIconSize 0
 skinparam shadowing false
@@ -70,7 +70,18 @@ class CallOrigin <<value object>> {
   point: str
   key: str
 }
+class "Agent Inbox" as AgentInbox <<domain concept>>
 
+' @contract inbox SES-006
+Session "1" *-- "1" AgentInbox : owns for its lifetime
+note right of AgentInbox
+  All inputs addressed to this Agent Session enter here.
+  Receipt belongs to Session history; processing is separate.
+  Empty or idle does not remove the Inbox.
+  No cross-Session admission, deduplication or acknowledgement.
+  Queue storage and activation implement this receiving boundary.
+end note
+' @contract-end
 ' @contract profile PRO-001 PRO-002
 Profile ..> Session : supplies initial choices
 ' @contract-end

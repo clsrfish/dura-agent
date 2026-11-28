@@ -4,14 +4,15 @@ autonumber
 hide footbox
 skinparam shadowing false
 ' @role Input event
+' @role Agent Inbox
 actor "User / executor / external system" as Source
 participant "Runtime ingress" as Ingress
-participant "Durable inbox / history / readiness" as Store
+participant "Session's Agent Inbox\nbacked by history / dispositions / readiness" as Store
 participant "Activation loop" as Loop
 participant "SessionExecution\nlogical Session residency" as Instance
 
 == Every input is an event ==
-' @contract admission EVT-003 RUN-001
+' @contract admission EVT-003 RUN-001 SES-006
 Source -> Ingress : Input event with stable event_id\nprompt / resume / report / external notification
 Ingress -> Store : validate ownership, authority and constraints\nwithout activating execution
 Ingress -> Store : atomically append admitted Event + pending disposition + readiness
@@ -71,13 +72,13 @@ Store --> Loop : newer readiness survives the retiring owner
 note over Store, Instance
   An arrival racing with idle/reclamation must be drained
   by the current owner or leave readiness for a new owner.
-  History, inbox, turn boundary and execution IDs survive eviction.
+  History, Agent Inbox, turn boundary and execution IDs survive eviction.
 end note
 ' @contract-end
 
 == Process restart ==
 ' @contract restart RUN-006 RUN-011 RUN-012
-Loop -> Store : rediscover inbox, interrupted work and turn budget
+Loop -> Store : rediscover pending Agent Inbox inputs,\ninterrupted work and turn budget
 alt Exhausted turn with no new eligible input
   Loop -> Loop : remain idle; old work and notification do not wake
 else New input or interrupted eligible turn
@@ -86,6 +87,8 @@ end
 ' @contract-end
 
 legend bottom
+  Every Agent Session owns one Agent Inbox, independent of Runtime residency.
+  The Store lifeline implements that Inbox; it is not a shared Runtime mailbox.
   All admitted Session inputs enter the complete domain stream before activation.
   Pending processing does not mean the received fact is absent from history.
   Reliable activation is not a best-effort event observer.
