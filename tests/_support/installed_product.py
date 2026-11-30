@@ -36,7 +36,7 @@ def installed_product(wheels, tmp_path_factory):
                 for file in wheel.namelist()
                 if file.endswith((".py", ".js", ".css", ".html"))
             }
-    assert len(wheels) == 7
+    assert len(wheels) == len(list((ROOT / "packages").glob("*/pyproject.toml")))
     for role, packages in (
         (
             "host",
