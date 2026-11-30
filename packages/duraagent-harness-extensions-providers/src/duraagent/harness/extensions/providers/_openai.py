@@ -41,8 +41,61 @@ from ._common import (
     validate_tool_name,
     wire_id,
 )
+from ._errors import ProviderHTTPError
 
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+
+_OPENAI_STREAM_ERROR_STATUS = {
+    "invalid_request_error": 400,
+    "authentication_error": 401,
+    "permission_error": 403,
+    "not_found_error": 404,
+    "rate_limit_error": 429,
+    "rate_limit_exceeded": 429,
+    "insufficient_quota": 429,
+    "overloaded_error": 503,
+    "overloaded": 503,
+    "server_error": 500,
+}
+
+
+def _raise_stream_error(
+    error: object,
+    *,
+    provider_name: str,
+    provider_id: str,
+    body: str,
+) -> None:
+    if isinstance(error, dict):
+        raw_type = error.get("type")
+        raw_code = error.get("code")
+        err_type = (
+            raw_type.strip()
+            if isinstance(raw_type, str) and raw_type.strip()
+            else str(raw_code).strip()
+            if isinstance(raw_code, str) and raw_code.strip()
+            else "stream_error"
+        )
+        raw_message = error.get("message")
+        err_message = (
+            raw_message.strip()
+            if isinstance(raw_message, str) and raw_message.strip()
+            else json.dumps(error, ensure_ascii=False)
+        )
+        if type(raw_code) is int and 400 <= raw_code <= 599:
+            status_code = raw_code
+        else:
+            status_code = _OPENAI_STREAM_ERROR_STATUS.get(err_type, 500)
+    else:
+        err_type = "stream_error"
+        err_message = str(error)
+        status_code = 500
+    raise ProviderHTTPError(
+        status_code=status_code,
+        message=f"{provider_name} stream error ({err_type}): {err_message}",
+        body=body,
+        provider_id=provider_id,
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -484,6 +537,13 @@ class OpenAIProvider:
             chunk = json.loads(stripped, object_pairs_hook=strict_json_object)
             if not isinstance(chunk, dict):
                 raise ValueError(f"{self._provider_name} stream chunk must be a JSON object")
+            if chunk.get("error") is not None:
+                _raise_stream_error(
+                    chunk["error"],
+                    provider_name=self._provider_name,
+                    provider_id=self.provider_id,
+                    body=stripped,
+                )
             if isinstance(chunk.get("id"), str) and chunk["id"].strip():
                 response_id = chunk["id"]
             if isinstance(chunk.get("model"), str) and chunk["model"].strip():

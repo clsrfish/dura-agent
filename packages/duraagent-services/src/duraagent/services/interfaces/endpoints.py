@@ -215,6 +215,12 @@ class Endpoints:
                     if batch:
                         await ws.send_json({"type": "checkpoint", "cursor": cursor})
 
+                    if ephemeral_task is not None and ephemeral_task.done():
+                        ephemeral_item = ephemeral_task.result()
+                        ephemeral_task = None
+                        if not ws.closed:
+                            await ws.send_json({"type": "ephemeral", "item": ephemeral_item})
+
                     drained = 0
                     while not ephemeral_queue.empty() and drained < 64 and not ws.closed:
                         ephemeral_item = ephemeral_queue.get_nowait()
@@ -228,7 +234,7 @@ class Endpoints:
                         next_poll = loop.time() + _HISTORY_POLL_INTERVAL
                         continue
 
-                    if ephemeral_task is None or ephemeral_task.done():
+                    if ephemeral_task is None:
                         ephemeral_task = asyncio.create_task(ephemeral_queue.get())
                     wait_seconds = max(0.0, next_poll - loop.time())
                     done, _ = await asyncio.wait(

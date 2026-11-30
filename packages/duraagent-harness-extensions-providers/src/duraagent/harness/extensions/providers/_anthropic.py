@@ -42,9 +42,51 @@ from ._common import (
     validate_tool_name,
     wire_id,
 )
+from ._errors import ProviderHTTPError
 
 DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 DEFAULT_ANTHROPIC_VERSION = "2023-06-01"
+
+_ANTHROPIC_STREAM_ERROR_STATUS = {
+    "invalid_request_error": 400,
+    "request_too_large": 413,
+    "authentication_error": 401,
+    "permission_error": 403,
+    "not_found_error": 404,
+    "rate_limit_error": 429,
+    "api_error": 500,
+    "overloaded_error": 529,
+}
+
+
+def _raise_anthropic_stream_error(
+    error: object,
+    *,
+    provider_id: str,
+    body: str,
+) -> None:
+    if isinstance(error, dict):
+        raw_type = error.get("type")
+        err_type = (
+            raw_type.strip() if isinstance(raw_type, str) and raw_type.strip() else "stream_error"
+        )
+        raw_message = error.get("message")
+        err_message = (
+            raw_message.strip()
+            if isinstance(raw_message, str) and raw_message.strip()
+            else json.dumps(error, ensure_ascii=False)
+        )
+        status_code = _ANTHROPIC_STREAM_ERROR_STATUS.get(err_type, 500)
+    else:
+        err_type = "stream_error"
+        err_message = str(error) if error is not None else "Unknown stream error"
+        status_code = 500
+    raise ProviderHTTPError(
+        status_code=status_code,
+        message=f"Anthropic stream error ({err_type}): {err_message}",
+        body=body,
+        provider_id=provider_id,
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -561,6 +603,12 @@ class AnthropicProvider:
                     stop_reason = delta["stop_reason"]
                 if isinstance(payload.get("usage"), dict):
                     usage.update(payload["usage"])
+            elif event_type == "error":
+                _raise_anthropic_stream_error(
+                    payload.get("error"),
+                    provider_id=self.provider_id,
+                    body=stripped,
+                )
 
         fallback = await send_sse_or_json_request(
             url=url,

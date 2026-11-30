@@ -109,6 +109,23 @@ def parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _unwrap_codec_value(value: object) -> object:
+    if isinstance(value, list):
+        return [_unwrap_codec_value(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    keys = set(value)
+    if keys == {"object"} and isinstance(value["object"], dict):
+        return {k: _unwrap_codec_value(v) for k, v in value["object"].items()}
+    if keys == {"tuple"} and isinstance(value["tuple"], list):
+        return [_unwrap_codec_value(item) for item in value["tuple"]]
+    if keys == {"datetime"} and isinstance(value["datetime"], str):
+        return value["datetime"]
+    if keys == {"type", "fields"} and isinstance(value["fields"], dict):
+        return {k: _unwrap_codec_value(v) for k, v in value["fields"].items()}
+    return {k: _unwrap_codec_value(v) for k, v in value.items()}
+
+
 class StreamRenderer:
     """Plain-text or NDJSON live stream renderer that reconciles ephemeral deltas on commit."""
 
@@ -167,11 +184,17 @@ class StreamRenderer:
             self._out.flush()
             return
         event = item["event"]
-        event_type = event.get("type")
+        record = event.get("record")
+        if not isinstance(record, dict):
+            return
+        event_type = record.get("type")
+        fields = record.get("fields")
+        if not isinstance(fields, dict):
+            return
         if event_type == "ModelResultEvent":
-            call_id = str(event.get("call_id", ""))
+            call_id = str(fields.get("call_id", ""))
             streamed = self._streamed_model_text.pop(call_id, "")
-            content = event.get("content")
+            content = fields.get("content")
             if isinstance(content, str):
                 if streamed:
                     if content.startswith(streamed):
@@ -197,9 +220,10 @@ class StreamRenderer:
                 self._out.flush()
         elif event_type == "ToolResultEvent":
             self._finish_open_line()
-            call_id = str(event.get("call_id", ""))
-            outcome = str(event.get("outcome", ""))
-            payload = json.dumps(event.get("result"), ensure_ascii=False, allow_nan=False)
+            call_id = str(fields.get("call_id", ""))
+            outcome = str(fields.get("outcome", ""))
+            unwrapped_result = _unwrap_codec_value(fields.get("result"))
+            payload = json.dumps(unwrapped_result, ensure_ascii=False, allow_nan=False)
             self._out.write(f"[tool_result {call_id} {outcome}] {payload}\n")
             self._out.flush()
 

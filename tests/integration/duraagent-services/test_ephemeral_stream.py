@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import io
 from dataclasses import dataclass
 
 from aiohttp import ClientSession
 from aiohttp.test_utils import TestServer
 
+from duraagent.clients.cli import StreamRenderer
 from duraagent.clients.cli.transport import HttpConnection
 from duraagent.harness.domain import ModelToolCall, SessionChoices
 from duraagent.harness.extensions.api import (
@@ -146,18 +148,34 @@ async def test_service_ws_streams_ephemeral_without_persisting_and_reconnect_cat
 
         ephemerals: list[EphemeralUpdateItem] = []
         durable_events = []
+        rendered_out = io.StringIO()
+        renderer = StreamRenderer(out=rendered_out, json_output=False)
 
-        async with conn.events(session_id="s1", on_ephemeral=ephemerals.append) as stream:
+        def on_ephemeral(item: EphemeralUpdateItem) -> None:
+            ephemerals.append(item)
+            renderer.handle_ephemeral(item)
+
+        async with conn.events(session_id="s1", on_ephemeral=on_ephemeral) as stream:
             await conn.send(session_id="s1", content="run work")
             gate.set()
             async for item in stream:
                 durable_events.append(item)
+                renderer.handle_event(item)
                 record = item["event"]["record"]
                 if (
                     record["type"] == "ModelResultEvent"
                     and record["fields"].get("content") == "All done!"
                 ):
                     break
+
+        # CLI StreamRenderer unwraps real Service codec envelopes without duplicating text
+        rendered_text = rendered_out.getvalue()
+        assert rendered_text.count("Step 1") == 1
+        assert rendered_text.count("All ") == 1
+        assert rendered_text.count("done!") == 1
+        assert "[tool_progress " in rendered_text
+        assert "[tool_result " in rendered_text
+        assert '{"ok": true}' in rendered_text
 
         # Ephemeral chunks flowed over WS
         assert [e["text"] for e in ephemerals if e["kind"] == "model_delta"] == [
@@ -281,3 +299,62 @@ async def test_disconnected_or_slow_ws_client_never_blocks_harness_execution(mak
         # After closing WS, subscriber is cleaned up
         await asyncio.sleep(0.05)
         assert runtime.has_ephemeral_subscribers("s-burst") is False
+
+
+async def test_ws_does_not_drop_ephemeral_dequeued_during_history_poll(
+    make_store,
+    monkeypatch,
+):
+    store = make_store("ephemeral-poll-race")
+    runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        default_session_config=SessionChoices(model=MOCK_MODEL),
+    )
+    await runtime.initialize()
+
+    emitted_during_poll = False
+    original_read_history = store.read_history
+
+    async def racy_read_history(*, session_id: str):
+        nonlocal emitted_during_poll
+        # Once the WS has subscribed, every subsequent read_history() runs while
+        # ephemeral_task is already pending on ephemeral_queue. Emit mid-read_history
+        # and yield so ephemeral_task completes before read_history returns.
+        if (
+            session_id == "s-race"
+            and not emitted_during_poll
+            and runtime.has_ephemeral_subscribers("s-race")
+        ):
+            emitted_during_poll = True
+            runtime._ephemeral_hub.emit(
+                EphemeralUpdate(
+                    session_id="s-race",
+                    call_id="m-race",
+                    kind="model_delta",
+                    text="mid-poll-token",
+                )
+            )
+            await asyncio.sleep(0)
+        return await original_read_history(session_id=session_id)
+
+    monkeypatch.setattr(store, "read_history", racy_read_history)
+    app = create_app({"main": runtime}, token=TOKEN)
+
+    async with TestServer(app) as server:
+        base_url = str(server.make_url("/"))
+        conn = HttpConnection(base_url, runtime="main", token=TOKEN)
+        await conn.create(session_id="s-race", model=MOCK_MODEL.name)
+
+        async with (
+            ClientSession() as http,
+            http.ws_connect(f"{base_url}v1/runtimes/main/sessions/s-race/events") as ws,
+        ):
+            await ws.send_json({"type": "authenticate", "token": TOKEN})
+            initial = await ws.receive_json(timeout=5)
+            assert initial["type"] == "checkpoint"
+
+            frame = await ws.receive_json(timeout=5)
+            assert frame["type"] == "ephemeral"
+            assert frame["item"]["call_id"] == "m-race"
+            assert frame["item"]["text"] == "mid-poll-token"

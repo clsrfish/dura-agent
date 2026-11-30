@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 import httpx
+import pytest
 
 from duraagent.harness.domain import ModelSettings, UserInputEvent
 from duraagent.harness.extensions.providers import (
@@ -12,6 +13,7 @@ from duraagent.harness.extensions.providers import (
     AnthropicProvider,
     OpenAIConfig,
     OpenAIProvider,
+    ProviderHTTPError,
 )
 from duraagent.harness.runtime import EphemeralUpdate, ModelInput
 from duraagent.harness.runtime._ephemeral import _bind_ephemeral_hub, _EphemeralHub
@@ -291,3 +293,130 @@ async def test_openai_provider_gracefully_handles_json_fallback_when_stream_requ
     finally:
         unsub()
     assert response.content == "fallback ok"
+
+
+async def test_openai_provider_raises_on_mid_stream_sse_error_frame():
+    def handler(request: httpx.Request) -> httpx.Response:
+        sse = _sse_body(
+            (
+                None,
+                json.dumps(
+                    {
+                        "id": "chatcmpl-err",
+                        "model": "gpt-4o",
+                        "choices": [{"index": 0, "delta": {"content": "partial"}}],
+                    }
+                ),
+            ),
+            (
+                None,
+                json.dumps(
+                    {
+                        "error": {
+                            "type": "rate_limit_error",
+                            "message": "Rate limit exceeded mid-stream",
+                        }
+                    }
+                ),
+            ),
+        )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream; charset=utf-8"},
+            content=sse,
+        )
+
+    provider = OpenAIProvider(
+        OpenAIConfig(
+            provider_id="openai",
+            api_key="sk-test",
+            base_url="https://api.openai.test/v1",
+            models=["gpt-4o"],
+        ),
+        transport=httpx.MockTransport(handler),
+    )
+    model_input = ModelInput(
+        system_prompt="",
+        model=ModelSettings(name="openai/openai/gpt-4o"),
+        tools=(),
+        events=(UserInputEvent(session_id="s-err", content="hi"),),
+    )
+
+    hub = _EphemeralHub()
+    unsub = hub.subscribe("s-err", lambda _u: None)
+    try:
+        with _bind_ephemeral_hub(hub), pytest.raises(ProviderHTTPError) as exc_info:
+            await provider.complete(model_input, session_id="s-err", call_id="c1")
+    finally:
+        unsub()
+
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.provider_id == "openai"
+    assert "rate_limit_error" in str(exc_info.value)
+    assert "Rate limit exceeded mid-stream" in str(exc_info.value)
+
+
+async def test_anthropic_provider_raises_on_mid_stream_sse_error_frame():
+    def handler(request: httpx.Request) -> httpx.Response:
+        sse = _sse_body(
+            (
+                "message_start",
+                json.dumps(
+                    {
+                        "type": "message_start",
+                        "message": {
+                            "id": "msg_err",
+                            "model": "claude-3-7-sonnet",
+                            "role": "assistant",
+                            "usage": {"input_tokens": 5},
+                        },
+                    }
+                ),
+            ),
+            (
+                "error",
+                json.dumps(
+                    {
+                        "type": "error",
+                        "error": {
+                            "type": "overloaded_error",
+                            "message": "Overloaded",
+                        },
+                    }
+                ),
+            ),
+        )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=sse,
+        )
+
+    provider = AnthropicProvider(
+        AnthropicConfig(
+            provider_id="anthropic",
+            api_key="ant-test",
+            base_url="https://api.anthropic.test/v1",
+            models=["claude-3-7-sonnet"],
+        ),
+        transport=httpx.MockTransport(handler),
+    )
+    model_input = ModelInput(
+        system_prompt="",
+        model=ModelSettings(name="anthropic/anthropic/claude-3-7-sonnet"),
+        tools=(),
+        events=(UserInputEvent(session_id="s-err2", content="hi"),),
+    )
+
+    hub = _EphemeralHub()
+    unsub = hub.subscribe("s-err2", lambda _u: None)
+    try:
+        with _bind_ephemeral_hub(hub), pytest.raises(ProviderHTTPError) as exc_info:
+            await provider.complete(model_input, session_id="s-err2", call_id="c1")
+    finally:
+        unsub()
+
+    assert exc_info.value.status_code == 529
+    assert exc_info.value.provider_id == "anthropic"
+    assert "overloaded_error" in str(exc_info.value)
+    assert "Overloaded" in str(exc_info.value)

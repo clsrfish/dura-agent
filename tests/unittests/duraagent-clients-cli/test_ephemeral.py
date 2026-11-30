@@ -26,20 +26,26 @@ def test_stream_renderer_plain_text_reconciles_model_and_tool_without_duplicatio
             )
         )
 
-    # Durable ModelResultEvent matches streamed text -> zero duplication
+    # Durable ModelResultEvent in versioned codec wire envelope -> zero duplication
     renderer.handle_event(
         HistoryItem(
             index=1,
             recorded_at="2026-01-01T00:00:01+00:00",
             event={
-                "type": "ModelResultEvent",
-                "call_id": "m1",
-                "content": "Hello world",
+                "version": 1,
+                "record": {
+                    "type": "ModelResultEvent",
+                    "fields": {
+                        "session_id": "s1",
+                        "call_id": "m1",
+                        "content": "Hello world",
+                    },
+                },
             },
         )
     )
 
-    # Tool progress followed by durable ToolResultEvent
+    # Tool progress followed by durable ToolResultEvent with codec-wrapped result dict
     renderer.handle_ephemeral(
         EphemeralUpdateItem(
             session_id="s1",
@@ -55,10 +61,16 @@ def test_stream_renderer_plain_text_reconciles_model_and_tool_without_duplicatio
             index=2,
             recorded_at="2026-01-01T00:00:03+00:00",
             event={
-                "type": "ToolResultEvent",
-                "call_id": "t1",
-                "outcome": "succeeded",
-                "result": {"ok": True},
+                "version": 1,
+                "record": {
+                    "type": "ToolResultEvent",
+                    "fields": {
+                        "session_id": "s1",
+                        "call_id": "t1",
+                        "outcome": "succeeded",
+                        "result": {"object": {"ok": True}},
+                    },
+                },
             },
         )
     )
@@ -93,7 +105,13 @@ def test_stream_renderer_json_outputs_ndjson_and_watch_subcommand_parses():
         HistoryItem(
             index=0,
             recorded_at="2026-01-01T00:00:01+00:00",
-            event={"type": "ModelResultEvent", "call_id": "m1", "content": "hi"},
+            event={
+                "version": 1,
+                "record": {
+                    "type": "ModelResultEvent",
+                    "fields": {"session_id": "s1", "call_id": "m1", "content": "hi"},
+                },
+            },
         )
     )
     lines = [json.loads(line) for line in out.getvalue().strip().splitlines()]
