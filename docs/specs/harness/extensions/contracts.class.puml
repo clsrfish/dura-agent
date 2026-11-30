@@ -75,6 +75,10 @@ class ToolRuntimeHandle <<protocol>> {
   submit_event(event: Event): Admission
   wait_idle(session_id): void
   inspect(session_id): Session
+  inspect_state(session_id): tuple[Session, tuple[Event, ...]]
+  inspect_activation(session_id): Activation
+  list_sessions(): tuple[str, ...]
+  activate(session_id): void
 }
 class LifecycleHook <<callable type alias>> {
 }

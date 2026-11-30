@@ -1156,7 +1156,7 @@ path and the extension identity/version recorded in Session bindings.
 | BoundTool | Tool definition paired with validated input and an optional local ToolHandler; absence of a local handler means external result delivery, not success. | EXT-002, EXT-012 |
 | ToolHandler | Async local tool callable `(arguments, context: ToolContext) -> Json` invoked after committed start and execution claim. | EXT-002, EXT-012 |
 | ToolContext | Frozen, read-only execution context carrying `session_id`, `call_id`, deeply immutable `session_metadata`, immutable `session_config`, per-invocation cancellation signal `cancelled`, and optional `ToolRuntimeHandle`. | EXT-012 |
-| ToolRuntimeHandle | Narrow host-supplied handle exposing only controlled sub-session operations (`create_session`, `submit_message`, `submit_event`, `wait_idle`, `inspect`) without mutable Session internals, RuntimeStore or Runtime lifecycle controls. | EXT-012 |
+| ToolRuntimeHandle | Narrow host-supplied handle exposing only controlled sub-session operations (`create_session`, `submit_message`, `submit_event`, `wait_idle`, `inspect`, `inspect_state`, `inspect_activation`, `list_sessions`, `activate`) without mutable Session internals, RuntimeStore or Runtime lifecycle controls. | EXT-012 |
 | BoundProvider | A stable configured provider identity and adapter type paired with an implementation of the Provider port. | EXT-002, MOD-003 |
 | ProviderBinding | Accepted provider identity, type and owning required extension identity; the referenced extension requirement owns version and effective configuration. | EXT-003, MOD-003 |
 | Interceptor | Before/after execution hook implementing an extension's rule. Returns decisions or proposed Events; cannot commit them itself. | EXT-004, EXT-008, EXT-009 |
@@ -1460,9 +1460,13 @@ best-effort `tool_progress` ephemeral updates scoped to `session_id` and
 `call_id`; emission failures MUST NOT abort or alter durable Tool execution, and
 emitted chunks MUST NOT be persisted to `Session.history` or `Store`.
 `ToolRuntimeHandle` exposes only controlled sub-session operations
-(`create_session`, `submit_message`, `submit_event`, `wait_idle`, `inspect`) and
+(`create_session`, `submit_message`, `submit_event`, `wait_idle`, `inspect`,
+`inspect_state`, `inspect_activation`, `list_sessions`, `activate`) and
 MUST NOT expose mutable `Session` internals, `RuntimeStore`, `ToolExecutions` or
-`Runtime` lifecycle controls (`start`/`close`).
+`Runtime` lifecycle controls (`start`/`close`). During `Runtime.start()`,
+`current_runtime_handle()` binds the same controlled `ToolRuntimeHandle` so
+extension `start()` hooks can recover or monitor child Sessions without direct
+`Runtime` or `RuntimeStore` access.
 
 When the executing task or `Runtime.close()` cancels an in-flight local
 `ToolHandler`, Harness execution MUST set `context.cancelled`, cancel the

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime
 from math import isfinite
@@ -26,6 +27,7 @@ from duraagent.harness.extensions.api import (
     ExtensionConfigurationError,
     ExtensionRegistry,
     ExtensionSpec,
+    ToolRuntimeHandle,
 )
 from duraagent.harness.extensions.api._composition import Composition, CompositionConflict
 
@@ -94,6 +96,37 @@ class _ToolRuntimeHandle:
 
     async def inspect(self, *, session_id: str) -> Session:
         return await self._runtime.inspect(session_id=session_id)
+
+    async def inspect_state(self, *, session_id: str) -> tuple[Session, tuple[Event, ...]]:
+        return await self._runtime.inspect_state(session_id=session_id)
+
+    async def inspect_activation(self, *, session_id: str) -> Activation:
+        return await self._runtime.inspect_activation(session_id=session_id)
+
+    async def list_sessions(self) -> tuple[str, ...]:
+        return await self._runtime.store.list_sessions()
+
+    async def activate(self, *, session_id: str) -> None:
+        await self._runtime.activate(session_id=session_id)
+
+
+_current_runtime_handle: ContextVar[ToolRuntimeHandle | None] = ContextVar(
+    "duraagent_runtime_handle", default=None
+)
+
+
+def current_runtime_handle() -> ToolRuntimeHandle | None:
+    """Return the controlled Runtime handle bound during extension lifecycle start."""
+    return _current_runtime_handle.get()
+
+
+@contextmanager
+def _bind_runtime_handle(handle: ToolRuntimeHandle) -> Iterator[None]:
+    token = _current_runtime_handle.set(handle)
+    try:
+        yield
+    finally:
+        _current_runtime_handle.reset(token)
 
 
 class Runtime:
@@ -274,22 +307,26 @@ class Runtime:
         async with self._lifecycle_lock:
             if self._loop is None:
                 started: list[Extension] = []
-                try:
-                    for extension in self.composition.extensions:
-                        if extension.start is not None:
-                            await extension.start()
-                        started.append(extension)
-                except BaseException:
-                    for extension in reversed(started):
-                        if extension.stop is not None:
-                            try:
-                                await extension.stop()
-                            except Exception:
-                                logger.exception(
-                                    "Extension %s failed to stop during startup rollback",
-                                    extension.id,
-                                )
-                    raise
+                with (
+                    _bind_observation_context(self._observation_context),
+                    _bind_runtime_handle(self._tool_runtime),
+                ):
+                    try:
+                        for extension in self.composition.extensions:
+                            if extension.start is not None:
+                                await extension.start()
+                            started.append(extension)
+                    except BaseException:
+                        for extension in reversed(started):
+                            if extension.stop is not None:
+                                try:
+                                    await extension.stop()
+                                except Exception:
+                                    logger.exception(
+                                        "Extension %s failed to stop during startup rollback",
+                                        extension.id,
+                                    )
+                        raise
                 self._started_extensions = started
                 self._idle_retention = idle_retention
                 self._loop = asyncio.create_task(self._activate_ready())
@@ -311,13 +348,14 @@ class Runtime:
             started = self._started_extensions
             self._started_extensions = []
             errors: list[Exception] = []
-            for extension in reversed(started):
-                if extension.stop is not None:
-                    try:
-                        await extension.stop()
-                    except Exception as error:
-                        logger.exception("Extension %s failed to stop", extension.id)
-                        errors.append(error)
+            with _bind_observation_context(self._observation_context):
+                for extension in reversed(started):
+                    if extension.stop is not None:
+                        try:
+                            await extension.stop()
+                        except Exception as error:
+                            logger.exception("Extension %s failed to stop", extension.id)
+                            errors.append(error)
             if len(errors) == 1:
                 raise errors[0]
             if len(errors) > 1:

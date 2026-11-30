@@ -1,8 +1,8 @@
 # Builtin Harness extensions
 
 `duraagent-harness-extensions-builtin` supplies inquiry/approval, local Agent Skills,
-context compaction, automatic backoff retry and optional OpenTelemetry. Each capability
-is selected explicitly.
+context compaction, automatic backoff retry, sub-agent orchestration and optional
+OpenTelemetry. Each capability is selected explicitly.
 
 ## Select capabilities
 
@@ -15,9 +15,10 @@ using `--extension MODULE:REGISTER`:
 | Local Skills | `duraagent.harness.extensions.builtin.skills:register` |
 | Context compaction | `duraagent.harness.extensions.builtin.compaction:register` |
 | Automatic backoff retry | `duraagent.harness.extensions.builtin.retry:register` |
+| Sub-agent orchestration | `duraagent.harness.extensions.builtin.subagents:register` |
 | Traces and logs | `duraagent.harness.extensions.builtin.telemetry:register` |
 
-For all five, a Service configuration file can contain:
+For all six, a Service configuration file can contain:
 
 ```json
 {
@@ -26,6 +27,7 @@ For all five, a Service configuration file can contain:
     "builtin.skills": {"roots": ["/absolute/path/skill-collection"]},
     "builtin.compaction": {"trigger_ratio": 0.8, "keep_recent_events": 4},
     "builtin.retry": {"max_attempts": 3, "initial_delay_seconds": 1.0, "max_delay_seconds": 60.0},
+    "builtin.subagents": {"max_depth": 2, "max_concurrent_children": 8},
     "builtin.telemetry": {"enabled": true, "exporter": "console"}
   }
 }
@@ -53,6 +55,7 @@ Your own extension must supply `delete`. `builtin()` alone provides `inquire`.
 | Skills | [Skills package](src/duraagent/harness/extensions/builtin/skills/) | [Builtin capabilities](../../docs/ubiquitous-language.md#builtin-extension-vocabulary) |
 | Context compaction | [Compaction package](src/duraagent/harness/extensions/builtin/compaction/) | [Builtin capabilities](../../docs/ubiquitous-language.md#builtin-extension-vocabulary) |
 | Automatic backoff retry | [Retry package](src/duraagent/harness/extensions/builtin/retry/) | [Builtin capabilities](../../docs/ubiquitous-language.md#builtin-extension-vocabulary) |
+| Sub-agent orchestration | [Subagents package](src/duraagent/harness/extensions/builtin/subagents/) | [Builtin capabilities](../../docs/ubiquitous-language.md#builtin-extension-vocabulary) |
 | Telemetry | [Telemetry package](src/duraagent/harness/extensions/builtin/telemetry/) | [Builtin capabilities](../../docs/ubiquitous-language.md#builtin-extension-vocabulary) |
 
 See the [Harness API](../duraagent-harness/README.md) for extension composition and
