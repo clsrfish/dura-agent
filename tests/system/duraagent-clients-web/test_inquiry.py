@@ -9,7 +9,7 @@ from aiohttp import ClientSession
 from aiohttp.test_utils import TestServer
 from playwright.async_api import expect
 
-from duraagent.harness.domain import CallStartedEvent, ModelToolCall, ToolCallRequestEvent
+from duraagent.harness.domain import ModelToolCall
 from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import ModelResponse
@@ -51,40 +51,6 @@ async def pending_inquiries(make_runtime, *, identity="saved", prompts=("Which?"
     await runtime.submit_message(session_id=identity, content="Ask")
     await runtime.run(session_id=identity)
     state = await runtime.restore(session_id=identity)
-    if len(prompts) > 1:
-        # The current runner stops at its first external wait. Seed additional
-        # valid, started siblings through public domain/store APIs for a multi-call view.
-        original = state.active_call
-        events = []
-        for index, prompt in enumerate(prompts[1:], 1):
-            request = state.derive_call(
-                original.request.origin.call_id,
-                ToolCallRequestEvent(
-                    session_id=identity,
-                    name="inquire",
-                    arguments={"prompt": prompt},
-                ),
-                point="result",
-                key=f"question-{index}",
-            )
-            start = CallStartedEvent(
-                session_id=identity,
-                call_id=request.call_id,
-                result_spec=original.start.result_spec,
-            )
-            state = state.accept(request).accept(start)
-            events.extend((request, start))
-        assert await store.acquire_run(session_id=identity, owner="fixture", lease_seconds=60)
-        try:
-            await store.append(
-                session_id=identity,
-                owner="fixture",
-                lease_seconds=60,
-                expected_next_index=state.version - len(events),
-                events=tuple(events),
-            )
-        finally:
-            await store.release_run(session_id=identity, owner="fixture")
     calls = [
         call.request.call_id
         for call in state.calls.values()
