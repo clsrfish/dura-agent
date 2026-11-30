@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from duraagent.harness.domain import ModelCallRequestEvent, Session
     from duraagent.harness.domain.events import Event
     from duraagent.harness.runtime._contracts import (
+        Activation,
         Admission,
         Decision,
         EphemeralUpdate,
@@ -87,6 +88,14 @@ class ToolRuntimeHandle(Protocol):
     async def wait_idle(self, *, session_id: str) -> None: ...
 
     async def inspect(self, *, session_id: str) -> Session: ...
+
+    async def inspect_state(self, *, session_id: str) -> tuple[Session, tuple[Event, ...]]: ...
+
+    async def inspect_activation(self, *, session_id: str) -> Activation: ...
+
+    async def list_sessions(self) -> tuple[str, ...]: ...
+
+    async def activate(self, *, session_id: str) -> None: ...
 
 
 @dataclass(frozen=True, kw_only=True)

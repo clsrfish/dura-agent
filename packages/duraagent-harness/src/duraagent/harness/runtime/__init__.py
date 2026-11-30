@@ -31,7 +31,12 @@ from ._contracts import (
 from ._ephemeral import emit_ephemeral, has_ephemeral_subscribers
 from ._model_input import ModelInput, prepare_model_input
 from ._observation import current_observation_context
-from ._runtime import Runtime, create_runtime, create_runtime_for_profile
+from ._runtime import (
+    Runtime,
+    create_runtime,
+    create_runtime_for_profile,
+    current_runtime_handle,
+)
 
 __all__ = [
     "Await",
@@ -65,6 +70,7 @@ __all__ = [
     "create_runtime",
     "create_runtime_for_profile",
     "current_observation_context",
+    "current_runtime_handle",
     "emit_ephemeral",
     "has_ephemeral_subscribers",
     "parse_model_selector",
