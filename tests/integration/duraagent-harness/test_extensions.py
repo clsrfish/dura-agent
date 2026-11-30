@@ -764,3 +764,44 @@ async def test_runtime_close_propagates_cancellation_to_tool_handler_before_stop
     await runtime.close()
     assert saw_cancel_signal is True
     assert events == ["tool:cancelled", "extension:stopped"]
+
+
+@pytest.mark.requirement("EXT-011")
+@pytest.mark.mechanism("Extension", "LifecycleHook")
+@pytest.mark.diagram("harness/extensions/contracts.class:lifecycle")
+async def test_extension_lifecycle_serializes_concurrent_start_and_close(make_runtime):
+    """Given concurrent start/close calls, when awaited, then lifecycle hooks run once cleanly."""
+    events: list[str] = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_start():
+        events.append("start")
+        started.set()
+        await release.wait()
+
+    async def slow_stop():
+        events.append("stop")
+
+    runtime, _ = await make_runtime(
+        MockModelProvider([]),
+        extensions=(
+            Extension(
+                id="slow",
+                version="1",
+                start=slow_start,
+                stop=slow_stop,
+                bind_to_session=False,
+            ),
+        ),
+    )
+    first_start = asyncio.create_task(runtime.start())
+    second_start = asyncio.create_task(runtime.start())
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    closing = asyncio.create_task(runtime.close())
+    await asyncio.sleep(0)
+    assert not closing.done()
+    release.set()
+    await asyncio.gather(first_start, second_start, closing)
+    assert events == ["start", "stop"]
+    assert runtime._loop is None

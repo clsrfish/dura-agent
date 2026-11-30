@@ -54,12 +54,12 @@ def _freeze_json(value: object) -> object:
     return value
 
 
-def _thaw_json(value: object) -> Json:
+def _thaw_json(value: object) -> object:
     if isinstance(value, Mapping):
-        return {str(key): _thaw_json(item) for key, item in value.items()}
+        return {key: _thaw_json(item) for key, item in value.items()}
     if isinstance(value, list | tuple):
         return [_thaw_json(item) for item in value]
-    return value  # type: ignore[return-value]
+    return value
 
 
 class ToolRuntimeHandle(Protocol):

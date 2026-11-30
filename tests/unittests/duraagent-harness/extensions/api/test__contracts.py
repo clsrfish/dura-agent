@@ -122,6 +122,10 @@ def test_tool_context_is_frozen_and_deeply_read_only():
         ToolContext(session_id="s", call_id="")
     with pytest.raises(ValueError):
         ToolContext(session_id="s", call_id="c", session_metadata={"bad": float("nan")})
+    with pytest.raises(ValueError):
+        ToolContext(session_id="s", call_id="c", session_metadata={1: "bad"})  # type: ignore[dict-item]
+    with pytest.raises(ValueError):
+        ToolContext(session_id="s", call_id="c", session_metadata={"nested": {1: "bad"}})  # type: ignore[dict-item]
     with pytest.raises(TypeError):
         ToolContext(session_id="s", call_id="c", session_config="bad")  # type: ignore[arg-type]
     with pytest.raises(TypeError):

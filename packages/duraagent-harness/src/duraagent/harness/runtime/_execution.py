@@ -973,7 +973,15 @@ class SessionExecution:
                 except asyncio.CancelledError:
                     cancel_event.set()
                     if handler_task.done():
-                        handler_task.result()
+                        if handler_task.cancelled():
+                            handler_task.result()
+                        else:
+                            error = handler_task.exception()
+                            if error is not None:
+                                logger.error(
+                                    "Tool handler failed on cancellation boundary",
+                                    exc_info=error,
+                                )
                         raise
                     handler_task.cancel()
                     try:

@@ -131,6 +131,7 @@ class Runtime:
         self._errors: dict[str, Exception] = {}
         self._wake = asyncio.Event()
         self._idle_retention = 60.0
+        self._lifecycle_lock = asyncio.Lock()
         self._started_extensions: list[Extension] = []
         self._tool_runtime = _ToolRuntimeHandle(self)
 
@@ -257,55 +258,57 @@ class Runtime:
     async def start(self, *, idle_retention: float = 60) -> None:
         if not isfinite(idle_retention) or idle_retention < 0:
             raise ValueError("Idle retention must be finite and nonnegative")
-        if self._loop is None:
-            started: list[Extension] = []
-            try:
-                for extension in self.composition.extensions:
-                    if extension.start is not None:
-                        await extension.start()
-                    started.append(extension)
-            except BaseException:
-                for extension in reversed(started):
-                    if extension.stop is not None:
-                        try:
-                            await extension.stop()
-                        except Exception:
-                            logger.exception(
-                                "Extension %s failed to stop during startup rollback",
-                                extension.id,
-                            )
-                raise
-            self._started_extensions = started
-            self._idle_retention = idle_retention
-            self._loop = asyncio.create_task(self._activate_ready())
-        self._wake.set()
+        async with self._lifecycle_lock:
+            if self._loop is None:
+                started: list[Extension] = []
+                try:
+                    for extension in self.composition.extensions:
+                        if extension.start is not None:
+                            await extension.start()
+                        started.append(extension)
+                except BaseException:
+                    for extension in reversed(started):
+                        if extension.stop is not None:
+                            try:
+                                await extension.stop()
+                            except Exception:
+                                logger.exception(
+                                    "Extension %s failed to stop during startup rollback",
+                                    extension.id,
+                                )
+                    raise
+                self._started_extensions = started
+                self._idle_retention = idle_retention
+                self._loop = asyncio.create_task(self._activate_ready())
+            self._wake.set()
 
     async def close(self) -> None:
-        tasks = [*self._workers.values()]
-        if self._loop is not None:
-            tasks.append(self._loop)
-        self._loop = None
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        self._workers.clear()
-        self._instances.clear()
-        self._idle_since.clear()
-        self._errors.clear()
-        started = self._started_extensions
-        self._started_extensions = []
-        errors: list[Exception] = []
-        for extension in reversed(started):
-            if extension.stop is not None:
-                try:
-                    await extension.stop()
-                except Exception as error:
-                    logger.exception("Extension %s failed to stop", extension.id)
-                    errors.append(error)
-        if len(errors) == 1:
-            raise errors[0]
-        if len(errors) > 1:
-            raise ExceptionGroup("One or more extensions failed to stop", errors)
+        async with self._lifecycle_lock:
+            tasks = [*self._workers.values()]
+            if self._loop is not None:
+                tasks.append(self._loop)
+            self._loop = None
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._workers.clear()
+            self._instances.clear()
+            self._idle_since.clear()
+            self._errors.clear()
+            started = self._started_extensions
+            self._started_extensions = []
+            errors: list[Exception] = []
+            for extension in reversed(started):
+                if extension.stop is not None:
+                    try:
+                        await extension.stop()
+                    except Exception as error:
+                        logger.exception("Extension %s failed to stop", extension.id)
+                        errors.append(error)
+            if len(errors) == 1:
+                raise errors[0]
+            if len(errors) > 1:
+                raise ExceptionGroup("One or more extensions failed to stop", errors)
 
     async def activate(self, *, session_id: str) -> None:
         await self.inspect(session_id=session_id)
