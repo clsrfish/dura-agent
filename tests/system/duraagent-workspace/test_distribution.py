@@ -34,6 +34,10 @@ MEMBERS = {
         "duraagent/harness/extensions/github_copilot",
         {"duraagent-harness"},
     ),
+    "duraagent-harness-extensions-workspace": (
+        "duraagent/harness/extensions/workspace",
+        {"duraagent-harness"},
+    ),
 }
 
 
@@ -115,6 +119,7 @@ assert find_spec("duraagent.services") is None
 assert find_spec("duraagent.clients") is None
 assert find_spec("duraagent.harness.extensions.builtin") is None
 assert find_spec("duraagent.harness.extensions.github_copilot") is None
+assert find_spec("duraagent.harness.extensions.workspace") is None
 assert find_spec("aiohttp") is None
 assert find_spec("litellm") is None
 assert find_spec("opentelemetry") is None
@@ -469,3 +474,59 @@ asyncio.run(check())
 """,
     )
     run(str(environment), "-I", "-m", "duraagent.clients.web", "--help", cwd=environment.parent)
+
+
+@pytest.mark.requirement("ARC-001", "ARC-004", "EXT-001", "EXT-002")
+@pytest.mark.architecture("Harness", "Concrete extension")
+@pytest.mark.diagram("architecture/packages.component:dependencies")
+def test_workspace_extension_wheel_installs_with_harness_only_and_can_be_removed(
+    wheels, environment
+):
+    """Given the workspace tools wheel, when installed and removed, then Harness stays intact."""
+    install(environment, wheels, "duraagent-harness-extensions-workspace")
+    inspect(
+        environment,
+        """
+import tempfile
+from dataclasses import replace
+from importlib.metadata import distributions
+from importlib.util import find_spec
+from pathlib import Path
+from duraagent.harness.extensions.api import Extension, ExtensionRegistry
+from duraagent.harness.extensions.workspace import WORKSPACE_TOOL_NAMES, register
+assert {item.metadata["Name"] for item in distributions()
+        if item.metadata["Name"].startswith("duraagent-")} == {
+    "duraagent-harness",
+    "duraagent-harness-extensions-workspace",
+}
+assert find_spec("duraagent.services") is None
+assert find_spec("duraagent.clients") is None
+assert find_spec("duraagent.harness.extensions.builtin") is None
+assert find_spec("duraagent.harness.extensions.github_copilot") is None
+with tempfile.TemporaryDirectory() as directory:
+    registry = ExtensionRegistry()
+    spec = register(registry)
+    configured = registry.configure(replace(spec, config={"root": str(Path(directory).resolve())}))
+    extension = registry.resolve(configured)
+    assert isinstance(extension, Extension)
+    assert tuple(tool.definition.name for tool in extension.tools) == WORKSPACE_TOOL_NAMES
+""",
+    )
+    run(
+        "uv",
+        "pip",
+        "uninstall",
+        "--python",
+        str(environment),
+        "duraagent-harness-extensions-workspace",
+        cwd=environment.parent,
+    )
+    inspect(
+        environment,
+        """
+from importlib.util import find_spec
+from duraagent.harness.extensions.api import ExtensionRegistry
+assert callable(ExtensionRegistry)
+assert find_spec("duraagent.harness.extensions.workspace") is None
+""",
+    )

@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.15'",
@@ -14,6 +14,7 @@ members = [
     "duraagent-harness",
     "duraagent-harness-extensions-builtin",
     "duraagent-harness-extensions-github-copilot",
+    "duraagent-harness-extensions-workspace",
     "duraagent-services",
     "duraagent-services-protocol",
     "duraagent-workspace",
@@ -624,6 +625,17 @@ requires-dist = [
 ]
 
 [[package]]
+name = "duraagent-harness-extensions-workspace"
+version = "0.1.0"
+source = { editable = "packages/duraagent-harness-extensions-workspace" }
+dependencies = [
+    { name = "duraagent-harness" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "duraagent-harness", editable = "packages/duraagent-harness" }]
+
+[[package]]
 name = "duraagent-services"
 version = "0.1.0"
 source = { editable = "packages/duraagent-services" }
@@ -659,6 +671,7 @@ dev = [
     { name = "duraagent-harness" },
     { name = "duraagent-harness-extensions-builtin" },
     { name = "duraagent-harness-extensions-github-copilot" },
+    { name = "duraagent-harness-extensions-workspace" },
     { name = "duraagent-services" },
     { name = "duraagent-services-protocol" },
     { name = "hatchling" },
@@ -678,6 +691,7 @@ dev = [
     { name = "duraagent-harness", editable = "packages/duraagent-harness" },
     { name = "duraagent-harness-extensions-builtin", editable = "packages/duraagent-harness-extensions-builtin" },
     { name = "duraagent-harness-extensions-github-copilot", editable = "packages/duraagent-harness-extensions-github-copilot" },
+    { name = "duraagent-harness-extensions-workspace", editable = "packages/duraagent-harness-extensions-workspace" },
     { name = "duraagent-services", editable = "packages/duraagent-services" },
     { name = "duraagent-services-protocol", editable = "packages/duraagent-services-protocol" },
     { name = "hatchling", specifier = ">=1.27" },

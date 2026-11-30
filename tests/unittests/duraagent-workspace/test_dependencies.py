@@ -155,6 +155,30 @@ def test_copilot_extension_does_not_depend_on_service_clients_or_builtin():
     assert not any(violations.values()), f"Provider depends on outer packages: {violations}"
 
 
+@pytest.mark.requirement("ARC-001", "ARC-004")
+@pytest.mark.architecture("Concrete extension", "Harness")
+@pytest.mark.diagram("architecture/packages.component:dependencies")
+def test_workspace_extension_does_not_depend_on_service_clients_or_other_extensions():
+    """Keep the workspace tools extension dependent only on Harness and stdlib."""
+    root = PACKAGES / (
+        "duraagent-harness-extensions-workspace/src/duraagent/harness/extensions/workspace"
+    )
+    imports = dependencies(root, "duraagent.harness.extensions.workspace")
+    forbidden = (
+        "duraagent.services",
+        "duraagent.clients",
+        "duraagent.harness.extensions.builtin",
+        "duraagent.harness.extensions.github_copilot",
+    )
+    violations = {
+        path: sorted(name for name in names if any(within(name, item) for item in forbidden))
+        for path, names in imports.items()
+    }
+    assert not any(violations.values()), (
+        f"Workspace extension depends on outer packages: {violations}"
+    )
+
+
 @pytest.mark.requirement("ARC-002")
 @pytest.mark.architecture(
     "Service", "Service interfaces", "Service application", "Service protocol"
