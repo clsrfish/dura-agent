@@ -34,6 +34,10 @@ MEMBERS = {
         "duraagent/harness/extensions/github_copilot",
         {"duraagent-harness"},
     ),
+    "duraagent-harness-extensions-mcp": (
+        "duraagent/harness/extensions/mcp",
+        {"duraagent-harness"},
+    ),
     "duraagent-harness-extensions-providers": (
         "duraagent/harness/extensions/providers",
         {"duraagent-harness"},
@@ -123,6 +127,7 @@ assert find_spec("duraagent.services") is None
 assert find_spec("duraagent.clients") is None
 assert find_spec("duraagent.harness.extensions.builtin") is None
 assert find_spec("duraagent.harness.extensions.github_copilot") is None
+assert find_spec("duraagent.harness.extensions.mcp") is None
 assert find_spec("duraagent.harness.extensions.providers") is None
 assert find_spec("duraagent.harness.extensions.workspace") is None
 assert find_spec("aiohttp") is None
