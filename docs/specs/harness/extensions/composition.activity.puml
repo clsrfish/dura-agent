@@ -58,8 +58,8 @@ partition "Build bound entry points" {
 :Populate ""Composition.wrappers"" with ordered\n(processing point, wrapper) pairs from binding requirements;
 :Use ""Extension.run"" for the run entry in ""Composition.wrappers"";
 ' @contract-end
-' @contract result EXT-004
-:Select after entries by ""Interceptor.phases"";\n""Interceptor.intercept(session, call_id, point, report)"" may only permit descriptive Events there;
+' @contract result EXT-004 EXT-009
+:Select after entries by ""Interceptor.phases"";\n""Interceptor.intercept(session, call_id, point, report)"" may permit (with optional report transformation and descriptive Events) or Await derived Calls;
 ' @contract-end
 ' @contract commit EXT-006
 :Use ""Extension.event_commit"" for observation wrappers;\noptional settings are recorded but excluded from execution comparison;\nincompatible optional settings are skipped with a diagnostic;

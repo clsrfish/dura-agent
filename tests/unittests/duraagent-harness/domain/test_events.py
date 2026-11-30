@@ -276,3 +276,68 @@ def test_external_input_requires_named_source_and_persistable_payload(fault):
     )
     with pytest.raises(ValueError):
         ExternalInputEvent(**fields)
+
+
+@pytest.mark.contract
+@pytest.mark.requirement("EXT-008", "EXT-009", "CAL-002", "CAL-003")
+def test_call_started_overrides_and_report_transformed_event_validate_family_and_payload(
+    make_session, start_model, receipt_time
+):
+    """Given CallStartedEvent overrides or report transforms, enforce family and payload rules."""
+    from duraagent.harness.domain import (
+        CallReportTransformedEvent,
+        CallStartedEvent,
+        ModelSettings,
+        ToolCallRequestEvent,
+        ToolResponse,
+    )
+    from duraagent.harness.runtime import ModelResponse, ToolResultSpec
+
+    model_req = ModelCallRequestEvent(session_id="session")
+    tool_req = ToolCallRequestEvent(session_id="session", name="read", arguments={"k": "v"})
+    with pytest.raises(ValueError):
+        CallStartedEvent(
+            session_id="session",
+            call_id=model_req.call_id,
+            arguments={"k": float("nan")},
+        )
+    with pytest.raises(ValueError):
+        make_session(model_req).accept(
+            CallStartedEvent(
+                session_id="session",
+                call_id=model_req.call_id,
+                arguments={"k": "v"},
+            )
+        )
+    with pytest.raises(ValueError):
+        make_session(tool_req).accept(
+            CallStartedEvent(
+                session_id="session",
+                call_id=tool_req.call_id,
+                result_spec=ToolResultSpec(),
+                model=ModelSettings(name="mock/vendor/other"),
+            )
+        )
+    with pytest.raises(ValueError):
+        CallReportTransformedEvent(
+            session_id="session",
+            call_id=model_req.call_id,
+            origin_id="policy",
+            origin_version="1",
+            hook="model_call",
+            report=ToolResponse(
+                session_id="session",
+                call_id=model_req.call_id,
+                result="wrong-family",
+                received_at=receipt_time,
+            ),
+        )
+    transformed = CallReportTransformedEvent(
+        session_id="session",
+        call_id=model_req.call_id,
+        origin_id="policy",
+        origin_version="1",
+        hook="model_call",
+        report=ModelResponse(session_id="session", call_id=model_req.call_id, content="redacted"),
+    )
+    assert transformed.phase == "after" and transformed.report.content == "redacted"

@@ -125,11 +125,16 @@ def prepare_model_input(
                 and session.call_recipient(event.call_id) is None
             ):
                 events.append(event)
+    effective_model = (
+        call.start.model
+        if call.start is not None and call.start.model is not None
+        else session.config.model
+    )
     base = ModelInput(
         events=tuple(events),
         prompt=request.prompt if is_local else None,
         system_prompt=session.config.system_prompt,
-        model=session.config.model,
+        model=effective_model,
         tools=tools,
     )
     if not projectors:

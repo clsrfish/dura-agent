@@ -96,6 +96,11 @@ class InvocationResult <<observation completion>> {
   error_type: str?
   cancelled: bool
 }
+class RetryDecision <<execution value>> {
+  retryable: bool
+  retry_at: datetime?
+  reason: str?
+}
 
 ' @contract input MOD-001 MOD-002
 SessionExecution --> ModelInput : constructs from Session facts\nwith prepare_model_input()
@@ -118,7 +123,7 @@ note right of Provider
   No Session, ExecutionPoint or derived-work return.
   Model wrappers above this boundary may derive work.
   Retries use the original request boundary and Session/Call identity.
-  Transient failures surface as ConnectionError or TimeoutError.
+  Retry policies classify transient failures; default fallback is ConnectionError or TimeoutError.
 end note
 ' @contract-end
 ' @contract participants EXT-004 EXT-005

@@ -23,8 +23,8 @@ note over Execution
   ExecutionPoint.phase = after; Report is supplied separately.
 end note
 Execution -> After : ""Interceptor.intercept(session, call_id, point, report)""
-After --> Execution : permit with descriptive Event contributions
-Execution -> Session : ""Session.accept(contributions_and_final)""
+After --> Execution : Continue (with optional report transformation / contributions) or Await derived Calls
+Execution -> Session : ""Session.accept(transformations_contributions_and_final)""
 Session --> Execution : prepared : Session; not yet durably committed
 note over Execution, After
   If after processing fails, surface the error

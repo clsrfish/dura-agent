@@ -21,6 +21,7 @@ skinparam ranksep 40
 ' @models ToolReportedEvent Input event
 ' @models CallAttemptFailedEvent Call attempt failure
 ' @models CallRetryScheduledEvent Retry arrangement
+' @models CallReportTransformedEvent Event
 ' @models ModelResponseMetadata Model response metadata
 
 class Event <<event record>> {
@@ -56,6 +57,8 @@ class ToolResponse <<executor input value>> {
 }
 class CallStartedEvent <<event record>> {
   result_spec: ToolResultSpec?
+  model: ModelSettings?
+  arguments: dict[str, Json]?
 }
 class ToolResultSpec <<value object>> {
   result_schema: dict[str, Json]
@@ -93,6 +96,13 @@ class CallAttemptFailedEvent <<process fact>> {
 class CallRetryScheduledEvent <<process fact>> {
   retry_at: datetime
 }
+class CallReportTransformedEvent <<process fact>> {
+  origin_id: str
+  origin_version: str
+  hook: str
+  phase: str
+  report: ModelResponse | ToolResponse
+}
 
 ' @contract events EVT-001 SES-001 SES-002
 Session "1" *-- "1..*" Event : accepted history
@@ -112,6 +122,7 @@ end note
 ' @contract process EVT-004 EVT-005
 CallAttemptFailedEvent --|> CallEvent
 CallRetryScheduledEvent --|> CallEvent
+CallReportTransformedEvent --|> CallEvent
 CallRetryScheduledEvent --> CallAttemptFailedEvent : causation_id
 note bottom of CallRetryScheduledEvent
   Same Call, request and start; not a new lifecycle status.

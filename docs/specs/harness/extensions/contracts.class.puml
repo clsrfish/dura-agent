@@ -36,6 +36,7 @@ class Composition {
   interceptors: dict[str, list[Interceptor]]
   wrappers: dict[str, list[tuple[str, Wrapper]]]
   observers: dict[str, list[InvocationObserver]]
+  retry_policies: dict[str, list[RetryPolicy]]
   binding: SessionBinding
   __init__(extensions: tuple[Extension, ...]): void
 }
@@ -46,6 +47,7 @@ class SessionBinding <<execution requirements>> {
   extensions: tuple[ExtensionRequirement, ...]
   matches(other: SessionBinding): bool
   execution_points(hook): tuple[str, ...]
+  after_points(hook): tuple[str, ...]
 }
 class BoundTool {
   definition: ToolDefinition
@@ -67,6 +69,7 @@ class CallContributions {
   interceptors: tuple[Interceptor, ...]
   wrappers: tuple[Wrapper, ...]
   invocation: tuple[InvocationObserver, ...]
+  retry_policies: tuple[RetryPolicy, ...]
 }
 class Interceptor <<protocol>> {
   id: str
@@ -80,6 +83,8 @@ class Wrapper <<callable type alias>> {
 class InvocationObserver <<callable type alias>> {
 }
 class ModelInputProjector <<callable type alias>> {
+}
+class RetryPolicy <<callable type alias>> {
 }
 class RunContext {
   session_id: str
@@ -171,6 +176,17 @@ note right of InvocationObserver
 end note
 ' @contract-end
 
+' @contract retry EXT-002 RUN-013
+CallContributions "1" o-- "0..*" RetryPolicy : failure classification
+RetryPolicy ..> Session : reads detached accepted facts
+RetryPolicy ..> RetryDecision : classifies retryability and optional retry_at
+note right of RetryPolicy
+  Ordered synchronous classifiers: (session, call_id, error, now) -> RetryDecision | None.
+  First non-None RetryDecision wins; fallback is ConnectionError | TimeoutError.
+  Invalid return or exception fails the Call definitively.
+end note
+' @contract-end
+
 note bottom of Interceptor
   Implements an extension rule; does not own Session state.
   Harness execution accepts or rejects proposed contributions.
@@ -188,7 +204,7 @@ legend bottom
   Its zero-argument continuation binds the next point internally.
   Composition is assembled by its constructor.
   Operations and attributes are reused in composition and execution views.
-  After Interceptor.intercept may only permit with descriptive Event contributions.
+  After Interceptor.intercept may permit (with optional report transformation and descriptive Events) or Await derived Calls.
   ExecutionPoint is declared in execution/contracts.class; phase is not entity status.
   Decision is Continue | Reject | Await; phases are before / after.
   Composition pairs each wrapper with its processing point, retaining hook order.

@@ -11,6 +11,7 @@ from pathlib import Path
 from duraagent.harness.codec import decode_event, encode_event
 from duraagent.harness.domain import (
     CallAttemptFailedEvent,
+    CallReportTransformedEvent,
     ExternalInputEvent,
     ModelReportedEvent,
     ResumeRequestedEvent,
@@ -638,10 +639,29 @@ class SqliteStore:
                     for event in events
                     if isinstance(event, FinalResultEvent) and event.call_id == row["call_id"]
                 ]
+                transforms = [
+                    event
+                    for event in events
+                    if isinstance(event, CallReportTransformedEvent)
+                    and event.call_id == row["call_id"]
+                ]
+                expected_report = (
+                    transforms[-1].report
+                    if transforms
+                    else (consumed.response if consumed is not None else None)
+                )
                 if (
                     consumed is None
+                    or expected_report is None
                     or len(finals) != 1
-                    or not self._matches_report(finals[0], consumed.response)
+                    or (
+                        isinstance(consumed.response, ToolResponse)
+                        and (
+                            not isinstance(expected_report, ToolResponse)
+                            or expected_report.received_at != consumed.response.received_at
+                        )
+                    )
+                    or not self._matches_report(finals[0], expected_report)
                 ):
                     raise ValueError("Final commitment disagrees with the staged report")
             for offset, event in enumerate(events):

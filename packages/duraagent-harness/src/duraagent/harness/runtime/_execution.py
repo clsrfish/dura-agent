@@ -6,10 +6,11 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from duraagent.harness.domain import (
     CallAttemptFailedEvent,
+    CallReportTransformedEvent,
     CallRetryScheduledEvent,
     CallStartedEvent,
     ContributedEvent,
@@ -21,16 +22,15 @@ from duraagent.harness.domain import (
     ResumeRequestedEvent,
     Session,
     ToolCall,
-    ToolCallRequestEvent,
     ToolReportedEvent,
     ToolResponse,
     TurnLimitReachedEvent,
     UserInputEvent,
 )
-from duraagent.harness.domain._validation import json_equal, matches_schema, revalidated
+from duraagent.harness.domain._validation import Json, json_equal, matches_schema, revalidated
 from duraagent.harness.domain.events import CallRequestEvent, Event
 from duraagent.harness.domain.repositories import HistoryEntry
-from duraagent.harness.domain.value_objects import ToolResultSpec
+from duraagent.harness.domain.value_objects import ModelSettings, ToolResultSpec
 from duraagent.harness.extensions.api._composition import Composition
 from duraagent.harness.extensions.api._contracts import BoundTool, InvocationObserver, Wrapper
 from duraagent.harness.extensions.api._registry import typed_value
@@ -48,6 +48,7 @@ from ._contracts import (
     ReceiptPendingError,
     Reject,
     Report,
+    RetryDecision,
     RunLeaseLostError,
     SessionVersionConflictError,
     StagedResult,
@@ -60,6 +61,13 @@ from ._ports import RuntimeStore, ToolExecutions
 from ._providers import resolve_provider
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _BeforeOutcome:
+    session: Session
+    model: ModelSettings | None = None
+    arguments: dict[str, Json] | None = None
 
 
 class _IncompleteModelResponse(ValueError):
@@ -360,11 +368,15 @@ class SessionExecution:
         if staged is not None:
             await self._finalize(session, call, staged, owner)
             return True
+        override_model: ModelSettings | None = None
+        override_arguments: dict[str, Json] | None = None
         if call.status == "before":
             prepared = await self._before(session, call, owner)
             if prepared is None:
                 return True
-            session = prepared
+            session = prepared.session
+            override_model = prepared.model
+            override_arguments = prepared.arguments
             call = session.calls[call.request.call_id]
         if isinstance(call, ModelCall):
             if call.start is None:
@@ -374,6 +386,7 @@ class SessionExecution:
                         CallStartedEvent(
                             session_id=session.session_id,
                             call_id=call.request.call_id,
+                            model=override_model,
                         ),
                     ),
                     owner,
@@ -480,22 +493,41 @@ class SessionExecution:
                     rejected = error.report
                 if produced is not None:
                     await self._receive(session, produced, owner)
-                elif rejected is None and isinstance(error, ConnectionError | TimeoutError):
-                    await self._attempt_failed(call, owner, error)
-                else:
+                elif rejected is None:
                     try:
-                        await self._fail(
+                        retry_decision = self._classify_retry(session, call, error)
+                    except Exception as policy_error:
+                        await self._fail_or_retain(
                             session,
                             call,
                             owner,
-                            str(error) or type(error).__name__,
+                            policy_error,
+                            reason=str(policy_error) or type(policy_error).__name__,
+                            context="Model",
+                        )
+                        raise policy_error from error
+                    if retry_decision.retryable:
+                        await self._attempt_failed(call, owner, error, decision=retry_decision)
+                    else:
+                        await self._fail_or_retain(
+                            session,
+                            call,
+                            owner,
+                            error,
+                            reason=retry_decision.reason or str(error) or type(error).__name__,
                             model_report=rejected,
+                            context="Model",
                         )
-                    except ReceiptPendingError:
-                        await self._attempt_failed(call, owner, error)
-                        logger.warning(
-                            "Model failure retained alongside a pending report", exc_info=True
-                        )
+                else:
+                    await self._fail_or_retain(
+                        session,
+                        call,
+                        owner,
+                        error,
+                        reason=str(error) or type(error).__name__,
+                        model_report=rejected,
+                        context="Model",
+                    )
                 raise
             if isinstance(report, Await):
                 await self._accept_await(session, call, report, owner)
@@ -503,7 +535,7 @@ class SessionExecution:
                 await self._stage(session, call, report, owner)
             return True
         try:
-            return await self._tool(session, call, owner)
+            return await self._tool(session, call, owner, override_arguments=override_arguments)
         except ReceiptPendingError as error:
             raise SessionVersionConflictError(
                 "Concurrent receipt superseded the tool progression snapshot"
@@ -547,18 +579,78 @@ class SessionExecution:
 
         return await step(0)
 
-    async def _attempt_failed(
-        self, call: ModelCall | ToolCall, owner: str, error: Exception
+    def _classify_retry(
+        self, session: Session, call: ModelCall | ToolCall, error: Exception
+    ) -> RetryDecision:
+        hook = f"{call.request.kind}_call"
+        now = self.store.now()
+        for policy in self.composition.retry_policies[hook]:
+            decision = policy(deepcopy(session), call.request.call_id, error, now)
+            if decision is None:
+                continue
+            if not isinstance(decision, RetryDecision):
+                raise TypeError("Retry policy must return a RetryDecision or None")
+            return revalidated(decision)
+        return RetryDecision(retryable=isinstance(error, ConnectionError | TimeoutError))
+
+    async def _fail_or_retain(
+        self,
+        session: Session,
+        call: ModelCall | ToolCall,
+        owner: str,
+        error: Exception,
+        *,
+        reason: str,
+        model_report: ModelResponse | None = None,
+        context: str,
     ) -> None:
-        event = CallAttemptFailedEvent(
+        try:
+            await self._fail(
+                session,
+                call,
+                owner,
+                reason,
+                model_report=model_report,
+            )
+        except ReceiptPendingError:
+            await self._attempt_failed(call, owner, error)
+            logger.warning(
+                "%s failure retained alongside a pending receipt", context, exc_info=True
+            )
+
+    async def _attempt_failed(
+        self,
+        call: ModelCall | ToolCall,
+        owner: str,
+        error: Exception,
+        *,
+        decision: RetryDecision | None = None,
+    ) -> None:
+        reason = (
+            decision.reason
+            if decision is not None and decision.reason is not None
+            else str(error) or type(error).__name__
+        )
+        failure = CallAttemptFailedEvent(
             session_id=call.request.session_id,
             call_id=call.request.call_id,
-            reason=str(error) or type(error).__name__,
+            reason=reason,
         )
+        events: tuple[Event, ...] = (failure,)
+        if decision is not None and decision.retry_at is not None:
+            events = (
+                failure,
+                CallRetryScheduledEvent(
+                    session_id=call.request.session_id,
+                    call_id=call.request.call_id,
+                    causation_id=failure.event_id,
+                    retry_at=decision.retry_at,
+                ),
+            )
         while True:
             session = await self._restore()
             try:
-                await self._commit(session, (event,), owner)
+                await self._commit(session, events, owner)
                 await self.store.mark_idle(session_id=session.session_id, owner=owner)
                 return
             except SessionVersionConflictError:
@@ -566,10 +658,12 @@ class SessionExecution:
 
     async def _before(
         self, session: Session, call: ModelCall | ToolCall, owner: str
-    ) -> Session | None:
+    ) -> _BeforeOutcome | None:
         proposed: list[Event] = []
         working = session
         decision: Decision = Continue()
+        override_model: ModelSettings | None = None
+        override_arguments: dict[str, Json] | None = None
         try:
             for interceptor in self.composition.interceptors[f"{call.request.kind}_call"]:
                 if "before" not in interceptor.phases:
@@ -588,6 +682,21 @@ class SessionExecution:
                     raise ValueError("Interceptor changed fixed execution input")
                 if not isinstance(decision, Continue | Reject | Await):
                     raise TypeError("Interceptor returned an unsupported decision")
+                if isinstance(decision, Continue):
+                    if decision.report is not None:
+                        raise ValueError("Before Interceptor cannot transform a report")
+                    if decision.model is not None:
+                        if not isinstance(current, ModelCall):
+                            raise ValueError(
+                                "Only Model Call before interceptors may override model settings"
+                            )
+                        override_model = decision.model
+                    if decision.arguments is not None:
+                        if not isinstance(current, ToolCall):
+                            raise ValueError(
+                                "Only Tool Call before interceptors may override tool arguments"
+                            )
+                        override_arguments = decision.arguments
                 additions = list(decision.events)
                 self._check_contributions(additions, current, point)
                 if isinstance(decision, Await):
@@ -607,7 +716,13 @@ class SessionExecution:
             raise
         if proposed:
             session = await self._commit(session, tuple(proposed), owner)
-        return session if isinstance(decision, Continue) else None
+        if not isinstance(decision, Continue):
+            return None
+        return _BeforeOutcome(
+            session=session,
+            model=override_model,
+            arguments=override_arguments,
+        )
 
     @staticmethod
     def _derived_additions(
@@ -616,7 +731,7 @@ class SessionExecution:
         decision: Await,
         point: ExecutionPoint | None = None,
     ) -> tuple[CallRequestEvent, ...]:
-        if decision.events and (point is None or point.phase != "before"):
+        if decision.events and (point is None or point.phase not in {"before", "after"}):
             raise ValueError("Execution derivation cannot impersonate an interceptor contribution")
         additions = []
         for request in decision.calls:
@@ -713,7 +828,14 @@ class SessionExecution:
             except SessionVersionConflictError:
                 session = await self._restore()
 
-    async def _tool(self, session: Session, call: ModelCall | ToolCall, owner: str) -> bool:
+    async def _tool(
+        self,
+        session: Session,
+        call: ModelCall | ToolCall,
+        owner: str,
+        *,
+        override_arguments: dict[str, Json] | None = None,
+    ) -> bool:
         if not isinstance(call, ToolCall):
             raise ValueError("Tool execution requires a Tool Call")
         request = call.request
@@ -726,7 +848,10 @@ class SessionExecution:
         newly_started = call.start is None
         if newly_started:
             try:
-                arguments = self._arguments(tool, request)
+                raw_arguments = (
+                    override_arguments if override_arguments is not None else request.arguments
+                )
+                arguments = self._arguments(tool, raw_arguments)
                 result_spec = (
                     await tool.prepare(arguments) if tool.prepare is not None else ToolResultSpec()
                 )
@@ -734,6 +859,7 @@ class SessionExecution:
                     session_id=session.session_id,
                     call_id=request.call_id,
                     result_spec=result_spec,
+                    arguments=override_arguments,
                 )
                 session.accept(start)
             except Exception as error:
@@ -820,8 +946,11 @@ class SessionExecution:
 
             async def perform() -> ToolResponse:
                 assert tool.handler is not None
+                effective_arguments = (
+                    start.arguments if start.arguments is not None else request.arguments
+                )
                 value = await tool.handler(
-                    self._arguments(tool, request),
+                    self._arguments(tool, effective_arguments),
                     session_id=session.session_id,
                     call_id=request.call_id,
                 )
@@ -881,16 +1010,29 @@ class SessionExecution:
                     outcome=produced.outcome,
                     result=produced.result,
                 )
-            elif isinstance(error, ConnectionError | TimeoutError):
-                await self._attempt_failed(call, owner, error)
-                raise
             else:
                 try:
-                    await self._fail(session, call, owner, str(error) or type(error).__name__)
-                except ReceiptPendingError:
-                    await self._attempt_failed(call, owner, error)
-                    logger.warning(
-                        "Consumer failure retained alongside a pending receipt", exc_info=True
+                    retry_decision = self._classify_retry(session, call, error)
+                except Exception as policy_error:
+                    await self._fail_or_retain(
+                        session,
+                        call,
+                        owner,
+                        policy_error,
+                        reason=str(policy_error) or type(policy_error).__name__,
+                        context="Consumer",
+                    )
+                    raise policy_error from error
+                if retry_decision.retryable:
+                    await self._attempt_failed(call, owner, error, decision=retry_decision)
+                else:
+                    await self._fail_or_retain(
+                        session,
+                        call,
+                        owner,
+                        error,
+                        reason=retry_decision.reason or str(error) or type(error).__name__,
+                        context="Consumer",
                     )
             raise
         if isinstance(outcome, Await):
@@ -907,9 +1049,9 @@ class SessionExecution:
         return True
 
     @staticmethod
-    def _arguments(tool: BoundTool, request: ToolCallRequestEvent) -> object:
-        matches_schema(request.arguments, tool.definition.input_schema)
-        return typed_value(tool.arguments_type, request.arguments)
+    def _arguments(tool: BoundTool, arguments: dict[str, Json]) -> object:
+        matches_schema(arguments, tool.definition.input_schema)
+        return typed_value(tool.arguments_type, arguments)
 
     async def _stage(
         self, session: Session, call: ModelCall | ToolCall, report: Report, owner: str
@@ -933,36 +1075,98 @@ class SessionExecution:
             )
         return staged
 
+    def _validated_transformed_report(
+        self, call: ModelCall | ToolCall, original: Report, proposed: Report
+    ) -> Report:
+        proposed = revalidated(proposed)
+        self._check_report_owner(proposed, call)
+        if isinstance(proposed, ModelResponse):
+            if not proposed.definitive:
+                raise ValueError("Transformed report is not definitive")
+            return proposed
+        if proposed.outcome == "unknown":
+            raise ValueError("Transformed report is not definitive")
+        if not isinstance(original, ToolResponse):
+            raise ValueError("Execution report has the wrong Call family")
+        if proposed.received_at is None:
+            proposed = replace(proposed, received_at=original.received_at)
+        elif proposed.received_at != original.received_at:
+            raise ValueError("After Interceptor cannot change tool report receipt time")
+        if proposed.outcome == "succeeded":
+            if (
+                not isinstance(call, ToolCall)
+                or call.start is None
+                or call.start.result_spec is None
+            ):
+                raise ValueError("Tool report requires an accepted start")
+            matches_schema(proposed.result, call.start.result_spec.result_schema)
+        return proposed
+
     async def _finalize(
         self, session: Session, call: ModelCall | ToolCall, staged: StagedResult, owner: str
     ) -> None:
-        report = staged.response
-        final = report.final_result()
-        session.accept(final)
-        contributions: list[Event] = []
+        current_report = staged.response
+        session.accept(current_report.final_result())
+        events: list[Event] = []
+        working = session
+        decision: Decision = Continue()
         for interceptor in self.composition.interceptors[f"{call.request.kind}_call"]:
             if "after" not in interceptor.phases:
                 continue
-            working = session.accept(*contributions)
             point = ExecutionPoint(
                 origin_id=interceptor.id,
                 origin_version=interceptor.version,
                 phase="after",
                 hook=f"{call.request.kind}_call",
-                point=interceptor.id,
+                point=f"after:{interceptor.id}",
             )
-            supplied = deepcopy(report)
+            supplied = deepcopy(current_report)
             baseline = working.history, deepcopy(point), deepcopy(supplied)
             decision = await interceptor.intercept(
                 working, call.request.call_id, point, report=supplied
             )
             if not json_equal((working.history, point, supplied), baseline):
                 raise ValueError("After Interceptor changed the received result or fixed input")
-            if not isinstance(decision, Continue):
-                raise ValueError("After Interceptor may only contribute descriptive Events")
-            self._check_contributions(list(decision.events), call, point)
-            contributions.extend(decision.events)
-        await self._commit(session, (*contributions, final), owner, consume_result=staged.result_id)
+            if isinstance(decision, Reject):
+                raise ValueError("After Interceptor cannot reject an already produced result")
+            if not isinstance(decision, Continue | Await):
+                raise TypeError("Interceptor returned an unsupported decision")
+            additions = list(decision.events)
+            self._check_contributions(additions, call, point)
+            if isinstance(decision, Continue):
+                if decision.model is not None or decision.arguments is not None:
+                    raise ValueError("After Interceptor cannot override execution start parameters")
+                working = working.accept(*additions)
+                events.extend(additions)
+                if decision.report is not None:
+                    transformed = self._validated_transformed_report(
+                        call, staged.response, decision.report
+                    )
+                    transform_event = CallReportTransformedEvent(
+                        session_id=call.request.session_id,
+                        call_id=call.request.call_id,
+                        origin_id=point.origin_id,
+                        origin_version=point.origin_version,
+                        hook=point.hook,
+                        report=transformed,
+                    )
+                    working.accept(transform_event)
+                    events.append(transform_event)
+                    current_report = transformed
+            else:
+                additions.extend(self._derived_additions(working, call, decision, point))
+                working = working.accept(*additions)
+                events.extend(additions)
+                break
+        if isinstance(decision, Await):
+            await_events = tuple(
+                event for event in events if not isinstance(event, CallReportTransformedEvent)
+            )
+            if await_events:
+                await self._commit(session, await_events, owner)
+            return
+        final = current_report.final_result()
+        await self._commit(session, (*events, final), owner, consume_result=staged.result_id)
 
     async def _commit(
         self,
