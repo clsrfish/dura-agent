@@ -127,11 +127,36 @@ def test_builtin_does_not_depend_on_service_or_clients():
             if within(name, "duraagent.services")
             or within(name, "duraagent.clients")
             or within(name, "duraagent.harness.extensions.github_copilot")
+            or within(name, "duraagent.harness.extensions.providers")
             or within(name, "litellm")
         )
         for path, names in imports.items()
     }
     assert not any(forbidden.values()), f"Builtin depends on host or clients: {forbidden}"
+
+
+@pytest.mark.requirement("ARC-001", "ARC-004", "MOD-003")
+@pytest.mark.architecture("Concrete extension", "Harness", "Infrastructure adapter")
+@pytest.mark.diagram("architecture/packages.component:dependencies")
+def test_providers_extension_does_not_depend_on_service_clients_or_other_extensions():
+    """Keep the providers package dependent only on Harness and httpx."""
+    root = PACKAGES / (
+        "duraagent-harness-extensions-providers/src/duraagent/harness/extensions/providers"
+    )
+    imports = dependencies(root, "duraagent.harness.extensions.providers")
+    forbidden = (
+        "duraagent.services",
+        "duraagent.clients",
+        "duraagent.harness.extensions.builtin",
+        "duraagent.harness.extensions.github_copilot",
+        "duraagent.harness.extensions.workspace",
+        "litellm",
+    )
+    violations = {
+        path: sorted(name for name in names if any(within(name, item) for item in forbidden))
+        for path, names in imports.items()
+    }
+    assert not any(violations.values()), f"Providers depend on outer packages: {violations}"
 
 
 @pytest.mark.requirement("ARC-001", "ARC-004", "MOD-003")
