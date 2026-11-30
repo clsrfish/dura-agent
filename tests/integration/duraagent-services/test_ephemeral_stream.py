@@ -358,3 +358,50 @@ async def test_ws_does_not_drop_ephemeral_dequeued_during_history_poll(
             assert frame["type"] == "ephemeral"
             assert frame["item"]["call_id"] == "m-race"
             assert frame["item"]["text"] == "mid-poll-token"
+
+
+async def test_ws_preserves_strict_fifo_order_for_ephemeral_burst_while_waiting(
+    make_store,
+):
+    store = make_store("ephemeral-fifo-burst")
+    runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        default_session_config=SessionChoices(model=MOCK_MODEL),
+    )
+    await runtime.initialize()
+    app = create_app({"main": runtime}, token=TOKEN)
+
+    async with TestServer(app) as server:
+        base_url = str(server.make_url("/"))
+        conn = HttpConnection(base_url, runtime="main", token=TOKEN)
+        await conn.create(session_id="s-fifo", model=MOCK_MODEL.name)
+
+        async with (
+            ClientSession() as http,
+            http.ws_connect(f"{base_url}v1/runtimes/main/sessions/s-fifo/events") as ws,
+        ):
+            await ws.send_json({"type": "authenticate", "token": TOKEN})
+            initial = await ws.receive_json(timeout=5)
+            assert initial["type"] == "checkpoint"
+
+            # Wait briefly so the server WS loop is parked on asyncio.wait, then burst 80 items
+            # (crossing the 64-item drain batch boundary) and verify strict FIFO order.
+            await asyncio.sleep(0.05)
+            expected = [f"tok-{i}" for i in range(80)]
+            for token in expected:
+                runtime._ephemeral_hub.emit(
+                    EphemeralUpdate(
+                        session_id="s-fifo",
+                        call_id="m-fifo",
+                        kind="model_delta",
+                        text=token,
+                    )
+                )
+
+            received: list[str] = []
+            while len(received) < len(expected):
+                frame = await ws.receive_json(timeout=5)
+                assert frame["type"] == "ephemeral"
+                received.append(frame["item"]["text"])
+            assert received == expected

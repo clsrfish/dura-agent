@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import threading
+from collections import deque
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from typing import Any
@@ -179,18 +180,14 @@ class Endpoints:
             cursor = len(history) - 1
             await ws.send_json({"type": "checkpoint", "cursor": cursor})
 
-            ephemeral_queue: asyncio.Queue[EphemeralUpdateItem] = asyncio.Queue(
-                maxsize=_EPHEMERAL_QUEUE_MAX
-            )
+            ephemeral_buffer: deque[EphemeralUpdateItem] = deque(maxlen=_EPHEMERAL_QUEUE_MAX)
+            ephemeral_ready = asyncio.Event()
             loop = asyncio.get_running_loop()
             loop_thread = threading.get_ident()
 
             def enqueue_now(item: EphemeralUpdateItem) -> None:
-                if ephemeral_queue.full():
-                    with suppress(asyncio.QueueEmpty):
-                        ephemeral_queue.get_nowait()
-                with suppress(asyncio.QueueFull):
-                    ephemeral_queue.put_nowait(item)
+                ephemeral_buffer.append(item)
+                ephemeral_ready.set()
 
             def enqueue_ephemeral(item: EphemeralUpdateItem) -> None:
                 if threading.get_ident() == loop_thread:
@@ -204,7 +201,7 @@ class Endpoints:
                 callback=enqueue_ephemeral,
             )
             receive_task = asyncio.create_task(ws.receive())
-            ephemeral_task: asyncio.Task[EphemeralUpdateItem] | None = None
+            ephemeral_wait_task: asyncio.Task[bool] | None = None
             try:
                 next_poll = loop.time() + _HISTORY_POLL_INTERVAL
                 while not ws.closed:
@@ -215,15 +212,9 @@ class Endpoints:
                     if batch:
                         await ws.send_json({"type": "checkpoint", "cursor": cursor})
 
-                    if ephemeral_task is not None and ephemeral_task.done():
-                        ephemeral_item = ephemeral_task.result()
-                        ephemeral_task = None
-                        if not ws.closed:
-                            await ws.send_json({"type": "ephemeral", "item": ephemeral_item})
-
                     drained = 0
-                    while not ephemeral_queue.empty() and drained < 64 and not ws.closed:
-                        ephemeral_item = ephemeral_queue.get_nowait()
+                    while ephemeral_buffer and drained < 64 and not ws.closed:
+                        ephemeral_item = ephemeral_buffer.popleft()
                         await ws.send_json({"type": "ephemeral", "item": ephemeral_item})
                         drained += 1
 
@@ -233,12 +224,15 @@ class Endpoints:
                         history = await read_history()
                         next_poll = loop.time() + _HISTORY_POLL_INTERVAL
                         continue
+                    if ephemeral_buffer:
+                        continue
 
-                    if ephemeral_task is None:
-                        ephemeral_task = asyncio.create_task(ephemeral_queue.get())
+                    ephemeral_ready.clear()
+                    if ephemeral_wait_task is None or ephemeral_wait_task.done():
+                        ephemeral_wait_task = asyncio.create_task(ephemeral_ready.wait())
                     wait_seconds = max(0.0, next_poll - loop.time())
                     done, _ = await asyncio.wait(
-                        {receive_task, ephemeral_task},
+                        {receive_task, ephemeral_wait_task},
                         timeout=wait_seconds,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
@@ -249,16 +243,14 @@ class Endpoints:
                         raise RequestError(
                             code="invalid_request", message="Subscription is read-only"
                         )
-                    if ephemeral_task in done:
-                        ephemeral_item = ephemeral_task.result()
-                        ephemeral_task = None
-                        await ws.send_json({"type": "ephemeral", "item": ephemeral_item})
+                    if ephemeral_wait_task in done:
+                        ephemeral_wait_task = None
                         continue
                     history = await read_history()
                     next_poll = loop.time() + _HISTORY_POLL_INTERVAL
             finally:
                 unsubscribe_ephemeral()
-                for pending in (receive_task, ephemeral_task):
+                for pending in (receive_task, ephemeral_wait_task):
                     if pending is not None and not pending.done():
                         pending.cancel()
                         with suppress(asyncio.CancelledError, Exception):
