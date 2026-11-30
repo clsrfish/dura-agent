@@ -149,19 +149,39 @@ async def test_bound_version_detects_bytes_entries_provenance_and_permission_cha
 
 
 async def test_unpinned_skills_allow_valid_updates_and_reject_unsafe_sources(tmp_path):
+    from duraagent.harness.runtime import ModelInput
+
+    extension = skills(SkillsConfig(roots=[str(tmp_path)]))
+    projector = extension.model_input[0]
+    base_input = ModelInput(
+        system_prompt="Base",
+        tools=tuple(tool.definition for tool in extension.tools),
+    )
+    assert projector(None, None, base_input).system_prompt == "Base"
+
     skill = write_skill(tmp_path)
     resource = skill / "note.txt"
     resource.write_text("old")
-    extension = skills(SkillsConfig(roots=[str(tmp_path)]))
-    (skill / "SKILL.md").write_text((skill / "SKILL.md").read_text() + "Updated.\n")
+    projected = projector(None, None, base_input)
+    assert '"name": "sample"' in projected.system_prompt
+
+    (skill / "SKILL.md").write_text(
+        "---\nname: sample\ndescription: Edited description\n---\nUpdated.\n"
+    )
     resource.write_text("updated")
+    projected_after_edit = projector(None, None, base_input)
+    assert '"description": "Edited description"' in projected_after_edit.system_prompt
+
     loaded = await invoke(extension, "load_skill", name="sample")
     assert loaded["instructions"].endswith("Updated.\n")
     assert (await invoke(extension, "read_skill_resource", name="sample", path="note.txt"))[
         "text"
     ] == "updated"
+
     resource.unlink()
     resource.symlink_to(tmp_path / "outside")
+    with pytest.raises(SessionBindingError):
+        projector(None, None, base_input)
     with pytest.raises(SessionBindingError):
         await invoke(extension, "read_skill_resource", name="sample", path="note.txt")
 

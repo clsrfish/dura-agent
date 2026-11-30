@@ -517,6 +517,45 @@ async def test_default_skills_resume_safely_across_valid_edits_and_reject_unsafe
     await resumed.close()
 
 
+@pytest.mark.requirement("SKL-003", "MOD-001")
+@pytest.mark.builtin("Skill source binding")
+async def test_unpinned_skills_project_catalog_reflects_mid_run_edits_and_rejects_symlink(
+    tmp_path, make_runtime
+):
+    """Given unpinned skills, mid-run edits appear in model_input and symlinks fail before call."""
+    root = tmp_path / "collection"
+    root.mkdir()
+    provider = MockModelProvider([response(), response(), response()])
+    runtime, _ = await make_runtime(
+        provider,
+        extensions=(skills(SkillsConfig(roots=[str(root)])),),
+        config=SessionChoices(model=MOCK_MODEL, system_prompt="Base."),
+    )
+    await runtime.create_session(session_id="s")
+    await runtime.submit_message(session_id="s", content="First turn")
+    await runtime.run(session_id="s")
+    assert provider.requests[0].system_prompt == "Base."
+
+    added = write_skill(root, "alpha")
+    await runtime.submit_message(session_id="s", content="Second turn")
+    await runtime.run(session_id="s")
+    assert '"name": "alpha"' in provider.requests[1].system_prompt
+
+    (added / "SKILL.md").write_text("---\nname: alpha\ndescription: Edited alpha\n---\nBody.\n")
+    await runtime.submit_message(session_id="s", content="Third turn")
+    await runtime.run(session_id="s")
+    assert '"description": "Edited alpha"' in provider.requests[2].system_prompt
+
+    skill_doc = added / "SKILL.md"
+    skill_doc.unlink()
+    skill_doc.symlink_to(tmp_path / "outside")
+    await runtime.submit_message(session_id="s", content="Fourth turn")
+    with pytest.raises(SessionBindingError):
+        await runtime.run(session_id="s")
+    assert len(provider.requests) == 3
+    await runtime.close()
+
+
 @pytest.mark.requirement("SKL-002", "MOD-001", "EXT-002")
 @pytest.mark.builtin("Agent Skills")
 async def test_skills_projector_composes_system_prompt_and_respects_tool_selection(

@@ -225,21 +225,22 @@ class SessionBinding:
             ):
                 return False
 
-        other_interceptors = {(rule.hook, rule.id): rule for rule in other.interceptors}
-        for rule in self.interceptors:
-            candidate = other_interceptors.get((rule.hook, rule.id))
-            if candidate is None:
-                return False
-            if (
-                candidate.version != rule.version
-                or candidate.phases != rule.phases
-                or not json_equal(rule.config, candidate.config)
-            ):
-                return False
+        if len(self.interceptors) != len(other.interceptors):
+            return False
         for hook in ("model_call", "tool_call"):
-            saved_order = tuple(rule.id for rule in self.interceptors if rule.hook == hook)
-            other_order = tuple(rule.id for rule in other.interceptors if rule.hook == hook)
-            if not _is_subsequence(saved_order, other_order):
+            saved_rules = tuple(rule for rule in self.interceptors if rule.hook == hook)
+            other_rules = tuple(rule for rule in other.interceptors if rule.hook == hook)
+            if len(saved_rules) != len(other_rules):
+                return False
+            for saved_rule, other_rule in zip(saved_rules, other_rules, strict=True):
+                if (
+                    saved_rule.id != other_rule.id
+                    or saved_rule.version != other_rule.version
+                    or saved_rule.phases != other_rule.phases
+                    or not json_equal(saved_rule.config, other_rule.config)
+                ):
+                    return False
+            if self.execution_points(hook) != other.execution_points(hook):
                 return False
 
         saved_required = tuple(item for item in self.extensions if item.required)

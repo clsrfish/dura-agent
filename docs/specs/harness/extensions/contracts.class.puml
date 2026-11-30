@@ -113,9 +113,11 @@ note right of SessionBinding
   Optional observation records are excluded from execution comparison.
   Saved config is the input to per-Session factory reconstruction.
   matches(other) checks forward compatibility: previously bound providers,
-  tool contracts (version/schema/binding), interceptors, required extensions
-  and relative order must remain compatible; new non-conflicting capabilities,
-  tool description updates and new optional config fields are allowed.
+  tool contracts (version/schema/binding), required extensions and relative
+  order must remain compatible, and bound interceptors and call execution
+  points (model_call:wrap:*, tool_call:wrap:*) must stay identical; new
+  non-conflicting tools, providers, non-deriving extensions, tool description
+  updates and new optional config fields are allowed.
   ProviderBinding.extension_id references its owning required provider extension.
   Version and configuration remain solely in that extension's requirement.
   Providers cannot opt out of binding.

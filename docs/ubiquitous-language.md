@@ -1159,23 +1159,29 @@ Restoration compatibility (`saved.matches(current)`) separates **replay-breaking
 binding invariants** from **mutable runtime capabilities**:
 
 - **Allowed capability evolution (safe resume)**:
-  - Adding new non-conflicting tools, providers, interceptors or extensions to the host.
+  - Adding new non-conflicting tools, providers or non-deriving extensions (such as
+    extensions contributing tools, providers or `model_input` projectors without adding
+    new call wrappers or interceptors) to the host.
   - Updating non-breaking tool metadata such as `ToolDefinition.description`.
   - Adding new optional configuration fields with schema defaults to a required extension
     while preserving every previously accepted configuration key and value.
-  - Adding new contribution points to an existing required extension without removing or
-    reordering previously accepted points.
+  - Adding new non-deriving contribution points (such as `model_input` projectors) to an
+    existing required extension without removing or reordering previously accepted points
+    or changing bound call execution points (`model_call:wrap:*`, `tool_call:wrap:*`).
 - **Replay-breaking invariants (MUST reject with `SessionBindingError`)**:
   - Removing a required extension, downgrading it to optional, changing its required
     version, modifying or removing any previously accepted configuration key, removing
     any previously accepted contribution point, or reordering required extensions relative
     to one another.
+  - Adding, removing or reordering call execution points (`model_call:wrap:*` or
+    `tool_call:wrap:*`), which are validated as `CallOrigin.point` coordinates on live
+    derivation and history replay.
   - Removing a previously bound provider, or changing its `provider_type` or owning
     `extension_id`.
   - Removing a previously bound tool, or changing its `version`, `input_schema` or
     `binding` (preserving JSON type distinctions).
-  - Removing a previously bound interceptor, changing its `version`, `phases` or `config`,
-    or reordering previously bound interceptors within a hook.
+  - Adding, removing, reordering or modifying any bound interceptor (`version`, `phases`
+    or `config`).
 
 Each recorded extension requirement includes its effective configuration and a
 `required` flag. Optional observation records retain accepted settings but are

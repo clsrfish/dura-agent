@@ -137,9 +137,21 @@ def skills(config: SkillsConfig | None = None) -> Extension:
     )
 
     def project_catalog(session, request, model_input: ModelInput) -> ModelInput:
-        if not catalog.skills or not any(tool.name == "load_skill" for tool in model_input.tools):
+        if not any(tool.name == "load_skill" for tool in model_input.tools):
             return model_input
-        section = f"Available skills (call `load_skill` to load full instructions):\n{catalog_text}"
+        if settings.pin_snapshot:
+            active_skills = catalog.skills
+            rendered = catalog_text
+        else:
+            current, _ = verified()
+            active_skills = current.skills
+            rendered = json.dumps(
+                [{"name": skill.name, "description": skill.description} for skill in active_skills],
+                ensure_ascii=False,
+            )
+        if not active_skills:
+            return model_input
+        section = f"Available skills (call `load_skill` to load full instructions):\n{rendered}"
         system_prompt = (
             f"{model_input.system_prompt}\n\n{section}" if model_input.system_prompt else section
         )
