@@ -1942,3 +1942,87 @@ def test_metadata_is_not_execution_configuration(make_session):
     )
     assert first.metadata != second.metadata
     assert first.binding.matches(second.binding)
+
+
+@pytest.mark.contract
+@pytest.mark.requirement("EVT-003", "SES-004", "SES-005", "MOD-001")
+@pytest.mark.diagram(
+    "harness/domain/session-progress.activity:input",
+    "harness/domain/session-progress.activity:quiescence",
+)
+def test_external_input_schedules_model_call_and_preserves_replay_equivalence(
+    make_session, start_model, finish_model
+):
+    """Given an external input event, when accepted, then schedule root model work until served."""
+    from duraagent.harness.domain import ExternalInputEvent, Session
+
+    base = make_session()
+    assert base.quiescent and base.next_request() is None
+
+    external = ExternalInputEvent(
+        session_id="session",
+        event_id="ext-1",
+        source="timer",
+        name="tick",
+        value={"attempt": 1},
+    )
+    pending = base.accept(external)
+    assert not pending.quiescent
+    proposed = pending.next_request()
+    assert isinstance(proposed, ModelCallRequestEvent) and proposed.origin is None
+
+    replayed_pending = Session.replay(decode_event(encode_event(e)) for e in pending.history)
+    assert not replayed_pending.quiescent
+    assert isinstance(replayed_pending.next_request(), ModelCallRequestEvent)
+    assert replayed_pending.history == pending.history
+
+    served = pending.accept(
+        proposed,
+        start_model(proposed),
+        finish_model(proposed, content="Handled tick"),
+    )
+    assert served.quiescent and served.next_request() is None and served.calls == {}
+    replayed_served = Session.replay(decode_event(encode_event(e)) for e in served.history)
+    assert replayed_served.quiescent and replayed_served.calls == {}
+    assert replayed_served.history == served.history
+
+
+@pytest.mark.contract
+@pytest.mark.requirement("EVT-003", "SES-005", "MOD-001", "MOD-002")
+@pytest.mark.diagram(
+    "harness/domain/session-progress.activity:input",
+    "harness/domain/session-progress.activity:quiescence",
+)
+def test_external_input_during_active_call_defers_quiescence_until_served(
+    make_session, start_model, finish_model
+):
+    """Given external input after a committed request, then schedule a follow-up call."""
+    from duraagent.harness.domain import ExternalInputEvent
+
+    first_request = ModelCallRequestEvent(session_id="session")
+    external = ExternalInputEvent(
+        session_id="session",
+        event_id="ext-2",
+        source="webhook",
+        name="deploy.done",
+        value={"ok": True},
+    )
+    active = make_session(
+        UserInputEvent(session_id="session", content="Start"),
+        first_request,
+        start_model(first_request),
+        external,
+    )
+    assert active.next_request() == first_request
+    after_first = active.accept(finish_model(first_request, content="Started"))
+    assert not after_first.quiescent
+    followup = after_first.next_request()
+    assert isinstance(followup, ModelCallRequestEvent) and followup.origin is None
+    assert followup.call_id != first_request.call_id
+
+    settled = after_first.accept(
+        followup,
+        start_model(followup),
+        finish_model(followup, content="Observed deploy"),
+    )
+    assert settled.quiescent and settled.calls == {}

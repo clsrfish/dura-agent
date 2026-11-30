@@ -32,7 +32,7 @@ class RuntimeStore <<port>> {
   append(events: tuple[Event, ...], consume_result?, consume_inputs?): void
 }
 class ModelInput <<execution value>> {
-  events: tuple[UserInputEvent | ModelResultEvent | ToolCallRequestEvent | ToolResultEvent, ...]
+  events: tuple[UserInputEvent | ExternalInputEvent | ModelResultEvent | ToolCallRequestEvent | ToolResultEvent, ...]
   prompt: str?
   system_prompt: str
   model: ModelSettings

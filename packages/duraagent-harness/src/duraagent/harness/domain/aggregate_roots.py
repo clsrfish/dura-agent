@@ -261,7 +261,10 @@ class Session:
             ),
             default=-1,
         )
-        if any(isinstance(event, UserInputEvent) for event in self._history[boundary + 1 :]):
+        if any(
+            isinstance(event, UserInputEvent | ExternalInputEvent)
+            for event in self._history[boundary + 1 :]
+        ):
             return ModelCallRequestEvent(session_id=self.session_id)
         return None
 

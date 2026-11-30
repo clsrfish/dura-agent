@@ -344,6 +344,89 @@ async def test_history_pairs_response_scoped_ids_and_preserves_failures(litellm,
     assert json.loads(messages[6]["content"]) == {"outcome": "failed", "error": "Previous failure"}
 
 
+async def test_external_input_event_projects_as_deterministic_user_message(litellm, completion):
+    from duraagent.harness.domain import ExternalInputEvent
+
+    calls, responses = completion
+    responses.append(output(litellm))
+    external = ExternalInputEvent(
+        session_id="session",
+        source="webhook",
+        name="deploy.finished",
+        value={"ok": True, "count": 2},
+    )
+    await GitHubCopilotProvider().complete(
+        model_input(events=(external,)), session_id="session", call_id="current"
+    )
+    messages = calls[0]["messages"]
+    user_messages = [message for message in messages if message["role"] == "user"]
+    assert len(user_messages) == 1
+    assert json.loads(user_messages[0]["content"]) == {
+        "source": "webhook",
+        "name": "deploy.finished",
+        "value": {"ok": True, "count": 2},
+    }
+
+
+async def test_interleaved_inputs_during_open_tool_calls_are_deferred_after_tool_results(
+    litellm, completion
+):
+    from duraagent.harness.domain import ExternalInputEvent
+
+    calls, responses = completion
+    responses.append(output(litellm))
+    events = (
+        UserInputEvent(session_id="session", content="Run checks"),
+        ModelResultEvent(
+            session_id="session",
+            call_id="model-1",
+            content="",
+            tool_calls=(
+                ModelToolCall(tool_call_id="tc-1", name="add", arguments={"value": 1}),
+                ModelToolCall(tool_call_id="tc-2", name="add", arguments={"value": 2}),
+            ),
+        ),
+        ToolCallRequestEvent(
+            session_id="session",
+            call_id="tool-1",
+            name="add",
+            arguments={"value": 1},
+            origin=CallOrigin(call_id="model-1", status="completed", point="result", key="tc-1"),
+        ),
+        ExternalInputEvent(
+            session_id="session",
+            source="webhook",
+            name="ci.update",
+            value={"status": "running"},
+        ),
+        ToolResultEvent(session_id="session", call_id="tool-1", outcome="succeeded", result=1),
+        UserInputEvent(session_id="session", content="Also check logs"),
+        ToolCallRequestEvent(
+            session_id="session",
+            call_id="tool-2",
+            name="add",
+            arguments={"value": 2},
+            origin=CallOrigin(call_id="model-1", status="completed", point="result", key="tc-2"),
+        ),
+        ToolResultEvent(session_id="session", call_id="tool-2", outcome="succeeded", result=2),
+    )
+    await GitHubCopilotProvider().complete(
+        model_input(events=events), session_id="session", call_id="current"
+    )
+    messages = calls[0]["messages"]
+    roles = [message["role"] for message in messages]
+    assert roles == ["system", "user", "assistant", "tool", "tool", "user", "user"]
+    assert messages[1]["content"] == "Run checks"
+    assert json.loads(messages[3]["content"]) == {"outcome": "succeeded", "result": 1}
+    assert json.loads(messages[4]["content"]) == {"outcome": "succeeded", "result": 2}
+    assert json.loads(messages[5]["content"]) == {
+        "source": "webhook",
+        "name": "ci.update",
+        "value": {"status": "running"},
+    }
+    assert messages[6]["content"] == "Also check logs"
+
+
 async def test_tool_calls_are_proposals_not_effects(litellm, completion):
     _, responses = completion
     responses.append(output(litellm, content=None, reason="tool_calls", calls=wire_calls()))

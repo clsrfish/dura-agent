@@ -5,6 +5,7 @@ import pytest
 from duraagent.harness.domain import (
     CallOrigin,
     ContributedEvent,
+    ExternalInputEvent,
     ModelCallRequestEvent,
     ModelSettings,
     ModelToolCall,
@@ -448,3 +449,70 @@ def test_projection_pipeline_rejects_invalid_projections(
     }
     with pytest.raises(expected_error):
         prepare_model_input(request, session, tools, projectors=projectors_by_fault[fault])
+
+
+@pytest.mark.contract
+@pytest.mark.requirement("EVT-003", "MOD-001", "MOD-002", "EXT-002")
+@pytest.mark.mechanism("ModelInput", "ModelInputProjector")
+@pytest.mark.diagram(
+    "harness/execution/contracts.class:input",
+    "harness/extensions/contracts.class:projection",
+)
+def test_external_input_projects_into_bounded_model_input_and_supports_projectors(
+    make_session, policy_session
+):
+    """Given external inputs, when preparing input, then honor request boundary and projectors."""
+    first = ExternalInputEvent(
+        session_id="session",
+        event_id="ext-before",
+        source="webhook",
+        name="alert",
+        value={"severity": "high"},
+    )
+    later = ExternalInputEvent(
+        session_id="session",
+        event_id="ext-after",
+        source="timer",
+        name="tick",
+        value={"n": 2},
+    )
+    request = ModelCallRequestEvent(session_id="session")
+    session = make_session(first, request, later)
+
+    prepared = prepare_model_input(request, session, ())
+    assert prepared.events == (first,)
+    assert prepared.prompt is None
+
+    def enrich_external(s, req, model_input):
+        assert model_input.events == (first,)
+        return replace(
+            model_input,
+            system_prompt="Include external context",
+            events=(
+                UserInputEvent(
+                    session_id=s.session_id,
+                    content=f"[{first.source}:{first.name}] {first.value}",
+                ),
+            ),
+        )
+
+    projected = prepare_model_input(request, session, (), projectors=(enrich_external,))
+    assert projected.system_prompt == "Include external context"
+    assert len(projected.events) == 1 and isinstance(projected.events[0], UserInputEvent)
+
+    with pytest.raises(ValueError):
+        ModelInput(
+            events=(first, ExternalInputEvent(session_id="other", source="s", name="n", value=1))
+        )
+    with pytest.raises(ValueError):
+        ModelInput(events=(first, first))
+
+    policy, source = policy_session
+    local = policy.calls[source.call_id].derive(
+        ModelCallRequestEvent(session_id="session", prompt="Local task"),
+        point="policy",
+        key="local",
+    )
+    policy = policy.accept(first, local)
+    local_input = prepare_model_input(local, policy, ())
+    assert local_input.events == () and local_input.prompt == "Local task"

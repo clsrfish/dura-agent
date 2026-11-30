@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from duraagent.harness.domain._validation import json_equal, revalidated
 from duraagent.harness.domain.aggregate_roots import Session
 from duraagent.harness.domain.events import (
+    ExternalInputEvent,
     ModelCallRequestEvent,
     ModelResultEvent,
     ToolCallRequestEvent,
@@ -24,7 +25,12 @@ if TYPE_CHECKING:
 @dataclass(frozen=True, kw_only=True)
 class ModelInput:
     events: tuple[
-        UserInputEvent | ModelResultEvent | ToolCallRequestEvent | ToolResultEvent, ...
+        UserInputEvent
+        | ExternalInputEvent
+        | ModelResultEvent
+        | ToolCallRequestEvent
+        | ToolResultEvent,
+        ...,
     ] = ()
     prompt: str | None = None
     system_prompt: str = ""
@@ -50,7 +56,12 @@ class ModelInput:
         calls: set[str] = set()
         for event in events:
             if not isinstance(
-                event, UserInputEvent | ModelResultEvent | ToolCallRequestEvent | ToolResultEvent
+                event,
+                UserInputEvent
+                | ExternalInputEvent
+                | ModelResultEvent
+                | ToolCallRequestEvent
+                | ToolResultEvent,
             ):
                 raise ValueError("Model conversation contains a non-conversation record")
             sessions.add(event.session_id)
@@ -120,7 +131,7 @@ def prepare_model_input(
         for event in session.history:
             if event.event_id == request.event_id:
                 break
-            if isinstance(event, UserInputEvent) or (
+            if isinstance(event, UserInputEvent | ExternalInputEvent) or (
                 isinstance(event, ModelResultEvent | ToolCallRequestEvent | ToolResultEvent)
                 and session.call_recipient(event.call_id) is None
             ):

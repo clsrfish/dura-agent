@@ -389,6 +389,10 @@ explicit durable disposition, not disappear or retry forever.
 A report Event establishes receipt, not a Final result. Before, after and result
 commitment remain separate decisions. The external ingress MUST NOT accept
 arbitrary starts, final results or host-generated process facts from a caller.
+`ExternalInputEvent` is a first-class actionable Input event: admitting one through
+the owning Session's Agent Inbox wakes the Session, makes it non-quiescent until
+served by a subsequent root Model Call, and participates in `ModelInput` projection
+alongside `UserInputEvent`.
 
 ### EVT-004 — Complete Session facts and selective projections
 
@@ -477,6 +481,10 @@ Tests MUST assert semantic state and isolation, not object identity or caching.
 Completed Calls MUST remain available while their segment has outstanding input,
 derived work, unmaterialized tool suggestions or required conversation continuation.
 In particular, a completed local model or inquiry remains readable by its recipient.
+Unserved admitted `UserInputEvent` or `ExternalInputEvent` records beyond the last
+root `ModelCallRequestEvent` boundary keep `Session.quiescent` false and cause
+`Session.next_request()` to propose a new root `ModelCallRequestEvent` once any
+active work, unmaterialized tool calls and required tool-result continuations settle.
 At quiescence the segment's Call entities are retired together; `calls` is empty.
 This does not delete their Events, free their identities for reuse or reopen their
 results. A later input creates new work with the same Session agreements.
@@ -720,7 +728,9 @@ depends on this representation. Providers translate it into their wire format.
 ### MOD-001 — Bounded conversation input
 
 Conversation model input MUST contain only the selected conversation events through
-the model request's committed boundary. Before/executing derived model input MUST use an explicit
+the model request's committed boundary: admitted `UserInputEvent` and
+`ExternalInputEvent` records, together with root conversation `ModelResultEvent`,
+`ToolCallRequestEvent` and `ToolResultEvent` records. Before/executing derived model input MUST use an explicit
 prompt rather than inheriting the root conversation implicitly. Both MUST carry
 Session settings and the effective tool catalog. Extension events and
 processing-local output, report arrivals, attempt failures, retry arrangements and
