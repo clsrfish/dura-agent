@@ -4,8 +4,8 @@ import json
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
-from dataclasses import replace
-from datetime import datetime
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 
 from duraagent.harness.codec import decode_event, encode_event
@@ -48,62 +48,149 @@ from duraagent.harness.runtime._contracts import (
     TurnState,
 )
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS sessions (
-    session_id TEXT PRIMARY KEY,
-    owner TEXT,
-    lease_until REAL,
-    ready INTEGER NOT NULL DEFAULT 0,
-    turn_id TEXT,
-    operations INTEGER NOT NULL DEFAULT 0,
-    inflight_call_id TEXT,
-    exhausted INTEGER NOT NULL DEFAULT 0,
-    idle INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS history (
-    session_id TEXT NOT NULL REFERENCES sessions(session_id),
-    position INTEGER NOT NULL,
-    event_id TEXT NOT NULL,
-    data TEXT NOT NULL,
-    recorded_at TEXT NOT NULL,
-    PRIMARY KEY (session_id, event_id),
-    UNIQUE (session_id, position)
-);
-CREATE TABLE IF NOT EXISTS inbox (
-    session_id TEXT NOT NULL REFERENCES sessions(session_id),
-    identity TEXT NOT NULL,
-    call_id TEXT,
-    position INTEGER NOT NULL,
-    data TEXT NOT NULL,
-    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'staged', 'consumed')),
-    PRIMARY KEY (session_id, identity),
-    UNIQUE (session_id, position),
-    UNIQUE (session_id, call_id)
-);
-CREATE TABLE IF NOT EXISTS executions (
-    session_id TEXT NOT NULL REFERENCES sessions(session_id),
-    call_id TEXT NOT NULL,
-    owner TEXT NOT NULL,
-    state TEXT NOT NULL,
-    outcome TEXT,
-    result TEXT,
-    received_at TEXT,
-    PRIMARY KEY (session_id, call_id)
-);
-CREATE TABLE IF NOT EXISTS inflight_calls (
-    session_id TEXT NOT NULL REFERENCES sessions(session_id),
-    call_id TEXT NOT NULL,
-    position INTEGER NOT NULL,
-    PRIMARY KEY (session_id, call_id),
-    UNIQUE (session_id, position)
-);
+
+@dataclass(frozen=True)
+class SchemaMigration:
+    """One forward-only SQLite schema migration step."""
+
+    version: int
+    name: str
+    apply: Callable[[sqlite3.Connection], None]
+
+
+class IncompatibleSchemaVersionError(RuntimeError):
+    """Raised when an existing SQLite store has a newer schema than this build supports."""
+
+    def __init__(self, *, found_version: int, max_supported_version: int) -> None:
+        self.found_version = found_version
+        self.max_supported_version = max_supported_version
+        super().__init__(
+            f"Unsupported SQLite schema version {found_version}; "
+            f"maximum supported version is {max_supported_version}"
+        )
+
+
+_SCHEMA_MIGRATIONS_TABLE = """
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    applied_at TEXT NOT NULL
+)
 """
+
+_BASELINE_TABLES: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS sessions (
+        session_id TEXT PRIMARY KEY,
+        owner TEXT,
+        lease_until REAL,
+        ready INTEGER NOT NULL DEFAULT 0,
+        turn_id TEXT,
+        operations INTEGER NOT NULL DEFAULT 0,
+        inflight_call_id TEXT,
+        exhausted INTEGER NOT NULL DEFAULT 0,
+        idle INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS history (
+        session_id TEXT NOT NULL REFERENCES sessions(session_id),
+        position INTEGER NOT NULL,
+        event_id TEXT NOT NULL,
+        data TEXT NOT NULL,
+        recorded_at TEXT NOT NULL,
+        PRIMARY KEY (session_id, event_id),
+        UNIQUE (session_id, position)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS inbox (
+        session_id TEXT NOT NULL REFERENCES sessions(session_id),
+        identity TEXT NOT NULL,
+        call_id TEXT,
+        position INTEGER NOT NULL,
+        data TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'staged', 'consumed')),
+        PRIMARY KEY (session_id, identity),
+        UNIQUE (session_id, position),
+        UNIQUE (session_id, call_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS executions (
+        session_id TEXT NOT NULL REFERENCES sessions(session_id),
+        call_id TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        state TEXT NOT NULL,
+        outcome TEXT,
+        result TEXT,
+        received_at TEXT,
+        PRIMARY KEY (session_id, call_id)
+    )
+    """,
+)
+
+
+def _migrate_v1_baseline(connection: sqlite3.Connection) -> None:
+    for statement in _BASELINE_TABLES:
+        connection.execute(statement)
+
+
+def _migrate_v2_inflight_calls(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS inflight_calls (
+            session_id TEXT NOT NULL REFERENCES sessions(session_id),
+            call_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            PRIMARY KEY (session_id, call_id),
+            UNIQUE (session_id, position)
+        )
+        """
+    )
+    connection.execute(
+        "INSERT OR IGNORE INTO inflight_calls(session_id, call_id, position) "
+        "SELECT s.session_id, s.inflight_call_id, 0 "
+        "FROM sessions s "
+        "WHERE s.inflight_call_id IS NOT NULL "
+        "AND NOT EXISTS ("
+        "    SELECT 1 FROM inflight_calls ic WHERE ic.session_id = s.session_id"
+        ")"
+    )
+
+
+MIGRATIONS: tuple[SchemaMigration, ...] = (
+    SchemaMigration(version=1, name="baseline", apply=_migrate_v1_baseline),
+    SchemaMigration(version=2, name="inflight_calls", apply=_migrate_v2_inflight_calls),
+)
+
+CURRENT_SCHEMA_VERSION: int = MIGRATIONS[-1].version
+
+
+def _validate_migrations(migrations: tuple[SchemaMigration, ...]) -> tuple[SchemaMigration, ...]:
+    if not migrations:
+        raise ValueError("At least one schema migration is required")
+    for expected_version, migration in enumerate(migrations, start=1):
+        if migration.version != expected_version:
+            raise ValueError(
+                f"Schema migrations must be sequential starting at 1; "
+                f"expected {expected_version}, got {migration.version}"
+            )
+        nonblank(migration.name, "migration name")
+    return migrations
 
 
 class SqliteStore:
-    def __init__(self, *, location: Path, now: Callable[[], datetime]):
+    def __init__(
+        self,
+        *,
+        location: Path,
+        now: Callable[[], datetime],
+        migrations: tuple[SchemaMigration, ...] = MIGRATIONS,
+    ):
         self.path = Path(location) / "sessions.sqlite3"
         self._now = now
+        self._migrations = _validate_migrations(migrations)
 
     def now(self) -> datetime:
         value = self._now()
@@ -129,21 +216,88 @@ class SqliteStore:
                 connection.rollback()
                 raise
 
+    @staticmethod
+    def _table_exists(connection: sqlite3.Connection, table_name: str) -> bool:
+        row = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (table_name,),
+        ).fetchone()
+        return row is not None
+
+    @classmethod
+    def _read_schema_state(cls, connection: sqlite3.Connection) -> tuple[int, int, bool]:
+        user_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        has_table = cls._table_exists(connection, "schema_migrations")
+        recorded_version = 0
+        if has_table:
+            row = connection.execute(
+                "SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations"
+            ).fetchone()
+            recorded_version = int(row["version"])
+        return max(user_version, recorded_version), user_version, has_table
+
+    @staticmethod
+    def _record_migration(
+        connection: sqlite3.Connection, migration: SchemaMigration, applied_at: str
+    ) -> None:
+        connection.execute(_SCHEMA_MIGRATIONS_TABLE)
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+            (migration.version, migration.name, applied_at),
+        )
+        connection.execute(f"PRAGMA user_version = {migration.version}")
+
+    async def schema_version(self) -> int:
+        if not self.path.exists():
+            return 0
+        with closing(self._connect()) as connection:
+            detected, _, _ = self._read_schema_state(connection)
+            return detected
+
     async def initialize(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        target_version = self._migrations[-1].version
+
+        if self.path.exists():
+            with closing(self._connect()) as connection:
+                detected, user_version, has_table = self._read_schema_state(connection)
+                if detected > target_version:
+                    raise IncompatibleSchemaVersionError(
+                        found_version=detected,
+                        max_supported_version=target_version,
+                    )
+                if detected == target_version and user_version == target_version and has_table:
+                    return
+
         with closing(self._connect()) as connection:
             connection.execute("PRAGMA journal_mode=WAL")
-            connection.executescript(_SCHEMA)
-            with connection:
-                connection.execute(
-                    "INSERT OR IGNORE INTO inflight_calls(session_id, call_id, position) "
-                    "SELECT s.session_id, s.inflight_call_id, 0 "
-                    "FROM sessions s "
-                    "WHERE s.inflight_call_id IS NOT NULL "
-                    "AND NOT EXISTS ("
-                    "    SELECT 1 FROM inflight_calls ic WHERE ic.session_id = s.session_id"
-                    ")"
+
+        with self._transaction() as connection:
+            detected, user_version, has_table = self._read_schema_state(connection)
+            if detected > target_version:
+                raise IncompatibleSchemaVersionError(
+                    found_version=detected,
+                    max_supported_version=target_version,
                 )
+            if detected == 0 and not has_table and self._table_exists(connection, "sessions"):
+                baseline = self._migrations[0]
+                baseline.apply(connection)
+                self._record_migration(connection, baseline, datetime.now(UTC).isoformat())
+            elif detected == target_version and user_version != target_version:
+                connection.execute(f"PRAGMA user_version = {target_version}")
+
+        for migration in self._migrations:
+            with self._transaction() as connection:
+                detected, _, _ = self._read_schema_state(connection)
+                if detected > target_version:
+                    raise IncompatibleSchemaVersionError(
+                        found_version=detected,
+                        max_supported_version=target_version,
+                    )
+                if migration.version <= detected:
+                    continue
+                migration.apply(connection)
+                self._record_migration(connection, migration, datetime.now(UTC).isoformat())
 
     @staticmethod
     def _history(connection: sqlite3.Connection, session_id: str) -> tuple[HistoryEntry, ...]:
