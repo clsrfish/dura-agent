@@ -127,7 +127,7 @@ async def test_binding_mismatch_does_not_prevent_inspection_or_admit_input(core)
             tool_executions=store,
             extensions=(
                 local_tools.extension(),
-                MockModelProvider([]).extension(),
+                MockModelProvider([], provider_id="other").extension(),
             ),
             default_session_config=SessionChoices(model=MOCK_MODEL),
         )

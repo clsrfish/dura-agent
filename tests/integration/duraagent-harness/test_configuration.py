@@ -762,3 +762,88 @@ async def test_service_rejects_configuration_before_creating_history(
     assert await store.list_sessions() == ()
     assert not runtime.composition.providers
     assert "test-secret-not-a-credential" not in caplog.text
+
+
+@pytest.mark.requirement("EXT-003", "SES-001", "SES-004")
+async def test_session_resumes_safely_across_compatible_host_capability_evolution(make_store):
+    """Given additive capabilities, description edits and optional config fields, resume safely."""
+
+    @dataclass(frozen=True)
+    class Arguments:
+        pass
+
+    @dataclass(frozen=True)
+    class UpgradedSettings(Settings):
+        new_optional_flag: bool = False
+
+    def tool_extension(description: str, *, extra_tool: bool = False, version: str = "1"):
+        tools = [
+            BoundTool(
+                definition=ToolDefinition(
+                    name="inspect_item",
+                    description=description,
+                    input_schema={"type": "object"},
+                    version=version,
+                ),
+                arguments_type=Arguments,
+            )
+        ]
+        if extra_tool:
+            tools.append(
+                BoundTool(
+                    definition=ToolDefinition(name="added_tool", description="Newly added"),
+                    arguments_type=Arguments,
+                )
+            )
+        return Extension(id="tools", version="1", tools=tuple(tools))
+
+    store = make_store()
+    original = create_runtime(
+        store=store,
+        tool_executions=store,
+        extensions=(tool_extension("Original description"),),
+        extension_registry=registry(),
+        extension_specs=(ExtensionSpec(id="configured", version="1", config={"limit": 5}),),
+    )
+    await original.initialize()
+    saved = await original.create_session(
+        session_id="evolving",
+        extension_config={"configured": {"label": "saved-override"}},
+    )
+    await original.close()
+
+    resumed = create_runtime(
+        store=store,
+        tool_executions=store,
+        extensions=(
+            tool_extension("Improved description", extra_tool=True),
+            MockModelProvider([], provider_id="added").extension(),
+        ),
+        extension_registry=registry(settings_type=UpgradedSettings),
+        extension_specs=(
+            ExtensionSpec(id="configured", version="1", config={"label": "new-global"}),
+        ),
+    )
+    await resumed.initialize()
+    try:
+        assert (await resumed.restore(session_id="evolving")).history == saved.history
+        effective = await answer(resumed, "evolving")
+        assert effective["label"] == "saved-override"
+        assert effective["limit"] == 5
+        assert effective["new_optional_flag"] is False
+    finally:
+        await resumed.close()
+
+    breaking = create_runtime(
+        store=store,
+        tool_executions=store,
+        extensions=(tool_extension("Original description", version="2"),),
+        extension_registry=registry(settings_type=UpgradedSettings),
+        extension_specs=(ExtensionSpec(id="configured", version="1"),),
+    )
+    await breaking.initialize()
+    try:
+        with pytest.raises(SessionBindingError):
+            await breaking.restore(session_id="evolving")
+    finally:
+        await breaking.close()

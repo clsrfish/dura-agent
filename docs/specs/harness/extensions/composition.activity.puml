@@ -45,7 +45,7 @@ endif
 :Build ""Composition.binding"" with effective configuration and requirements\nfrom contributions and ""Extension.bind_to_session"";
 :Bind each provider identity/type to its owning required extension;\nretain version and configuration only in that extension's requirement;
 if (Restoring an existing Session?) then (yes)
-  if (""Composition.binding"" matches stored ""Session.binding""?) then (no)
+  if (Stored ""Session.binding"" is compatible with ""Composition.binding""?) then (no)
     :Reject incompatible restoration;
     stop
   endif

@@ -17,7 +17,11 @@ def test_config_is_typed_canonical_and_snapshot_is_not_saved(tmp_path, monkeypat
     spec = registry.configure(
         ExtensionSpec(id="builtin.skills", version="1", config={"roots": ["collection/."]})
     )
-    assert spec.config == {"roots": [str(tmp_path / "collection")], "selected": None}
+    assert spec.config == {
+        "roots": [str(tmp_path / "collection")],
+        "selected": None,
+        "pin_snapshot": False,
+    }
     configured = typed_value(SkillsConfig, spec.config)
     assert asdict(configured) == spec.config and configured._catalog is configured._catalog
     first = registry.resolve(spec)
@@ -26,9 +30,19 @@ def test_config_is_typed_canonical_and_snapshot_is_not_saved(tmp_path, monkeypat
     monkeypatch.chdir(elsewhere)
     second = registry.resolve(spec)
     assert first.config == second.config and first.tools[0].definition == second.tools[0].definition
-    assert set(first.tools[0].definition.binding) == {"catalog_sha256"}
+    assert first.tools[0].definition.binding == {}
     assert first.bind_to_session is True
     assert "Original instructions" not in str(first.tools[0].definition)
+    pinned = registry.resolve(
+        registry.configure(
+            ExtensionSpec(
+                id="builtin.skills",
+                version="1",
+                config={"roots": [str(tmp_path / "collection")], "pin_snapshot": True},
+            )
+        )
+    )
+    assert set(pinned.tools[0].definition.binding) == {"catalog_sha256"}
 
 
 @pytest.mark.parametrize(
@@ -42,6 +56,7 @@ def test_config_is_typed_canonical_and_snapshot_is_not_saved(tmp_path, monkeypat
         {"selected": "sample"},
         {"selected": [1]},
         {"selected": ["bad_name"]},
+        {"pin_snapshot": "yes"},
         {"extra": True},
     ],
 )
@@ -111,7 +126,7 @@ async def test_bound_version_detects_bytes_entries_provenance_and_permission_cha
     skill = write_skill(tmp_path)
     resource = skill / "note.txt"
     resource.write_text("old")
-    extension = skills(SkillsConfig(roots=[str(tmp_path)]))
+    extension = skills(SkillsConfig(roots=[str(tmp_path)], pin_snapshot=True))
     if fault == "body":
         (skill / "SKILL.md").write_text((skill / "SKILL.md").read_text() + "New instructions")
     elif fault == "resource":
@@ -129,8 +144,26 @@ async def test_bound_version_detects_bytes_entries_provenance_and_permission_cha
         (skill / "empty-directory").mkdir()
     with pytest.raises(SessionBindingError):
         await invoke(extension, "load_skill", name="sample")
-    newer = skills(SkillsConfig(roots=[str(tmp_path)]))
+    newer = skills(SkillsConfig(roots=[str(tmp_path)], pin_snapshot=True))
     assert newer.tools[0].definition.binding != extension.tools[0].definition.binding
+
+
+async def test_unpinned_skills_allow_valid_updates_and_reject_unsafe_sources(tmp_path):
+    skill = write_skill(tmp_path)
+    resource = skill / "note.txt"
+    resource.write_text("old")
+    extension = skills(SkillsConfig(roots=[str(tmp_path)]))
+    (skill / "SKILL.md").write_text((skill / "SKILL.md").read_text() + "Updated.\n")
+    resource.write_text("updated")
+    loaded = await invoke(extension, "load_skill", name="sample")
+    assert loaded["instructions"].endswith("Updated.\n")
+    assert (await invoke(extension, "read_skill_resource", name="sample", path="note.txt"))[
+        "text"
+    ] == "updated"
+    resource.unlink()
+    resource.symlink_to(tmp_path / "outside")
+    with pytest.raises(SessionBindingError):
+        await invoke(extension, "read_skill_resource", name="sample", path="note.txt")
 
 
 def test_actual_root_count_limit(tmp_path):

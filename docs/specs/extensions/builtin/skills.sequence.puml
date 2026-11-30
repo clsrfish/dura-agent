@@ -10,10 +10,10 @@ participant "Agent Skills\nbuiltin.skills" as Skills
 participant "Explicit local collections\nread-only POSIX directory descriptors" as Files
 
 ' @contract discovery SKL-001 SKL-003
-Harness -> Skills : validate typed roots and selected names
+Harness -> Skills : validate typed roots, selected names and pin_snapshot
 Skills -> Files : anchored, bounded discovery and strict SKILL.md parsing
 Files --> Skills : metadata, directory/file identities and content digests
-Skills --> Harness : absolute effective roots; ordinary BoundTools\nSkill source binding in ToolDefinition.binding
+Skills --> Harness : absolute effective roots; ordinary BoundTools\noptional Skill source binding in ToolDefinition.binding when pin_snapshot=true
 note over Skills, Files
   No implicit HOME/repository scan, symlinks or nonregular files.
   No duplicate canonical names, malformed YAML repair or silent skips.
@@ -21,15 +21,15 @@ note over Skills, Files
 end note
 ' @contract-end
 ' @contract disclosure SKL-002 SKL-003
-Harness -> Skills : reconstruct saved config; compare execution binding
+Harness -> Skills : reconstruct saved config; check execution binding compatibility
 Harness -> Harness : prepare model input through projection pipeline\nselected tools; skills projector injects names/descriptions into system_prompt
 Harness -> Skills : real load_skill(name), after normal approval if required
-Skills -> Files : verify bytes and opened identity against bound fingerprint
+Skills -> Files : anchored read (and bound fingerprint check when pin_snapshot=true)
 Files --> Skills : complete SKILL.md and relative resource metadata
 Skills --> Harness : instructions and metadata via durable ToolResult
 Harness -> Harness : next model input includes accepted instructions
 Harness -> Skills : real read_skill_resource(name, relative_path)
-Skills -> Files : verify bound sources; bounded UTF-8 read
+Skills -> Files : anchored bounded UTF-8 read (and fingerprint check when pinned)
 Files --> Skills : requested text, or explicit unsupported/missing/changed error
 Skills --> Harness : ordinary durable resource ToolResult
 note over Harness, Skills
@@ -41,12 +41,13 @@ end note
 ' @contract-end
 ' @contract recovery SKL-003
 Harness -> Skills : restore compatible required execution binding
-Skills -> Files : verify selected content, entries and source provenance
+Skills -> Files : validate sources (and verify pinned fingerprint when pin_snapshot=true)
 Skills --> Harness : compatible, or binding_mismatch before admission/effect
 Harness -> Harness : reuse completed/staged results without invoking their tools again
 note over Harness, Skills
-  New Sessions may adopt changed valid files.
-  Old Sessions never silently switch content.
+  Default (pin_snapshot=false): valid skill edits allow safe resume.
+  Pinned (pin_snapshot=true): any source change rejects restoration.
+  Invalid, missing or unsafe sources always reject before admission.
   History/inspection remain readable even when sources are unavailable.
 end note
 ' @contract-end
