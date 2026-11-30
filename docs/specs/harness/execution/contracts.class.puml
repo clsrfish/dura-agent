@@ -53,6 +53,7 @@ class TurnState <<durable value>> {
   turn_id: str
   operations: int
   inflight_call_id: str?
+  inflight_call_ids: tuple[str, ...]
   exhausted: bool
 }
 class StagedResult <<durable value>> {
@@ -135,7 +136,7 @@ note right of ExecutionPoint
   No persistence port or execution authority.
 end note
 ' @contract-end
-' @contract turn RUN-006
+' @contract turn RUN-006 RUN-014
 SessionExecution --> RuntimeStore : reserves and settles attempts
 RuntimeStore --> TurnState : preserves boundary across restart
 ' @contract-end

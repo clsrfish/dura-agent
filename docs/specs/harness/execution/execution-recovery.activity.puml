@@ -7,9 +7,9 @@ skinparam shadowing false
 start
 :Restore with ""Session.replay(history)"" from ""RuntimeStore.read_history(session_id)"";\nresume ""SessionExecution.run(session_id)"" under supplied authority;
 ' @contract-end
-' @contract completed RUN-003
+' @contract completed RUN-003 RUN-014
 if (""call.result"" exists?) then (yes)
-  :Preserve ""call.status"" = completed;\ndo not repeat its work;
+  :Preserve ""call.status"" = completed;\ndo not repeat its work, including already-settled concurrent siblings;
 ' @contract-end
 ' @contract derived-continuation DEP-003 RUN-003
 elseif (""call.waiting""?) then (yes)

@@ -195,6 +195,48 @@ class SessionExecution:
         self.lease_seconds = lease_seconds
         self.observation_context = observation_context
         self._tool_runtime = tool_runtime
+        self._commit_lock = asyncio.Lock()
+
+    @staticmethod
+    def _sibling_tool_source(call: ModelCall | ToolCall) -> str | None:
+        if not isinstance(call, ToolCall):
+            return None
+        origin = call.request.origin
+        if origin is None or (origin.status, origin.point) != ("completed", "result"):
+            return None
+        return origin.call_id
+
+    @staticmethod
+    def _unaccepted_tool_requests(session: Session) -> tuple[CallRequestEvent, ...]:
+        from duraagent.harness.domain import ToolCallRequestEvent
+
+        for call in session.calls.values():
+            if not isinstance(call, ModelCall) or call.result is None or not call.result.tool_calls:
+                continue
+            accepted = {
+                child.request.origin.key
+                for child in call.derived
+                if isinstance(child, ToolCall)
+                and child.request.origin is not None
+                and (child.request.origin.status, child.request.origin.point)
+                == ("completed", "result")
+            }
+            pending = tuple(
+                call.derive(
+                    ToolCallRequestEvent(
+                        session_id=session.session_id,
+                        name=tool.name,
+                        arguments=tool.arguments,
+                    ),
+                    point="result",
+                    key=tool.tool_call_id,
+                )
+                for tool in call.result.tool_calls
+                if tool.tool_call_id not in accepted
+            )
+            if pending:
+                return pending
+        return ()
 
     async def run(self, session_id: str, owner: str) -> None:
         while True:
@@ -211,7 +253,7 @@ class SessionExecution:
             previous is not None
             and not previous.exhausted
             and previous.operations == session.config.max_operations_per_run
-            and previous.inflight_call_id is None
+            and not previous.inflight_call_ids
         ):
             session = await self._commit(
                 session,
@@ -280,7 +322,7 @@ class SessionExecution:
                 raise ValueError("Missing durable processing turn")
             if (
                 turn.operations == session.config.max_operations_per_run
-                and not turn.inflight_call_id
+                and not turn.inflight_call_ids
             ):
                 await self._commit(
                     session,
@@ -295,11 +337,103 @@ class SessionExecution:
                     owner,
                 )
                 break
-            request = (
-                session.calls[turn.inflight_call_id].request
-                if turn.inflight_call_id
-                else session.next_request()
-            )
+            remaining = session.config.max_operations_per_run - turn.operations
+            if turn.inflight_call_ids:
+                inflight = [session.calls[call_id] for call_id in turn.inflight_call_ids]
+                if len(inflight) > 1:
+                    runnable_inflight = tuple(
+                        [
+                            call
+                            for call in inflight
+                            if not call.finished and not call.waiting and await self._runnable(call)
+                        ]
+                    )
+                    if not runnable_inflight:
+                        break
+                    progressed = await self._run_tool_batch(session_id, runnable_inflight, owner)
+                    session = await self._restore()
+                    if not progressed:
+                        break
+                    continue
+                call = inflight[0]
+                if call.waiting or not await self._runnable(call):
+                    break
+                await self.store.begin_operation(
+                    session_id=session_id,
+                    owner=owner,
+                    call_id=call.request.call_id,
+                    expected_next_index=session.version,
+                )
+                progressed = await self._advance(session, call, owner)
+                await self.store.finish_operation(
+                    session_id=session_id, owner=owner, call_id=call.request.call_id
+                )
+                session = await self._restore()
+                if not progressed:
+                    break
+                continue
+            candidates = [
+                call for call in session.calls.values() if not call.finished and not call.waiting
+            ]
+            runnable_existing = [call for call in candidates if await self._runnable(call)]
+            unaccepted_tools = self._unaccepted_tool_requests(session)
+            if unaccepted_tools:
+                source_id = (
+                    unaccepted_tools[0].origin.call_id
+                    if unaccepted_tools[0].origin is not None
+                    else None
+                )
+                has_other_runnable = any(
+                    self._sibling_tool_source(call) != source_id for call in runnable_existing
+                )
+                if not has_other_runnable:
+                    existing_same_source = [
+                        call
+                        for call in runnable_existing
+                        if self._sibling_tool_source(call) == source_id
+                    ]
+                    slots = max(0, remaining - len(existing_same_source))
+                    if slots > 0:
+                        session = await self._commit(session, unaccepted_tools[:slots], owner)
+                        candidates = [
+                            call
+                            for call in session.calls.values()
+                            if not call.finished and not call.waiting
+                        ]
+                        runnable_existing = [
+                            call for call in candidates if await self._runnable(call)
+                        ]
+            if runnable_existing:
+                first = runnable_existing[0]
+                first_source = self._sibling_tool_source(first)
+                if first_source is not None:
+                    batch = tuple(
+                        call
+                        for call in runnable_existing
+                        if self._sibling_tool_source(call) == first_source
+                    )[:remaining]
+                    if len(batch) > 1:
+                        progressed = await self._run_tool_batch(session_id, batch, owner)
+                        session = await self._restore()
+                        if not progressed:
+                            break
+                        continue
+                call = first
+                await self.store.begin_operation(
+                    session_id=session_id,
+                    owner=owner,
+                    call_id=call.request.call_id,
+                    expected_next_index=session.version,
+                )
+                progressed = await self._advance(session, call, owner)
+                await self.store.finish_operation(
+                    session_id=session_id, owner=owner, call_id=call.request.call_id
+                )
+                session = await self._restore()
+                if not progressed:
+                    break
+                continue
+            request = session.next_request()
             if request is None:
                 break
             if request.call_id not in session.calls:
@@ -323,6 +457,394 @@ class SessionExecution:
             if not progressed:
                 break
         await self.store.mark_idle(session_id=session_id, owner=owner)
+
+    async def _run_tool_batch(
+        self,
+        session_id: str,
+        batch: tuple[ModelCall | ToolCall, ...],
+        owner: str,
+    ) -> bool:
+        session = await self._restore()
+        for call in batch:
+            await self.store.begin_operation(
+                session_id=session_id,
+                owner=owner,
+                call_id=call.request.call_id,
+                expected_next_index=session.version,
+            )
+        deferred_idle = [False]
+
+        tasks = [
+            asyncio.create_task(
+                self._advance_concurrent_tool(
+                    session_id, call.request.call_id, owner, deferred_idle=deferred_idle
+                )
+            )
+            for call in batch
+        ]
+        try:
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+        except asyncio.CancelledError:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        lease_error: RunLeaseLostError | None = None
+        primary_error: BaseException | None = None
+        conflict_error: SessionVersionConflictError | None = None
+        any_progressed = False
+        for result in results:
+            if isinstance(result, RunLeaseLostError):
+                if lease_error is None:
+                    lease_error = result
+            elif isinstance(result, SessionVersionConflictError):
+                if conflict_error is None:
+                    conflict_error = result
+            elif isinstance(result, BaseException):
+                if primary_error is None:
+                    primary_error = result
+            elif result:
+                any_progressed = True
+        error_to_raise = lease_error or primary_error or conflict_error
+        if deferred_idle[0] and lease_error is None:
+            await self.store.mark_idle(session_id=session_id, owner=owner)
+        if error_to_raise is not None:
+            raise error_to_raise
+        return any_progressed
+
+    async def _advance_concurrent_tool(
+        self,
+        session_id: str,
+        call_id: str,
+        owner: str,
+        *,
+        deferred_idle: list[bool],
+    ) -> bool:
+        override_arguments: dict[str, Json] | None = None
+        async with self._commit_lock:
+            session = await self._restore()
+            call = session.calls[call_id]
+            if call.finished or call.waiting:
+                await self.store.finish_operation(
+                    session_id=session_id, owner=owner, call_id=call_id
+                )
+                return True
+            staged = await self.store.staged_result(
+                session_id=session_id,
+                call_id=call_id,
+                owner=owner,
+                lease_seconds=self.lease_seconds,
+            )
+            if staged is not None:
+                await self._finalize(session, call, staged, owner)
+                await self.store.finish_operation(
+                    session_id=session_id, owner=owner, call_id=call_id
+                )
+                return True
+            if call.status == "before":
+                prepared = await self._before(session, call, owner)
+                if prepared is None:
+                    await self.store.finish_operation(
+                        session_id=session_id, owner=owner, call_id=call_id
+                    )
+                    return True
+                session = prepared.session
+                override_arguments = prepared.arguments
+                call = session.calls[call_id]
+            if not isinstance(call, ToolCall):
+                raise ValueError("Concurrent execution requires a Tool Call")
+            request = call.request
+            tool = self.composition.tools.get(request.name)
+            if tool is None or (
+                session.config.tools is not None and request.name not in session.config.tools
+            ):
+                await self._fail(session, call, owner, f"Unavailable tool: {request.name}")
+                raise LookupError(f"Unavailable tool: {request.name}")
+            newly_started = call.start is None
+            if newly_started:
+                try:
+                    raw_arguments = (
+                        override_arguments if override_arguments is not None else request.arguments
+                    )
+                    arguments = self._arguments(tool, raw_arguments)
+                    result_spec = (
+                        await tool.prepare(arguments)
+                        if tool.prepare is not None
+                        else ToolResultSpec()
+                    )
+                    start = CallStartedEvent(
+                        session_id=session.session_id,
+                        call_id=request.call_id,
+                        result_spec=result_spec,
+                        arguments=override_arguments,
+                    )
+                    session.accept(start)
+                except Exception as error:
+                    await self._fail(session, call, owner, str(error) or type(error).__name__)
+                    raise
+                session = await self._commit(session, (start,), owner)
+                call = session.calls[request.call_id]
+            start = call.start
+            if start is None or start.result_spec is None:
+                raise ValueError("Missing accepted Tool execution start")
+            result_spec = start.result_spec
+            report = await self.store.read_response(
+                session_id=session.session_id, call_id=request.call_id
+            )
+            execution = await self.tool_executions.read_tool_call(
+                session_id=session.session_id, call_id=request.call_id
+            )
+            if report is None and execution is not None and execution.state == "completed":
+                if execution.outcome is None:
+                    raise ValueError("Completed tool effect lacks a definitive report")
+                deadline = result_spec.expires_at
+                if (
+                    deadline is not None
+                    and execution.received_at is not None
+                    and execution.received_at >= deadline
+                ):
+                    await self._fail(
+                        session, call, owner, "Tool execution expired before its durable report"
+                    )
+                    await self.store.finish_operation(
+                        session_id=session_id, owner=owner, call_id=call_id
+                    )
+                    return True
+                report = ToolResponse(
+                    session_id=session.session_id,
+                    call_id=request.call_id,
+                    outcome=execution.outcome,
+                    result=execution.result,
+                    received_at=execution.received_at,
+                )
+            if report is not None:
+                await self._stage(session, call, report, owner)
+                await self.store.finish_operation(
+                    session_id=session_id, owner=owner, call_id=call_id
+                )
+                return True
+            deadline = result_spec.expires_at
+            if deadline is not None and self.store.now() >= deadline:
+                await self._fail(session, call, owner, "Tool execution expired")
+                await self.store.finish_operation(
+                    session_id=session_id, owner=owner, call_id=call_id
+                )
+                return True
+            if tool.handler is None:
+                await self.store.finish_operation(
+                    session_id=session_id, owner=owner, call_id=call_id
+                )
+                return newly_started
+            try:
+                claim = await self.tool_executions.claim_tool_call(
+                    session_id=session.session_id, request=request, owner=owner
+                )
+            except ReceiptPendingError as error:
+                raise SessionVersionConflictError(
+                    "Concurrent receipt superseded the tool progression snapshot"
+                ) from error
+            if claim.state != "claimed":
+                if claim.state != "completed":
+                    raise ValueError("Execution claim has an invalid state")
+                raise SessionVersionConflictError("Known tool output superseded invocation")
+            session_snapshot = session
+            call_snapshot = call
+
+        produced: ToolResponse | None = None
+        invoked = False
+        boundary_error: Exception | None = None
+
+        async def consume() -> ToolResponse:
+            nonlocal produced, invoked, boundary_error
+            if boundary_error is not None:
+                raise boundary_error
+            if invoked:
+                raise ValueError("A tool continuation cannot perform its effect twice")
+            try:
+                async with self._commit_lock:
+                    fresh = await self._restore()
+                    fresh_call = fresh.calls.get(request.call_id)
+                    if fresh_call is None or fresh_call.finished or fresh_call.waiting:
+                        raise SessionVersionConflictError(
+                            "Concurrent update superseded tool invocation"
+                        )
+                    await self.store.begin_operation(
+                        session_id=session_snapshot.session_id,
+                        owner=owner,
+                        call_id=request.call_id,
+                        expected_next_index=fresh.version,
+                    )
+                    current = await self.tool_executions.claim_tool_call(
+                        session_id=session_snapshot.session_id, request=request, owner=owner
+                    )
+                    if current.state == "completed":
+                        raise ReceiptPendingError("Known tool output superseded invocation")
+                    if current.state != "claimed":
+                        raise ValueError("Execution claim has an invalid state")
+            except Exception as error:
+                boundary_error = error
+                raise
+            invoked = True
+            if tool.handler is None:
+                raise TypeError("Local consumption requires a handler")
+
+            async def perform() -> ToolResponse:
+                assert tool.handler is not None
+                effective_arguments = (
+                    start.arguments if start.arguments is not None else request.arguments
+                )
+                typed_arguments = self._arguments(tool, effective_arguments)
+                cancel_event = asyncio.Event()
+                tool_context = ToolContext(
+                    session_id=session_snapshot.session_id,
+                    call_id=request.call_id,
+                    session_metadata=session_snapshot.metadata,
+                    session_config=session_snapshot.config,
+                    cancelled=cancel_event,
+                    runtime=self._tool_runtime,
+                )
+                handler_task = asyncio.create_task(tool.handler(typed_arguments, tool_context))
+                try:
+                    value = await asyncio.shield(handler_task)
+                except asyncio.CancelledError:
+                    cancel_event.set()
+                    if handler_task.done():
+                        if handler_task.cancelled():
+                            handler_task.result()
+                        else:
+                            error = handler_task.exception()
+                            if error is not None:
+                                logger.error(
+                                    "Tool handler failed on cancellation boundary",
+                                    exc_info=error,
+                                )
+                        raise
+                    handler_task.cancel()
+                    try:
+                        await handler_task
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception:
+                        logger.exception("Tool handler cleanup failed after cancellation")
+                    raise
+                matches_schema(value, result_spec.result_schema)
+                return ToolResponse(
+                    session_id=session_snapshot.session_id,
+                    call_id=request.call_id,
+                    result=value,
+                )
+
+            origin = request.origin
+            source = session_snapshot.calls.get(origin.call_id) if origin is not None else None
+            model_tool_call_id = (
+                origin.key
+                if origin is not None
+                and (origin.status, origin.point) == ("completed", "result")
+                and isinstance(source, ModelCall)
+                else None
+            )
+            response = await _observe_invocation(
+                ToolInvocation(
+                    request=request,
+                    definition=tool.definition,
+                    model_tool_call_id=model_tool_call_id,
+                ),
+                self.composition.observers["tool_call"],
+                perform,
+            )
+            produced = deepcopy(response)
+            return response
+
+        try:
+            outcome = await self._invoke_call(session_snapshot, call_snapshot, consume)
+            if boundary_error is not None:
+                raise boundary_error
+            if isinstance(outcome, Await):
+                if invoked:
+                    raise ValueError("A consumer cannot suspend after invoking its effect")
+                session_snapshot.accept(
+                    *self._derived_additions(session_snapshot, call_snapshot, outcome)
+                )
+            else:
+                if not isinstance(outcome, ToolResponse):
+                    raise TypeError("Tool consumers must return a ToolResponse or derived requests")
+                outcome = revalidated(outcome)
+                self._check_report_owner(outcome, call_snapshot)
+                if outcome.outcome == "unknown":
+                    raise ValueError("Execution report is not definitive")
+                if outcome.outcome == "succeeded":
+                    matches_schema(outcome.result, result_spec.result_schema)
+        except Exception as error:
+            if boundary_error is not None:
+                if isinstance(boundary_error, ReceiptPendingError):
+                    raise SessionVersionConflictError(
+                        "Concurrent receipt superseded the tool progression snapshot"
+                    ) from boundary_error
+                raise
+            async with self._commit_lock:
+                fresh = await self._restore()
+                fresh_call = fresh.calls[call_id]
+                if produced is not None:
+                    await self.tool_executions.complete_tool_call(
+                        session_id=fresh.session_id,
+                        request=request,
+                        owner=owner,
+                        outcome=produced.outcome,
+                        result=produced.result,
+                    )
+                else:
+                    try:
+                        retry_decision = self._classify_retry(fresh, fresh_call, error)
+                    except Exception as policy_error:
+                        if await self._fail_or_retain(
+                            fresh,
+                            fresh_call,
+                            owner,
+                            policy_error,
+                            reason=str(policy_error) or type(policy_error).__name__,
+                            context="Consumer",
+                            mark_idle=False,
+                        ):
+                            deferred_idle[0] = True
+                        raise policy_error from error
+                    if retry_decision.retryable:
+                        await self._attempt_failed(
+                            fresh_call,
+                            owner,
+                            error,
+                            decision=retry_decision,
+                            mark_idle=False,
+                        )
+                        deferred_idle[0] = True
+                    else:
+                        if await self._fail_or_retain(
+                            fresh,
+                            fresh_call,
+                            owner,
+                            error,
+                            reason=retry_decision.reason or str(error) or type(error).__name__,
+                            context="Consumer",
+                            mark_idle=False,
+                        ):
+                            deferred_idle[0] = True
+            raise
+        async with self._commit_lock:
+            fresh = await self._restore()
+            fresh_call = fresh.calls[call_id]
+            if isinstance(outcome, Await):
+                await self._accept_await(fresh, fresh_call, outcome, owner)
+            else:
+                await self.tool_executions.complete_tool_call(
+                    session_id=fresh.session_id,
+                    request=request,
+                    owner=owner,
+                    outcome=outcome.outcome,
+                    result=outcome.result,
+                )
+                await self._stage(fresh, fresh_call, outcome, owner)
+            await self.store.finish_operation(session_id=session_id, owner=owner, call_id=call_id)
+        return True
 
     async def _runnable(self, call: ModelCall | ToolCall) -> bool:
         if call.attempt_failure is not None:
@@ -611,7 +1133,8 @@ class SessionExecution:
         reason: str,
         model_report: ModelResponse | None = None,
         context: str,
-    ) -> None:
+        mark_idle: bool = True,
+    ) -> bool:
         try:
             await self._fail(
                 session,
@@ -620,11 +1143,13 @@ class SessionExecution:
                 reason,
                 model_report=model_report,
             )
+            return False
         except ReceiptPendingError:
-            await self._attempt_failed(call, owner, error)
+            await self._attempt_failed(call, owner, error, mark_idle=mark_idle)
             logger.warning(
                 "%s failure retained alongside a pending receipt", context, exc_info=True
             )
+            return True
 
     async def _attempt_failed(
         self,
@@ -633,6 +1158,7 @@ class SessionExecution:
         error: Exception,
         *,
         decision: RetryDecision | None = None,
+        mark_idle: bool = True,
     ) -> None:
         reason = (
             decision.reason
@@ -659,7 +1185,8 @@ class SessionExecution:
             session = await self._restore()
             try:
                 await self._commit(session, events, owner)
-                await self.store.mark_idle(session_id=session.session_id, owner=owner)
+                if mark_idle:
+                    await self.store.mark_idle(session_id=session.session_id, owner=owner)
                 return
             except SessionVersionConflictError:
                 logger.debug("Revalidating observed attempt failure after concurrent admission")

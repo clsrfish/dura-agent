@@ -776,6 +776,12 @@ outside the Session's bound tool catalog.
 
 A new root Model Call MUST NOT be accepted while the preceding root model's
 Model tool calls remain unrequested or unfinished.
+When `prepare_model_input()` projects a settled model tool-call batch, it MUST emit
+each `ToolCallRequestEvent` and its matching `ToolResultEvent` in the deterministic
+order declared by the originating `ModelResultEvent.tool_calls`, regardless of the
+wall-clock order in which concurrent tool executions completed. Any `UserInputEvent`
+or `ExternalInputEvent` admitted while that batch was in progress MUST be placed
+after the settled batch in admission order.
 
 ### MOD-003 — Discoverable models and provider-instance identity
 
@@ -849,7 +855,7 @@ marker alongside the separate extension interface vocabulary.
 | ToolInvocation | Detached terminal observation input for a local handler, with request, definition and an actual model-supplied tool-call ID when available. External waits do not enter this boundary. | EXT-010 |
 | InvocationResult | Detached completion information: a validated report and/or original exception class name and cancellation flag, never the exception object or traceback. A rejected nondefinitive response retains only neutral failed evidence. | EXT-010 |
 | RuntimeStore | Harness storage port extending Session history with a persisted identity directory, durable input, turn accounting, report staging and fenced atomic commitment. | RUN-002, RUN-006, SVC-006 |
-| TurnState | Durable turn identity, charged attempt count, in-flight Call identity and exhaustion; not a domain Session status. | RUN-006 |
+| TurnState | Durable turn identity, charged attempt count, in-flight Call identities and exhaustion; not a domain Session status. | RUN-006, RUN-014 |
 | StagedResult | Durable definitive Report paired with the input acknowledgement handle consumed by final commitment. | RUN-002 |
 | Report | Model output or a Tool response supplied to result processing; distinct from an accepted Final result. | RUN-002 |
 | ExecutionPoint | Execution-bound identity, version, hook, phase and position supplied with a Session version and Call identity. Carries no copied request, start, result, derived Calls or ModelInput. | EXT-004, EXT-005 |
@@ -1084,6 +1090,40 @@ Explicit resume records a due-now arrangement for each unfinished failed Call
 without an arrangement or known output, atomically with processing that resume.
 It MUST NOT bring forward an existing scheduled retry. Merely running or
 reactivating the Session does not authorize an unscheduled failed attempt.
+
+### RUN-014 — Concurrent sibling Tool Call execution
+
+Multiple `tool_calls` proposed by a single completed `ModelCall`'s `ModelResultEvent`
+MAY be materialized and executed concurrently under the Session's exclusive execution
+authority (`RUN-005`). Local tool handlers and their invocation wrappers MUST be able
+to overlap concurrently, while Session history transitions, report staging, and final
+commitments MUST remain atomic, serialized per Session, and race-free.
+
+All sibling `ToolCall`s from the same `ModelResultEvent`, including any derived work
+they `Await` (such as before/executing/after derivations), MUST settle before the
+next `ModelCallRequestEvent` is proposed or accepted (`MOD-002`, `SES-005`). Execution
+MUST NOT emit duplicate `ModelCallRequestEvent`s when concurrent siblings settle.
+
+Failure, retry, or `Await` derivation on one sibling MUST NOT cancel already-started
+sibling executions or strand the Session (`DEP-006`). Already-started siblings settle
+independently under their own `Call` identities and durable outcomes; an unblocked
+sibling MAY still advance while another sibling waits on derived work, an external
+response, or a future `retry_at`. External cancellation or shutdown MUST propagate
+`ToolContext.cancelled` to all active sibling handlers (`EXT-012`). When any sibling
+in a concurrent batch raises an execution error, all launched siblings in that batch
+settle their own durable outcomes before the error propagates to the caller.
+
+Each sibling `ToolCall` advancement attempt consumes one operation against
+`Session.config.max_operations_per_run` (`RUN-006`). When the remaining turn budget
+is smaller than the sibling batch, at most that remaining number of siblings MAY
+advance in the current turn, and `TurnLimitReachedEvent` MUST be committed only after
+all in-flight siblings settle. `TurnState.inflight_call_ids` MUST durably retain all
+currently reserved in-flight Call identities across crashes and restarts; recovery
+MUST resume only unfinished in-flight siblings within their original budget slots
+without re-executing already-completed siblings (`RUN-003`, `RUN-010`).
+
+Both legacy sequential histories and interleaved concurrent histories MUST replay
+deterministically to equivalent `Session` state (`SES-004`).
 
 ## Extension mechanism
 
