@@ -14,6 +14,7 @@ members = [
     "duraagent-harness",
     "duraagent-harness-extensions-builtin",
     "duraagent-harness-extensions-github-copilot",
+    "duraagent-harness-extensions-mcp",
     "duraagent-harness-extensions-providers",
     "duraagent-harness-extensions-workspace",
     "duraagent-services",
@@ -626,6 +627,21 @@ requires-dist = [
 ]
 
 [[package]]
+name = "duraagent-harness-extensions-mcp"
+version = "0.1.0"
+source = { editable = "packages/duraagent-harness-extensions-mcp" }
+dependencies = [
+    { name = "duraagent-harness" },
+    { name = "httpx" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "duraagent-harness", editable = "packages/duraagent-harness" },
+    { name = "httpx", specifier = ">=0.28.1" },
+]
+
+[[package]]
 name = "duraagent-harness-extensions-providers"
 version = "0.1.0"
 source = { editable = "packages/duraagent-harness-extensions-providers" }
@@ -687,6 +703,7 @@ dev = [
     { name = "duraagent-harness" },
     { name = "duraagent-harness-extensions-builtin" },
     { name = "duraagent-harness-extensions-github-copilot" },
+    { name = "duraagent-harness-extensions-mcp" },
     { name = "duraagent-harness-extensions-providers" },
     { name = "duraagent-harness-extensions-workspace" },
     { name = "duraagent-services" },
@@ -708,6 +725,7 @@ dev = [
     { name = "duraagent-harness", editable = "packages/duraagent-harness" },
     { name = "duraagent-harness-extensions-builtin", editable = "packages/duraagent-harness-extensions-builtin" },
     { name = "duraagent-harness-extensions-github-copilot", editable = "packages/duraagent-harness-extensions-github-copilot" },
+    { name = "duraagent-harness-extensions-mcp", editable = "packages/duraagent-harness-extensions-mcp" },
     { name = "duraagent-harness-extensions-providers", editable = "packages/duraagent-harness-extensions-providers" },
     { name = "duraagent-harness-extensions-workspace", editable = "packages/duraagent-harness-extensions-workspace" },
     { name = "duraagent-services", editable = "packages/duraagent-services" },

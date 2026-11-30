@@ -204,6 +204,28 @@ def test_workspace_extension_does_not_depend_on_service_clients_or_other_extensi
     )
 
 
+@pytest.mark.requirement("ARC-001", "ARC-004")
+@pytest.mark.architecture("Concrete extension", "Harness")
+@pytest.mark.diagram("architecture/packages.component:dependencies")
+def test_mcp_extension_does_not_depend_on_service_clients_or_other_extensions():
+    """Keep the MCP client extension dependent only on Harness, httpx, and stdlib."""
+    root = PACKAGES / ("duraagent-harness-extensions-mcp/src/duraagent/harness/extensions/mcp")
+    imports = dependencies(root, "duraagent.harness.extensions.mcp")
+    forbidden = (
+        "duraagent.services",
+        "duraagent.clients",
+        "duraagent.harness.extensions.builtin",
+        "duraagent.harness.extensions.github_copilot",
+        "duraagent.harness.extensions.providers",
+        "duraagent.harness.extensions.workspace",
+    )
+    violations = {
+        path: sorted(name for name in names if any(within(name, item) for item in forbidden))
+        for path, names in imports.items()
+    }
+    assert not any(violations.values()), f"MCP extension depends on outer packages: {violations}"
+
+
 @pytest.mark.requirement("ARC-002")
 @pytest.mark.architecture(
     "Service", "Service interfaces", "Service application", "Service protocol"
