@@ -67,9 +67,7 @@ def test_duplicate_provider_ids_are_rejected_even_across_adapter_types(within_bu
 def test_model_input_projectors_bind_in_declaration_order():
     """Given model-input projector extensions, when composed, then preserve order in binding."""
     first = Extension(id="first", version="1", model_input=(lambda s, r, m: m,))
-    second = Extension(
-        id="second", version="1", model_input=(lambda s, r, m: m, lambda s, r, m: m)
-    )
+    second = Extension(id="second", version="1", model_input=(lambda s, r, m: m, lambda s, r, m: m))
     composed = runtime(first, second).composition
     assert len(composed.model_input_projectors) == 3
     assert [item.points for item in composed.binding.extensions] == [

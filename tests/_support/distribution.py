@@ -1,4 +1,5 @@
 import subprocess
+import sys
 from email.parser import BytesParser
 from zipfile import ZipFile
 
@@ -23,6 +24,8 @@ def wheels(tmp_path_factory):
         "build",
         "--all-packages",
         "--wheel",
+        "--python",
+        sys.executable,
         "--no-build-isolation",
         "--offline",
         "--out-dir",

@@ -436,9 +436,7 @@ async def test_extension_model_input_projectors_run_in_order_and_bind_to_session
     first = Extension(
         id="first",
         version="1",
-        model_input=(
-            lambda s, r, m: replace(m, system_prompt=f"{m.system_prompt}[first]"),
-        ),
+        model_input=(lambda s, r, m: replace(m, system_prompt=f"{m.system_prompt}[first]"),),
     )
     second = Extension(
         id="second",
@@ -447,9 +445,7 @@ async def test_extension_model_input_projectors_run_in_order_and_bind_to_session
             lambda s, r, m: replace(
                 m,
                 system_prompt=f"{m.system_prompt}[second]",
-                events=(
-                    UserInputEvent(session_id=s.session_id, content="Projected prompt"),
-                ),
+                events=(UserInputEvent(session_id=s.session_id, content="Projected prompt"),),
             ),
         ),
     )
@@ -461,9 +457,9 @@ async def test_extension_model_input_projectors_run_in_order_and_bind_to_session
     assert provider.requests[0].system_prompt == "[first][second]"
     assert [event.content for event in provider.requests[0].events] == ["Projected prompt"]
     saved = await runtime.restore(session_id="session")
-    assert [
-        event.content for event in saved.history if isinstance(event, UserInputEvent)
-    ] == ["Original prompt"]
+    assert [event.content for event in saved.history if isinstance(event, UserInputEvent)] == [
+        "Original prompt"
+    ]
     reordered, _ = await make_runtime(MockModelProvider([]), extensions=(second, first))
     with pytest.raises(ValueError):
         await reordered.restore(session_id="session")
