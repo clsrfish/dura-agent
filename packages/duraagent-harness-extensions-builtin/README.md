@@ -1,7 +1,7 @@
 # Builtin Harness extensions
 
-`duraagent-harness-extensions-builtin` supplies inquiry/approval, local Agent Skills
-and optional OpenTelemetry. Each capability is selected explicitly.
+`duraagent-harness-extensions-builtin` supplies inquiry/approval, local Agent Skills,
+context compaction and optional OpenTelemetry. Each capability is selected explicitly.
 
 ## Select capabilities
 
@@ -12,15 +12,17 @@ using `--extension MODULE:REGISTER`:
 | --- | --- |
 | Inquiry and tool approval | `duraagent.harness.extensions.builtin:register` |
 | Local Skills | `duraagent.harness.extensions.builtin.skills:register` |
+| Context compaction | `duraagent.harness.extensions.builtin.compaction:register` |
 | Traces and logs | `duraagent.harness.extensions.builtin.telemetry:register` |
 
-For all three, a Service configuration file can contain:
+For all four, a Service configuration file can contain:
 
 ```json
 {
   "extensions": {
     "builtin": {"require_approval": ["load_skill", "read_skill_resource"]},
     "builtin.skills": {"roots": ["/absolute/path/skill-collection"]},
+    "builtin.compaction": {"trigger_ratio": 0.8, "keep_recent_events": 4},
     "builtin.telemetry": {"enabled": true, "exporter": "console"}
   }
 }
@@ -46,6 +48,7 @@ Your own extension must supply `delete`. `builtin()` alone provides `inquire`.
 | --- | --- | --- |
 | Inquiry and approval | [Builtin factory](src/duraagent/harness/extensions/builtin/__init__.py) | [Approval](../../docs/ubiquitous-language.md#ext-007--inquiry-based-tool-approval) |
 | Skills | [Skills package](src/duraagent/harness/extensions/builtin/skills/) | [Builtin capabilities](../../docs/ubiquitous-language.md#builtin-extension-vocabulary) |
+| Context compaction | [Compaction package](src/duraagent/harness/extensions/builtin/compaction/) | [Builtin capabilities](../../docs/ubiquitous-language.md#builtin-extension-vocabulary) |
 | Telemetry | [Telemetry package](src/duraagent/harness/extensions/builtin/telemetry/) | [Builtin capabilities](../../docs/ubiquitous-language.md#builtin-extension-vocabulary) |
 
 See the [Harness API](../duraagent-harness/README.md) for extension composition and
