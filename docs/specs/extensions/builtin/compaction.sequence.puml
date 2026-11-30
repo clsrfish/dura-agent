@@ -1,0 +1,36 @@
+@startuml extensions_builtin_compaction_sequence
+' @boundary builtin
+' @role Context compaction
+title Builtin Context compaction - durable summarization and deterministic ModelInput projection
+autonumber
+hide footbox
+participant "Harness\nModelCall execution" as Harness
+participant "Context compaction\nbuiltin.compaction" as Compaction
+participant "Model Provider\nsummarization & conversation" as Provider
+
+' @contract compact CMP-001
+Harness -> Compaction : before(ModelCall) on conversation request
+Compaction -> Compaction : measure active context via ModelResponseMetadata or char estimate\nchoose atomic cutoff without splitting tool-call/tool-result groups
+Compaction --> Harness : Await derived processing-local ModelCall (key="compact")
+Harness -> Compaction : project_compacted_input(derived request) -> strip tools=()
+Harness -> Provider : execute derived summarization ModelCall (no recursion)
+Provider --> Harness : ModelResultEvent(summary)
+Harness -> Compaction : re-enter before(ModelCall) with completed derived call
+Compaction --> Harness : Continue(events=(ContributedEvent(name="context_compacted"),))
+note over Harness, Compaction
+  Raw Session.history is never mutated or truncated.
+  Derived calls (recipient != None) are never compacted.
+  Crash/restart resumes the existing derived call without duplication.
+end note
+' @contract-end
+' @contract projection CMP-001
+Harness -> Compaction : project_compacted_input(conversation request, ModelInput)
+Compaction -> Compaction : locate latest applicable ContributedEvent(name="context_compacted")\nslice ModelInput.events strictly after through_event_id
+Compaction --> Harness : ModelInput with summary appended to system_prompt and kept tail events
+Harness -> Provider : execute conversation ModelCall with projected ModelInput
+note over Harness, Compaction
+  Projection is deterministic across restarts and replay.
+  Successive compactions fold the prior summary and supersede it.
+end note
+' @contract-end
+@enduml

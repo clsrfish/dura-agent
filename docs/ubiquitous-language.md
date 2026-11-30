@@ -49,6 +49,7 @@ decisions and interactions; scenarios demonstrate conformance.
 | [Builtin tool approval](specs/extensions/builtin/tool-approval.sequence.puml) | Concrete inquiry-based approval using the generic mechanisms |
 | [Builtin telemetry](specs/extensions/builtin/telemetry.sequence.puml) | Invocation-scoped SDK spans, committed-event logs and bounded export |
 | [Builtin Skills](specs/extensions/builtin/skills.sequence.puml) | Explicit local catalog, progressive tool disclosure and fixed source binding |
+| [Builtin context compaction](specs/extensions/builtin/compaction.sequence.puml) | Durable derived summarization and deterministic ModelInput projection |
 | [Service interaction](specs/services/protocol/session-interaction.sequence.puml) | Authentication, resource routing, live Events and transport failures |
 | [Web browsing and inputs](specs/clients/web/browse.sequence.puml) | Independent local client, explicit input admission/retry and page-owned authority/selection |
 | [Test projects](../tests/README.md) | Independent unit, integration, system and consumer acceptance projects; contract evidence is independent of level |
@@ -1438,6 +1439,7 @@ public derivation, Call start and interception contracts.
 | Content capture | Explicit per-signal opt-in to export supported structured model messages and tool content, independent of execution and durable history. | TEL-002 |
 | Agent Skills | Separately selected builtin tools discovering standard local SKILL.md documents and progressively returning instructions and relative text resources. | SKL-001, SKL-002 |
 | Skill source binding | Optional strict content and filesystem provenance fingerprint (`pin_snapshot`) in ordinary tool definitions; by default valid skill updates allow safe resume while unsafe or invalid sources still fail explicitly. | SKL-003 |
+| Context compaction | Separately selected builtin Model Call interceptor and ModelInput projector that records durable compaction summaries through derived Model Calls without mutating Session history. | CMP-001 |
 
 ### EXT-007 — Inquiry-based tool approval
 
@@ -1638,6 +1640,24 @@ invalid or changed (when pinned) sources MUST produce explicit errors, never ski
 entries, partial text or success-shaped empty fallbacks. New invalid configuration maps
 to creation's invalid_request/400; incompatible saved sources map to binding_mismatch/409.
 
+### CMP-001 — Durable projection-based context compaction
+
+`builtin.compaction` MUST be a separately selectable, required extension in
+`duraagent-harness-extensions-builtin` built solely on public Harness extension
+primitives (`before` Model Call interception, derived Model Calls, `ContributedEvent`
+and `ModelInput` projection), without adding compaction logic to `duraagent-harness`.
+
+When a conversation Model Call approaches `context_window_tokens` (from Session model
+settings or configured fallback), the `before` interceptor derives one deterministic
+processing-local summarization Model Call (with tools stripped and never recursing on
+derived calls) covering older events up to an atomic boundary that never splits a
+`ModelResultEvent(tool_calls=...)` from its `ToolCallRequestEvent` and `ToolResultEvent`
+pairs. Upon completion, it records a durable `ContributedEvent` (`context_compacted`)
+while preserving the complete raw `Session.history`. `ModelInput` projection
+deterministically substitutes the summarized range with the latest applicable summary
+in `system_prompt` and retains only events after the cutoff across restarts and
+successive compactions.
+
 ## Public behavior contracts
 
 This table binds public behavioral-contract APIs to their model roles. Scenarios may use
@@ -1695,6 +1715,11 @@ not production contracts. Concrete store selection belongs to
 | duraagent.harness.extensions.builtin.skills.SkillsConfig | Typed explicit roots and optional selected names | extensions/builtin/skills.sequence:discovery |
 | duraagent.harness.extensions.builtin.skills.skills | Construct required ordinary skill load/resource tools | extensions/builtin/skills.sequence:disclosure |
 | duraagent.harness.extensions.builtin.skills.register | Register builtin.skills through the ordinary typed registry | extensions/builtin/skills.sequence:discovery |
+| duraagent.harness.extensions.builtin.compaction.CompactionConfig | Validated context compaction thresholds, retention and prompt settings | extensions/builtin/compaction.sequence:compact |
+| duraagent.harness.extensions.builtin.compaction.compaction | Construct required durable compaction interceptor and ModelInput projector | extensions/builtin/compaction.sequence:compact |
+| duraagent.harness.extensions.builtin.compaction.register | Register builtin.compaction through the ordinary typed registry | extensions/builtin/compaction.sequence:compact |
+| duraagent.harness.extensions.builtin.compaction.COMPACTION_EVENT_NAME | Stable ContributedEvent name for durable context compaction facts | extensions/builtin/compaction.sequence:projection |
+| duraagent.harness.extensions.builtin.compaction.DEFAULT_SUMMARY_PROMPT | Default summarization instruction for derived compaction Model Calls | extensions/builtin/compaction.sequence:compact |
 | duraagent.harness.runtime.ModelDescriptor | Discoverable model identity within a configured provider instance | harness/execution/contracts.class:catalog |
 | duraagent.harness.runtime.Provider | Abstract model discovery and prepared-input invocation port | harness/execution/contracts.class:provider |
 | duraagent.harness.runtime.parse_model_selector | Decode only a canonical percent-encoded provider/vendor/model selector, without discovery | harness/execution/contracts.class:catalog |
