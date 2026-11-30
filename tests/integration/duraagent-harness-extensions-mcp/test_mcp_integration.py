@@ -408,14 +408,30 @@ async def test_session_resumes_cleanly_when_mcp_tool_metadata_evolves(make_store
     assert extra_results[0].result["structured_content"] == {"doubled": 42}  # type: ignore[index]
 
 
-async def test_registered_mcp_extension_works_via_extension_registry(make_store):
-    """Register MCP via ExtensionRegistry and execute a tool through extension_specs."""
+async def test_registered_mcp_extension_works_via_extension_registry(
+    make_store,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Register MCP via ExtensionRegistry, omit secrets from binding, and resume on rotation."""
     store = make_store()
     await store.initialize()
 
-    registry = ExtensionRegistry()
-    spec = register(registry)
-    provider = MockModelProvider(
+    monkeypatch.setenv("DURA_MCP_TEST_SECRET", "top-secret-v1")
+    spec_config = {
+        "servers": [
+            {
+                "name": "docs",
+                "transport": "stdio",
+                "command": sys.executable,
+                "args": ["-u", str(FAKE_STDIO_SERVER)],
+                "env_vars": {"MCP_SERVER_SECRET": "DURA_MCP_TEST_SECRET"},
+            }
+        ]
+    }
+
+    registry1 = ExtensionRegistry()
+    spec = register(registry1)
+    provider1 = MockModelProvider(
         [
             ModelResponse(
                 session_id="template",
@@ -423,48 +439,76 @@ async def test_registered_mcp_extension_works_via_extension_registry(make_store)
                 content="",
                 tool_calls=(
                     ModelToolCall(
-                        tool_call_id="tc-reg",
+                        tool_call_id="tc-reg-1",
                         name="docs__echo",
-                        arguments={"message": "from-registry"},
+                        arguments={"message": "from-registry-v1"},
                     ),
                 ),
             ),
-            ModelResponse(session_id="template", call_id="template", content="ok"),
+            ModelResponse(session_id="template", call_id="template", content="ok-v1"),
         ]
     )
-    runtime = create_runtime(
+    runtime1 = create_runtime(
         store=store,
         tool_executions=store,
-        extensions=(provider.extension(),),
-        extension_specs=(
-            ExtensionSpec(
-                id=spec.id,
-                version=spec.version,
-                config={
-                    "servers": [
-                        {
-                            "name": "docs",
-                            "transport": "stdio",
-                            "command": sys.executable,
-                            "args": ["-u", str(FAKE_STDIO_SERVER)],
-                        }
-                    ]
-                },
-            ),
-        ),
-        extension_registry=registry,
+        extensions=(provider1.extension(),),
+        extension_specs=(ExtensionSpec(id=spec.id, version=spec.version, config=spec_config),),
+        extension_registry=registry1,
         default_session_config=SessionChoices(model=MOCK_MODEL),
     )
-    async with runtime:
-        await runtime.submit_message(session_id="reg-session", content="Hello")
-        await runtime.wait_idle(session_id="reg-session")
-        session = await runtime.restore(session_id="reg-session")
+    async with runtime1:
+        await runtime1.submit_message(session_id="reg-session", content="Hello")
+        await runtime1.wait_idle(session_id="reg-session")
+        session_v1 = await runtime1.restore(session_id="reg-session")
 
-    assert session.quiescent
-    results = [event for event in session.history if isinstance(event, ToolResultEvent)]
-    assert len(results) == 1
-    assert results[0].result["text"] == "from-registry"  # type: ignore[index]
-    assert provider.requests[0].model == MOCK_MODEL
+    assert session_v1.quiescent
+    binding_json = json.dumps([ext.config for ext in session_v1.binding.extensions])
+    assert "top-secret-v1" not in binding_json
+    assert "DURA_MCP_TEST_SECRET" in binding_json
+
+    # Rotate the secret in the environment and resume cleanly in a fresh Runtime.
+    monkeypatch.setenv("DURA_MCP_TEST_SECRET", "top-secret-v2")
+    registry2 = ExtensionRegistry()
+    register(registry2)
+    provider2 = MockModelProvider(
+        [
+            ModelResponse(
+                session_id="template",
+                call_id="template",
+                content="",
+                tool_calls=(
+                    ModelToolCall(
+                        tool_call_id="tc-reg-2",
+                        name="docs__echo",
+                        arguments={"message": "from-registry-v2"},
+                    ),
+                ),
+            ),
+            ModelResponse(session_id="template", call_id="template", content="ok-v2"),
+        ]
+    )
+    runtime2 = create_runtime(
+        store=store,
+        tool_executions=store,
+        extensions=(provider2.extension(),),
+        extension_specs=(ExtensionSpec(id=spec.id, version=spec.version, config=spec_config),),
+        extension_registry=registry2,
+        default_session_config=SessionChoices(model=MOCK_MODEL),
+    )
+    async with runtime2:
+        resumed = await runtime2.restore(session_id="reg-session")
+        assert resumed.session_id == "reg-session"
+        await runtime2.submit_message(session_id="reg-session", content="After rotation")
+        await runtime2.wait_idle(session_id="reg-session")
+        session_v2 = await runtime2.restore(session_id="reg-session")
+
+    assert session_v2.quiescent
+    assert "top-secret-v2" not in json.dumps([ext.config for ext in session_v2.binding.extensions])
+    results = [event for event in session_v2.history if isinstance(event, ToolResultEvent)]
+    assert len(results) == 2
+    assert results[0].result["text"] == "from-registry-v1"  # type: ignore[index]
+    assert results[1].result["text"] == "from-registry-v2"  # type: ignore[index]
+    assert provider1.requests[0].model == MOCK_MODEL
 
 
 async def test_stdio_mcp_request_timeout_and_cancellation(make_runtime):

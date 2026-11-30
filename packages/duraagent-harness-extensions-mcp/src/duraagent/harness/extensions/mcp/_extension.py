@@ -18,7 +18,7 @@ from duraagent.harness.extensions.api import (
 )
 
 from ._client import MCPClient
-from ._config import MCPConfig
+from ._config import MCPConfig, MCPRegistryConfig
 from ._errors import MCPProtocolError
 from ._tools import build_bound_tool, is_tool_selected
 
@@ -137,13 +137,13 @@ def register(registry: ExtensionRegistry) -> ExtensionSpec:
     """Register the MCP client extension with an ExtensionRegistry."""
     managers: dict[str, MCPManager] = {}
 
-    def factory(config: MCPConfig) -> Extension:
+    def factory(config: MCPRegistryConfig) -> Extension:
         key = json.dumps(asdict(config), sort_keys=True)
         manager = managers.get(key)
         if manager is None:
-            manager = MCPManager(config)
+            manager = MCPManager(config.to_mcp_config())
             managers[key] = manager
         return manager.extension()
 
-    registry.register("mcp", "1", MCPConfig, factory)
+    registry.register("mcp", "1", MCPRegistryConfig, factory)
     return ExtensionSpec(id="mcp", version="1")

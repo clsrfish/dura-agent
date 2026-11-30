@@ -32,8 +32,8 @@ Register with the [Service](../duraagent-services/README.md) using
           "name": "remote",
           "transport": "http",
           "url": "http://127.0.0.1:8080/mcp",
-          "headers": {
-            "Authorization": "Bearer ..."
+          "header_env": {
+            "Authorization": "MCP_REMOTE_AUTH"
           }
         }
       ]

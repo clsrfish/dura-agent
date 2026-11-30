@@ -148,6 +148,7 @@ class StdioMCPTransport:
         self._write_lock = asyncio.Lock()
         self._next_id = 0
         self._closed = False
+        self._reader_error: MCPTransportError | None = None
 
     def set_protocol_version(self, version: str) -> None:
         del version
@@ -156,8 +157,7 @@ class StdioMCPTransport:
         if self._proc is not None:
             return
         assert self._config.command is not None
-        env = dict(os.environ)
-        env.update(self._config.env)
+        env = self._config.resolve_env()
         try:
             self._proc = await asyncio.create_subprocess_exec(
                 self._config.command,
@@ -175,6 +175,7 @@ class StdioMCPTransport:
                 f"Failed to start stdio MCP server {self._config.name!r}: {error}"
             ) from error
         self._closed = False
+        self._reader_error = None
         self._reader_task = asyncio.create_task(self._read_stdout())
         self._stderr_task = asyncio.create_task(self._drain_stderr())
 
@@ -235,20 +236,20 @@ class StdioMCPTransport:
         except asyncio.CancelledError:
             return
         except Exception as error:
-            self._fail_pending(
-                MCPTransportError(
-                    f"MCP stdio server {self._config.name!r} read failed: {error}"
-                    f"{self._stderr_summary()}"
-                )
+            transport_error = MCPTransportError(
+                f"MCP stdio server {self._config.name!r} read failed: {error}"
+                f"{self._stderr_summary()}"
             )
+            self._reader_error = transport_error
+            self._fail_pending(transport_error)
             return
         if not self._closed:
-            self._fail_pending(
-                MCPTransportError(
-                    f"MCP stdio server {self._config.name!r} closed stdout unexpectedly"
-                    f"{self._stderr_summary()}"
-                )
+            transport_error = MCPTransportError(
+                f"MCP stdio server {self._config.name!r} closed stdout unexpectedly"
+                f"{self._stderr_summary()}"
             )
+            self._reader_error = transport_error
+            self._fail_pending(transport_error)
 
     def _fail_pending(self, error: Exception) -> None:
         pending = list(self._pending.values())
@@ -293,6 +294,13 @@ class StdioMCPTransport:
             raise asyncio.CancelledError("MCP request cancelled")
         if self._proc is None or self._closed:
             raise MCPTransportError(f"MCP stdio server {self._config.name!r} is not running")
+        if self._reader_error is not None:
+            raise self._reader_error
+        if self._reader_task is not None and self._reader_task.done():
+            raise MCPTransportError(
+                f"MCP stdio server {self._config.name!r} reader is not running"
+                f"{self._stderr_summary()}"
+            )
 
         self._next_id += 1
         request_id = self._next_id
@@ -323,12 +331,6 @@ class StdioMCPTransport:
             if cancel_task is not None and (
                 cancel_task in done or (cancelled and cancelled.is_set())
             ):
-                self._pending.pop(request_id, None)
-                with contextlib.suppress(Exception):
-                    await self.notify(
-                        "notifications/cancelled",
-                        {"requestId": request_id, "reason": "cancelled"},
-                    )
                 raise asyncio.CancelledError("MCP request cancelled")
             if future not in done:
                 self._pending.pop(request_id, None)
@@ -360,6 +362,7 @@ class StdioMCPTransport:
 
     async def close(self) -> None:
         self._closed = True
+        self._reader_error = None
         self._fail_pending(MCPTransportError(f"MCP stdio server {self._config.name!r} closed"))
         proc = self._proc
         self._proc = None
@@ -404,7 +407,7 @@ class StreamableHTTPMCPTransport:
             return
         self._client = httpx.AsyncClient(
             transport=self._http_transport,
-            headers=dict(self._config.headers),
+            headers=self._config.resolve_headers(),
         )
 
     def _request_headers(self) -> dict[str, str]:

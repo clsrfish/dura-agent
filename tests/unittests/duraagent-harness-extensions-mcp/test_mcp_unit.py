@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
+import time
 from dataclasses import asdict
+from pathlib import Path
 
 import httpx
 import pytest
@@ -22,6 +25,7 @@ from duraagent.harness.extensions.mcp import (
     mcp,
     register,
 )
+from duraagent.harness.extensions.mcp._transport import StdioMCPTransport
 
 
 def _json_rpc_response(request_id: int, result: dict) -> httpx.Response:
@@ -377,3 +381,168 @@ async def test_http_errors_timeouts_and_cancellation():
             )
     finally:
         await ext.stop()
+
+
+def test_registry_rejects_inline_secrets_and_resolves_env_refs(monkeypatch: pytest.MonkeyPatch):
+    registry = ExtensionRegistry()
+    register(registry)
+
+    with pytest.raises(ValueError):
+        registry.configure(
+            ExtensionSpec(
+                id="mcp",
+                version="1",
+                config={
+                    "servers": [
+                        {
+                            "name": "local",
+                            "transport": "stdio",
+                            "command": "python",
+                            "env": {"API_KEY": "plaintext-secret"},
+                        }
+                    ]
+                },
+            )
+        )
+
+    with pytest.raises(ValueError):
+        registry.configure(
+            ExtensionSpec(
+                id="mcp",
+                version="1",
+                config={
+                    "servers": [
+                        {
+                            "name": "remote",
+                            "transport": "http",
+                            "url": "https://example.test/mcp",
+                            "headers": {"Authorization": "Bearer plaintext-secret"},
+                        }
+                    ]
+                },
+            )
+        )
+
+    configured = registry.configure(
+        ExtensionSpec(
+            id="mcp",
+            version="1",
+            config={
+                "servers": [
+                    {
+                        "name": "remote",
+                        "transport": "http",
+                        "url": "https://example.test/mcp",
+                        "header_env": {"Authorization": "TEST_MCP_AUTH_HEADER"},
+                    }
+                ]
+            },
+        )
+    )
+    ext = registry.resolve(configured)
+    assert "plaintext-secret" not in json.dumps(ext.config)
+
+    monkeypatch.delenv("TEST_MCP_AUTH_HEADER", raising=False)
+    server = MCPServerConfig(
+        name="remote",
+        transport="http",
+        url="https://example.test/mcp",
+        header_env={"Authorization": "TEST_MCP_AUTH_HEADER"},
+    )
+    with pytest.raises(MCPTransportError, match="TEST_MCP_AUTH_HEADER"):
+        server.resolve_headers()
+
+    monkeypatch.setenv("TEST_MCP_AUTH_HEADER", "Bearer rotated-token")
+    assert server.resolve_headers() == {"Authorization": "Bearer rotated-token"}
+
+
+async def test_stdio_transport_sends_single_cancel_notification_on_tool_cancellation(
+    tmp_path: Path,
+):
+    log_file = tmp_path / "stdin_messages.jsonl"
+    script = (
+        "import json, sys\n"
+        f"log_path = {str(log_file)!r}\n"
+        "for line in sys.stdin:\n"
+        "    with open(log_path, 'a', encoding='utf-8') as f:\n"
+        "        f.write(line)\n"
+        "        f.flush()\n"
+        "    msg = json.loads(line)\n"
+        "    if msg.get('method') == 'ping':\n"
+        "        reply = {'jsonrpc': '2.0', 'id': msg['id'], 'result': {}}\n"
+        "        sys.stdout.write(json.dumps(reply) + '\\n')\n"
+        "        sys.stdout.flush()\n"
+    )
+    transport = StdioMCPTransport(
+        MCPServerConfig(
+            name="cancel-test",
+            transport="stdio",
+            command=sys.executable,
+            args=["-u", "-c", script],
+        )
+    )
+    await transport.start()
+    try:
+        # Ensure subprocess is alive and reading stdin.
+        assert await transport.request("ping", timeout=5.0) == {}
+
+        cancelled = asyncio.Event()
+
+        async def trigger_cancel() -> None:
+            await asyncio.sleep(0.05)
+            cancelled.set()
+
+        canceller = asyncio.create_task(trigger_cancel())
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await transport.request("slow_op", timeout=5.0, cancelled=cancelled)
+        finally:
+            await canceller
+
+        # Give subprocess a brief moment to flush the received cancellation notification.
+        await asyncio.sleep(0.1)
+    finally:
+        await transport.close()
+
+    received = [
+        json.loads(line)
+        for line in log_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    cancel_notifications = [
+        msg for msg in received if msg.get("method") == "notifications/cancelled"
+    ]
+    assert len(cancel_notifications) == 1
+    assert cancel_notifications[0]["params"] == {"requestId": 2, "reason": "cancelled"}
+
+
+async def test_stdio_transport_fails_fast_after_stdout_closes():
+    script = (
+        "import json, sys\n"
+        "line = sys.stdin.readline()\n"
+        "msg = json.loads(line)\n"
+        "sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {}}) + '\\n')\n"
+        "sys.stdout.flush()\n"
+        "sys.stdout.close()\n"
+    )
+    transport = StdioMCPTransport(
+        MCPServerConfig(
+            name="eof-test",
+            transport="stdio",
+            command=sys.executable,
+            args=["-u", "-c", script],
+        )
+    )
+    await transport.start()
+    try:
+        assert await transport.request("ping", timeout=5.0) == {}
+        assert transport._reader_task is not None
+        await asyncio.wait_for(transport._reader_task, timeout=2.0)
+
+        started = time.monotonic()
+        with pytest.raises(MCPTransportError, match="closed stdout unexpectedly"):
+            await transport.request("after_eof", timeout=30.0)
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0
+    finally:
+        await transport.close()
