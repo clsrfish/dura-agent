@@ -230,10 +230,7 @@ async def test_restore_keeps_creation_settings_and_rejects_changed_execution_bin
     assert restored.config == original and restored.metadata == {"title": "Original"}
     assert (await resumed.create_session(session_id="new")).config == changed
     incompatible, _ = await make_runtime(
-        MockModelProvider([]),
-        extensions=(
-            policy_extension(InterceptorStub(lambda session, call_id, point, report: Continue())),
-        ),
+        MockModelProvider([], provider_id="different"),
     )
     with pytest.raises(ValueError):
         await incompatible.restore(session_id="session")

@@ -429,6 +429,10 @@ replace its creation configuration.
 Global defaults and Session overrides are resolved before creation; the accepted
 effective settings MUST be detached from both inputs. There is no live configuration
 mutation. Changes to global or schema defaults affect new Sessions, not saved ones.
+Restoration distinguishes replay-breaking binding invariants from mutable runtime
+capabilities: saved Sessions preserve their accepted choices and required contracts
+while tolerating compatible host capability additions and non-breaking metadata updates
+under EXT-003.
 
 ### SES-002 — Atomic transitions
 
@@ -459,7 +463,8 @@ For every committed batch boundary, replay and incremental application MUST yiel
 equivalent version, configuration, current work, derivations and outcomes.
 Replay MUST NOT invoke Providers, tools, interceptors or event observers.
 Capability compatibility is checked when restoring execution, not when replaying
-facts or inspecting history.
+facts or inspecting history. Restoration compatibility validates replay-breaking
+invariants rather than requiring exact equality of mutable runtime capabilities.
 
 ### SES-005 — Current work and quiescence
 
@@ -1089,7 +1094,7 @@ path and the extension identity/version recorded in Session bindings.
 | EventObserver | A post-commit role of Wrapper, not an interceptor that can reject an Event. | EXT-006 |
 | InvocationObserver | Synchronous start callback returning a synchronous completion callback; receives detached input/result information but no terminal continuation. | EXT-010 |
 | Composition | Validates and combines contributions, preserving order and producing executable contracts and Session binding. | EXT-002, EXT-003 |
-| SessionBinding | Fixed execution requirements used to reject incompatible restoration, separate from optional observation. | EXT-003 |
+| SessionBinding | Replay-breaking execution requirements used to check forward-compatible restoration, separate from mutable runtime capabilities and optional observation. | EXT-003 |
 
 ### EXT-001 — Explicit, validated resolution
 
@@ -1150,14 +1155,42 @@ before execution. Observation-only changes MUST NOT rewrite or prevent restoring
 the Session. Nonbinding is a trusted application declaration, not a permission to
 change durable behavior or bypass domain validation.
 
+Restoration compatibility (`saved.matches(current)`) separates **replay-breaking
+binding invariants** from **mutable runtime capabilities**:
+
+- **Allowed capability evolution (safe resume)**:
+  - Adding new non-conflicting tools, providers or non-deriving extensions (such as
+    extensions contributing tools, providers or `model_input` projectors without adding
+    new call wrappers or interceptors) to the host.
+  - Updating non-breaking tool metadata such as `ToolDefinition.description`.
+  - Adding new optional configuration fields with schema defaults to a required extension
+    while preserving every previously accepted configuration key and value.
+  - Adding new non-deriving contribution points (such as `model_input` projectors) to an
+    existing required extension without removing or reordering previously accepted points
+    or changing bound call execution points (`model_call:wrap:*`, `tool_call:wrap:*`).
+- **Replay-breaking invariants (MUST reject with `SessionBindingError`)**:
+  - Removing a required extension, downgrading it to optional, changing its required
+    version, modifying or removing any previously accepted configuration key, removing
+    any previously accepted contribution point, or reordering required extensions relative
+    to one another.
+  - Adding, removing or reordering call execution points (`model_call:wrap:*` or
+    `tool_call:wrap:*`), which are validated as `CallOrigin.point` coordinates on live
+    derivation and history replay.
+  - Removing a previously bound provider, or changing its `provider_type` or owning
+    `extension_id`.
+  - Removing a previously bound tool, or changing its `version`, `input_schema` or
+    `binding` (preserving JSON type distinctions).
+  - Adding, removing, reordering or modifying any bound interceptor (`version`, `phases`
+    or `config`).
+
 Each recorded extension requirement includes its effective configuration and a
 `required` flag. Optional observation records retain accepted settings but are
 excluded from execution compatibility and domain execution points. Extension
 configuration has one durable authority in these records, not a second copy in
 Session choices. Required configuration is input to factory reconstruction;
-derived provider identities/types/owners, tools, interceptors and ordered execution contributions
-must still match. An existing Session MUST NOT silently switch provider instances
-or settings when host globals or schema defaults change.
+derived provider identities/types/owners, tool contracts, interceptors and ordered
+execution contributions must remain compatible. An existing Session MUST NOT silently
+switch provider instances or accepted settings when host globals or schema defaults change.
 Every bound provider MUST reference its owning required provider extension.
 Moving a provider between extensions MUST reject restoration and input admission
 before effects, even when the flattened provider identities, types and order and
@@ -1294,7 +1327,7 @@ public derivation, Call start and interception contracts.
 | GenAI telemetry | Separately selected, nonbinding builtin observation that emits SDK spans and LogRecords for invocations and committed facts. | TEL-001, TEL-002 |
 | Content capture | Explicit per-signal opt-in to export supported structured model messages and tool content, independent of execution and durable history. | TEL-002 |
 | Agent Skills | Separately selected builtin tools discovering standard local SKILL.md documents and progressively returning instructions and relative text resources. | SKL-001, SKL-002 |
-| Skill source binding | Content and filesystem provenance fingerprint in ordinary tool definitions, rejecting changed or unavailable accepted skill sources. | SKL-003 |
+| Skill source binding | Optional strict content and filesystem provenance fingerprint (`pin_snapshot`) in ordinary tool definitions; by default valid skill updates allow safe resume while unsafe or invalid sources still fail explicitly. | SKL-003 |
 
 ### EXT-007 — Inquiry-based tool approval
 
@@ -1452,36 +1485,48 @@ derive an ordinary inquiry, wait and resume normally for either skill tool.
 Only the approved original result enters the model conversation; the approval
 answer remains processing-local.
 
-### SKL-003 — Fixed sources and safe bounded reads
+### SKL-003 — Safe bounded reads and optional snapshot pinning
 
-Accepted tool definitions MUST carry a deterministic content/provenance fingerprint
-through their existing binding field. Extension requirements alone own effective
-configuration. Do not add another persisted skill registry, embed all file bytes
-in configuration or introduce a core skill entity. The fingerprint covers selected
-SKILL.md bytes, all selected resources and directory entries, canonical collection
-paths, and filesystem identity/ownership/mode. Same unchanged files across restart
-remain compatible; replacement even with identical bytes is conservatively
-incompatible. A new Session may adopt changed valid files. Missing, changed or
-unsafe saved sources MUST reject admission or execution before using them.
-History and inspection remain readable. Saved completed/staged results MUST reuse
-existing recovery evidence, without repeating completed tool or model effects.
+Extension requirements alone own effective configuration (`roots`, `selected`, and
+optional `pin_snapshot`, defaulting to `false`). Do not add another persisted skill
+registry, embed all file bytes in configuration or introduce a core skill entity.
+
+By default (`pin_snapshot=false`), non-breaking updates to valid skill files or catalog
+entries MUST NOT fail an existing Session on restore or execution; restored Sessions
+read the current valid files within their accepted `roots` and `selected` scope while
+retaining all path-containment, symlink-rejection, bounded-read and UTF-8 safety
+invariants. Missing, unavailable, invalid or unsafe saved sources (such as malformed
+frontmatter, symlink escapes, missing roots or missing explicitly selected skills)
+MUST still reject admission or execution before using them.
+
+When `pin_snapshot=true` is explicitly configured, accepted tool definitions MUST carry
+a deterministic content/provenance fingerprint through their existing binding field,
+and execution wrappers MUST verify that bound sources have not changed. The fingerprint
+covers selected SKILL.md bytes, all selected resources and directory entries, canonical
+collection paths, and filesystem identity/ownership/mode. Same unchanged files across
+restart remain compatible; replacement even with identical bytes is conservatively
+incompatible under `pin_snapshot=true`. A new Session may adopt changed valid files.
+
+History and inspection remain readable even when sources are unavailable or changed.
+Saved completed/staged results MUST reuse existing recovery evidence, without repeating
+completed tool or model effects.
 
 Discovery may read bytes for validation/fingerprinting: progressive disclosure
 constrains model context, not zero disk reads. Verify actual bytes and anchored
-open identities again at use, including after composition and before local effect
-consumption. Source traversal MUST stay in explicit roots. This implementation
-requires POSIX descriptor-relative access, opens each ancestor with no-follow,
-rejects all symlinks and nonregular files, compares pre-open and opened identity
-before reading, and detects replacement/change during a read. It is read-only.
+open identities again at use before local effect consumption. Source traversal MUST
+stay in explicit roots. This implementation requires POSIX descriptor-relative access,
+opens each ancestor with no-follow, rejects all symlinks and nonregular files, compares
+pre-open and opened identity before reading, and detects replacement/change during a
+read. It is read-only.
 
 Each discovery/verification pass is limited to 16 roots, 128 skills, 4096 entries
 (child skill directories plus every file/subdirectory), depth 8 relative to a
 skill directory, 1 MiB per file and 16 MiB total file bytes over all configured
 roots, including unselected skills. Limits are inclusive. Frontmatter is limited
 to 4096 YAML parse events and two mapping levels. Oversized, missing, unavailable,
-invalid or changed sources MUST produce explicit errors, never skipped entries,
-partial text or success-shaped empty fallbacks. New invalid configuration maps to
-creation's invalid_request/400; incompatible saved sources map to binding_mismatch/409.
+invalid or changed (when pinned) sources MUST produce explicit errors, never skipped
+entries, partial text or success-shaped empty fallbacks. New invalid configuration maps
+to creation's invalid_request/400; incompatible saved sources map to binding_mismatch/409.
 
 ## Public behavior contracts
 

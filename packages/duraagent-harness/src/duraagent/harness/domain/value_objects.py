@@ -13,6 +13,11 @@ if TYPE_CHECKING:
     from .events import ModelResultEvent, ToolResultEvent
 
 
+def _is_subsequence(required: tuple[str, ...], candidate: tuple[str, ...]) -> bool:
+    iterator = iter(candidate)
+    return all(item in iterator for item in required)
+
+
 @dataclass(frozen=True, kw_only=True)
 class CallOrigin:
     call_id: str
@@ -195,15 +200,69 @@ class SessionBinding:
             object.__setattr__(self, name, deepcopy(tuple(getattr(self, name))))
 
     def matches(self, other: SessionBinding) -> bool:
-        return (
-            json_equal(self.tools, other.tools)
-            and json_equal(self.providers, other.providers)
-            and json_equal(self.interceptors, other.interceptors)
-            and json_equal(
-                tuple(item for item in self.extensions if item.required),
-                tuple(item for item in other.extensions if item.required),
-            )
-        )
+        if not isinstance(other, SessionBinding):
+            return False
+        other_tools = {tool.name: tool for tool in other.tools}
+        for tool in self.tools:
+            candidate = other_tools.get(tool.name)
+            if candidate is None:
+                return False
+            if (
+                candidate.version != tool.version
+                or not json_equal(tool.input_schema, candidate.input_schema)
+                or not json_equal(tool.binding, candidate.binding)
+            ):
+                return False
+
+        other_providers = {provider.provider_id: provider for provider in other.providers}
+        for provider in self.providers:
+            candidate = other_providers.get(provider.provider_id)
+            if candidate is None:
+                return False
+            if (
+                candidate.provider_type != provider.provider_type
+                or candidate.extension_id != provider.extension_id
+            ):
+                return False
+
+        if len(self.interceptors) != len(other.interceptors):
+            return False
+        for hook in ("model_call", "tool_call"):
+            saved_rules = tuple(rule for rule in self.interceptors if rule.hook == hook)
+            other_rules = tuple(rule for rule in other.interceptors if rule.hook == hook)
+            if len(saved_rules) != len(other_rules):
+                return False
+            for saved_rule, other_rule in zip(saved_rules, other_rules, strict=True):
+                if (
+                    saved_rule.id != other_rule.id
+                    or saved_rule.version != other_rule.version
+                    or saved_rule.phases != other_rule.phases
+                    or not json_equal(saved_rule.config, other_rule.config)
+                ):
+                    return False
+            if self.execution_points(hook) != other.execution_points(hook):
+                return False
+
+        saved_required = tuple(item for item in self.extensions if item.required)
+        other_required = tuple(item for item in other.extensions if item.required)
+        if not _is_subsequence(
+            tuple(item.id for item in saved_required),
+            tuple(item.id for item in other_required),
+        ):
+            return False
+        other_extensions = {item.id: item for item in other_required}
+        for requirement in saved_required:
+            candidate = other_extensions[requirement.id]
+            if (
+                candidate.version != requirement.version
+                or not _is_subsequence(requirement.points, candidate.points)
+                or any(
+                    key not in candidate.config or not json_equal(value, candidate.config[key])
+                    for key, value in requirement.config.items()
+                )
+            ):
+                return False
+        return True
 
     def interceptor(self, hook: str, identity: str) -> InterceptorBinding:
         for rule in self.interceptors:

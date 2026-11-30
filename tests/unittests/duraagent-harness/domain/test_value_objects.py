@@ -14,6 +14,8 @@ from duraagent.harness.domain import (
     ToolResponse,
 )
 from duraagent.harness.extensions.api import (
+    BoundTool,
+    CallContributions,
     Extension,
     ProviderBinding,
     SessionBinding,
@@ -253,3 +255,305 @@ def test_provider_bindings_must_reference_a_required_provider_extension(fault):
             replace(binding, extensions=(replace(binding.extensions[0], required=False),))
         else:
             replace(binding, extensions=(replace(binding.extensions[0], points=()),))
+
+
+@pytest.mark.contract
+@pytest.mark.requirement("EXT-003")
+@pytest.mark.mechanism("SessionBinding")
+def test_session_binding_allows_additive_capabilities_and_nonbreaking_metadata():
+    """Given compatible capability evolution, when checking matches, then allow safe resume."""
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class Arguments:
+        pass
+
+    class Rule:
+        def __init__(self, identity: str, *, version: str = "1", phases=("before",), binding=None):
+            self.id = identity
+            self.version = version
+            self.phases = phases
+            self.binding = {} if binding is None else binding
+
+        def intercept(self, session, call_id, point, report=None):
+            return None
+
+    async def noop(session, call_id, point, call_next):
+        return await call_next()
+
+    saved = runtime(
+        Extension(
+            id="models",
+            version="1",
+            config={"limit": 3},
+            providers=(contribution(),),
+        ),
+        Extension(
+            id="tools",
+            version="1",
+            config={"strict": True},
+            tools=(
+                BoundTool(
+                    definition=ToolDefinition(
+                        name="read",
+                        description="Original description",
+                        input_schema={"type": "object"},
+                        version="1",
+                        binding={"mode": "ro"},
+                    ),
+                    arguments_type=Arguments,
+                ),
+            ),
+            tool_call=CallContributions(interceptors=(Rule("approve", binding={"a": 1}),)),
+        ),
+    ).composition.binding
+    evolved = runtime(
+        Extension(
+            id="models",
+            version="1",
+            config={"limit": 3, "new_optional": False},
+            providers=(contribution(),),
+            model_input=(lambda s, r, m: m,),
+        ),
+        Extension(
+            id="tools",
+            version="1",
+            config={"strict": True},
+            tools=(
+                BoundTool(
+                    definition=ToolDefinition(
+                        name="read",
+                        description="Updated description",
+                        input_schema={"type": "object"},
+                        version="1",
+                        binding={"mode": "ro"},
+                    ),
+                    arguments_type=Arguments,
+                ),
+                BoundTool(
+                    definition=ToolDefinition(name="write", description="New tool"),
+                    arguments_type=Arguments,
+                ),
+            ),
+            tool_call=CallContributions(
+                interceptors=(Rule("approve", binding={"a": 1}),),
+            ),
+        ),
+        Extension(
+            id="extra_ext",
+            version="1",
+            providers=(contribution(identity="extra", provider_type="other"),),
+            model_input=(lambda s, r, m: m,),
+        ),
+    ).composition.binding
+    assert saved.matches(evolved)
+
+
+@pytest.mark.contract
+@pytest.mark.requirement("EXT-003")
+@pytest.mark.mechanism("SessionBinding")
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "remove-tool",
+        "tool-version",
+        "tool-schema",
+        "tool-binding",
+        "remove-provider",
+        "provider-type",
+        "add-interceptor",
+        "remove-interceptor",
+        "interceptor-version",
+        "interceptor-phases",
+        "interceptor-config",
+        "interceptor-order",
+        "add-call-wrapper",
+        "add-wrapper-extension",
+        "remove-extension",
+        "extension-optional",
+        "extension-version",
+        "extension-config-changed",
+        "extension-config-removed",
+        "extension-points-removed",
+        "extension-order",
+    ],
+)
+def test_session_binding_rejects_replay_breaking_changes(mutation):
+    """Given a replay-breaking capability change, when checking matches, then reject it."""
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class Arguments:
+        pass
+
+    class Rule:
+        def __init__(self, identity: str, *, version: str = "1", phases=("before",), binding=None):
+            self.id = identity
+            self.version = version
+            self.phases = phases
+            self.binding = {} if binding is None else binding
+
+        def intercept(self, session, call_id, point, report=None):
+            return None
+
+    async def noop(session, call_id, point, call_next):
+        return await call_next()
+
+    base = runtime(
+        Extension(
+            id="models",
+            version="1",
+            config={"limit": 3, "label": "a"},
+            providers=(contribution(),),
+            model_call=CallContributions(wrappers=(noop,)),
+        ),
+        Extension(
+            id="tools",
+            version="1",
+            tools=(
+                BoundTool(
+                    definition=ToolDefinition(
+                        name="read",
+                        description="Read",
+                        input_schema={"type": "object"},
+                        version="1",
+                        binding={"mode": "ro"},
+                    ),
+                    arguments_type=Arguments,
+                ),
+            ),
+            tool_call=CallContributions(
+                interceptors=(
+                    Rule("first", binding={"k": 1}),
+                    Rule("second", phases=("after",)),
+                )
+            ),
+        ),
+    ).composition.binding
+    if mutation == "remove-tool":
+        candidate = replace(base, tools=())
+    elif mutation == "tool-version":
+        candidate = replace(base, tools=(replace(base.tools[0], version="2"),))
+    elif mutation == "tool-schema":
+        candidate = replace(
+            base,
+            tools=(replace(base.tools[0], input_schema={"type": "object", "required": ["x"]}),),
+        )
+    elif mutation == "tool-binding":
+        candidate = replace(base, tools=(replace(base.tools[0], binding={"mode": "rw"}),))
+    elif mutation == "remove-provider":
+        candidate = replace(base, providers=())
+    elif mutation == "provider-type":
+        candidate = replace(
+            base, providers=(replace(base.providers[0], provider_type="different"),)
+        )
+    elif mutation == "add-interceptor":
+        candidate = replace(
+            base,
+            interceptors=(
+                *base.interceptors,
+                replace(base.interceptors[0], id="third"),
+            ),
+        )
+    elif mutation == "remove-interceptor":
+        candidate = replace(base, interceptors=(base.interceptors[0],))
+    elif mutation == "interceptor-version":
+        candidate = replace(
+            base, interceptors=(replace(base.interceptors[0], version="2"), base.interceptors[1])
+        )
+    elif mutation == "interceptor-phases":
+        candidate = replace(
+            base,
+            interceptors=(
+                replace(base.interceptors[0], phases=("before", "after")),
+                base.interceptors[1],
+            ),
+        )
+    elif mutation == "interceptor-config":
+        candidate = replace(
+            base,
+            interceptors=(replace(base.interceptors[0], config={"k": 2}), base.interceptors[1]),
+        )
+    elif mutation == "interceptor-order":
+        candidate = replace(base, interceptors=(base.interceptors[1], base.interceptors[0]))
+    elif mutation == "add-call-wrapper":
+        candidate = replace(
+            base,
+            extensions=(
+                replace(
+                    base.extensions[0],
+                    points=(*base.extensions[0].points, "model_call:wrap:models:1"),
+                ),
+                base.extensions[1],
+            ),
+        )
+    elif mutation == "add-wrapper-extension":
+        candidate = runtime(
+            Extension(
+                id="models",
+                version="1",
+                config={"limit": 3, "label": "a"},
+                providers=(contribution(),),
+                model_call=CallContributions(wrappers=(noop,)),
+            ),
+            Extension(
+                id="tools",
+                version="1",
+                tools=(
+                    BoundTool(
+                        definition=ToolDefinition(
+                            name="read",
+                            description="Read",
+                            input_schema={"type": "object"},
+                            version="1",
+                            binding={"mode": "ro"},
+                        ),
+                        arguments_type=Arguments,
+                    ),
+                ),
+                tool_call=CallContributions(
+                    interceptors=(
+                        Rule("first", binding={"k": 1}),
+                        Rule("second", phases=("after",)),
+                    )
+                ),
+            ),
+            Extension(
+                id="extra_wrapper",
+                version="1",
+                tool_call=CallContributions(wrappers=(noop,)),
+            ),
+        ).composition.binding
+    elif mutation == "remove-extension":
+        candidate = replace(base, providers=(), extensions=(base.extensions[1],))
+    elif mutation == "extension-optional":
+        candidate = replace(
+            base,
+            extensions=(base.extensions[0], replace(base.extensions[1], required=False)),
+        )
+    elif mutation == "extension-version":
+        candidate = replace(
+            base,
+            extensions=(replace(base.extensions[0], version="2"), base.extensions[1]),
+        )
+    elif mutation == "extension-config-changed":
+        candidate = replace(
+            base,
+            extensions=(
+                replace(base.extensions[0], config={"limit": 4, "label": "a"}),
+                base.extensions[1],
+            ),
+        )
+    elif mutation == "extension-config-removed":
+        candidate = replace(
+            base,
+            extensions=(replace(base.extensions[0], config={"limit": 3}), base.extensions[1]),
+        )
+    elif mutation == "extension-points-removed":
+        candidate = replace(
+            base,
+            extensions=(replace(base.extensions[0], points=("providers",)), base.extensions[1]),
+        )
+    else:
+        candidate = replace(base, extensions=(base.extensions[1], base.extensions[0]))
+    assert not base.matches(candidate)

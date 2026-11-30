@@ -131,6 +131,7 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
                         "builtin.skills": {
                             "roots": [str(tmp_path / identity)],
                             "selected": [names[identity]],
+                            "pin_snapshot": not fresh,
                         },
                         "builtin.telemetry": {
                             "enabled": True,
@@ -332,6 +333,7 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
                         "builtin.skills": {
                             "roots": [str(tmp_path / "scoped")],
                             "selected": [names["scoped"]],
+                            "pin_snapshot": True,
                         },
                         "builtin.telemetry": {
                             "service_name": "combined-session",
@@ -354,6 +356,7 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
             assert config["extension_config"]["builtin.skills"] == {
                 "roots": [str(tmp_path / identity)],
                 "selected": [names[identity]],
+                "pin_snapshot": True,
             }
             assert config["extension_config"]["combined-provider"]["invocations"] == str(
                 invocations

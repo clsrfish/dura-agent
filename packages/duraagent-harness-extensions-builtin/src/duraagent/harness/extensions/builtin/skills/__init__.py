@@ -26,10 +26,13 @@ __all__ = ["SkillsConfig", "register", "skills"]
 class SkillsConfig:
     roots: list[str] = field(default_factory=list)
     selected: list[str] | None = None
+    pin_snapshot: bool = False
 
     def __post_init__(self):
         if os.name != "posix":
             raise ValueError("Builtin Skills require POSIX descriptor-relative file access")
+        if type(self.pin_snapshot) is not bool:
+            raise ValueError("pin_snapshot must be a boolean")
         if (
             not isinstance(self.roots, list)
             or len(self.roots) > MAX_ROOTS
@@ -84,22 +87,20 @@ def skills(config: SkillsConfig | None = None) -> Extension:
             current, content = discover(roots, selection, capture=capture)
         except ValueError as error:
             raise SessionBindingError("Bound skill sources are unavailable or invalid") from error
-        if current.fingerprint != fingerprint:
+        if settings.pin_snapshot and current.fingerprint != fingerprint:
             raise SessionBindingError("Bound skill sources changed; create a new Session")
         return current, content
 
-    def selected_name(name: str) -> str:
-        canonical = skill_name(name)
-        if canonical not in names:
-            raise ValueError(f"Skill is not selected: {canonical}")
-        return canonical
-
     async def load(arguments: _LoadArguments, *, session_id: str, call_id: str) -> Json:
-        name = selected_name(arguments.name)
+        name = skill_name(arguments.name)
+        if settings.pin_snapshot and name not in names:
+            raise ValueError(f"Skill is not selected: {name}")
         current, content = verified((name, "SKILL.md"))
+        source = next((skill for skill in current.skills if skill.name == name), None)
+        if source is None:
+            raise ValueError(f"Skill is not selected: {name}")
         if content is None:
             raise SessionBindingError("Bound SKILL.md is unavailable")
-        source = next(skill for skill in current.skills if skill.name == name)
         document = parse_document(text_content(content), source.directory)
         resources: list[Json] = [
             {"path": entry.path, "bytes": entry.size, "format": "utf-8" if entry.text else "binary"}
@@ -115,9 +116,13 @@ def skills(config: SkillsConfig | None = None) -> Extension:
         }
 
     async def read(arguments: _ResourceArguments, *, session_id: str, call_id: str) -> Json:
-        name = selected_name(arguments.name)
+        name = skill_name(arguments.name)
+        if settings.pin_snapshot and name not in names:
+            raise ValueError(f"Skill is not selected: {name}")
         resource_path(arguments.path)
-        _, content = verified((name, arguments.path))
+        current, content = verified((name, arguments.path))
+        if not any(skill.name == name for skill in current.skills):
+            raise ValueError(f"Skill is not selected: {name}")
         if content is None:
             raise ValueError("Skill resource is not a file in the selected skill")
         return {"name": name, "path": arguments.path, "text": text_content(content)}
@@ -132,9 +137,21 @@ def skills(config: SkillsConfig | None = None) -> Extension:
     )
 
     def project_catalog(session, request, model_input: ModelInput) -> ModelInput:
-        if not catalog.skills or not any(tool.name == "load_skill" for tool in model_input.tools):
+        if not any(tool.name == "load_skill" for tool in model_input.tools):
             return model_input
-        section = f"Available skills (call `load_skill` to load full instructions):\n{catalog_text}"
+        if settings.pin_snapshot:
+            active_skills = catalog.skills
+            rendered = catalog_text
+        else:
+            current, _ = verified()
+            active_skills = current.skills
+            rendered = json.dumps(
+                [{"name": skill.name, "description": skill.description} for skill in active_skills],
+                ensure_ascii=False,
+            )
+        if not active_skills:
+            return model_input
+        section = f"Available skills (call `load_skill` to load full instructions):\n{rendered}"
         system_prompt = (
             f"{model_input.system_prompt}\n\n{section}" if model_input.system_prompt else section
         )
@@ -145,7 +162,7 @@ def skills(config: SkillsConfig | None = None) -> Extension:
         "allowed-tools is informational; it grants no tools or permissions. "
         "Scripts can only be read, never executed by these tools."
     )
-    binding: dict[str, Json] = {"catalog_sha256": fingerprint}
+    binding: dict[str, Json] = {"catalog_sha256": fingerprint} if settings.pin_snapshot else {}
     return Extension(
         id="builtin.skills",
         version="1",
@@ -190,8 +207,12 @@ def skills(config: SkillsConfig | None = None) -> Extension:
             ),
         ),
         model_input=(project_catalog,),
-        model_call=CallContributions(wrappers=(guard,)),
-        tool_call=CallContributions(wrappers=(guard,)),
+        model_call=CallContributions(wrappers=(guard,))
+        if settings.pin_snapshot
+        else CallContributions(),
+        tool_call=CallContributions(wrappers=(guard,))
+        if settings.pin_snapshot
+        else CallContributions(),
     )
 
 

@@ -66,7 +66,9 @@ def response(tool=None, *, name="sample", path="references/note.txt"):
     )
 
 
-async def configured(store, roots, provider, *, selected=None, registry=None, extensions=()):
+async def configured(
+    store, roots, provider, *, selected=None, pin_snapshot=False, registry=None, extensions=()
+):
     if registry is None:
         registry = ExtensionRegistry()
         register(registry)
@@ -79,7 +81,11 @@ async def configured(store, roots, provider, *, selected=None, registry=None, ex
             ExtensionSpec(
                 id="builtin.skills",
                 version="1",
-                config={"roots": [str(root) for root in roots], "selected": selected},
+                config={
+                    "roots": [str(root) for root in roots],
+                    "selected": selected,
+                    "pin_snapshot": pin_snapshot,
+                },
             ),
         ),
         default_session_config=SessionChoices(model=MOCK_MODEL),
@@ -333,7 +339,11 @@ async def test_scoped_roots_selection_and_tool_choices_remain_isolated(tmp_path,
     resumed = await configured(make_store(), [second], MockModelProvider([]))
     original = await resumed.restore(session_id="first")
     requirement = next(item for item in original.binding.extensions if item.id == "builtin.skills")
-    assert requirement.config == {"roots": [str(first)], "selected": ["alpha"]}
+    assert requirement.config == {
+        "roots": [str(first)],
+        "selected": ["alpha"],
+        "pin_snapshot": False,
+    }
     await resumed.close()
 
 
@@ -430,12 +440,12 @@ async def test_skill_tools_derive_real_approval_wait_and_resume_across_restart(
 async def test_bound_source_changes_refuse_admission_but_keep_history_readable(
     tmp_path, make_store, fault
 ):
-    """Given saved sources, when bytes or provenance change, then reject without admitting input."""
+    """Given pinned sources, when bytes or provenance change, then reject before admitting input."""
     root = tmp_path / "collection"
     skill = write_skill(root)
     provider = MockModelProvider([])
     store = make_store()
-    runtime = await configured(store, [root], provider)
+    runtime = await configured(store, [root], provider, pin_snapshot=True)
     saved = await runtime.create_session(session_id="s")
     resource = skill / "references" / "note.txt"
     if fault == "body":
@@ -465,6 +475,84 @@ async def test_bound_source_changes_refuse_admission_but_keep_history_readable(
     if fault != "escape":
         newer = await runtime.create_session(session_id="new")
         assert newer.binding.tools != saved.binding.tools
+    await runtime.close()
+
+
+@pytest.mark.requirement("SKL-003", "EXT-003")
+@pytest.mark.builtin("Skill source binding")
+async def test_default_skills_resume_safely_across_valid_edits_and_reject_unsafe_changes(
+    tmp_path, make_store
+):
+    """Given unpinned skills, valid updates resume safely while unsafe sources still fail."""
+    root = tmp_path / "collection"
+    skill = write_skill(root)
+    store = make_store()
+    initial = await configured(store, [root], MockModelProvider([]))
+    saved = await initial.create_session(session_id="s")
+    await initial.close()
+
+    (skill / "SKILL.md").write_text((skill / "SKILL.md").read_text() + "Updated guidance.\n")
+    (skill / "references" / "note.txt").write_text("Updated resource.\n", encoding="utf-8")
+    write_skill(root, "added", body="Added skill body.\n", resource="Added resource.\n")
+
+    provider = MockModelProvider(
+        [response("load_skill"), response("read_skill_resource"), response()]
+    )
+    resumed = await configured(store, [root], provider)
+    assert (await resumed.restore(session_id="s")).history == saved.history
+    await resumed.submit_message(session_id="s", content="Read updated skill")
+    await resumed.run(session_id="s")
+    completed = await resumed.restore(session_id="s")
+    results = [event for event in completed.history if isinstance(event, ToolResultEvent)]
+    assert results[0].result["instructions"].endswith("Updated guidance.\n")
+    assert results[1].result["text"] == "Updated resource.\n"
+    assert '"name": "added"' in provider.requests[0].system_prompt
+
+    resource = skill / "references" / "note.txt"
+    resource.unlink()
+    resource.symlink_to(tmp_path / "outside")
+    with pytest.raises(SessionBindingError):
+        await resumed.submit_message(session_id="s", content="Must reject symlink")
+    assert (await resumed.inspect(session_id="s")).history == completed.history
+    await resumed.close()
+
+
+@pytest.mark.requirement("SKL-003", "MOD-001")
+@pytest.mark.builtin("Skill source binding")
+async def test_unpinned_skills_project_catalog_reflects_mid_run_edits_and_rejects_symlink(
+    tmp_path, make_runtime
+):
+    """Given unpinned skills, mid-run edits appear in model_input and symlinks fail before call."""
+    root = tmp_path / "collection"
+    root.mkdir()
+    provider = MockModelProvider([response(), response(), response()])
+    runtime, _ = await make_runtime(
+        provider,
+        extensions=(skills(SkillsConfig(roots=[str(root)])),),
+        config=SessionChoices(model=MOCK_MODEL, system_prompt="Base."),
+    )
+    await runtime.create_session(session_id="s")
+    await runtime.submit_message(session_id="s", content="First turn")
+    await runtime.run(session_id="s")
+    assert provider.requests[0].system_prompt == "Base."
+
+    added = write_skill(root, "alpha")
+    await runtime.submit_message(session_id="s", content="Second turn")
+    await runtime.run(session_id="s")
+    assert '"name": "alpha"' in provider.requests[1].system_prompt
+
+    (added / "SKILL.md").write_text("---\nname: alpha\ndescription: Edited alpha\n---\nBody.\n")
+    await runtime.submit_message(session_id="s", content="Third turn")
+    await runtime.run(session_id="s")
+    assert '"description": "Edited alpha"' in provider.requests[2].system_prompt
+
+    skill_doc = added / "SKILL.md"
+    skill_doc.unlink()
+    skill_doc.symlink_to(tmp_path / "outside")
+    await runtime.submit_message(session_id="s", content="Fourth turn")
+    with pytest.raises(SessionBindingError):
+        await runtime.run(session_id="s")
+    assert len(provider.requests) == 3
     await runtime.close()
 
 
@@ -528,6 +616,7 @@ async def test_change_after_composition_is_rechecked_before_the_actual_skill_eff
         make_store(),
         [root],
         provider,
+        pin_snapshot=True,
         extensions=(
             Extension(
                 id="mutate",
