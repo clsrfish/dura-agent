@@ -1107,11 +1107,15 @@ path and the extension identity/version recorded in Session bindings.
 | ExtensionSpec | Declarative selection of an extension identity, version and configuration; never an import path. | EXT-001 |
 | ExtensionRegistry | Allowlisted resolution of declarations through typed factories. | EXT-001 |
 | Extension factory | Constructs a contribution bundle from validated configuration; must return the selected identity and version. | EXT-001 |
-| Extension | An assembly-time bundle of providers, tools, model-input projectors, interception and invocation contributions; has no Session state or execution lifecycle of its own. | EXT-002, EXT-003 |
+| Extension | An assembly-time bundle of providers, tools, model-input projectors, interception, invocation and optional host-managed lifecycle hooks; has no Session state of its own. | EXT-002, EXT-003, EXT-011 |
+| LifecycleHook | Optional async callable `() -> Awaitable[None]` on an Extension for Runtime-owned `start()` / `stop()` resource management; never a durable Session binding point. | EXT-002, EXT-011 |
 | ModelInputProjector | Synchronous pure projection hook transforming a detached ModelInput from accepted Session facts and request boundary without mutating persisted history. | EXT-002, MOD-001, MOD-002 |
 | RetryPolicy | Synchronous error classifier `(session, call_id, error, now)` returning `RetryDecision` or `None` to classify retryability and optional `retry_at`. | EXT-002, RUN-013 |
 | CallContributions | Ordered interceptors, execution wrappers, terminal observers and retry policies for model or tool work. | EXT-002, EXT-004, EXT-005, EXT-010, RUN-013 |
-| BoundTool | Tool definition paired with validated input and an optional local handler; absence of a local handler means external result delivery, not success. | EXT-002 |
+| BoundTool | Tool definition paired with validated input and an optional local ToolHandler; absence of a local handler means external result delivery, not success. | EXT-002, EXT-012 |
+| ToolHandler | Async local tool callable `(arguments, context: ToolContext) -> Json` invoked after committed start and execution claim. | EXT-002, EXT-012 |
+| ToolContext | Frozen, read-only execution context carrying `session_id`, `call_id`, deeply immutable `session_metadata`, immutable `session_config`, per-invocation cancellation signal `cancelled`, and optional `ToolRuntimeHandle`. | EXT-012 |
+| ToolRuntimeHandle | Narrow host-supplied handle exposing only controlled sub-session operations (`create_session`, `submit_message`, `submit_event`, `wait_idle`, `inspect`) without mutable Session internals, RuntimeStore or Runtime lifecycle controls. | EXT-012 |
 | BoundProvider | A stable configured provider identity and adapter type paired with an implementation of the Provider port. | EXT-002, MOD-003 |
 | ProviderBinding | Accepted provider identity, type and owning required extension identity; the referenced extension requirement owns version and effective configuration. | EXT-003, MOD-003 |
 | Interceptor | Before/after execution hook implementing an extension's rule. Returns decisions or proposed Events; cannot commit them itself. | EXT-004, EXT-008, EXT-009 |
@@ -1163,15 +1167,15 @@ Invocation-scoped resources belong to the concrete provider operation.
 An Extension MUST contribute at least one supported capability. Supported points
 are providers, tools, model input projection, model before/after interception, tool before/after interception,
 model invocation wrapping, local tool consumption wrapping, model/tool retry policies, run wrapping,
-post-commit observation and terminal invocation observation. Composition MUST reject duplicate extension identities,
+post-commit observation, terminal invocation observation, and optional async `start`/`stop` lifecycle hooks. Composition MUST reject duplicate extension identities,
 provider IDs, tool names and interceptor identities within a hook. Providers MUST
 declare nonblank identity and type and implement callable `models` and `complete`
 operations. The same interceptor identity
 may serve different hooks. Phases MUST be nonempty, unique before/after values.
 Interceptors MUST provide a callable `intercept` operation.
-Model input projectors, retry policies, call, run and event wrappers MUST be callable. External tools MAY omit a local
+Model input projectors, retry policies, call, run, event wrappers and lifecycle hooks MUST be callable. External tools MAY omit a local
 handler; they still require an execution start and a valid receipt.
-Terminal observers MUST be callable and do not add required execution points.
+Terminal observers and lifecycle hooks do not add required execution points.
 
 ### EXT-003 — Stable execution requirements
 
@@ -1367,6 +1371,58 @@ carry a neutral failed report together with the rejection's exception category,
 without partial content or tool proposals. Its original reported stop reason is
 not replaced by a generic error reason.
 Observation alone MUST NOT become a required execution binding.
+
+### EXT-011 — Host-managed extension lifecycle
+
+Extensions MAY declare optional async `start()` and `stop()` `LifecycleHook`
+callables to manage process-local long-lived resources (such as connection pools,
+watchers or external tool servers). Lifecycle hooks belong to the Runtime's host
+composition (`Runtime.composition.extensions`: direct extensions followed by
+globally configured `extension_specs`) and are NOT invoked on transient
+per-Session composition reconstructions during admission, restoration or execution.
+Lifecycle hooks are process-local runtime hooks, not durable Session binding
+points, and do not require `bind_to_session=True`.
+
+`Runtime.start()` MUST invoke `start()` hooks in extension declaration order
+before starting the activation loop. If any `start()` hook fails (including
+cancellation), `Runtime.start()` MUST stop every already-started extension in
+reverse declaration order on a best-effort basis, log rollback stop failures
+without masking the original startup error, leave Runtime cleanly stopped
+(never half-started) and re-raise the startup error.
+
+`Runtime.close()` MUST cancel and await active Session workers and the
+activation loop before stopping started extensions in reverse declaration order,
+ensuring in-flight work does not access torn-down resources. Shutdown MUST
+attempt to stop all remaining started extensions even if an earlier `stop()`
+raises; a single shutdown error is re-raised directly and multiple shutdown
+errors are raised together in an `ExceptionGroup`.
+
+`Runtime.start()` and `Runtime.close()` MUST be idempotent: calling `start()` on
+an already-started Runtime MUST NOT re-invoke `start()` hooks, and calling
+`close()` before `start()` or multiple times MUST NOT invoke `stop()` hooks.
+`Runtime` MUST also support async context management (`__aenter__` / `__aexit__`)
+delegating to `start()` and `close()`.
+
+### EXT-012 — Read-only ToolContext and cancellation propagation
+
+Local `ToolHandler` callables MUST accept `(arguments, context: ToolContext)`
+where `ToolContext` is a frozen value containing `session_id`, `call_id`,
+deeply read-only `session_metadata` (recursively frozen `MappingProxyType` /
+`tuple` snapshot of `Session.metadata`), immutable `session_config`
+(`SessionChoices`), a per-invocation `cancelled: asyncio.Event` signal (with an
+`is_cancelled` property), and an optional `runtime: ToolRuntimeHandle | None`.
+
+Mutating `ToolContext` attributes or nested `session_metadata` containers MUST
+fail immediately and MUST NOT alter `Session` or `Runtime` state.
+`ToolRuntimeHandle` exposes only controlled sub-session operations
+(`create_session`, `submit_message`, `submit_event`, `wait_idle`, `inspect`) and
+MUST NOT expose mutable `Session` internals, `RuntimeStore`, `ToolExecutions` or
+`Runtime` lifecycle controls (`start`/`close`).
+
+When the executing task or `Runtime.close()` cancels an in-flight local
+`ToolHandler`, Harness execution MUST set `context.cancelled`, cancel the
+handler task, await its completion/cleanup without leaking background tasks and
+propagate `asyncio.CancelledError`.
 
 ## Builtin extension vocabulary
 
@@ -1661,8 +1717,12 @@ not production contracts. Concrete store selection belongs to
 | duraagent.harness.extensions.api.ExtensionConfigurationError | Preserve typed validation failure category and cause separately from factory failures | harness/extensions/contracts.class:resolution |
 | duraagent.harness.extensions.api.typed_value | Validate finite JSON against an extension-owned dataclass, including nested defaults | harness/extensions/contracts.class:resolution |
 | duraagent.harness.extensions.api.Extension | Bundle supported contributions | harness/extensions/contracts.class:contributions |
+| duraagent.harness.extensions.api.LifecycleHook | Optional async extension start/stop hook | harness/extensions/contracts.class:lifecycle |
 | duraagent.harness.extensions.api.CallContributions | Ordered interception and wrapping contributions | harness/extensions/contracts.class:interception |
 | duraagent.harness.extensions.api.BoundTool | Tool declaration with optional local execution | harness/extensions/contracts.class:contributions |
+| duraagent.harness.extensions.api.ToolHandler | Typed local tool callable receiving arguments and ToolContext | harness/extensions/contracts.class:tool-context |
+| duraagent.harness.extensions.api.ToolContext | Frozen read-only tool execution context and cancellation signal | harness/extensions/contracts.class:tool-context |
+| duraagent.harness.extensions.api.ToolRuntimeHandle | Controlled sub-session operations exposed to local tool handlers | harness/extensions/contracts.class:tool-context |
 | duraagent.harness.extensions.api.BoundProvider | Ordinary provider-instance contribution | harness/extensions/contracts.class:contributions |
 | duraagent.harness.extensions.api.ProviderBinding | Required provider identity, adapter type and owning extension identity | harness/extensions/contracts.class:binding |
 | duraagent.harness.extensions.api.ToolDefinition | Name, description and input contract within BoundTool | harness/extensions/contracts.class:contributions |
@@ -1763,8 +1823,8 @@ and run synchronously inside `prepare_model_input(request, session, tools, *, pr
 in extension declaration order.
 The terminal Provider uses `complete(model_input, *, session_id, call_id)` and
 returns ModelResponse, never derived work. BoundTool handlers receive fixed typed
-arguments plus keyword `session_id` and `call_id`; deriving tool behavior belongs
-in wrappers above that handler. EXT-004, EXT-005, EXT-008 and EXT-009 define decisions.
+arguments and a frozen read-only `ToolContext`; deriving tool behavior belongs
+in wrappers above that handler. EXT-004, EXT-005, EXT-008, EXT-009 and EXT-012 define decisions and context.
 Retryable transport failures use `ConnectionError` or `TimeoutError` with a
 safe, client-visible reason; adapters translate provider-specific transient errors.
 The independent `Provider.models()` operation returns `tuple[ModelDescriptor, ...]`
@@ -1778,7 +1838,7 @@ under MOD-003; it takes no Session or Call argument.
 | `submit_event(event)` | Admit to the Agent Inbox identified by `event.session_id` under SES-006, EVT-003 and RUN-001 |
 | `submit_message`, `submit_tool_result` | Typed conveniences over that ingress |
 | `initialize()` | Initialize storage without execution |
-| `start(idle_retention=...)`, `close()` | Idempotent host-owned activation lifecycle; nonnegative retention in seconds |
+| `start(idle_retention=...)`, `close()`, `async with` | Idempotent host-owned activation and extension lifecycle under EXT-011; nonnegative retention in seconds |
 | `activate(session_id=...)` | Coalescible hint, without resume input or budget reset |
 | `run(session_id=...)` | Low-level bounded turn for embedding and recovery drivers |
 | `wait_idle(session_id=...)` | Wait without owning/cancelling execution; propagate logged execution errors |

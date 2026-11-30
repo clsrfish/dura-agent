@@ -374,7 +374,7 @@ async def test_local_tool_content_uses_provider_identity_and_actual_result(
 
     value = {"object": {"answer": SECRET}, "array": [SECRET], "scalar": SECRET, "null": None}[shape]
 
-    async def handler(arguments, **kwargs):
+    async def handler(arguments, context):
         return value
 
     tool = Extension(
@@ -512,7 +512,7 @@ async def test_derived_work_is_actual_local_work_with_source_identity_not_a_fake
 ):
     _, spans, _ = observed
 
-    async def perform(arguments, **kwargs):
+    async def perform(arguments, context):
         return {"done": True}
 
     async def wrap(session, call_id, point, call_next):
@@ -588,7 +588,7 @@ async def test_local_tool_failure_and_cancellation_close_spans_without_exception
     _, spans, logs = observed
     error = asyncio.CancelledError("tool-private") if cancelled else ValueError("tool-private")
 
-    async def perform(arguments, **kwargs):
+    async def perform(arguments, context):
         raise error
 
     extension = Extension(
@@ -761,7 +761,7 @@ async def test_nested_runtime_admission_has_its_own_scope_even_with_shared_exten
     inner_observation = outer_observation if case == "shared-extension" else telemetry(inner_config)
     nested = []
 
-    async def bridge(arguments, **kwargs):
+    async def bridge(arguments, context):
         owner = current_observation_context()
         parent = trace.get_current_span().get_span_context()
         nested.append(await inner.submit_message(session_id="same", content="inner work"))

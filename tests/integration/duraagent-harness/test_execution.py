@@ -469,7 +469,7 @@ async def test_before_interceptor_overrides_model_and_tool_arguments_durably(mak
 
     seen_args = []
 
-    async def search(args: Query, *, session_id: str, call_id: str):
+    async def search(args: Query, context):
         seen_args.append(args.q)
         return {"hits": [args.q]}
 
@@ -562,7 +562,7 @@ async def test_after_interceptor_transforms_model_and_tool_reports_durably(make_
             input_schema={"type": "object", "properties": {"text": {"type": "string"}}},
         ),
         arguments_type=Echo,
-        handler=lambda args, *, session_id, call_id: _async_return(f"SECRET:{args.text}"),
+        handler=lambda args, context: _async_return(f"SECRET:{args.text}"),
     )
 
     class NamedInterceptor(InterceptorStub):
@@ -681,8 +681,8 @@ async def test_after_interceptor_can_await_derived_verification_call(make_runtim
 
     tool_invocations = []
 
-    async def echo(args: Echo, *, session_id: str, call_id: str):
-        tool_invocations.append(call_id)
+    async def echo(args: Echo, context):
+        tool_invocations.append(context.call_id)
         return args.text
 
     tool = BoundTool(

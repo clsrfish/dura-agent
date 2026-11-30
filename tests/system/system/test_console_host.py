@@ -208,11 +208,11 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
         initialized.append(store.path)
         await initialize(store)
 
-    async def controlled_add(arguments, *, session_id, call_id):
+    async def controlled_add(arguments, context):
         effects.append((arguments.left, arguments.right))
         entered.set()
         await release.wait()
-        return await add(arguments, session_id=session_id, call_id=call_id)
+        return await add(arguments, context)
 
     monkeypatch.setattr(SqliteStore, "initialize", initialize_store)
     monkeypatch.setattr(local_tools, "add", controlled_add)

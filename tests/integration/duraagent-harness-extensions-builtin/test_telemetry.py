@@ -197,8 +197,8 @@ async def test_external_approval_wait_and_restart_do_not_create_tool_effect_span
     class NoArguments:
         pass
 
-    async def perform(arguments, **kwargs):
-        effects.append(kwargs["call_id"])
+    async def perform(arguments, context):
+        effects.append(context.call_id)
         return {"done": True}
 
     tool = Extension(
@@ -310,8 +310,8 @@ async def test_staged_results_recover_without_repeating_invocation_telemetry(
     class Arguments:
         pass
 
-    async def perform(arguments, **kwargs):
-        effects.append(kwargs["call_id"])
+    async def perform(arguments, context):
+        effects.append(context.call_id)
         return {"done": True}
 
     tool = Extension(

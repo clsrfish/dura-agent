@@ -44,11 +44,11 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(
     effects = []
     add = local_tools.add
 
-    async def controlled_add(arguments, *, session_id, call_id):
+    async def controlled_add(arguments, context):
         effects.append((os.getpid(), asyncio.get_running_loop()))
         entered.set()
         await release.wait()
-        return await add(arguments, session_id=session_id, call_id=call_id)
+        return await add(arguments, context)
 
     monkeypatch.setattr(local_tools, "add", controlled_add)
     store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))

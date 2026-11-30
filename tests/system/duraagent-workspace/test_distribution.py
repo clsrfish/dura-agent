@@ -384,8 +384,10 @@ with tempfile.TemporaryDirectory() as directory:
     assert extension.bind_to_session
     assert "Installed instructions" not in str(extension.tools[0].definition)
     async def load():
+        from duraagent.harness.extensions.api import ToolContext
         result = await extension.tools[0].handler(
-            extension.tools[0].arguments_type(name="sample"), session_id="s", call_id="c"
+            extension.tools[0].arguments_type(name="sample"),
+            ToolContext(session_id="s", call_id="c"),
         )
         assert result["instructions"] == "Installed instructions.\\n"
         assert result["resources"] == [

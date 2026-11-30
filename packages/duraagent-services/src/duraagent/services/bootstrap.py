@@ -96,8 +96,17 @@ def create_app(runtimes: Mapping[str, Runtime], *, token: str) -> web.Applicatio
                 started.append(runtime)
             yield
         finally:
+            errors: list[Exception] = []
             for runtime in reversed(started):
-                await runtime.close()
+                try:
+                    await runtime.close()
+                except Exception as error:
+                    logger.exception("Runtime failed to close")
+                    errors.append(error)
+            if len(errors) == 1:
+                raise errors[0]
+            if len(errors) > 1:
+                raise ExceptionGroup("One or more runtimes failed to close", errors)
 
     app = web.Application(middlewares=[boundary], client_max_size=1024 * 1024)
     app.add_routes(Endpoints(targets, authorized=authorized, sockets=sockets).routes())

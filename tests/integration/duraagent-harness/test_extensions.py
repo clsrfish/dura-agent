@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import suppress
 from dataclasses import replace
 
@@ -10,6 +11,7 @@ from duraagent.harness.domain import (
     ModelResultEvent,
     ModelToolCall,
     Profile,
+    SessionChoices,
     UserInputEvent,
 )
 from duraagent.harness.extensions.api import (
@@ -17,6 +19,7 @@ from duraagent.harness.extensions.api import (
     Extension,
     ExtensionRegistry,
     ExtensionSpec,
+    ToolContext,
 )
 from duraagent.harness.runtime import Continue, ModelResponse, create_runtime_for_profile
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
@@ -128,8 +131,8 @@ async def test_all_execution_points_keep_policy_order_and_wrapper_nesting(make_r
 
         return invoke
 
-    async def calculate(arguments, *, session_id, call_id):
-        assert session_id == "session" and call_id
+    async def calculate(arguments, context):
+        assert context.session_id == "session" and context.call_id
         trace.append("effect")
         return arguments.value
 
@@ -463,3 +466,342 @@ async def test_extension_model_input_projectors_run_in_order_and_bind_to_session
     reordered, _ = await make_runtime(MockModelProvider([]), extensions=(second, first))
     with pytest.raises(ValueError):
         await reordered.restore(session_id="session")
+
+
+@pytest.mark.requirement("EXT-011")
+@pytest.mark.mechanism("Extension", "LifecycleHook")
+@pytest.mark.diagram("harness/extensions/contracts.class:lifecycle")
+async def test_extension_lifecycle_order_idempotency_and_context_manager(make_runtime):
+    """Given direct and registered extensions, when starting and closing, then run in order."""
+    events: list[str] = []
+
+    def make_hook(label: str):
+        async def hook():
+            events.append(label)
+
+        return hook
+
+    direct = Extension(
+        id="direct",
+        version="1",
+        start=make_hook("start:direct"),
+        stop=make_hook("stop:direct"),
+        bind_to_session=False,
+    )
+    registry = ExtensionRegistry()
+    registry.register(
+        "registered",
+        "1",
+        Settings,
+        lambda settings: Extension(
+            id="registered",
+            version="1",
+            start=make_hook(f"start:registered:{settings.limit}"),
+            stop=make_hook(f"stop:registered:{settings.limit}"),
+            bind_to_session=False,
+        ),
+    )
+    _, store = await make_runtime(MockModelProvider([]))
+    runtime = create_runtime_for_profile(
+        store=store,
+        tool_executions=store,
+        profile=Profile(name="assistant", system_prompt="Work", model=MOCK_MODEL),
+        extensions=(MockModelProvider([result()]).extension(), direct),
+        extension_specs=(ExtensionSpec(id="registered", version="1", config={"limit": 2}),),
+        extension_registry=registry,
+    )
+    await runtime.close()
+    assert events == []
+
+    async with runtime:
+        await runtime.start()
+        assert events == ["start:direct", "start:registered:2"]
+        await runtime.create_session(
+            session_id="scoped", extension_config={"registered": {"limit": 5}}
+        )
+        await runtime.restore(session_id="scoped")
+        assert events == ["start:direct", "start:registered:2"]
+
+    assert events == [
+        "start:direct",
+        "start:registered:2",
+        "stop:registered:2",
+        "stop:direct",
+    ]
+    await runtime.close()
+    assert len(events) == 4
+
+
+@pytest.mark.requirement("EXT-011")
+@pytest.mark.mechanism("Extension", "LifecycleHook")
+@pytest.mark.diagram("harness/extensions/contracts.class:lifecycle")
+async def test_extension_startup_failure_rolls_back_and_leaves_runtime_stopped(
+    make_runtime, caplog
+):
+    """Given a failing startup hook, when Runtime starts, then already-started extensions stop."""
+    events: list[str] = []
+    should_fail = True
+
+    async def start_first():
+        events.append("start:first")
+
+    async def stop_first():
+        events.append("stop:first")
+
+    async def start_second():
+        events.append("start:second")
+
+    async def stop_second():
+        events.append("stop:second")
+        if should_fail:
+            raise RuntimeError("rollback stop warning")
+
+    async def start_third():
+        events.append("start:third")
+        if should_fail:
+            raise RuntimeError("third failed to start")
+
+    async def stop_third():
+        events.append("stop:third")
+
+    async def start_fourth():
+        events.append("start:fourth")
+
+    runtime, _ = await make_runtime(
+        MockModelProvider([]),
+        extensions=(
+            Extension(
+                id="first",
+                version="1",
+                start=start_first,
+                stop=stop_first,
+                bind_to_session=False,
+            ),
+            Extension(
+                id="second",
+                version="1",
+                start=start_second,
+                stop=stop_second,
+                bind_to_session=False,
+            ),
+            Extension(
+                id="third",
+                version="1",
+                start=start_third,
+                stop=stop_third,
+                bind_to_session=False,
+            ),
+            Extension(id="fourth", version="1", start=start_fourth, bind_to_session=False),
+        ),
+    )
+    with pytest.raises(RuntimeError, match="third failed to start"):
+        await runtime.start()
+    assert events == [
+        "start:first",
+        "start:second",
+        "start:third",
+        "stop:second",
+        "stop:first",
+    ]
+    assert "rollback stop warning" in caplog.text
+    assert runtime._loop is None
+
+    events.clear()
+    should_fail = False
+    await runtime.start()
+    await runtime.close()
+    assert events == [
+        "start:first",
+        "start:second",
+        "start:third",
+        "start:fourth",
+        "stop:third",
+        "stop:second",
+        "stop:first",
+    ]
+
+
+@pytest.mark.requirement("EXT-011")
+@pytest.mark.mechanism("Extension", "LifecycleHook")
+@pytest.mark.diagram("harness/extensions/contracts.class:lifecycle")
+async def test_extension_shutdown_is_best_effort_and_surfaces_stop_errors(make_runtime):
+    """Given failing stop hooks, when Runtime closes, then all extensions stop and errors raise."""
+    stopped: list[str] = []
+
+    async def stop_first():
+        stopped.append("first")
+        raise RuntimeError("first stop failed")
+
+    async def stop_second():
+        stopped.append("second")
+
+    async def stop_third():
+        stopped.append("third")
+        raise ValueError("third stop failed")
+
+    runtime, _ = await make_runtime(
+        MockModelProvider([]),
+        extensions=(
+            Extension(id="first", version="1", stop=stop_first, bind_to_session=False),
+            Extension(id="second", version="1", stop=stop_second, bind_to_session=False),
+            Extension(id="third", version="1", stop=stop_third, bind_to_session=False),
+        ),
+    )
+    await runtime.start()
+    with pytest.raises(ExceptionGroup) as group:
+        await runtime.close()
+    assert stopped == ["third", "second", "first"]
+    assert [type(error) for error in group.value.exceptions] == [ValueError, RuntimeError]
+
+    stopped.clear()
+    single, _ = await make_runtime(
+        MockModelProvider([]),
+        extensions=(
+            Extension(id="first", version="1", stop=stop_second, bind_to_session=False),
+            Extension(id="second", version="1", stop=stop_third, bind_to_session=False),
+        ),
+    )
+    await single.start()
+    with pytest.raises(ValueError, match="third stop failed"):
+        await single.close()
+    assert stopped == ["third", "second"]
+
+
+@pytest.mark.requirement("EXT-002", "EXT-012")
+@pytest.mark.mechanism("BoundTool", "ToolContext", "ToolHandler", "ToolRuntimeHandle")
+@pytest.mark.diagram("harness/extensions/contracts.class:tool-context")
+async def test_tool_handler_receives_read_only_context_and_controlled_runtime_handle(make_runtime):
+    """Given a local tool, when invoked, then it receives frozen context and sub-session handle."""
+    observed: dict[str, object] = {}
+
+    async def calculate(arguments, context: ToolContext):
+        observed["session_id"] = context.session_id
+        observed["call_id"] = context.call_id
+        observed["metadata"] = context.session_metadata
+        observed["system_prompt"] = context.session_config.system_prompt
+        observed["cancelled"] = context.is_cancelled
+        with pytest.raises(TypeError):
+            context.session_metadata["nested"]["k"] = "mutated"  # type: ignore[index]
+        assert context.runtime is not None
+        assert not hasattr(context.runtime, "store")
+        assert not hasattr(context.runtime, "tool_executions")
+        assert not hasattr(context.runtime, "close")
+        assert not hasattr(context.runtime, "start")
+        await context.runtime.create_session(session_id="child", metadata={"parent": "parent"})
+        await context.runtime.submit_message(session_id="child", content="Child work")
+        child = await context.runtime.inspect(session_id="child")
+        observed["child_metadata"] = child.metadata
+        return arguments.value * 2
+
+    runtime, _ = await make_runtime(
+        MockModelProvider([result(tool=True), result()]),
+        extensions=(Extension(id="calc", version="1", tools=(tool(calculate),)),),
+    )
+    await runtime.create_session(
+        session_id="parent",
+        metadata={"env": "test", "nested": {"k": "v"}},
+        config=SessionChoices(model=MOCK_MODEL, system_prompt="Parent prompt"),
+    )
+    await runtime.submit_message(session_id="parent", content="Calculate")
+    await runtime.run(session_id="parent")
+
+    assert observed["session_id"] == "parent"
+    assert isinstance(observed["call_id"], str) and observed["call_id"]
+    assert observed["metadata"]["env"] == "test"  # type: ignore[index]
+    assert observed["metadata"]["nested"]["k"] == "v"  # type: ignore[index]
+    assert observed["system_prompt"] == "Parent prompt"
+    assert observed["cancelled"] is False
+    assert observed["child_metadata"] == {"parent": "parent"}
+    parent = await runtime.restore(session_id="parent")
+    assert parent.metadata == {"env": "test", "nested": {"k": "v"}}
+
+
+@pytest.mark.requirement("EXT-011", "EXT-012")
+@pytest.mark.mechanism("ToolContext", "ToolHandler", "LifecycleHook")
+@pytest.mark.diagram(
+    "harness/extensions/contracts.class:lifecycle",
+    "harness/extensions/contracts.class:tool-context",
+)
+async def test_runtime_close_propagates_cancellation_to_tool_handler_before_stopping_extensions(
+    make_runtime,
+):
+    """Given an in-flight tool handler, when Runtime closes, then cancel it before stopping."""
+    events: list[str] = []
+    entered = asyncio.Event()
+    saw_cancel_signal = False
+
+    async def blocking_tool(arguments, context: ToolContext):
+        nonlocal saw_cancel_signal
+        entered.set()
+        try:
+            await context.cancelled.wait()
+            saw_cancel_signal = context.is_cancelled
+        except asyncio.CancelledError:
+            saw_cancel_signal = context.is_cancelled
+            events.append("tool:cancelled")
+            raise
+        else:
+            events.append("tool:cancelled")
+            raise asyncio.CancelledError
+
+    async def stop_extension():
+        events.append("extension:stopped")
+
+    runtime, _ = await make_runtime(
+        MockModelProvider([result(tool=True)]),
+        extensions=(
+            Extension(
+                id="blocking",
+                version="1",
+                tools=(tool(blocking_tool),),
+                stop=stop_extension,
+            ),
+        ),
+    )
+    await runtime.start()
+    await runtime.submit_message(session_id="session", content="Run tool")
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+    await runtime.close()
+    assert saw_cancel_signal is True
+    assert events == ["tool:cancelled", "extension:stopped"]
+
+
+@pytest.mark.requirement("EXT-011")
+@pytest.mark.mechanism("Extension", "LifecycleHook")
+@pytest.mark.diagram("harness/extensions/contracts.class:lifecycle")
+async def test_extension_lifecycle_serializes_concurrent_start_and_close(make_runtime):
+    """Given concurrent start/close calls, when awaited, then lifecycle hooks run once cleanly."""
+    events: list[str] = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_start():
+        events.append("start")
+        started.set()
+        await release.wait()
+
+    async def slow_stop():
+        events.append("stop")
+
+    runtime, _ = await make_runtime(
+        MockModelProvider([]),
+        extensions=(
+            Extension(
+                id="slow",
+                version="1",
+                start=slow_start,
+                stop=slow_stop,
+                bind_to_session=False,
+            ),
+        ),
+    )
+    first_start = asyncio.create_task(runtime.start())
+    second_start = asyncio.create_task(runtime.start())
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    closing = asyncio.create_task(runtime.close())
+    await asyncio.sleep(0)
+    assert not closing.done()
+    release.set()
+    await asyncio.gather(first_start, second_start, closing)
+    assert events == ["start", "stop"]
+    assert runtime._loop is None

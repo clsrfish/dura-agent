@@ -13,8 +13,12 @@ from ._contracts import (
     Extension,
     ExtensionSpec,
     InvocationObserver,
+    LifecycleHook,
     ModelInputProjector,
     RetryPolicy,
+    ToolContext,
+    ToolHandler,
+    ToolRuntimeHandle,
 )
 from ._registry import ExtensionConfigurationError, ExtensionRegistry, typed_value
 
@@ -29,10 +33,14 @@ __all__ = [
     "InterceptorBinding",
     "InvocationObserver",
     "Json",
+    "LifecycleHook",
     "ModelInputProjector",
     "ProviderBinding",
     "RetryPolicy",
     "SessionBinding",
+    "ToolContext",
     "ToolDefinition",
+    "ToolHandler",
+    "ToolRuntimeHandle",
     "typed_value",
 ]

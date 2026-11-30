@@ -64,7 +64,7 @@ async def test_approval_derives_one_inquiry_and_interprets_its_result_after_rest
                 remaining_checks.append(call_id)
             return Continue()
 
-    async def delete(arguments, *, session_id, call_id):
+    async def delete(arguments, context):
         effects.append(arguments.path)
         return "deleted"
 

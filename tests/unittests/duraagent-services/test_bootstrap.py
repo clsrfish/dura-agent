@@ -103,3 +103,42 @@ def test_missing_service_token_is_logged_before_starting_server(monkeypatch, cap
     ]
     assert capsys.readouterr() == ("", "")
     run_app.assert_not_called()
+
+
+async def test_runtime_lifetime_closes_all_started_runtimes_best_effort():
+    events: list[str] = []
+
+    class FakeRuntime:
+        def __init__(self, name: str, *, close_error: Exception | None = None):
+            self.name = name
+            self.close_error = close_error
+            self.store = Mock()
+
+        async def start(self) -> None:
+            events.append(f"start:{self.name}")
+
+        async def close(self) -> None:
+            events.append(f"close:{self.name}")
+            if self.close_error is not None:
+                raise self.close_error
+
+    first = FakeRuntime("first", close_error=RuntimeError("first boom"))
+    second = FakeRuntime("second")
+    third = FakeRuntime("third", close_error=ValueError("third boom"))
+    app = bootstrap.create_app(
+        {"a": first, "b": second, "c": third},  # type: ignore[arg-type]
+        token=TOKEN,
+    )
+    app.freeze()
+    await app.startup()
+    with pytest.raises(ExceptionGroup) as group:
+        await app.cleanup()
+    assert events == [
+        "start:first",
+        "start:second",
+        "start:third",
+        "close:third",
+        "close:second",
+        "close:first",
+    ]
+    assert [type(error) for error in group.value.exceptions] == [ValueError, RuntimeError]

@@ -52,9 +52,9 @@ def run() -> int:
 
     original_add = local_tools.add
 
-    async def add(arguments, *, session_id, call_id):
+    async def add(arguments, context):
         record("tool", left=arguments.left, right=arguments.right)
-        return await original_add(arguments, session_id=session_id, call_id=call_id)
+        return await original_add(arguments, context)
 
     def no_network(*args, **kwargs):
         raise AssertionError("Approval example acceptance must not access the network")

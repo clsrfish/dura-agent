@@ -588,8 +588,8 @@ async def test_builtin_approval_configuration_changes_actual_session_effects(mak
 
     effects = []
 
-    async def effect(arguments, *, session_id, call_id):
-        effects.append(session_id)
+    async def effect(arguments, context):
+        effects.append(context.session_id)
         return "done"
 
     selected = ExtensionRegistry()

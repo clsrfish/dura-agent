@@ -81,7 +81,7 @@ async def test_observers_cannot_skip_repeat_or_change_terminal_results(make_runt
     class Arguments:
         value: dict[str, str]
 
-    async def perform(arguments, **kwargs):
+    async def perform(arguments, context):
         effects.append(arguments.value.copy())
         return arguments.value
 
@@ -471,7 +471,7 @@ async def test_rejected_response_metadata_is_retained_without_authorizing_partia
     class Arguments:
         value: str
 
-    async def perform(arguments, **kwargs):
+    async def perform(arguments, context):
         effects.append(arguments.value)
         return arguments.value
 

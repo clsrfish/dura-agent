@@ -32,7 +32,13 @@ from duraagent.harness.domain.events import CallRequestEvent, Event
 from duraagent.harness.domain.repositories import HistoryEntry
 from duraagent.harness.domain.value_objects import ModelSettings, ToolResultSpec
 from duraagent.harness.extensions.api._composition import Composition
-from duraagent.harness.extensions.api._contracts import BoundTool, InvocationObserver, Wrapper
+from duraagent.harness.extensions.api._contracts import (
+    BoundTool,
+    InvocationObserver,
+    ToolContext,
+    ToolRuntimeHandle,
+    Wrapper,
+)
 from duraagent.harness.extensions.api._registry import typed_value
 
 from ._contracts import (
@@ -180,6 +186,7 @@ class SessionExecution:
         restore: Callable[[], Awaitable[Session]],
         lease_seconds: float,
         observation_context: ObservationContext,
+        tool_runtime: ToolRuntimeHandle | None = None,
     ):
         self.store = store
         self.tool_executions = tool_executions
@@ -187,6 +194,7 @@ class SessionExecution:
         self._restore = restore
         self.lease_seconds = lease_seconds
         self.observation_context = observation_context
+        self._tool_runtime = tool_runtime
 
     async def run(self, session_id: str, owner: str) -> None:
         while True:
@@ -949,11 +957,40 @@ class SessionExecution:
                 effective_arguments = (
                     start.arguments if start.arguments is not None else request.arguments
                 )
-                value = await tool.handler(
-                    self._arguments(tool, effective_arguments),
+                typed_arguments = self._arguments(tool, effective_arguments)
+                cancel_event = asyncio.Event()
+                tool_context = ToolContext(
                     session_id=session.session_id,
                     call_id=request.call_id,
+                    session_metadata=session.metadata,
+                    session_config=session.config,
+                    cancelled=cancel_event,
+                    runtime=self._tool_runtime,
                 )
+                handler_task = asyncio.create_task(tool.handler(typed_arguments, tool_context))
+                try:
+                    value = await asyncio.shield(handler_task)
+                except asyncio.CancelledError:
+                    cancel_event.set()
+                    if handler_task.done():
+                        if handler_task.cancelled():
+                            handler_task.result()
+                        else:
+                            error = handler_task.exception()
+                            if error is not None:
+                                logger.error(
+                                    "Tool handler failed on cancellation boundary",
+                                    exc_info=error,
+                                )
+                        raise
+                    handler_task.cancel()
+                    try:
+                        await handler_task
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception:
+                        logger.exception("Tool handler cleanup failed after cancellation")
+                    raise
                 matches_schema(value, result_spec.result_schema)
                 return ToolResponse(
                     session_id=session.session_id,

@@ -392,7 +392,7 @@ def test_operation_bound_preserves_work_and_requires_fresh_input(
 ):
     effects = []
 
-    async def add(arguments, *, session_id, call_id):
+    async def add(arguments, context):
         effects.append(arguments.value)
         return arguments.value + 1
 
@@ -435,7 +435,7 @@ def test_lost_tool_reply_retries_the_same_execution_without_repeating_the_effect
     effects = []
     call_ids = []
 
-    async def uncertain(arguments, *, session_id, call_id):
+    async def uncertain(arguments, context):
         if not effects:
             effects.append(arguments.value)
             raise ConnectionError("Effect result was lost")

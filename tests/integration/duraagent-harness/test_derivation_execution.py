@@ -225,7 +225,7 @@ async def test_local_model_tool_results_resume_the_same_point_after_staging_inte
     class NoArguments:
         pass
 
-    async def lookup(arguments, *, session_id, call_id):
+    async def lookup(arguments, context):
         effects.append("lookup")
         return "local value"
 

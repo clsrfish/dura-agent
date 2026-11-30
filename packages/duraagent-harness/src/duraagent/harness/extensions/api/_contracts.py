@@ -1,18 +1,22 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+import asyncio
+from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol
 
-from duraagent.harness.domain._validation import Json, finite_json, nonblank
-from duraagent.harness.domain.value_objects import ToolDefinition, ToolResultSpec
+from duraagent.harness.domain._validation import Json, finite_json, nonblank, revalidated
+from duraagent.harness.domain.value_objects import SessionChoices, ToolDefinition, ToolResultSpec
 
 if TYPE_CHECKING:
     from datetime import datetime
 
     from duraagent.harness.domain import ModelCallRequestEvent, Session
+    from duraagent.harness.domain.events import Event
     from duraagent.harness.runtime._contracts import (
+        Admission,
         Decision,
         ExecutionPoint,
         InvocationContext,
@@ -39,10 +43,83 @@ type Wrapper = Callable[..., Awaitable[object]]
 type InvocationObserver = Callable[[InvocationContext], Callable[[InvocationResult], None]]
 type ModelInputProjector = Callable[[Session, ModelCallRequestEvent, ModelInput], ModelInput]
 type RetryPolicy = Callable[[Session, str, Exception, datetime], RetryDecision | None]
+type LifecycleHook = Callable[[], Awaitable[None]]
+
+
+def _freeze_json(value: object) -> object:
+    if isinstance(value, Mapping):
+        return MappingProxyType({str(key): _freeze_json(item) for key, item in value.items()})
+    if isinstance(value, list | tuple):
+        return tuple(_freeze_json(item) for item in value)
+    return value
+
+
+def _thaw_json(value: object) -> object:
+    if isinstance(value, Mapping):
+        return {key: _thaw_json(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_thaw_json(item) for item in value]
+    return value
+
+
+class ToolRuntimeHandle(Protocol):
+    async def create_session(
+        self,
+        *,
+        session_id: str,
+        metadata: dict[str, Json] | None = None,
+        config: SessionChoices | None = None,
+        extension_config: dict[str, dict[str, Json]] | None = None,
+        exist_ok: bool = True,
+    ) -> Session: ...
+
+    async def submit_message(
+        self,
+        *,
+        session_id: str,
+        content: str,
+        event_id: str | None = None,
+    ) -> Admission: ...
+
+    async def submit_event(self, event: Event) -> Admission: ...
+
+    async def wait_idle(self, *, session_id: str) -> None: ...
+
+    async def inspect(self, *, session_id: str) -> Session: ...
+
+
+@dataclass(frozen=True, kw_only=True)
+class ToolContext:
+    session_id: str
+    call_id: str
+    session_metadata: Mapping[str, Json] = field(default_factory=lambda: MappingProxyType({}))
+    session_config: SessionChoices = field(default_factory=SessionChoices)
+    cancelled: asyncio.Event = field(default_factory=asyncio.Event)
+    runtime: ToolRuntimeHandle | None = None
+
+    def __post_init__(self):
+        nonblank(self.session_id, "session identity")
+        nonblank(self.call_id, "call identity")
+        if not isinstance(self.session_metadata, Mapping):
+            raise ValueError("Session metadata must be a JSON object")
+        raw_metadata = _thaw_json(self.session_metadata)
+        if not isinstance(raw_metadata, dict):
+            raise ValueError("Session metadata must be a JSON object")
+        finite_json(raw_metadata)
+        object.__setattr__(self, "session_metadata", _freeze_json(raw_metadata))
+        if not isinstance(self.session_config, SessionChoices):
+            raise TypeError("Session configuration must be SessionChoices")
+        object.__setattr__(self, "session_config", revalidated(self.session_config))
+        if not isinstance(self.cancelled, asyncio.Event):
+            raise TypeError("Cancellation signal must be an asyncio.Event")
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self.cancelled.is_set()
 
 
 class ToolHandler[T](Protocol):
-    async def __call__(self, arguments: T, *, session_id: str, call_id: str) -> Json: ...
+    async def __call__(self, arguments: T, context: ToolContext) -> Json: ...
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -122,6 +199,8 @@ class Extension:
     tool_call: CallContributions = field(default_factory=CallContributions)
     run: tuple[Wrapper, ...] = ()
     event_commit: tuple[Wrapper, ...] = ()
+    start: LifecycleHook | None = None
+    stop: LifecycleHook | None = None
     bind_to_session: bool = True
 
     def __post_init__(self):
@@ -138,6 +217,10 @@ class Extension:
             raise TypeError("Model input projectors must be callable")
         if any(not callable(wrapper) for wrapper in (*self.run, *self.event_commit)):
             raise TypeError("Run and event wrappers must be callable")
+        if self.start is not None and not callable(self.start):
+            raise TypeError("Extension lifecycle hooks must be callable")
+        if self.stop is not None and not callable(self.stop):
+            raise TypeError("Extension lifecycle hooks must be callable")
         if any(not isinstance(provider, BoundProvider) for provider in self.providers):
             raise TypeError("Provider contributions must be BoundProvider values")
         if not (
@@ -154,6 +237,8 @@ class Extension:
             or self.tool_call.retry_policies
             or self.run
             or self.event_commit
+            or self.start is not None
+            or self.stop is not None
         ):
             raise ValueError("An Extension must contribute a capability")
         if not self.bind_to_session and (
