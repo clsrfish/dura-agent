@@ -81,10 +81,11 @@ class RunShellArguments:
 
 def _glob_to_regex(pattern: str) -> re.Pattern[str]:
     """Translate a POSIX glob pattern with ** support into an anchored regex."""
-    normalized = (
-        pattern.strip().lstrip("./") if pattern.strip().startswith("./") else pattern.strip()
-    )
-    parts = normalized.split("/")
+    cleaned = pattern.strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned.removeprefix("./")
+    cleaned = cleaned.lstrip("/")
+    parts = cleaned.split("/")
     regex_parts: list[str] = []
     idx = 0
     while idx < len(parts):
@@ -130,11 +131,14 @@ async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
         try:
             os.killpg(proc.pid, signal.SIGTERM)
         except ProcessLookupError:
+            await proc.wait()
             return
         except OSError:
-            proc.terminate()
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()
     else:
-        proc.terminate()
+        with contextlib.suppress(ProcessLookupError):
+            proc.terminate()
     try:
         await asyncio.wait_for(proc.wait(), timeout=_KILL_GRACE_SECONDS)
         return
@@ -146,11 +150,14 @@ async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
+            await proc.wait()
             return
         except OSError:
-            proc.kill()
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
     else:
-        proc.kill()
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
     await proc.wait()
 
 

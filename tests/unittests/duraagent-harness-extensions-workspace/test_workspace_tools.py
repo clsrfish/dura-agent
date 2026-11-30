@@ -12,7 +12,17 @@ from typing import Any
 
 import pytest
 
-from duraagent.harness.domain import Session, SessionCreatedEvent, ToolResponse
+from duraagent.harness.domain import (
+    CallOrigin,
+    CallStartedEvent,
+    ModelCallRequestEvent,
+    ModelResultEvent,
+    ModelToolCall,
+    Session,
+    SessionCreatedEvent,
+    ToolCallRequestEvent,
+    ToolResponse,
+)
 from duraagent.harness.extensions.api import ExtensionRegistry, ToolContext
 from duraagent.harness.extensions.workspace import (
     WORKSPACE_TOOL_NAMES,
@@ -284,9 +294,87 @@ async def test_run_shell_output_timeout_and_cancellation(tmp_path):
         await asyncio.wait_for(task, timeout=2.0)
 
 
-async def test_output_truncation_interceptor_bounds_tool_reports():
-    interceptor = OutputTruncationInterceptor(max_output_chars=60)
-    session = Session((SessionCreatedEvent(session_id="s1"),))
+def _session_with_tool_call(call_id: str, tool_name: str) -> Session:
+    return Session(
+        (
+            SessionCreatedEvent(session_id="s1"),
+            ModelCallRequestEvent(session_id="s1", call_id="m1"),
+            CallStartedEvent(session_id="s1", call_id="m1"),
+            ModelResultEvent(
+                session_id="s1",
+                call_id="m1",
+                content="",
+                tool_calls=(ModelToolCall(tool_call_id="tc1", name=tool_name, arguments={}),),
+            ),
+            ToolCallRequestEvent(
+                session_id="s1",
+                call_id=call_id,
+                origin=CallOrigin(
+                    call_id="m1",
+                    status="completed",
+                    point="result",
+                    key="tc1",
+                ),
+                name=tool_name,
+                arguments={},
+            ),
+        )
+    )
+
+
+async def test_glob_preserves_leading_dot_in_dotfile_patterns(tmp_path):
+    (tmp_path / ".env").write_text("SECRET=1\n")
+    (tmp_path / "env").write_text("NOT_DOT=1\n")
+    (tmp_path / ".github/workflows").mkdir(parents=True)
+    (tmp_path / ".github/workflows/ci.yml").write_text("name: ci\n")
+
+    tools = _tool_map(tmp_path)
+
+    env_res = await tools["glob_files"].handler(GlobFilesArguments(pattern="./.env"), _ctx())
+    assert env_res["matches"] == [".env"]
+
+    gh_res = await tools["glob_files"].handler(GlobFilesArguments(pattern="./.github/**"), _ctx())
+    assert gh_res["matches"] == [".github/workflows/ci.yml"]
+
+
+async def test_terminate_process_reaps_on_process_lookup_error(monkeypatch):
+    from duraagent.harness.extensions.workspace._tools import _terminate_process
+
+    class _FakeProc:
+        def __init__(self, *, terminate_raises: bool = False) -> None:
+            self.pid = 999999
+            self.returncode: int | None = None
+            self.waited = 0
+            self._terminate_raises = terminate_raises
+
+        def terminate(self) -> None:
+            if self._terminate_raises:
+                raise ProcessLookupError
+
+        def kill(self) -> None:
+            raise ProcessLookupError
+
+        async def wait(self) -> int:
+            self.waited += 1
+            self.returncode = 0
+            return 0
+
+    if os.name == "posix":
+        monkeypatch.setattr(
+            os, "killpg", lambda pid, sig: (_ for _ in ()).throw(ProcessLookupError())
+        )
+        proc = _FakeProc()
+        await _terminate_process(proc)  # type: ignore[arg-type]
+        assert proc.waited == 1
+
+        monkeypatch.setattr(os, "killpg", lambda pid, sig: (_ for _ in ()).throw(PermissionError()))
+        proc2 = _FakeProc(terminate_raises=True)
+        await _terminate_process(proc2)  # type: ignore[arg-type]
+        assert proc2.waited == 1
+
+
+async def test_output_truncation_interceptor_scopes_to_workspace_and_preserves_metadata():
+    interceptor = OutputTruncationInterceptor(max_output_chars=100)
     point = ExecutionPoint(
         origin_id="workspace",
         origin_version="1",
@@ -296,25 +384,87 @@ async def test_output_truncation_interceptor_bounds_tool_reports():
     )
     received_at = datetime.now(UTC)
 
+    # Non-workspace tool reports are never mutated.
+    other_session = _session_with_tool_call("c-other", "inquire")
+    other_report = ToolResponse(
+        session_id="s1",
+        call_id="c-other",
+        result={"answer": "x" * 300, "content": "y" * 300},
+        received_at=received_at,
+    )
+    assert await interceptor.intercept(other_session, "c-other", point, report=other_report) == (
+        Continue()
+    )
+
+    # Small workspace report passes through unchanged.
+    read_session = _session_with_tool_call("c1", "read_file")
     small_report = ToolResponse(
         session_id="s1",
         call_id="c1",
-        result={"content": "short", "truncated": False},
+        result={"path": "a.txt", "content": "short", "truncated": False},
         received_at=received_at,
     )
-    decision_small = await interceptor.intercept(session, "c1", point, report=small_report)
-    assert decision_small == Continue()
+    assert await interceptor.intercept(read_session, "c1", point, report=small_report) == Continue()
 
+    # Large read_file content is truncated while preserving metadata.
     large_report = ToolResponse(
         session_id="s1",
         call_id="c1",
-        result={"content": "x" * 200, "truncated": False},
+        result={"path": "a.txt", "content": "x" * 200, "truncated": False},
         received_at=received_at,
     )
-    decision_large = await interceptor.intercept(session, "c1", point, report=large_report)
-    assert isinstance(decision_large, Continue)
+    decision_large = await interceptor.intercept(read_session, "c1", point, report=large_report)
     assert isinstance(decision_large.report, ToolResponse)
     assert decision_large.report.received_at == received_at
     assert isinstance(decision_large.report.result, dict)
+    assert decision_large.report.result["path"] == "a.txt"
     assert decision_large.report.result["truncated"] is True
-    assert len(str(decision_large.report.result["content"])) <= 60
+    assert len(str(decision_large.report.result["content"])) <= 100
+
+    # run_shell with a long command preserves command, cwd, and stdout without corruption.
+    shell_session = _session_with_tool_call("c-sh", "run_shell")
+    long_cmd = "echo " + "A" * 120
+    shell_report = ToolResponse(
+        session_id="s1",
+        call_id="c-sh",
+        result={
+            "command": long_cmd,
+            "cwd": ".",
+            "exit_code": 0,
+            "timed_out": False,
+            "stdout": "ok\n",
+            "stderr": "",
+            "truncated": False,
+        },
+        received_at=received_at,
+    )
+    assert await interceptor.intercept(shell_session, "c-sh", point, report=shell_report) == (
+        Continue()
+    )
+
+    # grep_text drops trailing matches cleanly instead of corrupting fields.
+    grep_session = _session_with_tool_call("c-grep", "grep_text")
+    grep_report = ToolResponse(
+        session_id="s1",
+        call_id="c-grep",
+        result={
+            "pattern": "hit",
+            "matches": [
+                {"path": "a.py", "line": i, "text": f"hit number {i} with padding"}
+                for i in range(1, 10)
+            ],
+            "truncated": False,
+        },
+        received_at=received_at,
+    )
+    decision_grep = await interceptor.intercept(grep_session, "c-grep", point, report=grep_report)
+    assert isinstance(decision_grep.report, ToolResponse)
+    assert isinstance(decision_grep.report.result, dict)
+    assert decision_grep.report.result["pattern"] == "hit"
+    assert decision_grep.report.result["truncated"] is True
+    kept_matches = decision_grep.report.result["matches"]
+    assert isinstance(kept_matches, list) and len(kept_matches) < 9
+    assert all(
+        isinstance(item, dict) and item["path"] == "a.py" and "[truncated]" not in item["text"]
+        for item in kept_matches
+    )

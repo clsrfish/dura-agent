@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import dataclass
 
 import pytest
 
 from duraagent.harness.domain import ModelToolCall, ToolResultEvent
+from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.extensions.workspace import (
     WRITE_TOOL_NAMES,
@@ -207,3 +209,67 @@ async def test_workspace_root_binding_cannot_change_on_restore(make_runtime, tmp
     )
     with pytest.raises(SessionBindingError):
         await runtime_b.run(session_id="bound-session")
+
+
+@dataclass(frozen=True)
+class _CustomArgs:
+    size: int
+
+
+async def test_workspace_truncation_does_not_mutate_non_workspace_tools(make_runtime, tmp_path):
+    """OutputTruncationInterceptor must leave unrelated extension tool reports untouched."""
+
+    async def big_payload(arguments: _CustomArgs, context):
+        return {"content": "Z" * arguments.size}
+
+    custom_ext = Extension(
+        id="custom",
+        version="1",
+        tools=(
+            BoundTool(
+                definition=ToolDefinition(
+                    name="big_payload",
+                    input_schema={
+                        "type": "object",
+                        "properties": {"size": {"type": "integer"}},
+                        "required": ["size"],
+                        "additionalProperties": False,
+                    },
+                ),
+                arguments_type=_CustomArgs,
+                handler=big_payload,
+            ),
+        ),
+    )
+    provider = MockModelProvider(
+        [
+            ModelResponse(
+                session_id="template",
+                call_id="template",
+                content="",
+                tool_calls=(
+                    ModelToolCall(
+                        tool_call_id="tc-custom",
+                        name="big_payload",
+                        arguments={"size": 250},
+                    ),
+                ),
+            ),
+            ModelResponse(session_id="template", call_id="template", content="done"),
+        ]
+    )
+
+    runtime, _ = await make_runtime(
+        provider,
+        extensions=(
+            workspace(WorkspaceConfig(root=str(tmp_path), max_output_chars=50)),
+            custom_ext,
+        ),
+    )
+    await runtime.submit_message(session_id="mixed-session", content="Run custom tool")
+    await runtime.run(session_id="mixed-session")
+    session = await runtime.restore(session_id="mixed-session")
+
+    result = next(event for event in session.history if isinstance(event, ToolResultEvent))
+    assert result.outcome == "succeeded"
+    assert result.result == {"content": "Z" * 250}

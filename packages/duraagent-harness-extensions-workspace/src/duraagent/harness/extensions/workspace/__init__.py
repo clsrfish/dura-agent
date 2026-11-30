@@ -53,7 +53,11 @@ def workspace(config: WorkspaceConfig) -> Extension:
         config=asdict(config),
         tools=build_workspace_tools(config),
         tool_call=CallContributions(
-            interceptors=(OutputTruncationInterceptor(config.max_output_chars),)
+            interceptors=(
+                OutputTruncationInterceptor(
+                    config.max_output_chars, tool_names=WORKSPACE_TOOL_NAMES
+                ),
+            )
         ),
     )
 
