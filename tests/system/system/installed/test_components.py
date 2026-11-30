@@ -365,7 +365,17 @@ async def test_installed_stock_skills_registration_calls_tools_and_restores_acce
         (skill / "note.txt").write_text(f"installed-resource-{name}\n")
     configuration = tmp_path / "skills.json"
     configuration.write_text(
-        json.dumps({"extensions": {"builtin.skills": {"roots": ["alpha"], "selected": ["alpha"]}}})
+        json.dumps(
+            {
+                "extensions": {
+                    "builtin.skills": {
+                        "roots": ["alpha"],
+                        "selected": ["alpha"],
+                        "pin_snapshot": True,
+                    }
+                }
+            }
+        )
     )
     port = free_port()
     url = f"http://127.0.0.1:{port}"
