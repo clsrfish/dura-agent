@@ -10,6 +10,7 @@ from duraagent.harness.domain import (
     ModelResultEvent,
     ModelToolCall,
     Profile,
+    UserInputEvent,
 )
 from duraagent.harness.extensions.api import (
     CallContributions,
@@ -425,3 +426,44 @@ async def test_observer_failure_is_reported_without_rewriting_events_or_replayin
     await resumed.run(session_id="session")
     assert replacement_observed
     assert not set(replacement_observed) & {event.event_id for event in session.history}
+
+
+@pytest.mark.requirement("MOD-001", "MOD-002", "EXT-002", "EXT-003")
+@pytest.mark.mechanism("ModelInput", "ModelInputProjector", "SessionBinding")
+@pytest.mark.diagram("harness/extensions/contracts.class:projection")
+async def test_extension_model_input_projectors_run_in_order_and_bind_to_session(make_runtime):
+    """Given projector extensions, when executing a model call, then apply in order and bind."""
+    first = Extension(
+        id="first",
+        version="1",
+        model_input=(
+            lambda s, r, m: replace(m, system_prompt=f"{m.system_prompt}[first]"),
+        ),
+    )
+    second = Extension(
+        id="second",
+        version="1",
+        model_input=(
+            lambda s, r, m: replace(
+                m,
+                system_prompt=f"{m.system_prompt}[second]",
+                events=(
+                    UserInputEvent(session_id=s.session_id, content="Projected prompt"),
+                ),
+            ),
+        ),
+    )
+    provider = MockModelProvider([result()])
+    runtime, _ = await make_runtime(provider, extensions=(first, second))
+    await runtime.submit_message(session_id="session", content="Original prompt")
+    await runtime.run(session_id="session")
+    assert len(provider.requests) == 1
+    assert provider.requests[0].system_prompt == "[first][second]"
+    assert [event.content for event in provider.requests[0].events] == ["Projected prompt"]
+    saved = await runtime.restore(session_id="session")
+    assert [
+        event.content for event in saved.history if isinstance(event, UserInputEvent)
+    ] == ["Original prompt"]
+    reordered, _ = await make_runtime(MockModelProvider([]), extensions=(second, first))
+    with pytest.raises(ValueError):
+        await reordered.restore(session_id="session")

@@ -38,16 +38,25 @@ def test_provider_capabilities_cannot_be_optional_or_missing_the_provider_port()
 )
 @pytest.mark.parametrize(
     "fault",
-    ["empty", "call-wrapper", "run-wrapper", "event-wrapper", "unbound-tool", "unbound-policy"],
+    [
+        "empty",
+        "model-input-projector",
+        "call-wrapper",
+        "run-wrapper",
+        "event-wrapper",
+        "unbound-tool",
+        "unbound-policy",
+    ],
 )
 def test_extension_contributions_must_be_supported_and_durably_bound(fault):
     """Given unsupported or unbound durable behavior, when declared, then assembly rejects it."""
-    with pytest.raises(TypeError if "wrapper" in fault else ValueError):
+    with pytest.raises(TypeError if ("wrapper" in fault or "projector" in fault) else ValueError):
         if fault == "call-wrapper":
             CallContributions(wrappers=(None,))
         else:
             fields = {
                 "empty": {},
+                "model-input-projector": {"model_input": (None,)},
                 "run-wrapper": {"run": (None,)},
                 "event-wrapper": {"event_commit": (None,)},
                 "unbound-tool": {"tools": (tool(),), "bind_to_session": False},

@@ -22,7 +22,7 @@ end note
 ' @contract-end
 ' @contract disclosure SKL-002 SKL-003
 Harness -> Skills : reconstruct saved config; compare execution binding
-Harness -> Harness : prepare ordinary model input\nselected tools; activation description has names/descriptions only
+Harness -> Harness : prepare model input through projection pipeline\nselected tools; skills projector injects names/descriptions into system_prompt
 Harness -> Skills : real load_skill(name), after normal approval if required
 Skills -> Files : verify bytes and opened identity against bound fingerprint
 Files --> Skills : complete SKILL.md and relative resource metadata

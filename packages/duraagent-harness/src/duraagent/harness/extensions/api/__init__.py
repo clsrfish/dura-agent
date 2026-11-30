@@ -13,6 +13,7 @@ from ._contracts import (
     Extension,
     ExtensionSpec,
     InvocationObserver,
+    ModelInputProjector,
 )
 from ._registry import ExtensionConfigurationError, ExtensionRegistry, typed_value
 
@@ -27,6 +28,7 @@ __all__ = [
     "InterceptorBinding",
     "InvocationObserver",
     "Json",
+    "ModelInputProjector",
     "ProviderBinding",
     "SessionBinding",
     "ToolDefinition",

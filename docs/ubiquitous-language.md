@@ -722,12 +722,31 @@ call's source, name and arguments. Requests supply correlation, not extra model
 messages. Tool-result pairing uses the originating Model Call and model-supplied tool
 call identity, not an assumption that the latter is a Session-wide Call ID.
 
+`prepare_model_input(request, session, tools, *, projectors=())` constructs this
+base `ModelInput` and then runs registered `ModelInputProjector` hooks in
+deterministic declaration order (extension declaration order in `Composition`, then
+projector order within each extension). Extensions MAY contribute to system prompt
+composition, conversation history projection (filtering, windowing, summary
+substitution), and dynamic tool catalog disclosure within the Session's authorized
+tool catalog.
+
 ### MOD-002 — Complete, stable input
 
 Model input MUST reject mixed Sessions, duplicate identities, unmatched or missing
 tool results and nonfinal reports. A suspended model Call's input MUST remain
 stable across replies and later input. Interceptor checks MUST NOT silently alter fixed input. ModelInput MUST be
 constructed at the terminal model-invocation boundary, not precomputed for before
+interception.
+
+Each `ModelInputProjector` MUST be a synchronous, pure projection receiving detached
+copies of `(session, request, model_input)` and returning a `ModelInput`. Projectors
+MUST NOT mutate persisted `Session.history` or fixed request inputs; projections are
+execution-side views only and are never persisted to `Session.history`. After every
+projection stage, Harness MUST revalidate `ModelInput` and reject any projection
+that returns a non-`ModelInput`, introduces foreign-Session or malformed conversation
+events, violates conversation/processing-local separation or drops a local prompt,
+alters `model` settings, or introduces duplicate or unauthorized tools outside the
+Session's authorized tool catalog.
 or after interception or persisted inside Session/ModelCall. For invocation, a Provider receives
 only that prepared input and stable Session/Call identity; wrappers above the
 Provider retain the ability to derive work and re-enter.
@@ -1056,7 +1075,8 @@ path and the extension identity/version recorded in Session bindings.
 | ExtensionSpec | Declarative selection of an extension identity, version and configuration; never an import path. | EXT-001 |
 | ExtensionRegistry | Allowlisted resolution of declarations through typed factories. | EXT-001 |
 | Extension factory | Constructs a contribution bundle from validated configuration; must return the selected identity and version. | EXT-001 |
-| Extension | An assembly-time bundle of providers, tools, interception and invocation contributions; has no Session state or execution lifecycle of its own. | EXT-002, EXT-003 |
+| Extension | An assembly-time bundle of providers, tools, model-input projectors, interception and invocation contributions; has no Session state or execution lifecycle of its own. | EXT-002, EXT-003 |
+| ModelInputProjector | Synchronous pure projection hook transforming a detached ModelInput from accepted Session facts and request boundary without mutating persisted history. | EXT-002, MOD-001, MOD-002 |
 | CallContributions | Ordered interceptors, execution wrappers and terminal observers for model or tool work. | EXT-002, EXT-004, EXT-005, EXT-010 |
 | BoundTool | Tool definition paired with validated input and an optional local handler; absence of a local handler means external result delivery, not success. | EXT-002 |
 | BoundProvider | A stable configured provider identity and adapter type paired with an implementation of the Provider port. | EXT-002, MOD-003 |
@@ -1108,7 +1128,7 @@ Invocation-scoped resources belong to the concrete provider operation.
 ### EXT-002 — Unambiguous contributions
 
 An Extension MUST contribute at least one supported capability. Supported points
-are providers, tools, model before/after interception, tool before/after interception,
+are providers, tools, model input projection, model before/after interception, tool before/after interception,
 model invocation wrapping, local tool consumption wrapping, run wrapping,
 post-commit observation and terminal invocation observation. Composition MUST reject duplicate extension identities,
 provider IDs, tool names and interceptor identities within a hook. Providers MUST
@@ -1116,14 +1136,14 @@ declare nonblank identity and type and implement callable `models` and `complete
 operations. The same interceptor identity
 may serve different hooks. Phases MUST be nonempty, unique before/after values.
 Interceptors MUST provide a callable `intercept` operation.
-Call, run and event wrappers MUST be callable. External tools MAY omit a local
+Model input projectors, call, run and event wrappers MUST be callable. External tools MAY omit a local
 handler; they still require an execution start and a valid receipt.
 Terminal observers MUST be callable and do not add required execution points.
 
 ### EXT-003 — Stable execution requirements
 
 Providers, tools and durable interceptors MUST bind to the Session. Execution-affecting
-wrappers MUST be bound unless explicitly declared nonbinding by the application.
+wrappers and model input projectors MUST be bound unless explicitly declared nonbinding by the application.
 Binding MUST retain identity, version, effective configuration, contribution
 points and execution-significant order. Incompatible restoration MUST fail
 before execution. Observation-only changes MUST NOT rewrite or prevent restoring
@@ -1409,10 +1429,12 @@ Valid Unicode, including non-BMP code points, remains supported. The recommended
 
 ### SKL-002 — Progressive ordinary tool disclosure
 
-The initial model input MUST contain only skill names/descriptions and brief
-usage/safety guidance in the dedicated `load_skill` tool description. Full
-instructions and resources MUST NOT be inserted into system prompts, profiles,
-tool definitions or configuration. `load_skill(name)` returns instructions,
+The initial model input MUST disclose only skill names and descriptions through
+the `ModelInput` projection pipeline (composed into `ModelInput.system_prompt`
+when `load_skill` is available in the effective tool catalog), while `load_skill`
+carries concise usage/safety guidance. Full instructions and resources MUST NOT
+be inserted into system prompts, profiles, tool definitions or configuration.
+`load_skill(name)` returns instructions,
 standard metadata and file metadata with relative path, byte size and text/binary
 format. `read_skill_resource(name, path)` returns one bounded UTF-8 text file.
 Both are normal BoundTools: actual successful results become durable ToolResults
@@ -1506,6 +1528,7 @@ not production contracts. Concrete store selection belongs to
 | duraagent.harness.runtime.InvocationResult | Detached terminal completion and exception category | harness/execution/contracts.class:observation |
 | duraagent.harness.runtime.InvocationContext | Model/tool terminal snapshot union | harness/execution/contracts.class:observation |
 | duraagent.harness.extensions.api.InvocationObserver | Read-only synchronous start/finish observation, without a continuation | harness/extensions/contracts.class:terminal-observation |
+| duraagent.harness.extensions.api.ModelInputProjector | Synchronous pure projection hook composing ModelInput at the execution boundary | harness/extensions/contracts.class:projection |
 | duraagent.harness.runtime.RunContext | One process-local leased invocation identity | harness/extensions/contracts.class:wrapping |
 | duraagent.harness.runtime.ObservationContext | Detached process-local Runtime observation ownership, not durable identity | harness/extensions/contracts.class:observation |
 | duraagent.harness.runtime.current_observation_context | Read the current Runtime observation owner without execution authority | harness/extensions/contracts.class:observation |
@@ -1633,6 +1656,9 @@ every returned coordinate; full Session access does not authorize impersonation.
 Call wrappers use `wrapper(session, call_id, point, call_next)`; `call_next()` binds
 the next point internally and accepts no replacement inputs. Run and observation
 wrappers use their RunContext or HistoryEntry and continuation, not a Call context.
+Model input projectors use `projector(session, request, model_input) -> ModelInput`
+and run synchronously inside `prepare_model_input(request, session, tools, *, projectors=())`
+in extension declaration order.
 The terminal Provider uses `complete(model_input, *, session_id, call_id)` and
 returns ModelResponse, never derived work. BoundTool handlers receive fixed typed
 arguments plus keyword `session_id` and `call_id`; deriving tool behavior belongs

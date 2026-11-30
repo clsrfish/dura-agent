@@ -39,7 +39,7 @@ if (Unsupported contributions or conflicting identities?) then (yes)
   :Reject assembly before any execution;\nrestored contribution conflicts report a binding mismatch;
   stop
 endif
-:Collect ""Extension.providers"", ""Extension.tools"", ""Extension.model_call"",\n""Extension.tool_call"", ""Extension.run"" and ""Extension.event_commit"";
+:Collect ""Extension.providers"", ""Extension.tools"", ""Extension.model_input"",\n""Extension.model_call"", ""Extension.tool_call"", ""Extension.run"" and ""Extension.event_commit"";
 ' @contract-end
 ' @contract bind EXT-003
 :Build ""Composition.binding"" with effective configuration and requirements\nfrom contributions and ""Extension.bind_to_session"";
@@ -65,7 +65,7 @@ partition "Build bound entry points" {
 :Use ""Extension.event_commit"" for observation wrappers;\noptional settings are recorded but excluded from execution comparison;\nincompatible optional settings are skipped with a diagnostic;
 ' @contract-end
 ' @contract return EXT-005
-:Return ""Composition.providers"", ""Composition.tools"", ""Composition.interceptors"",\n""Composition.wrappers"" and ""Composition.binding"";\nfirst declared call wrapper is outermost;
+:Return ""Composition.providers"", ""Composition.tools"", ""Composition.model_input_projectors"",\n""Composition.interceptors"", ""Composition.wrappers"" and ""Composition.binding"";\nfirst declared call wrapper is outermost;
 stop
 ' @contract-end
 }

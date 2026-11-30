@@ -55,3 +55,27 @@ def test_duplicate_provider_ids_are_rejected_even_across_adapter_types(within_bu
     )
     with pytest.raises(SessionConfigurationError, match="Duplicate provider"):
         runtime(*extensions)
+
+
+@pytest.mark.contract
+@pytest.mark.requirement("EXT-002", "EXT-003", "MOD-001")
+@pytest.mark.mechanism("ModelInputProjector", "Composition")
+@pytest.mark.diagram(
+    "harness/extensions/contracts.class:projection",
+    "harness/extensions/contracts.class:binding",
+)
+def test_model_input_projectors_bind_in_declaration_order():
+    """Given model-input projector extensions, when composed, then preserve order in binding."""
+    first = Extension(id="first", version="1", model_input=(lambda s, r, m: m,))
+    second = Extension(
+        id="second", version="1", model_input=(lambda s, r, m: m, lambda s, r, m: m)
+    )
+    composed = runtime(first, second).composition
+    assert len(composed.model_input_projectors) == 3
+    assert [item.points for item in composed.binding.extensions] == [
+        ("model_input:0",),
+        ("model_input:0", "model_input:1"),
+    ]
+    assert all(item.required for item in composed.binding.extensions)
+    reordered = runtime(second, first).composition
+    assert not composed.binding.matches(reordered.binding)

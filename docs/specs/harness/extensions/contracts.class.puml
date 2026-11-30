@@ -22,6 +22,7 @@ class Extension <<bundle>> {
   config: dict[str, Json]
   tools: tuple[BoundTool, ...]
   providers: tuple[BoundProvider, ...]
+  model_input: tuple[ModelInputProjector, ...]
   model_call: CallContributions
   tool_call: CallContributions
   run: tuple[Wrapper, ...]
@@ -31,6 +32,7 @@ class Extension <<bundle>> {
 class Composition {
   tools: dict[str, BoundTool]
   providers: dict[str, BoundProvider]
+  model_input_projectors: list[ModelInputProjector]
   interceptors: dict[str, list[Interceptor]]
   wrappers: dict[str, list[tuple[str, Wrapper]]]
   observers: dict[str, list[InvocationObserver]]
@@ -76,6 +78,8 @@ class Interceptor <<protocol>> {
 class Wrapper <<callable type alias>> {
 }
 class InvocationObserver <<callable type alias>> {
+}
+class ModelInputProjector <<callable type alias>> {
 }
 class RunContext {
   session_id: str
@@ -134,6 +138,18 @@ note right of ObservationContext
   Bound for run and post-commit observation, reset on every exit.
   Sharing Session IDs or Extension objects does not share ownership.
   No configuration, persistence, export or execution authority.
+end note
+' @contract-end
+
+' @contract projection EXT-002 MOD-001 MOD-002
+Extension "1" o-- "0..*" ModelInputProjector : model_input
+ModelInputProjector ..> Session : reads detached accepted facts
+ModelInputProjector ..> ModelInput : projects in declaration order
+note right of ModelInputProjector
+  Synchronous pure projection: (session, request, model_input) -> ModelInput.
+  Supports system prompt composition, history projection and tool disclosure.
+  Cannot mutate persisted Session.history or violate post-projection invariants.
+  Bound to SessionBinding by default in declaration order.
 end note
 ' @contract-end
 

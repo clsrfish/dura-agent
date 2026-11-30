@@ -93,9 +93,10 @@ class SkillProvider(MockModelProvider):
         completed = [event for event in model_input.events if isinstance(event, ToolResultEvent)]
         serialized = json.dumps(asdict(model_input), ensure_ascii=False, default=str)
         catalog = next(tool for tool in model_input.tools if tool.name == "load_skill")
-        assert "Use for local sample analysis." in catalog.description
+        assert "Use for local sample analysis." not in catalog.description
+        assert "Use for local sample analysis." in model_input.system_prompt
         assert BODY not in str(model_input.tools) and RESOURCE not in str(model_input.tools)
-        assert model_input.system_prompt == ""
+        assert BODY not in model_input.system_prompt and RESOURCE not in model_input.system_prompt
         if not completed:
             assert "SKILL_PRIVATE_INSTRUCTIONS" not in serialized
             assert "RESOURCE_PRIVATE_TEXT" not in serialized
@@ -224,7 +225,8 @@ async def test_unicode_frontmatter_survives_http_creation_and_real_provider_utf8
                 await asyncio.sleep(0.01)
     assert len(provider.requests) == len(provider.encoded_inputs) == 3
     first, loaded, resource = provider.encoded_inputs
-    assert "Analyse \U0001f989" in first["tools"][0]["description"]
+    assert "Analyse \U0001f989" in first["system_prompt"]
+    assert "Analyse \U0001f989" not in first["tools"][0]["description"]
     assert "SKILL_PRIVATE" not in str(first) and "RESOURCE_PRIVATE" not in str(loaded)
     result = next(event["result"] for event in loaded["events"] if "result" in event)
     assert result["instructions"] == BODY and result["metadata"] == {"\U0001f989": "\u5206\u6790"}
@@ -289,9 +291,11 @@ async def test_scoped_roots_selection_and_tool_choices_remain_isolated(tmp_path,
             result = [event for event in model_input.events if isinstance(event, ToolResultEvent)]
             name = "alpha" if session_id == "first" else "beta"
             catalog = next(tool for tool in model_input.tools if tool.name == "load_skill")
-            assert f'"name": "{name}"' in catalog.description
-            assert '"name": "unused"' not in catalog.description
-            assert f'"name": "{"beta" if name == "alpha" else "alpha"}"' not in catalog.description
+            assert f'"name": "{name}"' not in catalog.description
+            assert f'"name": "{name}"' in model_input.system_prompt
+            assert '"name": "unused"' not in model_input.system_prompt
+            other = "beta" if name == "alpha" else "alpha"
+            assert f'"name": "{other}"' not in model_input.system_prompt
             if result:
                 assert result[0].result["instructions"] == f"{name}-body"
             return replace(
@@ -324,7 +328,7 @@ async def test_scoped_roots_selection_and_tool_choices_remain_isolated(tmp_path,
     all_skills = await runtime.create_session(
         session_id="all", extension_config={"builtin.skills": {"selected": None}}
     )
-    assert '"name": "unused"' in all_skills.binding.tools[0].description
+    assert '"name": "unused"' not in all_skills.binding.tools[0].description
     await runtime.close()
     resumed = await configured(make_store(), [second], MockModelProvider([]))
     original = await resumed.restore(session_id="first")
@@ -461,6 +465,41 @@ async def test_bound_source_changes_refuse_admission_but_keep_history_readable(
     if fault != "escape":
         newer = await runtime.create_session(session_id="new")
         assert newer.binding.tools != saved.binding.tools
+    await runtime.close()
+
+
+@pytest.mark.requirement("SKL-002", "MOD-001", "EXT-002")
+@pytest.mark.builtin("Agent Skills")
+async def test_skills_projector_composes_system_prompt_and_respects_tool_selection(
+    tmp_path, make_runtime
+):
+    """Given existing system prompt or excluded load_skill, then project catalog accordingly."""
+    root = tmp_path / "collection"
+    write_skill(root, "alpha")
+    provider = MockModelProvider([response(), response()])
+    runtime, _ = await make_runtime(
+        provider,
+        extensions=(skills(SkillsConfig(roots=[str(root)])),),
+        config=SessionChoices(model=MOCK_MODEL, system_prompt="Be concise."),
+    )
+    await runtime.create_session(session_id="with-skill")
+    await runtime.create_session(
+        session_id="no-load",
+        config=SessionChoices(
+            model=MOCK_MODEL, system_prompt="Be concise.", tools=("read_skill_resource",)
+        ),
+    )
+    await runtime.submit_message(session_id="with-skill", content="Hi")
+    await runtime.submit_message(session_id="no-load", content="Hi")
+    await runtime.run(session_id="with-skill")
+    await runtime.run(session_id="no-load")
+    with_skill_input, no_load_input = provider.requests
+    assert with_skill_input.system_prompt.startswith("Be concise.\n\nAvailable skills")
+    assert '"name": "alpha"' in with_skill_input.system_prompt
+    assert "Available skills" not in next(
+        tool.description for tool in with_skill_input.tools if tool.name == "load_skill"
+    )
+    assert no_load_input.system_prompt == "Be concise."
     await runtime.close()
 
 

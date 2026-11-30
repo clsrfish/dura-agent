@@ -10,7 +10,14 @@ from duraagent.harness.domain.value_objects import (
     SessionBinding,
 )
 
-from ._contracts import BoundProvider, BoundTool, Extension, InvocationObserver, Wrapper
+from ._contracts import (
+    BoundProvider,
+    BoundTool,
+    Extension,
+    InvocationObserver,
+    ModelInputProjector,
+    Wrapper,
+)
 
 
 class CompositionConflict(ValueError):
@@ -26,6 +33,7 @@ class Composition:
         self.extensions = extensions
         self.tools: dict[str, BoundTool] = {}
         self.providers: dict[str, BoundProvider] = {}
+        self.model_input_projectors: list[ModelInputProjector] = []
         self.wrapper_origins: dict[str, tuple[str, str]] = {}
         self.interceptors = {"model_call": [], "tool_call": []}
         self.observers: dict[str, list[InvocationObserver]] = {"model_call": [], "tool_call": []}
@@ -83,6 +91,8 @@ class Composition:
                 for index in range(len(contribution.wrappers)):
                     point = f"{hook}:wrap:{index}"
                     points.append(point)
+            self.model_input_projectors.extend(extension.model_input)
+            points.extend(f"model_input:{index}" for index in range(len(extension.model_input)))
             self.wrappers["run"].extend(("run", wrapper) for wrapper in extension.run)
             self.wrappers["event_commit"].extend(
                 ("event_commit", wrapper) for wrapper in extension.event_commit
