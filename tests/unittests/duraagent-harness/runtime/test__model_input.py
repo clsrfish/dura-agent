@@ -516,3 +516,78 @@ def test_external_input_projects_into_bounded_model_input_and_supports_projector
     policy = policy.accept(first, local)
     local_input = prepare_model_input(local, policy, ())
     assert local_input.events == () and local_input.prompt == "Local task"
+
+
+@pytest.mark.contract
+@pytest.mark.requirement("MOD-002", "RUN-014")
+@pytest.mark.mechanism("ModelInput")
+@pytest.mark.diagram("harness/execution/contracts.class:input")
+def test_prepare_model_input_canonicalizes_out_of_order_concurrent_tool_results(
+    make_session, start_model, finish_model, receipt_time
+):
+    """Given out-of-order concurrent tool results, then project them in model proposal order."""
+    from duraagent.harness.domain import CallStartedEvent
+    from duraagent.harness.runtime import ToolResultSpec
+
+    m1 = ModelCallRequestEvent(session_id="session")
+    tc1 = ModelToolCall(tool_call_id="tc-1", name="read", arguments={"i": 1})
+    tc2 = ModelToolCall(tool_call_id="tc-2", name="read", arguments={"i": 2})
+    tc3 = ModelToolCall(tool_call_id="tc-3", name="read", arguments={"i": 3})
+    user = UserInputEvent(session_id="session", content="Go")
+    model_result = finish_model(m1, tool_calls=(tc1, tc2, tc3))
+    base = make_session(user, m1, start_model(m1), model_result)
+
+    req1 = base.calls[m1.call_id].derive(
+        ToolCallRequestEvent(session_id="session", name="read", arguments={"i": 1}),
+        point="result",
+        key="tc-1",
+    )
+    req2 = base.calls[m1.call_id].derive(
+        ToolCallRequestEvent(session_id="session", name="read", arguments={"i": 2}),
+        point="result",
+        key="tc-2",
+    )
+    req3 = base.calls[m1.call_id].derive(
+        ToolCallRequestEvent(session_id="session", name="read", arguments={"i": 3}),
+        point="result",
+        key="tc-3",
+    )
+    res1 = ToolResultEvent(
+        session_id="session", call_id=req1.call_id, result="one", received_at=receipt_time
+    )
+    res2 = ToolResultEvent(
+        session_id="session", call_id=req2.call_id, result="two", received_at=receipt_time
+    )
+    res3 = ToolResultEvent(
+        session_id="session", call_id=req3.call_id, result="three", received_at=receipt_time
+    )
+    mid_ext = ExternalInputEvent(
+        session_id="session", source="webhook", name="note", value={"mid": True}
+    )
+    m2 = ModelCallRequestEvent(session_id="session")
+
+    session = base.accept(
+        req1,
+        req2,
+        req3,
+        CallStartedEvent(session_id="session", call_id=req1.call_id, result_spec=ToolResultSpec()),
+        CallStartedEvent(session_id="session", call_id=req2.call_id, result_spec=ToolResultSpec()),
+        CallStartedEvent(session_id="session", call_id=req3.call_id, result_spec=ToolResultSpec()),
+        res3,
+        mid_ext,
+        res1,
+        res2,
+        m2,
+    )
+    prepared = prepare_model_input(m2, session, ())
+    assert prepared.events == (
+        user,
+        model_result,
+        req1,
+        res1,
+        req2,
+        res2,
+        req3,
+        res3,
+        mid_ext,
+    )

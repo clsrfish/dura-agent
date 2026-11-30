@@ -15,12 +15,12 @@ endif
 :Read ""RuntimeStore.pending_inputs(session_id)"";\napply processing decisions and acknowledge ordinary inputs atomically;\ntheir facts are already in Session history, never append them twice;
 :Keep Report-carrying Input events for ""SessionExecution._advance(session, call)"";
 ' @contract-end
-' @contract selection RUN-006
-while (""TurnState.operations"" below the limit in ""Session.config""\nor ""TurnState.inflight_call_id"" is not null?) is (yes)
-  :Reuse ""call.request"" from ""Session.calls"" at ""TurnState.inflight_call_id"";\notherwise use ""Session.next_request()"";
+' @contract selection RUN-006 RUN-014
+while (""TurnState.operations"" below the limit in ""Session.config""\nor ""TurnState.inflight_call_ids"" is nonempty?) is (yes)
+  :Reuse ""call.request"" from ""Session.calls"" for ""TurnState.inflight_call_ids"";\notherwise materialize eligible sibling Tool Calls from a completed Model Call\nup to remaining turn budget, or select ""Session.next_request()"";
 ' @contract-end
-' @contract suspend DEP-003 RUN-004 RUN-007
-  if (No request, ""call.waiting"", or no interrupted attempt\nand ""SessionExecution._runnable(call)"" is false?) then (yes)
+' @contract suspend DEP-003 RUN-004 RUN-007 RUN-014
+  if (No runnable request or all unfinished Calls are waiting or not runnable\nand ""TurnState.inflight_call_ids"" is empty?) then (yes)
     :""RuntimeStore.mark_idle(session_id)"";\nreturn with unfinished ""Session.calls"" intact;
     stop
   endif
@@ -28,17 +28,18 @@ while (""TurnState.operations"" below the limit in ""Session.config""\nor ""Turn
     SessionExecution._runnable checks budget, retry arrangement and evidence.
     External work needs RuntimeStore.read_response or a due
     deadline in CallStartedEvent.result_spec.
+    An unblocked sibling Tool Call may still run while another sibling waits.
   end note
 ' @contract-end
-' @contract progress RUN-006
-  :""SessionExecution._commit(session, request)"" if not yet accepted;\n""RuntimeStore.begin_operation(call_id)"" reserves the attempt;
-  :progressed := ""SessionExecution._advance(session, call)"";\nuse recorded evidence on re-entry;
+' @contract progress RUN-006 RUN-014
+  :""SessionExecution._commit(session, request)"" if not yet accepted;\n""RuntimeStore.begin_operation(call_id)"" reserves each selected attempt;
+  :Advance a single Call or run runnable sibling Tool Calls concurrently\nwith ""SessionExecution._advance(session, call)"", serializing Session commits;\nuse recorded evidence on re-entry and join all launched siblings before continuing;
   note right
-    Errors surface to the caller.
-    Interrupted attempts retain their reservation
+    Errors surface to the caller after launched siblings settle.
+    Interrupted attempts retain their reservations in TurnState.inflight_call_ids
     and any recorded execution evidence.
   end note
-  :""RuntimeStore.finish_operation(call_id)"";\nreload ""Session.replay(history)"" and ""RuntimeStore.read_turn(session_id)"";
+  :""RuntimeStore.finish_operation(call_id)"" for each settled Call;\nreload ""Session.replay(history)"" and ""RuntimeStore.read_turn(session_id)"";
 ' @contract-end
 ' @contract stalled RUN-003
   if (progressed = false?) then (yes)

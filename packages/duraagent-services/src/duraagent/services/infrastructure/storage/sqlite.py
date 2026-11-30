@@ -17,6 +17,7 @@ from duraagent.harness.domain import (
     ResumeRequestedEvent,
     Session,
     SessionCreatedEvent,
+    ToolCall,
     ToolCallRequestEvent,
     ToolReportedEvent,
     ToolResponse,
@@ -88,6 +89,13 @@ CREATE TABLE IF NOT EXISTS executions (
     result TEXT,
     received_at TEXT,
     PRIMARY KEY (session_id, call_id)
+);
+CREATE TABLE IF NOT EXISTS inflight_calls (
+    session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    call_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    PRIMARY KEY (session_id, call_id),
+    UNIQUE (session_id, position)
 );
 """
 
@@ -238,21 +246,50 @@ class SqliteStore:
             )
 
     @staticmethod
+    def _sibling_tool_source(session: Session, call_id: str) -> str | None:
+        call = session.calls.get(call_id)
+        if not isinstance(call, ToolCall):
+            return None
+        origin = call.request.origin
+        if origin is None or (origin.status, origin.point) != ("completed", "result"):
+            return None
+        return origin.call_id
+
+    @staticmethod
+    def _sync_inflight_head(connection: sqlite3.Connection, session_id: str) -> str | None:
+        head = connection.execute(
+            "SELECT call_id FROM inflight_calls WHERE session_id=? ORDER BY position LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        call_id = head["call_id"] if head is not None else None
+        connection.execute(
+            "UPDATE sessions SET inflight_call_id=? WHERE session_id=?",
+            (call_id, session_id),
+        )
+        return call_id
+
+    @staticmethod
     def _turn(connection: sqlite3.Connection, session_id: str) -> TurnState | None:
         row = connection.execute(
             "SELECT turn_id, operations, inflight_call_id, exhausted "
             "FROM sessions WHERE session_id=?",
             (session_id,),
         ).fetchone()
-        return (
-            TurnState(
-                turn_id=row["turn_id"],
-                operations=row["operations"],
-                inflight_call_id=row["inflight_call_id"],
-                exhausted=bool(row["exhausted"]),
-            )
-            if row is not None and row["turn_id"] is not None
-            else None
+        if row is None or row["turn_id"] is None:
+            return None
+        inflight_rows = connection.execute(
+            "SELECT call_id FROM inflight_calls WHERE session_id=? ORDER BY position",
+            (session_id,),
+        ).fetchall()
+        inflight_ids = tuple(item["call_id"] for item in inflight_rows)
+        if not inflight_ids and row["inflight_call_id"] is not None:
+            inflight_ids = (row["inflight_call_id"],)
+        return TurnState(
+            turn_id=row["turn_id"],
+            operations=row["operations"],
+            inflight_call_id=inflight_ids[0] if inflight_ids else None,
+            inflight_call_ids=inflight_ids,
+            exhausted=bool(row["exhausted"]),
         )
 
     async def read_turn(self, *, session_id: str) -> TurnState | None:
@@ -268,12 +305,13 @@ class SqliteStore:
             turn = self._turn(connection, session_id)
             fresh = (
                 turn is not None
-                and turn.inflight_call_id is None
+                and not turn.inflight_call_ids
                 and (turn.exhausted or (row is not None and row["idle"]))
                 and bool(self._pending_inputs(connection, session_id))
             )
             if turn is None or fresh:
                 turn = TurnState(turn_id=new_id())
+                connection.execute("DELETE FROM inflight_calls WHERE session_id=?", (session_id,))
                 connection.execute(
                     "UPDATE sessions SET turn_id=?, operations=0, inflight_call_id=NULL, "
                     "exhausted=0, idle=0 WHERE session_id=?",
@@ -306,28 +344,54 @@ class SqliteStore:
                     call.retry is None or self.now() < call.retry.retry_at
                 ):
                     raise ValueError("A failed attempt requires a due retry arrangement")
-            if turn.inflight_call_id is not None:
-                if turn.inflight_call_id != call_id:
-                    raise ValueError("Recover the current advancement before starting another")
+            if call_id in turn.inflight_call_ids:
                 return
+            if turn.inflight_call_ids:
+                source = self._sibling_tool_source(session, call_id)
+                if source is None or any(
+                    self._sibling_tool_source(session, existing_id) != source
+                    for existing_id in turn.inflight_call_ids
+                ):
+                    raise ValueError("Recover the current advancement before starting another")
             if turn.operations >= session.config.max_operations_per_run:
                 raise ValueError("The turn budget is exhausted")
+            position = connection.execute(
+                "SELECT COALESCE(MAX(position), -1)+1 FROM inflight_calls WHERE session_id=?",
+                (session_id,),
+            ).fetchone()[0]
             connection.execute(
-                "UPDATE sessions SET operations=operations+1, inflight_call_id=?, idle=0 "
-                "WHERE session_id=?",
-                (call_id, session_id),
+                "INSERT INTO inflight_calls(session_id, call_id, position) VALUES (?, ?, ?)",
+                (session_id, call_id, position),
             )
+            connection.execute(
+                "UPDATE sessions SET operations=operations+1, idle=0 WHERE session_id=?",
+                (session_id,),
+            )
+            self._sync_inflight_head(connection, session_id)
             self._ready(connection, session_id, True)
 
     async def finish_operation(self, *, session_id: str, owner: str, call_id: str) -> None:
         with self._transaction() as connection:
             self._fence(connection, session_id, owner)
             turn = self._turn(connection, session_id)
-            if turn is None or turn.inflight_call_id not in {None, call_id}:
+            if turn is None:
                 raise ValueError("Advancement does not match the durable turn")
-            connection.execute(
-                "UPDATE sessions SET inflight_call_id=NULL WHERE session_id=?", (session_id,)
-            )
+            if call_id in turn.inflight_call_ids:
+                connection.execute(
+                    "DELETE FROM inflight_calls WHERE session_id=? AND call_id=?",
+                    (session_id, call_id),
+                )
+                self._sync_inflight_head(connection, session_id)
+                return
+            if not turn.inflight_call_ids:
+                return
+            session = self._session(connection, session_id)
+            source = self._sibling_tool_source(session, call_id)
+            if source is None or any(
+                self._sibling_tool_source(session, existing_id) != source
+                for existing_id in turn.inflight_call_ids
+            ):
+                raise ValueError("Advancement does not match the durable turn")
 
     async def mark_idle(self, *, session_id: str, owner: str) -> None:
         with self._transaction() as connection:
@@ -692,30 +756,39 @@ class SqliteStore:
                 )
             turn = self._turn(connection, session_id)
             if turn is not None:
-                if any(
-                    (
-                        isinstance(event, FinalResultEvent | CallAttemptFailedEvent)
-                        and event.call_id == turn.inflight_call_id
+                cleared = {
+                    inflight_id
+                    for inflight_id in turn.inflight_call_ids
+                    if any(
+                        (
+                            isinstance(event, FinalResultEvent | CallAttemptFailedEvent)
+                            and event.call_id == inflight_id
+                        )
+                        or (
+                            isinstance(event, CallRequestEvent)
+                            and event.origin is not None
+                            and event.origin.status != "completed"
+                            and event.origin.call_id == inflight_id
+                        )
+                        for event in events
                     )
-                    or (
-                        isinstance(event, CallRequestEvent)
-                        and event.origin is not None
-                        and event.origin.status != "completed"
-                        and event.origin.call_id == turn.inflight_call_id
-                    )
-                    for event in events
-                ):
-                    connection.execute(
-                        "UPDATE sessions SET inflight_call_id=NULL WHERE session_id=?",
-                        (session_id,),
-                    )
+                }
+                if cleared:
+                    for inflight_id in cleared:
+                        connection.execute(
+                            "DELETE FROM inflight_calls WHERE session_id=? AND call_id=?",
+                            (session_id, inflight_id),
+                        )
+                    self._sync_inflight_head(connection, session_id)
+                    turn = self._turn(connection, session_id)
                 for event in events:
                     if isinstance(event, TurnLimitReachedEvent):
                         if (
-                            event.turn_id != turn.turn_id
+                            turn is None
+                            or event.turn_id != turn.turn_id
                             or event.operations != turn.operations
                             or event.limit != session.config.max_operations_per_run
-                            or turn.inflight_call_id is not None
+                            or bool(turn.inflight_call_ids)
                             or turn.exhausted
                         ):
                             raise ValueError("Limit notification disagrees with durable turn")

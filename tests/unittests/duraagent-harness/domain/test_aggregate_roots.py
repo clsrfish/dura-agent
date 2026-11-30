@@ -2026,3 +2026,151 @@ def test_external_input_during_active_call_defers_quiescence_until_served(
         finish_model(followup, content="Observed deploy"),
     )
     assert settled.quiescent and settled.calls == {}
+
+
+@pytest.mark.contract
+@pytest.mark.requirement("RUN-014", "SES-003", "SES-005")
+@pytest.mark.diagram(
+    "harness/execution/session-execution.activity:selection",
+    "harness/execution/session-execution.activity:progress",
+)
+def test_concurrent_sibling_tool_calls_replay_and_join_before_next_model_call(
+    make_session, start_model, finish_model, receipt_time
+):
+    """Given sibling tools completing out of order, then replay matches sequential join."""
+    model_req = ModelCallRequestEvent(session_id="session")
+    tc1 = ModelToolCall(tool_call_id="tc-1", name="read", arguments={"path": "a"})
+    tc2 = ModelToolCall(tool_call_id="tc-2", name="read", arguments={"path": "b"})
+    base = make_session(
+        UserInputEvent(session_id="session", content="Read both"),
+        model_req,
+        start_model(model_req),
+        finish_model(model_req, tool_calls=(tc1, tc2)),
+    )
+    req1 = base.calls[model_req.call_id].derive(
+        ToolCallRequestEvent(session_id="session", name="read", arguments={"path": "a"}),
+        point="result",
+        key="tc-1",
+    )
+    req2 = base.calls[model_req.call_id].derive(
+        ToolCallRequestEvent(session_id="session", name="read", arguments={"path": "b"}),
+        point="result",
+        key="tc-2",
+    )
+    start1 = CallStartedEvent(
+        session_id="session", call_id=req1.call_id, result_spec=ToolResultSpec()
+    )
+    start2 = CallStartedEvent(
+        session_id="session", call_id=req2.call_id, result_spec=ToolResultSpec()
+    )
+    res1 = ToolResultEvent(
+        session_id="session",
+        call_id=req1.call_id,
+        outcome="failed",
+        result="missing",
+        received_at=receipt_time,
+    )
+    res2 = ToolResultEvent(
+        session_id="session",
+        call_id=req2.call_id,
+        outcome="succeeded",
+        result="B",
+        received_at=receipt_time,
+    )
+
+    # Interleaved concurrent history: both accepted and started, tc-2 finishes before tc-1.
+    partial = base.accept(req1, req2, start1, start2, res2)
+    assert partial.calls[req2.call_id].finished
+    assert not partial.calls[req1.call_id].finished
+    with pytest.raises(ValueError):
+        partial.accept(ModelCallRequestEvent(session_id="session"))
+
+    concurrent = partial.accept(res1)
+    next_model = concurrent.next_request()
+    assert isinstance(next_model, ModelCallRequestEvent) and next_model.origin is None
+    replayed_concurrent = Session.replay(decode_event(encode_event(e)) for e in concurrent.history)
+    assert replayed_concurrent.history == concurrent.history
+    assert replayed_concurrent.calls[req1.call_id].result is not None
+    assert replayed_concurrent.calls[req1.call_id].result.outcome == "failed"
+    assert replayed_concurrent.calls[req2.call_id].result is not None
+    assert replayed_concurrent.calls[req2.call_id].result.outcome == "succeeded"
+
+    # Legacy sequential history still replays cleanly and yields the same settled join state.
+    sequential = base.accept(req1, start1, res1, req2, start2, res2)
+    replayed_sequential = Session.replay(decode_event(encode_event(e)) for e in sequential.history)
+    assert replayed_sequential.history == sequential.history
+    assert isinstance(replayed_sequential.next_request(), ModelCallRequestEvent)
+    assert len(replayed_sequential.calls) == len(replayed_concurrent.calls)
+
+
+@pytest.mark.contract
+@pytest.mark.requirement("RUN-014", "DEP-002", "SES-003")
+@pytest.mark.diagram("harness/execution/session-execution.activity:suspend")
+def test_sibling_tool_call_await_does_not_block_other_sibling_replay(
+    make_session, start_model, finish_model, receipt_time
+):
+    """Given one sibling awaiting a derived call, then another sibling can settle independently."""
+    binding = SessionBinding(
+        interceptors=(
+            InterceptorBinding(hook="tool_call", id="approval", version="1", phases=("before",)),
+        )
+    )
+    model_req = ModelCallRequestEvent(session_id="session")
+    tc1 = ModelToolCall(tool_call_id="tc-1", name="write", arguments={"path": "a"})
+    tc2 = ModelToolCall(tool_call_id="tc-2", name="read", arguments={"path": "b"})
+    base = make_session(
+        UserInputEvent(session_id="session", content="Write and read"),
+        model_req,
+        start_model(model_req),
+        finish_model(model_req, tool_calls=(tc1, tc2)),
+        binding=binding,
+    )
+    req1 = base.calls[model_req.call_id].derive(
+        ToolCallRequestEvent(session_id="session", name="write", arguments={"path": "a"}),
+        point="result",
+        key="tc-1",
+    )
+    req2 = base.calls[model_req.call_id].derive(
+        ToolCallRequestEvent(session_id="session", name="read", arguments={"path": "b"}),
+        point="result",
+        key="tc-2",
+    )
+    accepted = base.accept(req1, req2)
+    inquiry = accepted.calls[req1.call_id].derive(
+        ToolCallRequestEvent(session_id="session", name="inquire", arguments={"prompt": "ok?"}),
+        point="approval",
+        key="approve-1",
+    )
+    mid = accepted.accept(
+        inquiry,
+        CallStartedEvent(
+            session_id="session", call_id=inquiry.call_id, result_spec=ToolResultSpec()
+        ),
+        CallStartedEvent(session_id="session", call_id=req2.call_id, result_spec=ToolResultSpec()),
+        ToolResultEvent(
+            session_id="session", call_id=req2.call_id, result="B", received_at=receipt_time
+        ),
+    )
+    assert mid.calls[req1.call_id].waiting
+    assert mid.calls[req2.call_id].finished
+    with pytest.raises(ValueError):
+        mid.accept(ModelCallRequestEvent(session_id="session"))
+
+    settled = mid.accept(
+        ToolResultEvent(
+            session_id="session",
+            call_id=inquiry.call_id,
+            result="approved",
+            received_at=receipt_time,
+        ),
+        CallStartedEvent(session_id="session", call_id=req1.call_id, result_spec=ToolResultSpec()),
+        ToolResultEvent(
+            session_id="session",
+            call_id=req1.call_id,
+            result="written",
+            received_at=receipt_time,
+        ),
+    )
+    replayed = Session.replay(decode_event(encode_event(e)) for e in settled.history)
+    assert replayed.history == settled.history
+    assert isinstance(replayed.next_request(), ModelCallRequestEvent)

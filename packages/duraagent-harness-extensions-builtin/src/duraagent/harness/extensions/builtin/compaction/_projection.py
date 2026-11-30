@@ -112,8 +112,8 @@ def has_compaction_for_call(session: Session, call_id: str) -> bool:
 def conversation_events_before(
     session: Session, request: ModelCallRequestEvent
 ) -> tuple[ConversationEvent, ...]:
-    """Extract raw conversation events preceding `request` (matching harness semantics)."""
-    events: list[ConversationEvent] = []
+    """Extract conversation events preceding `request` (matching harness canonical order)."""
+    raw: list[ConversationEvent] = []
     for event in session.history:
         if event.event_id == request.event_id:
             break
@@ -121,8 +121,54 @@ def conversation_events_before(
             isinstance(event, ModelResultEvent | ToolCallRequestEvent | ToolResultEvent)
             and session.call_recipient(event.call_id) is None
         ):
-            events.append(event)
-    return tuple(events)
+            raw.append(event)
+    ordered: list[ConversationEvent] = []
+    index = 0
+    total = len(raw)
+    while index < total:
+        event = raw[index]
+        if not isinstance(event, ModelResultEvent) or not event.tool_calls:
+            ordered.append(event)
+            index += 1
+            continue
+        ordered.append(event)
+        expected_keys = [(event.call_id, tool.tool_call_id) for tool in event.tool_calls]
+        pending = set(expected_keys)
+        requests_by_key: dict[tuple[str, str], ToolCallRequestEvent] = {}
+        key_by_call_id: dict[str, tuple[str, str]] = {}
+        results_by_key: dict[tuple[str, str], ToolResultEvent] = {}
+        deferred_inputs: list[UserInputEvent | ExternalInputEvent] = []
+        cursor = index + 1
+        while cursor < total and pending:
+            item = raw[cursor]
+            if isinstance(item, ToolCallRequestEvent) and item.origin is not None:
+                key = (item.origin.call_id, item.origin.key)
+                if key in pending and key not in requests_by_key:
+                    requests_by_key[key] = item
+                    key_by_call_id[item.call_id] = key
+                    cursor += 1
+                    continue
+            elif isinstance(item, ToolResultEvent):
+                key = key_by_call_id.get(item.call_id)
+                if key is not None and key in pending:
+                    results_by_key[key] = item
+                    pending.discard(key)
+                    cursor += 1
+                    continue
+            elif isinstance(item, UserInputEvent | ExternalInputEvent):
+                deferred_inputs.append(item)
+                cursor += 1
+                continue
+            break
+        if pending:
+            ordered.extend(raw[index + 1 : cursor])
+        else:
+            for key in expected_keys:
+                ordered.append(requests_by_key[key])
+                ordered.append(results_by_key[key])
+            ordered.extend(deferred_inputs)
+        index = cursor
+    return tuple(ordered)
 
 
 def slice_after_event(

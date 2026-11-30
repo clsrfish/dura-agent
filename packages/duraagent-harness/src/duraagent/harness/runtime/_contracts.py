@@ -183,7 +183,17 @@ class TurnState:
     turn_id: str
     operations: int = 0
     inflight_call_id: str | None = None
+    inflight_call_ids: tuple[str, ...] = ()
     exhausted: bool = False
+
+    def __post_init__(self) -> None:
+        if self.inflight_call_ids:
+            ids = tuple(dict.fromkeys(self.inflight_call_ids))
+            object.__setattr__(self, "inflight_call_ids", ids)
+            if self.inflight_call_id is None:
+                object.__setattr__(self, "inflight_call_id", ids[0])
+        elif self.inflight_call_id is not None:
+            object.__setattr__(self, "inflight_call_ids", (self.inflight_call_id,))
 
 
 @dataclass(frozen=True, kw_only=True)
