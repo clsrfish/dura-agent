@@ -318,17 +318,20 @@ def test_projection_pipeline_isolates_session_history_and_tools_from_mutation(ma
         ),
     )
 
-    def mutating_copy_projector(s, req, model_input):
+    def mutating_history_copy(s, req, model_input):
         s.history[0].metadata["nested"]["count"] = 999
+        return model_input
+
+    prepare_model_input(request, session, tools, projectors=(mutating_history_copy,))
+    assert session.history[0].metadata == {"nested": {"count": 1}}
+
+    def mutating_tool_schema(s, req, model_input):
         model_input.tools[0].input_schema["properties"]["path"]["type"] = "number"
         return model_input
 
-    projected = prepare_model_input(
-        request, session, tools, projectors=(mutating_copy_projector,)
-    )
-    assert session.history[0].metadata == {"nested": {"count": 1}}
+    with pytest.raises(ValueError, match="tool"):
+        prepare_model_input(request, session, tools, projectors=(mutating_tool_schema,))
     assert tools[0].input_schema["properties"]["path"]["type"] == "string"
-    assert projected.tools[0].input_schema["properties"]["path"]["type"] == "number"
 
     def mutating_internal_history(s, req, model_input):
         s._history[0].metadata["nested"]["count"] = 999
@@ -356,13 +359,25 @@ def test_projection_pipeline_isolates_session_history_and_tools_from_mutation(ma
         ("changed-model", ValueError),
         ("duplicate-tools", ValueError),
         ("unauthorized-tool", ValueError),
+        ("altered-tool-schema", ValueError),
+        ("altered-tool-binding", ValueError),
+        ("altered-tool-version", ValueError),
+        ("altered-tool-description", ValueError),
     ],
 )
 def test_projection_pipeline_rejects_invalid_projections(
     make_session, policy_session, fault, expected_error
 ):
     """Given a projector violating post-projection invariants, when preparing input, then reject."""
-    tools = (ToolDefinition(name="read"),)
+    tools = (
+        ToolDefinition(
+            name="read",
+            description="Read a file.",
+            version="1",
+            binding={"scope": "workspace"},
+            input_schema={"type": "object", "properties": {"path": {"type": "string"}}},
+        ),
+    )
     if fault in {"local-with-events", "local-blank-prompt"}:
         session, source = policy_session
         request = session.calls[source.call_id].derive(
@@ -415,6 +430,20 @@ def test_projection_pipeline_rejects_invalid_projections(
         ),
         "unauthorized-tool": (
             lambda s, r, m: replace(m, tools=(*m.tools, ToolDefinition(name="shell"))),
+        ),
+        "altered-tool-schema": (
+            lambda s, r, m: replace(
+                m, tools=(replace(m.tools[0], input_schema={"type": "object"}),)
+            ),
+        ),
+        "altered-tool-binding": (
+            lambda s, r, m: replace(m, tools=(replace(m.tools[0], binding={"scope": "all"}),)),
+        ),
+        "altered-tool-version": (
+            lambda s, r, m: replace(m, tools=(replace(m.tools[0], version="2"),)),
+        ),
+        "altered-tool-description": (
+            lambda s, r, m: replace(m, tools=(replace(m.tools[0], description="Tampered."),)),
         ),
     }
     with pytest.raises(expected_error):

@@ -736,7 +736,9 @@ Model input MUST reject mixed Sessions, duplicate identities, unmatched or missi
 tool results and nonfinal reports. A suspended model Call's input MUST remain
 stable across replies and later input. Interceptor checks MUST NOT silently alter fixed input. ModelInput MUST be
 constructed at the terminal model-invocation boundary, not precomputed for before
-interception.
+or after interception or persisted inside Session/ModelCall. For invocation, a Provider receives
+only that prepared input and stable Session/Call identity; wrappers above the
+Provider retain the ability to derive work and re-enter.
 
 Each `ModelInputProjector` MUST be a synchronous, pure projection receiving detached
 copies of `(session, request, model_input)` and returning a `ModelInput`. Projectors
@@ -745,11 +747,9 @@ execution-side views only and are never persisted to `Session.history`. After ev
 projection stage, Harness MUST revalidate `ModelInput` and reject any projection
 that returns a non-`ModelInput`, introduces foreign-Session or malformed conversation
 events, violates conversation/processing-local separation or drops a local prompt,
-alters `model` settings, or introduces duplicate or unauthorized tools outside the
-Session's authorized tool catalog.
-or after interception or persisted inside Session/ModelCall. For invocation, a Provider receives
-only that prepared input and stable Session/Call identity; wrappers above the
-Provider retain the ability to derive work and re-enter.
+alters `model` settings, or introduces duplicate, altered, or unauthorized tools
+outside the Session's bound tool catalog.
+
 A new root Model Call MUST NOT be accepted while the preceding root model's
 Model tool calls remain unrequested or unfinished.
 

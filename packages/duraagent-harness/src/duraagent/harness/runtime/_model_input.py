@@ -134,7 +134,8 @@ def prepare_model_input(
     )
     if not projectors:
         return base
-    allowed_tools = {tool.name for tool in base.tools}
+    allowed_tools = {tool.name: tool for tool in base.tools}
+    baseline_history = session.history
     current = base
     for projector in projectors:
         if not callable(projector):
@@ -143,7 +144,7 @@ def prepare_model_input(
         request_copy = deepcopy(request)
         current_copy = deepcopy(current)
         projected = projector(session_copy, request_copy, current_copy)
-        if not json_equal(session_copy.history, session.history) or not json_equal(
+        if not json_equal(session_copy.history, baseline_history) or not json_equal(
             request_copy, request
         ):
             raise ValueError("ModelInput projector must not mutate Session history or request")
@@ -161,7 +162,10 @@ def prepare_model_input(
             raise ValueError("Conversation input must not set a processing-local prompt")
         if projected.model != base.model:
             raise ValueError("ModelInput projector must not change Session model settings")
-        if not {tool.name for tool in projected.tools} <= allowed_tools:
-            raise ValueError("ModelInput projector introduced an unauthorized tool")
+        if any(
+            tool.name not in allowed_tools or not json_equal(tool, allowed_tools[tool.name])
+            for tool in projected.tools
+        ):
+            raise ValueError("ModelInput projector introduced or altered an unauthorized tool")
         current = projected
     return current
