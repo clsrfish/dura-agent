@@ -243,16 +243,16 @@ async def test_interrupted_tool_effect_recovers_from_evidence_without_domain_con
         invocations.append(call_id)
         return await call_next()
 
-    async def write(arguments, *, session_id, call_id):
+    async def write(arguments, context):
         history = await store.read_history(session_id="session")
         assert isinstance(history[-1].event, CallStartedEvent)
-        assert call_id == invocations[-1]
-        if call_id not in external_results:
+        assert context.call_id == invocations[-1]
+        if context.call_id not in external_results:
             effects.append(arguments.value)
-            external_results[call_id] = 7
+            external_results[context.call_id] = 7
             if not result_recorded:
                 raise asyncio.CancelledError
-        return external_results[call_id]
+        return external_results[context.call_id]
 
     extensions = (
         tool_extension(handler=write),
@@ -337,7 +337,7 @@ async def test_operation_bound_splits_an_interaction_without_losing_work(make_ru
 
     effects = []
 
-    async def write(arguments, *, session_id, call_id):
+    async def write(arguments, context):
         effects.append(arguments.value)
         return 7
 
@@ -651,7 +651,7 @@ async def test_recovery_distinguishes_unstarted_work_from_a_started_external_cal
     effects = []
     gate = Gate()
 
-    async def write(arguments, *, session_id, call_id):
+    async def write(arguments, context):
         effects.append(arguments.value)
         return 7
 
@@ -742,7 +742,7 @@ async def test_execution_derivation_survives_restart_without_restarting_or_reaut
     call_ids = []
     gate = Gate()
 
-    async def write(arguments, *, session_id, call_id):
+    async def write(arguments, context):
         effects.append(arguments.value)
         return 7
 
@@ -826,7 +826,7 @@ async def test_wrapper_failure_cannot_discard_known_effect_evidence(make_runtime
     """Given known output, when wrapping corrupts or fails, then restart reuses that output."""
     effects = []
 
-    async def write(arguments, *, session_id, call_id):
+    async def write(arguments, context):
         effects.append(arguments.value)
         return {"values": [7]} if nested else 7
 
@@ -882,7 +882,7 @@ async def test_invalid_local_result_is_a_definitive_execution_failure(make_runti
     """Given invalid local output, when recovered, then preserve failure without repeating work."""
     effects = []
 
-    async def write(arguments, *, session_id, call_id):
+    async def write(arguments, context):
         effects.append(arguments.value)
         return "not an integer"
 
@@ -918,7 +918,7 @@ async def test_local_durable_report_time_survives_interrupted_delivery(
             await super().complete_tool_call(**kwargs)
             raise asyncio.CancelledError
 
-    async def write(arguments, *, session_id, call_id):
+    async def write(arguments, context):
         effects.append(arguments.value)
         storage_clock.current = expires if late else expires - timedelta(seconds=1)
         return 7
@@ -955,13 +955,13 @@ async def test_completed_derivation_resumes_the_same_idempotent_execution_after_
     visits = []
     external_results = {}
 
-    async def write(arguments, *, session_id, call_id):
-        assert call_id == visits[-1]
-        if call_id not in external_results:
+    async def write(arguments, context):
+        assert context.call_id == visits[-1]
+        if context.call_id not in external_results:
             effects.append(arguments.value)
-            external_results[call_id] = 7
+            external_results[context.call_id] = 7
             raise asyncio.CancelledError
-        return external_results[call_id]
+        return external_results[context.call_id]
 
     async def inspect_first(session, call_id, point, call_next):
         visits.append(call_id)
@@ -1016,7 +1016,7 @@ async def test_receipt_arriving_after_a_read_miss_prevents_expiry_or_execution(
     expires = storage_clock.current + timedelta(seconds=10)
     effects = []
 
-    async def write(arguments, *, session_id, call_id):
+    async def write(arguments, context):
         effects.append(arguments.value)
         return 7
 
@@ -1128,7 +1128,7 @@ async def test_concurrent_receipt_does_not_hide_a_consumer_exception(make_runtim
     """Given a report, when consumption raises, then expose the error and retain evidence."""
     visits = []
 
-    async def broken(arguments, *, session_id, call_id):
+    async def broken(arguments, context):
         visits.append(arguments.value)
         session = await runtime.restore(session_id="session")
         call = session.active_call
@@ -1350,8 +1350,8 @@ async def test_derivation_persistence_error_does_not_finalize_source(
 
     effects = []
 
-    async def write(arguments, *, session_id, call_id):
-        effects.append(call_id)
+    async def write(arguments, context):
+        effects.append(context.call_id)
         return 7
 
     provider = MockModelProvider(
@@ -1505,8 +1505,8 @@ async def test_report_admitted_inside_wrapper_prevents_terminal_invocation(
     effects = []
     visits = []
 
-    async def write(arguments, *, session_id, call_id):
-        effects.append((session_id, call_id))
+    async def write(arguments, context):
+        effects.append((context.session_id, context.call_id))
         raise TimeoutError("initial tool interruption")
 
     async def report_first(session, call_id, point, call_next):
@@ -1622,7 +1622,7 @@ async def test_definitive_wrapper_failure_without_output_is_a_failed_attempt(
             )
         raise ValueError("invalid execution wrapper")
 
-    async def unexpected(arguments, *, session_id, call_id):
+    async def unexpected(arguments, context):
         raise AssertionError("The terminal handler must not execute")
 
     contribution = CallContributions(wrappers=(broken,))
@@ -1685,8 +1685,8 @@ async def test_terminal_boundary_failure_is_not_an_executor_failure(
     visits = []
     effects = []
 
-    async def write(arguments, *, session_id, call_id):
-        effects.append(call_id)
+    async def write(arguments, context):
+        effects.append(context.call_id)
         return 7
 
     async def interrupt(session, call_id, point, call_next):
@@ -1760,8 +1760,8 @@ async def test_report_admission_respects_previously_recorded_tool_output(
 
     effects = []
 
-    async def write(arguments, *, session_id, call_id):
-        effects.append(call_id)
+    async def write(arguments, context):
+        effects.append(context.call_id)
         return 7
 
     received_at = storage_clock.current
@@ -1808,9 +1808,11 @@ async def test_conflicting_local_output_cannot_poison_an_admitted_tool_report(ma
     """Given a report, when local output conflicts, then reject it and recover the report."""
     effects = []
 
-    async def write(arguments, *, session_id, call_id):
-        effects.append(call_id)
-        await runtime.submit_tool_result(session_id=session_id, call_id=call_id, result=7)
+    async def write(arguments, context):
+        effects.append(context.call_id)
+        await runtime.submit_tool_result(
+            session_id=context.session_id, call_id=context.call_id, result=7
+        )
         return 8
 
     runtime, store = await make_runtime(
@@ -1894,7 +1896,7 @@ async def test_before_overrides_after_await_and_report_transforms_recover_across
                 )
             return Continue(report=replace(report, result=report.result + 1))
 
-    async def write(arguments, *, session_id, call_id):
+    async def write(arguments, context):
         tool_runs.append(arguments.value)
         return len(arguments.value)
 
@@ -2069,12 +2071,12 @@ async def test_retry_policy_exception_retains_concurrent_receipt(make_runtime, k
 
     tool_calls = 0
 
-    async def broken_tool(arguments, *, session_id, call_id):
+    async def broken_tool(arguments, context):
         nonlocal tool_calls
         tool_calls += 1
         await runtime.submit_tool_result(
-            session_id=session_id,
-            call_id=call_id,
+            session_id=context.session_id,
+            call_id=context.call_id,
             result=42,
         )
         raise RuntimeError("tool failed after concurrent receipt")
@@ -2137,8 +2139,8 @@ async def test_completed_claim_preserves_the_current_advancement_budget(
 
     effects = []
 
-    async def write(arguments, *, session_id, call_id):
-        effects.append(call_id)
+    async def write(arguments, context):
+        effects.append(context.call_id)
         return 8
 
     provider = MockModelProvider([model_result(tool=True), model_result()])

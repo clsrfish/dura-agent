@@ -175,8 +175,8 @@ async def test_approval_answers_only_derived_inquiry_after_runtime_service_resta
     class NoArguments:
         pass
 
-    async def harmless(arguments, *, session_id, call_id):
-        effects.append(call_id)
+    async def harmless(arguments, context):
+        effects.append(context.call_id)
         return "effect counted"
 
     extensions = (

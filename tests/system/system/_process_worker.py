@@ -71,15 +71,15 @@ async def main():
                 ),
             )
 
-    async def write(arguments, *, session_id, call_id):
+    async def write(arguments, context):
         journal = root / "effects.jsonl"
         previous = (
             [json.loads(line) for line in journal.read_text().splitlines()]
             if journal.exists()
             else []
         )
-        if not any(item["call_id"] == call_id for item in previous):
-            record("effects.jsonl", {"call_id": call_id, "value": arguments.value})
+        if not any(item["call_id"] == context.call_id for item in previous):
+            record("effects.jsonl", {"call_id": context.call_id, "value": arguments.value})
             barrier("effect-applied")
         return 7
 

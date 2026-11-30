@@ -30,9 +30,9 @@ async def waiting(tmp_path, monkeypatch):
     effects = []
     add = local_tools.add
 
-    async def counted_add(arguments, *, session_id, call_id):
+    async def counted_add(arguments, context):
         effects.append((arguments.left, arguments.right))
-        return await add(arguments, session_id=session_id, call_id=call_id)
+        return await add(arguments, context)
 
     monkeypatch.setattr(local_tools, "add", counted_add)
     store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))

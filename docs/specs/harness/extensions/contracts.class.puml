@@ -27,6 +27,8 @@ class Extension <<bundle>> {
   tool_call: CallContributions
   run: tuple[Wrapper, ...]
   event_commit: tuple[Wrapper, ...]
+  {field} start: LifecycleHook?
+  {field} stop: LifecycleHook?
   bind_to_session: bool
 }
 class Composition {
@@ -52,8 +54,29 @@ class SessionBinding <<execution requirements>> {
 class BoundTool {
   definition: ToolDefinition
   arguments_type: type[T]
-  handler: Callable[[T, session_id, call_id], Awaitable[Json]]?
+  handler: ToolHandler[T]?
   prepare: Callable[[T], Awaitable[ToolResultSpec]]?
+}
+class ToolHandler <<protocol>> {
+  __call__(arguments: T, context: ToolContext): Awaitable[Json]
+}
+class ToolContext <<read-only snapshot>> {
+  session_id: str
+  call_id: str
+  session_metadata: Mapping[str, Json]
+  session_config: SessionChoices
+  cancelled: asyncio.Event
+  is_cancelled: bool
+  runtime: ToolRuntimeHandle?
+}
+class ToolRuntimeHandle <<protocol>> {
+  create_session(session_id, metadata?, config?, extension_config?, exist_ok?): Session
+  submit_message(session_id, content, event_id?): Admission
+  submit_event(event: Event): Admission
+  wait_idle(session_id): void
+  inspect(session_id): Session
+}
+class LifecycleHook <<callable type alias>> {
 }
 class BoundProvider {
   provider_id: str
@@ -184,6 +207,27 @@ note right of RetryPolicy
   Ordered synchronous classifiers: (session, call_id, error, now) -> RetryDecision | None.
   First non-None RetryDecision wins; fallback is ConnectionError | TimeoutError.
   Invalid return or exception fails the Call definitively.
+end note
+' @contract-end
+
+' @contract lifecycle EXT-011
+Extension "1" o-- "0..2" LifecycleHook : optional host-managed start / stop
+note right of LifecycleHook
+  Runtime.start() invokes start() on Runtime.composition.extensions in declaration order
+  and rolls back already-started extensions in reverse order on startup failure.
+  Runtime.close() drains workers and stops started extensions in reverse order (best-effort).
+  Not invoked on transient per-Session reconstructions; not a durable Session binding point.
+end note
+' @contract-end
+
+' @contract tool-context EXT-012
+BoundTool "1" o-- "0..1" ToolHandler : local execution
+ToolHandler ..> ToolContext : receives frozen read-only context
+ToolContext "1" o-- "0..1" ToolRuntimeHandle : controlled sub-session handle
+note right of ToolContext
+  Deeply read-only session_metadata, immutable session_config,
+  per-invocation cancellation Event and optional ToolRuntimeHandle.
+  Never exposes mutable Session internals, RuntimeStore or Runtime lifecycle controls.
 end note
 ' @contract-end
 

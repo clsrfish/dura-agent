@@ -290,8 +290,8 @@ def register_combined_provider(registry: ExtensionRegistry):
 
 
 async def application(location, effects):
-    async def record(arguments, *, session_id, call_id):
-        record_invocation(effects, session_id=session_id, call_id=call_id)
+    async def record(arguments, context):
+        record_invocation(effects, session_id=context.session_id, call_id=context.call_id)
         return "effect recorded"
 
     extension = Extension(

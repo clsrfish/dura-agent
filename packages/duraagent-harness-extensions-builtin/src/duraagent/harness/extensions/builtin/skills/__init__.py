@@ -12,6 +12,7 @@ from duraagent.harness.extensions.api import (
     Extension,
     ExtensionRegistry,
     ExtensionSpec,
+    ToolContext,
     ToolDefinition,
 )
 from duraagent.harness.runtime import ModelInput, SessionBindingError
@@ -91,7 +92,7 @@ def skills(config: SkillsConfig | None = None) -> Extension:
             raise SessionBindingError("Bound skill sources changed; create a new Session")
         return current, content
 
-    async def load(arguments: _LoadArguments, *, session_id: str, call_id: str) -> Json:
+    async def load(arguments: _LoadArguments, context: ToolContext) -> Json:
         name = skill_name(arguments.name)
         if settings.pin_snapshot and name not in names:
             raise ValueError(f"Skill is not selected: {name}")
@@ -115,7 +116,7 @@ def skills(config: SkillsConfig | None = None) -> Extension:
             "resources": resources,
         }
 
-    async def read(arguments: _ResourceArguments, *, session_id: str, call_id: str) -> Json:
+    async def read(arguments: _ResourceArguments, context: ToolContext) -> Json:
         name = skill_name(arguments.name)
         if settings.pin_snapshot and name not in names:
             raise ValueError(f"Skill is not selected: {name}")

@@ -7,6 +7,7 @@ from duraagent.harness.extensions.api import (
     Extension,
     ExtensionRegistry,
     ExtensionSpec,
+    ToolContext,
     ToolDefinition,
 )
 
@@ -27,7 +28,7 @@ def register(registry: ExtensionRegistry) -> ExtensionSpec:
     return ExtensionSpec(id="test-local-tools", version="1")
 
 
-async def add(arguments: AddArguments, *, session_id: str, call_id: str) -> int:
+async def add(arguments: AddArguments, context: ToolContext) -> int:
     return arguments.left + arguments.right
 
 

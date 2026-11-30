@@ -41,7 +41,7 @@ async def test_runtime_keeps_tool_execution_and_recovery_ownership(
     calls, responses = completion
     effects = []
 
-    async def add(arguments, *, session_id, call_id):
+    async def add(arguments, context):
         effects.append(arguments.value)
         return arguments.value + 1
 
