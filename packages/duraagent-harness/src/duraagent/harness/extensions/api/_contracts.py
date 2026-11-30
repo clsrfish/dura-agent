@@ -9,6 +9,8 @@ from duraagent.harness.domain._validation import Json, finite_json, nonblank
 from duraagent.harness.domain.value_objects import ToolDefinition, ToolResultSpec
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from duraagent.harness.domain import ModelCallRequestEvent, Session
     from duraagent.harness.runtime._contracts import (
         Decision,
@@ -17,6 +19,7 @@ if TYPE_CHECKING:
         InvocationResult,
         Provider,
         Report,
+        RetryDecision,
     )
     from duraagent.harness.runtime._model_input import ModelInput
 
@@ -35,6 +38,7 @@ class Interceptor(Protocol):
 type Wrapper = Callable[..., Awaitable[object]]
 type InvocationObserver = Callable[[InvocationContext], Callable[[InvocationResult], None]]
 type ModelInputProjector = Callable[[Session, ModelCallRequestEvent, ModelInput], ModelInput]
+type RetryPolicy = Callable[[Session, str, Exception, datetime], RetryDecision | None]
 
 
 class ToolHandler[T](Protocol):
@@ -94,12 +98,16 @@ class CallContributions:
     interceptors: tuple[Interceptor, ...] = ()
     wrappers: tuple[Wrapper, ...] = ()
     invocation: tuple[InvocationObserver, ...] = ()
+    retry_policies: tuple[RetryPolicy, ...] = ()
 
     def __post_init__(self):
         if any(not callable(wrapper) for wrapper in self.wrappers):
             raise TypeError("Invocation wrappers must be callable")
         if any(not callable(observer) for observer in self.invocation):
             raise TypeError("Invocation observers must be callable")
+        if any(not callable(policy) for policy in self.retry_policies):
+            raise TypeError("Retry policies must be callable")
+        object.__setattr__(self, "retry_policies", tuple(self.retry_policies))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -142,6 +150,8 @@ class Extension:
             or self.tool_call.wrappers
             or self.model_call.invocation
             or self.tool_call.invocation
+            or self.model_call.retry_policies
+            or self.tool_call.retry_policies
             or self.run
             or self.event_commit
         ):

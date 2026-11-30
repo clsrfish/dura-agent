@@ -120,8 +120,8 @@ class ModelCall:
         elif isinstance(event, CallStartedEvent):
             if self.start is not None:
                 raise ValueError("A Call can only start once")
-            if event.result_spec is not None:
-                raise ValueError("Model execution cannot carry Tool result constraints")
+            if event.result_spec is not None or event.arguments is not None:
+                raise ValueError("Model execution cannot carry Tool start constraints")
         elif isinstance(event, FinalResultEvent):
             if not isinstance(event, ModelResultEvent):
                 raise ValueError("Result has the wrong Call family")
@@ -217,6 +217,8 @@ class ToolCall:
                 raise ValueError("A Call can only start once")
             if event.result_spec is None:
                 raise ValueError("Tool execution requires a result specification")
+            if event.model is not None:
+                raise ValueError("Tool execution cannot carry Model settings")
             return
         if not isinstance(event, FinalResultEvent):
             raise ValueError("Unknown Call transition")

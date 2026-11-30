@@ -11,6 +11,7 @@ from .entities import ModelCall, ToolCall
 from .events import (
     CallAttemptFailedEvent,
     CallEvent,
+    CallReportTransformedEvent,
     CallRequestEvent,
     CallRetryScheduledEvent,
     CallStartedEvent,
@@ -50,6 +51,7 @@ _RECORDS = (
     ModelResultEvent,
     ToolResultEvent,
     ContributedEvent,
+    CallReportTransformedEvent,
     ModelReportedEvent,
     ToolReportedEvent,
     CallAttemptFailedEvent,
@@ -294,6 +296,25 @@ class Session:
                 if isinstance(event, ContributedEvent):
                     if call.finished or event.hook != f"{call.request.kind}_call":
                         raise ValueError("Contribution has no open owning Call at its hook")
+                elif isinstance(event, CallReportTransformedEvent):
+                    if (
+                        call.finished
+                        or call.start is None
+                        or event.hook != f"{call.request.kind}_call"
+                    ):
+                        raise ValueError(
+                            "Report transformation requires an open started Call at its hook"
+                        )
+                    if call.waiting:
+                        raise ValueError("Derived work has not completed")
+                    rule = self.binding.interceptor(event.hook, event.origin_id)
+                    if "after" not in rule.phases or rule.version != event.origin_version:
+                        raise ValueError(
+                            "Report transformation origin is not a bound after interceptor"
+                        )
+                    if isinstance(event.report, ModelResponse) != isinstance(call, ModelCall):
+                        raise ValueError("Transformed report has the wrong Call family")
+                    call._check_transition(event.report.final_result())
                 else:
                     if call.waiting and not isinstance(
                         event, CallAttemptFailedEvent | CallRetryScheduledEvent
@@ -410,7 +431,10 @@ class Session:
             if "before" not in rule.phases:
                 raise ValueError("Derivation point is not bound before execution")
         elif origin.status == "executing":
-            if origin.point not in self.binding.execution_points(f"{source.request.kind}_call"):
+            hook = f"{source.request.kind}_call"
+            if origin.point not in self.binding.execution_points(
+                hook
+            ) and origin.point not in self.binding.after_points(hook):
                 raise ValueError("Unknown execution processing point")
         else:
             if origin.point != "result" or not isinstance(request, ToolCallRequestEvent):

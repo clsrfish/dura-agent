@@ -99,9 +99,9 @@ else (no)
   endif
 ' @contract-end
 ' @contract retry EVT-004 EVT-005 RUN-013
-  if (Known recoverable invocation failure?) then (yes)
-    :Commit CallAttemptFailedEvent without a Final result;\nexpose the failure and preserve the original request/start;
-    :If retry is decided, commit CallRetryScheduledEvent;\nwait for due time and recheck reports, budget and authority before retry;
+  if (Classified recoverable invocation failure via RetryPolicy or default fallback?) then (yes)
+    :Commit CallAttemptFailedEvent without a Final result;\natomically include CallRetryScheduledEvent when RetryDecision supplies retry_at;\nexpose the failure and preserve the original request/start;
+    :Wait for due time and recheck reports, budget and authority before retry;
     stop
   endif
 ' @contract-end
@@ -119,15 +119,19 @@ else (no)
   :""RuntimeStore.stage_result(report)"" records the report Event once\nwith pending disposition and readiness;\nreload the committed version containing the received fact;
 endif
 ' @contract-end
-' @contract after EXT-009 RUN-002 RUN-004
-:Enter ""SessionExecution._finalize(session, call, staged)"";\n""Interceptor.intercept(session, call_id, point, report)"" receives\n""StagedResult.response"" separately; ""ExecutionPoint.phase"" = after;\nCall result is still absent;
+' @contract after EXT-009 RUN-002 RUN-004 DEP-003
+:Enter ""SessionExecution._finalize(session, call, staged)"";\n""Interceptor.intercept(session, call_id, point, report)"" receives\n""StagedResult.response"" (or prior transformed report); ""ExecutionPoint.phase"" = after;\nCall result is still absent;
+if (After interceptor returns derived requests?) then (yes)
+  :""SessionExecution._commit(session, derived_requests_and_contributions)"";\nretain ""StagedResult.response"" without finalizing; re-enter finalization when derived Calls complete;
+  stop
+endif
 if (After processing or commitment fails?) then (yes)
   :Preserve ""StagedResult.response"" and expose the error;\n""SessionExecution._advance(session, call)"" must reuse recorded evidence;
   stop
 endif
 ' @contract-end
 ' @contract final EXT-009 RUN-002 DEP-003
-:""SessionExecution._commit(session, contributions_and_final, result_id)""\nvalidates with ""Session.accept(events)"" and atomically acknowledges ""StagedResult.result_id"";
+:""SessionExecution._commit(session, transformations_contributions_and_final, result_id)""\nvalidates with ""Session.accept(events)"" and atomically acknowledges ""StagedResult.result_id"";
 :""call.recipient"" determines local result access\nor the Session conversation;
 ' @contract-end
 ' @contract observe SES-004

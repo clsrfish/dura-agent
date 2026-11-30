@@ -77,3 +77,33 @@ def test_model_input_projectors_bind_in_declaration_order():
     assert all(item.required for item in composed.binding.extensions)
     reordered = runtime(second, first).composition
     assert not composed.binding.matches(reordered.binding)
+
+
+@pytest.mark.contract
+@pytest.mark.requirement("EXT-002", "EXT-003", "RUN-013")
+@pytest.mark.mechanism("RetryPolicy", "CallContributions", "Composition")
+@pytest.mark.diagram(
+    "harness/extensions/contracts.class:retry",
+    "harness/extensions/contracts.class:binding",
+)
+def test_retry_policies_compose_in_declaration_order_and_bind_as_non_deriving_points():
+    """Given retry policy contributions, compose them in order and allow safe additive evolution."""
+    from duraagent.harness.extensions.api import CallContributions
+
+    first = Extension(
+        id="retry-a",
+        version="1",
+        model_call=CallContributions(retry_policies=(lambda s, c, e, n: None,)),
+    )
+    second = Extension(
+        id="retry-b",
+        version="1",
+        model_call=CallContributions(retry_policies=(lambda s, c, e, n: None,)),
+        tool_call=CallContributions(retry_policies=(lambda s, c, e, n: None,)),
+    )
+    composed = runtime(first, second).composition
+    assert len(composed.retry_policies["model_call"]) == 2
+    assert len(composed.retry_policies["tool_call"]) == 1
+    assert composed.binding.extensions[0].points == ("model_call:retry:0",)
+    assert composed.binding.extensions[1].points == ("model_call:retry:0", "tool_call:retry:0")
+    assert runtime(first).composition.binding.matches(composed.binding)

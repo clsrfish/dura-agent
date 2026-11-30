@@ -1,12 +1,19 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol
 from urllib.parse import quote, unquote
 
 from duraagent.harness.domain import ToolResponse
-from duraagent.harness.domain._validation import Json, nonblank
+from duraagent.harness.domain._validation import (
+    Json,
+    aware_time,
+    finite_json,
+    nonblank,
+    revalidated,
+)
 from duraagent.harness.domain.events import (
     CallRequestEvent,
     Event,
@@ -16,7 +23,7 @@ from duraagent.harness.domain.events import (
 )
 from duraagent.harness.domain.repositories import HistoryEntry
 from duraagent.harness.domain.value_objects import ModelResponse as ModelResponse
-from duraagent.harness.domain.value_objects import ToolDefinition
+from duraagent.harness.domain.value_objects import ModelSettings, ToolDefinition
 
 from ._model_input import ModelInput
 
@@ -30,6 +37,43 @@ class SessionConfigurationError(ValueError):
 @dataclass(frozen=True, kw_only=True)
 class Continue:
     events: tuple[Event, ...] = ()
+    model: ModelSettings | None = None
+    arguments: dict[str, Json] | None = None
+    report: Report | None = None
+
+    def __post_init__(self):
+        if self.model is not None:
+            if not isinstance(self.model, ModelSettings):
+                raise ValueError("Model override must be ModelSettings")
+            object.__setattr__(self, "model", revalidated(self.model))
+        if self.arguments is not None:
+            if not isinstance(self.arguments, dict):
+                raise ValueError("Tool argument overrides must be a JSON object")
+            finite_json(self.arguments)
+            object.__setattr__(self, "arguments", deepcopy(self.arguments))
+        if self.report is not None:
+            if not isinstance(self.report, ModelResponse | ToolResponse):
+                raise ValueError("Report override must be a ModelResponse or ToolResponse")
+            object.__setattr__(self, "report", revalidated(self.report))
+
+
+@dataclass(frozen=True, kw_only=True)
+class RetryDecision:
+    retryable: bool
+    retry_at: datetime | None = None
+    reason: str | None = None
+
+    def __post_init__(self):
+        if type(self.retryable) is not bool:
+            raise ValueError("Retry decision retryable flag must be a boolean")
+        if self.retry_at is not None:
+            if not self.retryable:
+                raise ValueError("Non-retryable failure cannot schedule retry_at")
+            if not isinstance(self.retry_at, datetime):
+                raise ValueError("Retry requires an aware timestamp")
+            aware_time(self.retry_at)
+        if self.reason is not None:
+            nonblank(self.reason, "retry reason")
 
 
 @dataclass(frozen=True, kw_only=True)

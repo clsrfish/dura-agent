@@ -1829,6 +1829,213 @@ async def test_conflicting_local_output_cannot_poison_an_admitted_tool_report(ma
     assert settled.quiescent and len(effects) == 1
 
 
+@pytest.mark.requirement("EXT-008", "EXT-009", "DEP-002", "DEP-003", "SES-004")
+@pytest.mark.diagram(
+    "harness/execution/call-execution.activity:before",
+    "harness/execution/call-execution.activity:after",
+)
+async def test_before_overrides_after_await_and_report_transforms_recover_across_restart(
+    make_runtime, make_store, store_proxy
+):
+    """Given before overrides and after Await + transform, restarts preserve exact durable state."""
+    from duraagent.harness.domain import (
+        CallReportTransformedEvent,
+        ResumeRequestedEvent,
+        Session,
+    )
+    from duraagent.harness.runtime import Await
+
+    before_model_runs = 0
+    before_tool_runs = 0
+    tool_runs = []
+
+    class BeforeModel:
+        id = "route"
+        version = "1"
+        phases = ("before",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def intercept(self, session, call_id, point, *, report=None):
+            nonlocal before_model_runs
+            before_model_runs += 1
+            return Continue(model=replace(MOCK_MODEL, reasoning_effort="high"))
+
+    class ToolHooks:
+        id = "tool-hooks"
+        version = "1"
+        phases = ("before", "after")
+
+        @property
+        def binding(self):
+            return {}
+
+        async def intercept(self, session, call_id, point, *, report=None):
+            nonlocal before_tool_runs
+            if point.phase == "before":
+                before_tool_runs += 1
+                return Continue(arguments={"value": "sanitized"})
+            received = session.call(call_id).received(point.point)
+            if not received:
+                return Await(
+                    calls=(
+                        session.derive_call(
+                            call_id,
+                            ModelCallRequestEvent(
+                                session_id=session.session_id,
+                                prompt=f"audit:{report.result}",
+                            ),
+                            point=point.point,
+                            key="audit",
+                        ),
+                    )
+                )
+            return Continue(report=replace(report, result=report.result + 1))
+
+    async def write(arguments, *, session_id, call_id):
+        tool_runs.append(arguments.value)
+        return len(arguments.value)
+
+    class CrashAfterFirstStart(store_proxy):
+        crashed = False
+
+        async def append(self, **kwargs):
+            await self.store.append(**kwargs)
+            if not self.crashed and any(
+                isinstance(event, CallStartedEvent) for event in kwargs["events"]
+            ):
+                self.crashed = True
+                raise asyncio.CancelledError
+
+    store = CrashAfterFirstStart(make_store())
+    extensions = (
+        tool_extension(handler=write),
+        Extension(
+            id="hooks",
+            version="1",
+            model_call=CallContributions(interceptors=(BeforeModel(),)),
+            tool_call=CallContributions(interceptors=(ToolHooks(),)),
+        ),
+    )
+    provider = MockModelProvider([model_result(tool=True), model_result(), model_result()])
+    first, _ = await make_runtime(
+        provider,
+        store=store,
+        extensions=extensions,
+        config=SessionChoices(model=MOCK_MODEL, max_operations_per_run=1),
+    )
+    await first.submit_message(session_id="session", content="Work")
+    with pytest.raises(asyncio.CancelledError):
+        await first.run(session_id="session")
+    assert before_model_runs == 1 and len(provider.requests) == 0
+
+    # Restart across every remaining single-operation turn with a fresh Runtime instance.
+    for _ in range(8):
+        restarted, _ = await make_runtime(
+            provider,
+            store=store.store,
+            extensions=extensions,
+            config=SessionChoices(model=MOCK_MODEL, max_operations_per_run=1),
+        )
+        session = await restarted.restore(session_id="session")
+        if session.quiescent:
+            break
+        await restarted.submit_event(ResumeRequestedEvent(session_id="session"))
+        await restarted.run(session_id="session")
+
+    settled = await restarted.restore(session_id="session")
+    assert settled.quiescent
+    # First model call did not re-run before after crash; 3 total model calls = 3 before runs.
+    assert before_model_runs == 3
+    assert before_tool_runs == 1
+    assert tool_runs == ["sanitized"]
+    assert provider.requests[0].model == replace(MOCK_MODEL, reasoning_effort="high")
+    transforms = [
+        event for event in settled.history if isinstance(event, CallReportTransformedEvent)
+    ]
+    assert len(transforms) == 1 and transforms[0].report.result == 10
+    tool_result = next(event for event in settled.history if isinstance(event, ToolResultEvent))
+    assert tool_result.result == 10
+    assert Session.replay(settled.history).history == settled.history
+
+
+@pytest.mark.requirement("RUN-013", "EVT-004", "EVT-005", "SES-004")
+@pytest.mark.mechanism("RetryPolicy", "RetryDecision")
+@pytest.mark.diagram(
+    "harness/execution/call-execution.activity:retry",
+    "harness/extensions/contracts.class:retry",
+)
+async def test_retry_policy_scheduled_backoff_survives_restart_without_rerunning_before(
+    make_runtime, make_store, storage_clock
+):
+    """Given a RetryPolicy backoff, a fresh Runtime honors retry_at without rerunning before."""
+    from duraagent.harness.domain import CallRetryScheduledEvent, Session
+    from duraagent.harness.runtime import RetryDecision
+
+    class ServiceUnavailableError(RuntimeError):
+        pass
+
+    before_runs = 0
+
+    class CountBefore:
+        id = "count-before"
+        version = "1"
+        phases = ("before",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def intercept(self, session, call_id, point, *, report=None):
+            nonlocal before_runs
+            before_runs += 1
+            return Continue()
+
+    def retry_503(session, call_id, error, now):
+        if isinstance(error, ServiceUnavailableError):
+            return RetryDecision(
+                retryable=True,
+                retry_at=now + timedelta(seconds=15),
+                reason="HTTP 503 backoff",
+            )
+        return None
+
+    store = make_store()
+    extensions = (
+        Extension(
+            id="resilience",
+            version="1",
+            model_call=CallContributions(
+                interceptors=(CountBefore(),),
+                retry_policies=(retry_503,),
+            ),
+        ),
+    )
+    provider = MockModelProvider([ServiceUnavailableError("503"), model_result()])
+    first, _ = await make_runtime(provider, store=store, extensions=extensions)
+    await first.submit_message(session_id="session", content="Work")
+    with pytest.raises(ServiceUnavailableError):
+        await first.run(session_id="session")
+    assert before_runs == 1
+
+    # Fresh Runtime before retry_at does not re-invoke.
+    second, _ = await make_runtime(provider, store=store, extensions=extensions)
+    await second.run(session_id="session")
+    assert len(provider.requests) == 1
+
+    # Advance clock to retry_at and run on fresh Runtime without ResumeRequestedEvent.
+    storage_clock.current += timedelta(seconds=15)
+    await second.run(session_id="session")
+    settled = await second.restore(session_id="session")
+    assert settled.quiescent
+    assert before_runs == 1
+    assert len(provider.requests) == 2
+    assert sum(isinstance(event, CallRetryScheduledEvent) for event in settled.history) == 1
+    assert Session.replay(settled.history).history == settled.history
+
+
 @pytest.mark.requirement("RUN-003", "RUN-006", "RUN-007")
 @pytest.mark.diagram("harness/execution/call-execution.activity:claim")
 @pytest.mark.parametrize("claim_number", [1, 2])

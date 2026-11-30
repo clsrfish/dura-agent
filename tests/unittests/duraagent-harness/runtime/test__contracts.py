@@ -77,3 +77,28 @@ def test_noncanonical_model_selectors_are_rejected_without_discovery(selector):
     """Given a malformed or alternate spelling, when decoded, then reject it rather than alias."""
     with pytest.raises(ValueError):
         parse_model_selector(selector)
+
+
+@pytest.mark.contract
+@pytest.mark.requirement("RUN-013", "EXT-008", "EXT-009")
+@pytest.mark.mechanism("RetryDecision")
+@pytest.mark.diagram("harness/execution/call-execution.activity:retry")
+def test_retry_decision_and_continue_validate_override_values():
+    """Given RetryDecision or Continue overrides, reject malformed timestamps or payloads."""
+    from datetime import UTC, datetime
+
+    from duraagent.harness.domain import ModelSettings
+    from duraagent.harness.runtime import Continue, RetryDecision
+
+    aware = datetime(2026, 1, 1, tzinfo=UTC)
+    assert RetryDecision(retryable=True, retry_at=aware, reason="HTTP 429").retry_at == aware
+    with pytest.raises(ValueError):
+        RetryDecision(retryable=False, retry_at=aware)
+    with pytest.raises(ValueError):
+        RetryDecision(retryable=True, retry_at=aware.replace(tzinfo=None))
+    with pytest.raises(ValueError):
+        RetryDecision(retryable=True, reason="  ")
+    with pytest.raises(ValueError):
+        Continue(arguments={"bad": float("nan")})
+    override = Continue(model=ModelSettings(name="work/vendor/model"), arguments={"a": 1})
+    assert override.model is not None and override.arguments == {"a": 1}

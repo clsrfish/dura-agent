@@ -16,6 +16,7 @@ from ._contracts import (
     Extension,
     InvocationObserver,
     ModelInputProjector,
+    RetryPolicy,
     Wrapper,
 )
 
@@ -37,6 +38,7 @@ class Composition:
         self.wrapper_origins: dict[str, tuple[str, str]] = {}
         self.interceptors = {"model_call": [], "tool_call": []}
         self.observers: dict[str, list[InvocationObserver]] = {"model_call": [], "tool_call": []}
+        self.retry_policies: dict[str, list[RetryPolicy]] = {"model_call": [], "tool_call": []}
         self.wrappers: dict[str, list[tuple[str, Wrapper]]] = {
             hook: [] for hook in ("model_call", "tool_call", "run", "event_commit")
         }
@@ -72,6 +74,7 @@ class Composition:
             for hook in ("model_call", "tool_call"):
                 contribution = getattr(extension, hook)
                 self.observers[hook].extend(contribution.invocation)
+                self.retry_policies[hook].extend(contribution.retry_policies)
                 for interceptor in contribution.interceptors:
                     if not callable(getattr(interceptor, "intercept", None)):
                         raise TypeError("Interceptors must provide a callable intercept operation")
@@ -91,6 +94,8 @@ class Composition:
                 for index in range(len(contribution.wrappers)):
                     point = f"{hook}:wrap:{index}"
                     points.append(point)
+                for index in range(len(contribution.retry_policies)):
+                    points.append(f"{hook}:retry:{index}")
             self.model_input_projectors.extend(extension.model_input)
             points.extend(f"model_input:{index}" for index in range(len(extension.model_input)))
             self.wrappers["run"].extend(("run", wrapper) for wrapper in extension.run)

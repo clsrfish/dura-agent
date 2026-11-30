@@ -2,6 +2,7 @@ from .aggregate_roots import Session
 from .entities import ModelCall, ToolCall
 from .events import (
     CallAttemptFailedEvent,
+    CallReportTransformedEvent,
     CallRetryScheduledEvent,
     CallStartedEvent,
     ContributedEvent,
@@ -32,6 +33,7 @@ from .value_objects import (
 __all__ = [
     "CallAttemptFailedEvent",
     "CallOrigin",
+    "CallReportTransformedEvent",
     "CallRetryScheduledEvent",
     "CallStartedEvent",
     "ContributedEvent",

@@ -14,6 +14,7 @@ from ._contracts import (
     ExtensionSpec,
     InvocationObserver,
     ModelInputProjector,
+    RetryPolicy,
 )
 from ._registry import ExtensionConfigurationError, ExtensionRegistry, typed_value
 
@@ -30,6 +31,7 @@ __all__ = [
     "Json",
     "ModelInputProjector",
     "ProviderBinding",
+    "RetryPolicy",
     "SessionBinding",
     "ToolDefinition",
     "typed_value",

@@ -13,6 +13,7 @@ from .value_objects import (
     CallOrigin,
     ModelResponse,
     ModelResponseMetadata,
+    ModelSettings,
     ModelToolCall,
     SessionBinding,
     SessionChoices,
@@ -130,12 +131,22 @@ class ToolCallRequestEvent(CallRequestEvent):
 @dataclass(frozen=True, kw_only=True)
 class CallStartedEvent(CallEvent):
     result_spec: ToolResultSpec | None = None
+    model: ModelSettings | None = None
+    arguments: dict[str, Json] | None = None
 
     def __post_init__(self):
         super().__post_init__()
         if self.result_spec is not None and not isinstance(self.result_spec, ToolResultSpec):
             raise ValueError("Tool execution requires a result specification")
+        if self.model is not None and not isinstance(self.model, ModelSettings):
+            raise ValueError("Model execution override requires ModelSettings")
+        if self.arguments is not None:
+            if not isinstance(self.arguments, dict):
+                raise ValueError("Tool argument overrides must be a JSON object")
+            finite_json(self.arguments)
         object.__setattr__(self, "result_spec", deepcopy(self.result_spec))
+        object.__setattr__(self, "model", deepcopy(self.model))
+        object.__setattr__(self, "arguments", deepcopy(self.arguments))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -233,6 +244,29 @@ class ContributedEvent(CallEvent):
             raise ValueError("Invalid contribution data version")
         finite_json(self.value)
         object.__setattr__(self, "value", deepcopy(self.value))
+
+
+@dataclass(frozen=True, kw_only=True)
+class CallReportTransformedEvent(CallEvent):
+    origin_id: str
+    origin_version: str
+    hook: str
+    phase: str = "after"
+    report: ModelResponse | ToolResponse
+
+    def __post_init__(self):
+        super().__post_init__()
+        for name in ("origin_id", "origin_version"):
+            nonblank(getattr(self, name), name)
+        if self.hook not in {"model_call", "tool_call"} or self.phase != "after":
+            raise ValueError("Invalid report transformation point")
+        if not isinstance(self.report, ModelResponse | ToolResponse):
+            raise ValueError("Transformed report must be a ModelResponse or ToolResponse")
+        if (self.hook == "model_call") != isinstance(self.report, ModelResponse):
+            raise ValueError("Transformed report family must match its hook")
+        if (self.report.session_id, self.report.call_id) != (self.session_id, self.call_id):
+            raise ValueError("Transformed report belongs to another Call")
+        object.__setattr__(self, "report", deepcopy(self.report))
 
 
 @dataclass(frozen=True, kw_only=True)

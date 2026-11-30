@@ -626,7 +626,9 @@ definition of work equality. Different sources or processing points may reuse ke
 The source position MUST remain immutable after acceptance.
 
 Before processing points identify bound interceptors; execution points identify
-bound execution handlers/wrappers. The `result` point on a completed Model Call
+bound execution handlers/wrappers; after processing points (`after:<id>`) identify
+bound after interceptors while the source Call is still executing with a staged
+report. The `result` point on a completed Model Call
 uses the original Model tool call identity as its local key. One point may derive
 multiple Calls. The same mechanism MUST support Model-to-Model, Model-to-Tool,
 Tool-to-Model and Tool-to-Tool work; no inquiry-specific dispatch rule is allowed.
@@ -642,7 +644,10 @@ execution or completion of the source.
 
 Before resumption MUST re-evaluate the ordered before chain with processing-point
 local results. Execution resumption MUST keep the original Call identity and accepted
-start and MUST NOT re-run before interceptors. Results MUST NOT leak to unrelated
+start and MUST NOT re-run before interceptors. When an after interceptor derives work
+against a staged report, completion of those derived Calls MUST re-enter finalization
+using the retained staged report without re-invoking the executor or re-running before
+interception. Results MUST NOT leak to unrelated
 processing points or the conversation. Completed-result derivations MUST NOT
 block or reopen their source; the result recipient advances subsequent work.
 
@@ -739,7 +744,10 @@ tool catalog.
 
 Model input MUST reject mixed Sessions, duplicate identities, unmatched or missing
 tool results and nonfinal reports. A suspended model Call's input MUST remain
-stable across replies and later input. Interceptor checks MUST NOT silently alter fixed input. ModelInput MUST be
+stable across replies and later input. When a before interceptor durably overrides
+model settings on `CallStartedEvent`, `ModelInput.model` MUST reflect that accepted
+override rather than re-evaluating before policy; otherwise it uses `Session.config.model`.
+Interceptor checks MUST NOT silently alter fixed input. ModelInput MUST be
 constructed at the terminal model-invocation boundary, not precomputed for before
 or after interception or persisted inside Session/ModelCall. For invocation, a Provider receives
 only that prepared input and stable Session/Call identity; wrappers above the
@@ -834,6 +842,7 @@ marker alongside the separate extension interface vocabulary.
 | StagedResult | Durable definitive Report paired with the input acknowledgement handle consumed by final commitment. | RUN-002 |
 | Report | Model output or a Tool response supplied to result processing; distinct from an accepted Final result. | RUN-002 |
 | ExecutionPoint | Execution-bound identity, version, hook, phase and position supplied with a Session version and Call identity. Carries no copied request, start, result, derived Calls or ModelInput. | EXT-004, EXT-005 |
+| RetryDecision | Execution-side classification of an invocation failure (`retryable`, optional `retry_at`, optional `reason`) returned by a `RetryPolicy`. | RUN-013 |
 | ToolExecutions | Port for claiming local Tool execution and retaining its definitive outcome across interruption. | RUN-003 |
 | ToolExecution | Durable claim or completed effect evidence, including the original receipt time; not the Call's domain status. | RUN-003 |
 
@@ -1032,8 +1041,16 @@ Idle/active/absent are runtime observations, never new Session or Call statuses.
 ### RUN-013 — Visible failures and recoverable retry
 
 A known model/tool invocation failure MUST be recorded as CallAttemptFailedEvent
-before it is exposed as recoverable work. Recoverable transport failure retains
-the accepted start and request, not a definitive failed result. Definitive failure
+before it is exposed as recoverable work. Extensions MAY contribute ordered
+`RetryPolicy` callables on `CallContributions.retry_policies` to classify an
+invocation exception into a `RetryDecision` (`retryable`, optional `retry_at` and
+optional `reason`), or return `None` to defer to the next policy; when no policy
+claims the exception, Harness falls back to treating `ConnectionError | TimeoutError`
+as retryable without scheduling `retry_at`. A policy that raises or returns an
+unsupported value fails the Call definitively. Recoverable failures retain
+the accepted start and request, not a definitive failed result; when `RetryDecision`
+supplies `retry_at`, Harness MUST atomically commit `CallRetryScheduledEvent`
+(referencing that `CallAttemptFailedEvent`) alongside the failure fact. Definitive failure
 also records the appropriate Final result and any required causal closure.
 If an admitted report supersedes that failed Final result, the observed failure
 fact MUST still be retained; selecting a report does not erase an invocation error.
@@ -1082,7 +1099,8 @@ path and the extension identity/version recorded in Session bindings.
 | Extension factory | Constructs a contribution bundle from validated configuration; must return the selected identity and version. | EXT-001 |
 | Extension | An assembly-time bundle of providers, tools, model-input projectors, interception and invocation contributions; has no Session state or execution lifecycle of its own. | EXT-002, EXT-003 |
 | ModelInputProjector | Synchronous pure projection hook transforming a detached ModelInput from accepted Session facts and request boundary without mutating persisted history. | EXT-002, MOD-001, MOD-002 |
-| CallContributions | Ordered interceptors, execution wrappers and terminal observers for model or tool work. | EXT-002, EXT-004, EXT-005, EXT-010 |
+| RetryPolicy | Synchronous error classifier `(session, call_id, error, now)` returning `RetryDecision` or `None` to classify retryability and optional `retry_at`. | EXT-002, RUN-013 |
+| CallContributions | Ordered interceptors, execution wrappers, terminal observers and retry policies for model or tool work. | EXT-002, EXT-004, EXT-005, EXT-010, RUN-013 |
 | BoundTool | Tool definition paired with validated input and an optional local handler; absence of a local handler means external result delivery, not success. | EXT-002 |
 | BoundProvider | A stable configured provider identity and adapter type paired with an implementation of the Provider port. | EXT-002, MOD-003 |
 | ProviderBinding | Accepted provider identity, type and owning required extension identity; the referenced extension requirement owns version and effective configuration. | EXT-003, MOD-003 |
@@ -1134,14 +1152,14 @@ Invocation-scoped resources belong to the concrete provider operation.
 
 An Extension MUST contribute at least one supported capability. Supported points
 are providers, tools, model input projection, model before/after interception, tool before/after interception,
-model invocation wrapping, local tool consumption wrapping, run wrapping,
+model invocation wrapping, local tool consumption wrapping, model/tool retry policies, run wrapping,
 post-commit observation and terminal invocation observation. Composition MUST reject duplicate extension identities,
 provider IDs, tool names and interceptor identities within a hook. Providers MUST
 declare nonblank identity and type and implement callable `models` and `complete`
 operations. The same interceptor identity
 may serve different hooks. Phases MUST be nonempty, unique before/after values.
 Interceptors MUST provide a callable `intercept` operation.
-Model input projectors, call, run and event wrappers MUST be callable. External tools MAY omit a local
+Model input projectors, retry policies, call, run and event wrappers MUST be callable. External tools MAY omit a local
 handler; they still require an execution start and a valid receipt.
 Terminal observers MUST be callable and do not add required execution points.
 
@@ -1216,11 +1234,14 @@ Observation MUST NOT become required execution behavior during restoration.
 Before and after interceptors MUST run in declared order within their hook and
 only in their declared phases. Before execution they obey EXT-008; afterward
 they obey EXT-009. Contributions retain their interceptor origin, distinct from
-the containing bundle identity. Proposed Events and derived requests MUST still
-pass Session ownership, derivation and commitment rules. Interceptors MUST NOT commit results, silently rewrite fixed input or turn a
-received result into a new request for work. Call participants read the same
+the containing bundle identity. Proposed Events, controlled parameter overrides,
+report transformations and derived requests MUST still
+pass Session ownership, derivation and commitment rules. Interceptors MUST NOT commit results
+directly or silently mutate fixed input in place; any permitted override or transformation
+MUST be returned explicitly on `Continue` and recorded as a durable domain fact so replay
+reproduces the exact same state. Call participants read the same
 Session model through `(session, call_id, point)`; after additionally receives
-the unaccepted `report`. No duplicate Call context or Session DTO is supplied.
+the current unaccepted `report`. No duplicate Call context or Session DTO is supplied.
 Execution binds point identity, version and phase; contributions or derivations
 claiming a different point MUST be rejected before persistence.
 
@@ -1274,24 +1295,47 @@ bindings, user configuration or exported telemetry.
 
 ### EXT-008 — Before-execution decisions
 
-Before interceptors may permit progress, derive required Calls or reject work.
+Before interceptors may permit progress, override execution start parameters,
+derive required Calls or reject work.
 Rejection MUST establish failure without executing the Call. Permission alone is
-not an Event. Derived requests carry their source position and require no separate
-wait write. Contributions and rejection results still obey atomic acceptance.
-The ordered chain MUST be reconsidered after derived work completes.
+not an Event. A before interceptor returning `Continue` MAY specify `model`
+(`ModelSettings`, only on `model_call`) or `arguments` (JSON object validated
+against the tool's input schema, only on `tool_call`); `Continue.report` MUST be
+rejected in `before`. When multiple before interceptors override the same field,
+later interceptors in declared order take precedence. Effective overrides MUST be
+recorded durably on `CallStartedEvent` so recovery and replay use the accepted start
+without re-running before interception. Derived requests carry their source position
+and require no separate wait write. Contributions and rejection results still obey
+atomic acceptance. The ordered chain MUST be reconsidered after derived work completes.
 An existing Call start or staged response MUST NOT re-enter before interception.
 A started tool's execution derivations resume its consumer, not a new
 authorization or execution start.
 
-### EXT-009 — Post-execution events
+### EXT-009 — Post-execution decisions
 
-After interceptors may only contribute descriptive Events. They MUST NOT reject,
-wait, alter the report, change another Call or request execution-local work
-retroactively. Only definitive reports enter after interception. Contributions,
-the Final result and acknowledgement of the received report MUST commit atomically.
+After interceptors receive the current unaccepted definitive `report` at bound
+processing point `after:<interceptor.id>` and may permit finalization (`Continue`),
+transform the report (`Continue(report=...)`), contribute descriptive Events, or
+derive follow-up work (`Await`). They MUST NOT reject an already produced result,
+mutate the supplied `report` in place, specify before-only overrides (`model` or
+`arguments`), or change another Call.
+
+When an after interceptor returns `Continue(report=...)`, the replacement report
+MUST belong to the same Call family and owner, carry a definitive outcome, preserve
+any staged tool `received_at` timestamp, and satisfy any accepted tool `result_schema`.
+Each accepted transformation MUST be recorded explicitly as a
+`CallReportTransformedEvent` with the interceptor's bound origin and passed as the
+input `report` to subsequent after interceptors; `CallReportTransformedEvent`,
+contributions, the Final result and acknowledgement of the staged report MUST commit
+atomically.
+
+When an after interceptor returns `Await`, Harness commits its valid contributions
+and derived requests (carrying `status="executing"` and `point="after:<id>"`)
+without finalizing the Call or consuming the staged report. Completion of those
+derived Calls re-enters finalization with the retained staged report and MUST NOT
+repeat the original executor. Only definitive reports enter after interception.
 Interceptor failure MUST preserve the report and expose the failure; recovery
-MUST NOT repeat a known effect or publish a resultless completion. Consuming an
-already accepted result to derive work is distinct from after interception.
+MUST NOT repeat a known effect or publish a resultless completion.
 
 ### EXT-010 — Read-only terminal invocation observation
 
@@ -1547,7 +1591,7 @@ not production contracts. Concrete store selection belongs to
 | duraagent.harness.domain.ModelCall | Session-owned model entity with typed request/result and model-specific validation | harness/domain/model.class:calls |
 | duraagent.harness.domain.ToolCall | Session-owned tool entity validating Call identity, start, finality, result schema and deadline | harness/domain/model.class:calls |
 | duraagent.harness.domain.CallOrigin | Immutable source Call/status/point/key coordinates carried by a derived request | harness/domain/model.class:derivation |
-| duraagent.harness.domain.CallStartedEvent | Shared accepted execution start; Tool starts also fix result constraints | harness/domain/call.state:start |
+| duraagent.harness.domain.CallStartedEvent | Shared accepted execution start; records durable before overrides (`model`/`arguments`) and Tool result constraints | harness/domain/call.state:start |
 | duraagent.harness.domain.SessionRepository | Domain-owned atomic creation and committed-history persistence contract | architecture/layers.component:repository |
 | duraagent.harness.domain.SessionCreatedEvent | Creation Event with choices, binding and metadata | harness/domain/records.class:events |
 | duraagent.harness.domain.UserInputEvent | User-provided conversation Event | harness/domain/records.class:events |
@@ -1563,6 +1607,7 @@ not production contracts. Concrete store selection belongs to
 | duraagent.harness.domain.ModelResultEvent | Definitive model variant of Final result | harness/domain/records.class:final |
 | duraagent.harness.domain.ToolResultEvent | Definitive tool variant of Final result, referencing its accepted Call | harness/domain/records.class:final |
 | duraagent.harness.domain.ContributedEvent | Descriptive extension-owned Event, not a lifecycle command | harness/extensions/contracts.class:interception |
+| duraagent.harness.domain.CallReportTransformedEvent | Durable record of an after-interceptor report transformation before finalization | harness/domain/records.class:process |
 | duraagent.harness.domain.CallAttemptFailedEvent | Known invocation failure without final completion | harness/domain/records.class:process |
 | duraagent.harness.domain.CallRetryScheduledEvent | Durable retry arrangement under the same Call identity | harness/domain/records.class:process |
 | duraagent.harness.runtime.ExecutionPoint | Bound participant metadata without copied domain state | harness/execution/contracts.class:participants |
@@ -1574,6 +1619,7 @@ not production contracts. Concrete store selection belongs to
 | duraagent.harness.runtime.InvocationContext | Model/tool terminal snapshot union | harness/execution/contracts.class:observation |
 | duraagent.harness.extensions.api.InvocationObserver | Read-only synchronous start/finish observation, without a continuation | harness/extensions/contracts.class:terminal-observation |
 | duraagent.harness.extensions.api.ModelInputProjector | Synchronous pure projection hook composing ModelInput at the execution boundary | harness/extensions/contracts.class:projection |
+| duraagent.harness.extensions.api.RetryPolicy | Synchronous invocation-failure classifier returning an optional RetryDecision | harness/extensions/contracts.class:retry |
 | duraagent.harness.runtime.RunContext | One process-local leased invocation identity | harness/extensions/contracts.class:wrapping |
 | duraagent.harness.runtime.ObservationContext | Detached process-local Runtime observation ownership, not durable identity | harness/extensions/contracts.class:observation |
 | duraagent.harness.runtime.current_observation_context | Read the current Runtime observation owner without execution authority | harness/extensions/contracts.class:observation |
@@ -1587,7 +1633,8 @@ not production contracts. Concrete store selection belongs to
 | duraagent.harness.runtime.Provider | Abstract model discovery and prepared-input invocation port | harness/execution/contracts.class:provider |
 | duraagent.harness.runtime.parse_model_selector | Decode only a canonical percent-encoded provider/vendor/model selector, without discovery | harness/execution/contracts.class:catalog |
 | duraagent.harness.runtime.ToolResultSpec | Tool result schema and optional deadline, without a second copy of requested input | harness/execution/call-execution.activity:delivery |
-| duraagent.harness.runtime.Continue | Interceptor permission and proposed contributions | harness/execution/call-execution.activity:before |
+| duraagent.harness.runtime.Continue | Interceptor permission, proposed contributions, and controlled before/after overrides | harness/execution/call-execution.activity:before |
+| duraagent.harness.runtime.RetryDecision | Classified retryability, optional scheduled retry time and optional failure reason | harness/execution/call-execution.activity:retry |
 | duraagent.harness.runtime.Reject | Interceptor rejection and proposed descriptive Events | harness/execution/call-execution.activity:reject |
 | duraagent.harness.runtime.Await | Proposed derived requests; requests themselves establish blocking | harness/execution/call-execution.activity:derive |
 | duraagent.harness.runtime.RunLeaseLostError | Report lost execution authority | harness/runtime/session-activation.sequence:lease |

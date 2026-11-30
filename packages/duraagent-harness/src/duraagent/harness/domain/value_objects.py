@@ -281,6 +281,13 @@ class SessionBinding:
             ),
         )
 
+    def after_points(self, hook: str) -> tuple[str, ...]:
+        return tuple(
+            f"after:{rule.id}"
+            for rule in self.interceptors
+            if rule.hook == hook and "after" in rule.phases
+        )
+
 
 @dataclass(frozen=True, kw_only=True)
 class ToolResultSpec:

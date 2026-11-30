@@ -63,7 +63,7 @@ pytestmark = pytest.mark.contract
     "harness/execution/call-execution.activity:after",
     "harness/extensions/composition.activity:result",
 )
-@pytest.mark.parametrize("violation", ["reject", "derive", "progress-event"])
+@pytest.mark.parametrize("violation", ["reject", "before-override", "progress-event"])
 async def test_after_policy_cannot_retroactively_control_execution(make_runtime, violation):
     """Given output, when after-policy is invalid, then the output remains recoverable."""
     failed_once = False
@@ -77,18 +77,7 @@ async def test_after_policy_cannot_retroactively_control_execution(make_runtime,
             return Reject(reason="Too late")
         if violation == "progress-event":
             return Continue(events=(ModelCallRequestEvent(session_id=session.session_id),))
-        from duraagent.harness.runtime import Await
-
-        return Await(
-            calls=(
-                session.derive_call(
-                    call_id,
-                    ModelCallRequestEvent(session_id=session.session_id, prompt="Too late"),
-                    point=point.point,
-                    key="late",
-                ),
-            )
-        )
+        return Continue(model=replace(MOCK_MODEL, reasoning_effort="high"))
 
     provider = MockModelProvider([response("Original")])
     extension = policy_extension(InterceptorStub(decide, phases=("after",)))
@@ -463,3 +452,374 @@ async def test_profile_tool_choices_change_new_sessions_but_not_restored_session
     assert tuple(tool.name for tool in provider.requests[1].tools) == ("search",)
     with pytest.raises(ValueError):
         runtime(("unavailable",))
+
+
+@pytest.mark.requirement("EXT-004", "EXT-008", "MOD-002", "SES-004")
+@pytest.mark.diagram(
+    "harness/execution/call-execution.activity:before",
+    "harness/extensions/contracts.class:interception",
+)
+async def test_before_interceptor_overrides_model_and_tool_arguments_durably(make_runtime):
+    """Given before overrides, persist them on CallStartedEvent and apply them to execution."""
+    from duraagent.harness.domain import CallStartedEvent, ModelToolCall, Session
+
+    @dataclass
+    class Query:
+        q: str
+
+    seen_args = []
+
+    async def search(args: Query, *, session_id: str, call_id: str):
+        seen_args.append(args.q)
+        return {"hits": [args.q]}
+
+    tool = BoundTool(
+        definition=ToolDefinition(
+            name="search",
+            description="Search",
+            input_schema={"type": "object", "properties": {"q": {"type": "string"}}},
+        ),
+        arguments_type=Query,
+        handler=search,
+    )
+
+    class NamedInterceptor(InterceptorStub):
+        def __init__(self, identity, decide, phases=("before",)):
+            super().__init__(decide, phases=phases)
+            self.id = identity
+
+    first_model = NamedInterceptor(
+        "route-1",
+        lambda s, cid, p, r: Continue(model=replace(MOCK_MODEL, reasoning_effort="low")),
+    )
+    second_model = NamedInterceptor(
+        "route-2",
+        lambda s, cid, p, r: Continue(model=replace(MOCK_MODEL, reasoning_effort="high")),
+    )
+    tool_override = NamedInterceptor(
+        "rewrite-args",
+        lambda s, cid, p, r: Continue(arguments={"q": "sanitized"}),
+    )
+
+    provider = MockModelProvider(
+        [
+            ModelResponse(
+                session_id="template",
+                call_id="template",
+                content="",
+                tool_calls=(
+                    ModelToolCall(tool_call_id="t1", name="search", arguments={"q": "raw"}),
+                ),
+            ),
+            response("Final"),
+        ]
+    )
+    ext = Extension(
+        id="overrides",
+        version="1",
+        tools=(tool,),
+        model_call=CallContributions(interceptors=(first_model, second_model)),
+        tool_call=CallContributions(interceptors=(tool_override,)),
+    )
+    runtime, _ = await make_runtime(provider, extensions=(ext,))
+    await runtime.submit_message(session_id="session", content="Work")
+    await runtime.run(session_id="session")
+    session = await runtime.restore(session_id="session")
+
+    assert provider.requests[0].model == replace(MOCK_MODEL, reasoning_effort="high")
+    assert seen_args == ["sanitized"]
+    starts = [event for event in session.history if isinstance(event, CallStartedEvent)]
+    assert starts[0].model == replace(MOCK_MODEL, reasoning_effort="high")
+    assert starts[1].arguments == {"q": "sanitized"}
+    assert Session.replay(session.history).history == session.history
+
+
+@pytest.mark.requirement("EXT-004", "EXT-009", "SES-004", "RUN-002")
+@pytest.mark.diagram(
+    "harness/execution/call-execution.activity:after",
+    "harness/execution/call-execution.activity:final",
+)
+async def test_after_interceptor_transforms_model_and_tool_reports_durably(make_runtime):
+    """Given after transforms, persist CallReportTransformedEvent and finalize transformed data."""
+    from datetime import UTC, datetime
+
+    from duraagent.harness.domain import (
+        CallReportTransformedEvent,
+        ModelToolCall,
+        Session,
+        ToolResponse,
+        ToolResultEvent,
+    )
+
+    @dataclass
+    class Echo:
+        text: str
+
+    tool = BoundTool(
+        definition=ToolDefinition(
+            name="echo",
+            description="Echo",
+            input_schema={"type": "object", "properties": {"text": {"type": "string"}}},
+        ),
+        arguments_type=Echo,
+        handler=lambda args, *, session_id, call_id: _async_return(f"SECRET:{args.text}"),
+    )
+
+    class NamedInterceptor(InterceptorStub):
+        def __init__(self, identity, decide):
+            super().__init__(decide, phases=("after",))
+            self.id = identity
+
+    redact_tool = NamedInterceptor(
+        "redact-tool",
+        lambda s, cid, p, report: Continue(
+            report=ToolResponse(
+                session_id=report.session_id,
+                call_id=report.call_id,
+                outcome=report.outcome,
+                result=str(report.result).replace("SECRET:", "[REDACTED]:"),
+            )
+        ),
+    )
+    trim_model = NamedInterceptor(
+        "trim-model",
+        lambda s, cid, p, report: (
+            Continue(report=replace(report, content=f"{report.content} [checked]"))
+            if report.content
+            else Continue()
+        ),
+    )
+
+    provider = MockModelProvider(
+        [
+            ModelResponse(
+                session_id="template",
+                call_id="template",
+                content="",
+                tool_calls=(
+                    ModelToolCall(tool_call_id="t1", name="echo", arguments={"text": "hi"}),
+                ),
+            ),
+            response("Answer"),
+        ]
+    )
+    ext = Extension(
+        id="transforms",
+        version="1",
+        tools=(tool,),
+        model_call=CallContributions(interceptors=(trim_model,)),
+        tool_call=CallContributions(interceptors=(redact_tool,)),
+    )
+    runtime, _ = await make_runtime(provider, extensions=(ext,))
+    await runtime.submit_message(session_id="session", content="Work")
+    await runtime.run(session_id="session")
+    session = await runtime.restore(session_id="session")
+
+    transforms = [
+        event for event in session.history if isinstance(event, CallReportTransformedEvent)
+    ]
+    assert len(transforms) == 2
+    assert transforms[0].hook == "tool_call" and transforms[0].report.result == "[REDACTED]:hi"
+    assert transforms[1].hook == "model_call" and transforms[1].report.content == "Answer [checked]"
+    tool_results = [event for event in session.history if isinstance(event, ToolResultEvent)]
+    assert tool_results[0].result == "[REDACTED]:hi"
+    assert session.history[-1].content == "Answer [checked]"
+    assert Session.replay(session.history).history == session.history
+
+    # Changing received_at on a transformed ToolResponse must be rejected, preserving staged output.
+    bad_time = NamedInterceptor(
+        "bad-time",
+        lambda s, cid, p, report: Continue(
+            report=replace(report, received_at=datetime(2000, 1, 1, tzinfo=UTC))
+        ),
+    )
+    bad_provider = MockModelProvider(
+        [
+            ModelResponse(
+                session_id="template",
+                call_id="template",
+                content="",
+                tool_calls=(
+                    ModelToolCall(tool_call_id="t1", name="echo", arguments={"text": "hi"}),
+                ),
+            )
+        ]
+    )
+    bad_runtime, _ = await make_runtime(
+        bad_provider,
+        extensions=(
+            Extension(
+                id="bad",
+                version="1",
+                tools=(tool,),
+                tool_call=CallContributions(interceptors=(bad_time,)),
+            ),
+        ),
+    )
+    await bad_runtime.submit_message(session_id="bad-session", content="Work")
+    with pytest.raises(ValueError, match="receipt time"):
+        await bad_runtime.run(session_id="bad-session")
+
+
+async def _async_return(value):
+    return value
+
+
+@pytest.mark.requirement("EXT-004", "EXT-009", "DEP-002", "DEP-003", "SES-004")
+@pytest.mark.diagram(
+    "harness/execution/call-execution.activity:after",
+    "harness/extensions/composition.activity:result",
+)
+async def test_after_interceptor_can_await_derived_verification_call(make_runtime):
+    """Given an after Await decision, run derived verification without repeating the tool."""
+    from duraagent.harness.domain import ModelToolCall, Session, ToolResultEvent
+    from duraagent.harness.runtime import Await
+
+    @dataclass
+    class Echo:
+        text: str
+
+    tool_invocations = []
+
+    async def echo(args: Echo, *, session_id: str, call_id: str):
+        tool_invocations.append(call_id)
+        return args.text
+
+    tool = BoundTool(
+        definition=ToolDefinition(
+            name="echo",
+            description="Echo",
+            input_schema={"type": "object", "properties": {"text": {"type": "string"}}},
+        ),
+        arguments_type=Echo,
+        handler=echo,
+    )
+
+    def verify_after(session, call_id, point, report):
+        received = session.call(call_id).received(point.point)
+        if not received:
+            return Await(
+                calls=(
+                    session.derive_call(
+                        call_id,
+                        ModelCallRequestEvent(
+                            session_id=session.session_id,
+                            prompt=f"Verify: {report.result}",
+                        ),
+                        point=point.point,
+                        key="verify",
+                    ),
+                )
+            )
+        verdict = received[0].result.content
+        return Continue(report=replace(report, result=f"{report.result} ({verdict})"))
+
+    provider = MockModelProvider(
+        [
+            ModelResponse(
+                session_id="template",
+                call_id="template",
+                content="",
+                tool_calls=(
+                    ModelToolCall(tool_call_id="t1", name="echo", arguments={"text": "payload"}),
+                ),
+            ),
+            response("verified-ok"),
+            response("All done"),
+        ]
+    )
+    ext = Extension(
+        id="verifier",
+        version="1",
+        tools=(tool,),
+        tool_call=CallContributions(
+            interceptors=(InterceptorStub(verify_after, phases=("after",)),)
+        ),
+    )
+    runtime, _ = await make_runtime(provider, extensions=(ext,))
+    await runtime.submit_message(session_id="session", content="Work")
+    await runtime.run(session_id="session")
+    session = await runtime.restore(session_id="session")
+
+    assert len(tool_invocations) == 1
+    tool_results = [event for event in session.history if isinstance(event, ToolResultEvent)]
+    assert len(tool_results) == 1 and tool_results[0].result == "payload (verified-ok)"
+    assert session.history[-1].content == "All done" and session.quiescent
+    assert Session.replay(session.history).history == session.history
+
+
+@pytest.mark.requirement("RUN-013", "EXT-002", "EVT-004", "EVT-005")
+@pytest.mark.mechanism("RetryPolicy", "RetryDecision")
+@pytest.mark.diagram(
+    "harness/execution/call-execution.activity:retry",
+    "harness/extensions/contracts.class:retry",
+)
+async def test_retry_policy_classifies_custom_transient_errors_and_schedules_backoff(
+    make_runtime, storage_clock
+):
+    """Given a RetryPolicy, classify HTTP 429 with backoff and fail definitively after cap."""
+    from datetime import timedelta
+
+    from duraagent.harness.domain import CallAttemptFailedEvent, CallRetryScheduledEvent
+    from duraagent.harness.runtime import RetryDecision
+
+    class RateLimitError(RuntimeError):
+        status_code = 429
+
+    def classify(session, call_id, error, now):
+        if not isinstance(error, RateLimitError):
+            return None
+        attempts = sum(
+            1
+            for event in session.history
+            if isinstance(event, CallAttemptFailedEvent) and event.call_id == call_id
+        )
+        if attempts >= 2:
+            return RetryDecision(retryable=False, reason="rate limit retries exhausted")
+        return RetryDecision(
+            retryable=True,
+            retry_at=now + timedelta(seconds=5),
+            reason="HTTP 429 backoff",
+        )
+
+    provider = MockModelProvider([RateLimitError("429"), response("Recovered")])
+    ext = Extension(
+        id="retry-429",
+        version="1",
+        model_call=CallContributions(retry_policies=(classify,)),
+    )
+    runtime, _ = await make_runtime(provider, extensions=(ext,))
+    await runtime.submit_message(session_id="session", content="Work")
+    with pytest.raises(RateLimitError):
+        await runtime.run(session_id="session")
+
+    failed = await runtime.restore(session_id="session")
+    retries = [event for event in failed.history if isinstance(event, CallRetryScheduledEvent)]
+    assert len(retries) == 1 and retries[0].retry_at == storage_clock.current + timedelta(seconds=5)
+
+    # Before retry_at, running does not invoke the provider.
+    await runtime.run(session_id="session")
+    assert len(provider.requests) == 1
+
+    # Once due, running automatically retries without a manual ResumeRequestedEvent.
+    storage_clock.current = retries[0].retry_at
+    await runtime.run(session_id="session")
+    settled = await runtime.restore(session_id="session")
+    assert len(provider.requests) == 2
+    assert settled.history[-1].content == "Recovered" and settled.quiescent
+
+    # Exhausting retry policy cap fails definitively.
+    exhausted_provider = MockModelProvider(
+        [RateLimitError("429-1"), RateLimitError("429-2"), RateLimitError("429-3")]
+    )
+    exhausted_runtime, _ = await make_runtime(exhausted_provider, extensions=(ext,))
+    await exhausted_runtime.submit_message(session_id="cap", content="Work")
+    for _ in range(2):
+        with pytest.raises(RateLimitError):
+            await exhausted_runtime.run(session_id="cap")
+        storage_clock.current += timedelta(seconds=5)
+    with pytest.raises(RateLimitError):
+        await exhausted_runtime.run(session_id="cap")
+    ended = await exhausted_runtime.restore(session_id="cap")
+    assert ended.quiescent and ended.history[-1].outcome == "failed"
+    assert ended.history[-1].error == "rate limit retries exhausted"
