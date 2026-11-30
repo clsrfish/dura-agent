@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import timedelta
 
 import pytest
 
@@ -15,8 +17,15 @@ from duraagent.harness.domain import (
     ToolCallRequestEvent,
     ToolResultEvent,
 )
-from duraagent.harness.extensions.api import ExtensionRegistry
+from duraagent.harness.extensions.api import (
+    BoundTool,
+    Extension,
+    ExtensionRegistry,
+    ToolContext,
+    ToolDefinition,
+)
 from duraagent.harness.extensions.builtin import builtin
+from duraagent.harness.extensions.builtin.retry import RetryConfig, retry
 from duraagent.harness.extensions.builtin.subagents import (
     SUBAGENT_COMPLETED_EVENT_NAME,
     SUBAGENT_EVENT_SOURCE,
@@ -434,7 +443,7 @@ async def test_depth_limit_and_tool_approval_synergy(make_runtime):
                 return ModelResponse(
                     session_id=session_id,
                     call_id=call_id,
-                    content=f"Root saw child {payload['status']}: {payload['error']}",
+                    content=f"Root saw child {payload['status']}: {payload['output']}",
                 )
             tool_results = [e for e in model_input.events if isinstance(e, ToolResultEvent)]
             if tool_results:
@@ -539,12 +548,15 @@ async def test_depth_limit_and_tool_approval_synergy(make_runtime):
 
         async def root_finished() -> bool:
             s = await runtime.inspect(session_id="root-depth")
-            text = _last_assistant_text(s) or ""
             return (
-                text.startswith("Root saw child failed:") and "Maximum subagent depth (1)" in text
+                _last_assistant_text(s) == "Root saw child completed: Grandchild rejected: failed"
             )
 
         await _wait_for(root_finished)
+        root = await runtime.inspect(session_id="root-depth")
+        externals = _external_inputs(root)
+        assert len(externals) == 1
+        assert externals[0].name == SUBAGENT_COMPLETED_EVENT_NAME
         # Only root + depth-1 child exist; no grandchild was created.
         assert len(await runtime.store.list_sessions()) == 2
 
@@ -686,3 +698,187 @@ async def test_get_subagent_status_and_list_subagents(make_runtime):
             return _last_assistant_text(session) == "status=completed output=hello-world count=1"
 
         await _wait_for(done)
+
+
+async def test_child_transient_error_recovered_via_retry_delivers_completed(
+    make_runtime, storage_clock
+):
+    """Scheduled retry on a child must not emit a premature subagent.failed to the parent."""
+    child_attempts = 0
+    first_attempt_failed = asyncio.Event()
+
+    async def handler(model_input: ModelInput, session_id: str, call_id: str) -> ModelResponse:
+        nonlocal child_attempts
+        if session_id == "parent-retry":
+            ext_events = [e for e in model_input.events if isinstance(e, ExternalInputEvent)]
+            if ext_events:
+                payload = ext_events[0].value
+                assert isinstance(payload, dict)
+                return ModelResponse(
+                    session_id=session_id,
+                    call_id=call_id,
+                    content=f"Parent got {payload['status']}: {payload['output']}",
+                )
+            tool_results = [e for e in model_input.events if isinstance(e, ToolResultEvent)]
+            if tool_results:
+                return ModelResponse(session_id=session_id, call_id=call_id, content="Waiting.")
+            return ModelResponse(
+                session_id=session_id,
+                call_id=call_id,
+                content="Spawning flaky child.",
+                tool_calls=(
+                    ModelToolCall(
+                        tool_call_id="tc-retry",
+                        name="spawn_subagent",
+                        arguments={"prompt": "Transient work"},
+                    ),
+                ),
+            )
+        child_attempts += 1
+        if child_attempts == 1:
+            first_attempt_failed.set()
+            raise TimeoutError("transient provider timeout")
+        return ModelResponse(
+            session_id=session_id,
+            call_id=call_id,
+            content="recovered-after-retry",
+        )
+
+    runtime, _ = await make_runtime(
+        provider=RoutingProvider(handler),
+        extensions=(
+            retry(
+                RetryConfig(
+                    max_attempts=3,
+                    initial_delay_seconds=1.0,
+                    max_delay_seconds=5.0,
+                )
+            ),
+            subagents(SubagentsConfig(poll_interval_seconds=0.01)),
+        ),
+    )
+
+    async with runtime:
+        await runtime.submit_message(session_id="parent-retry", content="Run flaky child")
+        await asyncio.wait_for(first_attempt_failed.wait(), timeout=5.0)
+        await runtime.wait_idle(session_id="parent-retry")
+        # Give the watcher several poll cycles while retry is pending; it must NOT emit failed.
+        await asyncio.sleep(0.1)
+        parent_before_retry = await runtime.inspect(session_id="parent-retry")
+        assert _external_inputs(parent_before_retry) == []
+
+        # Advance the storage clock past initial_delay_seconds so Runtime._activate_ready() retries.
+        storage_clock.current += timedelta(seconds=2)
+
+        async def done() -> bool:
+            session = await runtime.inspect(session_id="parent-retry")
+            return _last_assistant_text(session) == "Parent got completed: recovered-after-retry"
+
+        await _wait_for(done)
+        parent = await runtime.inspect(session_id="parent-retry")
+        externals = _external_inputs(parent)
+        assert len(externals) == 1
+        assert externals[0].name == SUBAGENT_COMPLETED_EVENT_NAME
+        assert child_attempts == 2
+
+
+@dataclass(frozen=True)
+class _FailingToolArgs:
+    reason: str
+
+
+async def test_child_recoverable_tool_error_delivers_completed(make_runtime):
+    """A child tool error recovered by the child LLM must deliver subagent.completed."""
+
+    async def boom_tool(args: _FailingToolArgs, context: ToolContext) -> str:
+        raise RuntimeError(args.reason)
+
+    boom_ext = Extension(
+        id="test.boom",
+        version="1",
+        tools=(
+            BoundTool(
+                definition=ToolDefinition(
+                    name="boom",
+                    description="Always fails.",
+                    input_schema={
+                        "type": "object",
+                        "properties": {"reason": {"type": "string"}},
+                        "required": ["reason"],
+                        "additionalProperties": False,
+                    },
+                ),
+                arguments_type=_FailingToolArgs,
+                handler=boom_tool,
+            ),
+        ),
+    )
+
+    async def handler(model_input: ModelInput, session_id: str, call_id: str) -> ModelResponse:
+        if session_id == "parent-tool-err":
+            ext_events = [e for e in model_input.events if isinstance(e, ExternalInputEvent)]
+            if ext_events:
+                payload = ext_events[0].value
+                assert isinstance(payload, dict)
+                return ModelResponse(
+                    session_id=session_id,
+                    call_id=call_id,
+                    content=f"Parent got {payload['status']}: {payload['output']}",
+                )
+            tool_results = [e for e in model_input.events if isinstance(e, ToolResultEvent)]
+            if tool_results:
+                return ModelResponse(session_id=session_id, call_id=call_id, content="Waiting.")
+            return ModelResponse(
+                session_id=session_id,
+                call_id=call_id,
+                content="Spawning child.",
+                tool_calls=(
+                    ModelToolCall(
+                        tool_call_id="tc-tool-err",
+                        name="spawn_subagent",
+                        arguments={"prompt": "Call boom and recover"},
+                    ),
+                ),
+            )
+        tool_results = [e for e in model_input.events if isinstance(e, ToolResultEvent)]
+        if tool_results:
+            return ModelResponse(
+                session_id=session_id,
+                call_id=call_id,
+                content=f"Recovered from tool {tool_results[0].outcome}",
+            )
+        return ModelResponse(
+            session_id=session_id,
+            call_id=call_id,
+            content="Calling boom.",
+            tool_calls=(
+                ModelToolCall(
+                    tool_call_id="tc-boom",
+                    name="boom",
+                    arguments={"reason": "bad input"},
+                ),
+            ),
+        )
+
+    runtime, _ = await make_runtime(
+        provider=RoutingProvider(handler),
+        extensions=(
+            boom_ext,
+            subagents(SubagentsConfig(poll_interval_seconds=0.01)),
+        ),
+    )
+
+    async with runtime:
+        await runtime.submit_message(session_id="parent-tool-err", content="Start")
+
+        async def done() -> bool:
+            session = await runtime.inspect(session_id="parent-tool-err")
+            return (
+                _last_assistant_text(session) == "Parent got completed: Recovered from tool failed"
+            )
+
+        await _wait_for(done)
+        parent = await runtime.inspect(session_id="parent-tool-err")
+        externals = _external_inputs(parent)
+        assert len(externals) == 1
+        assert externals[0].name == SUBAGENT_COMPLETED_EVENT_NAME

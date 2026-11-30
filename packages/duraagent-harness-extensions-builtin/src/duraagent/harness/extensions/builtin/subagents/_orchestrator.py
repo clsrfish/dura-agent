@@ -211,7 +211,7 @@ class _SubagentManager:
             except SessionNotFoundError:
                 return
             status = classify_child_status(session, pending, activation, link=link)
-            if worker_error is not None and status.status != "failed":
+            if worker_error is not None and status.status == "idle":
                 status = SubagentStatus(
                     child_session_id=child_session_id,
                     parent_session_id=link.parent_session_id,
