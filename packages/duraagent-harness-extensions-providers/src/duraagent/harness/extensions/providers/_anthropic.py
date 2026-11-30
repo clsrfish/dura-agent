@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field
+from urllib.parse import urlencode
 
 import httpx
 
@@ -91,6 +92,17 @@ def _append_user_block(messages: list[dict[str, Json]], block: dict[str, Json]) 
     messages.append({"role": "user", "content": [block]})
 
 
+def _append_assistant_blocks(messages: list[dict[str, Json]], blocks: list[Json]) -> None:
+    if not blocks:
+        return
+    if messages and messages[-1]["role"] == "assistant":
+        content = messages[-1]["content"]
+        if isinstance(content, list):
+            content.extend(blocks)
+            return
+    messages.append({"role": "assistant", "content": blocks})
+
+
 def _build_messages(value: ModelInput) -> list[Json]:
     messages: list[dict[str, Json]] = []
     origins = {
@@ -98,12 +110,14 @@ def _build_messages(value: ModelInput) -> list[Json]:
         for event in value.events
         if isinstance(event, ToolCallRequestEvent)
     }
-    if value.prompt is not None:
+    if value.prompt:
         _append_user_block(messages, {"type": "text", "text": value.prompt})
     pending_tools: set[tuple[str, str]] = set()
     deferred: list[dict[str, Json]] = []
     for event in value.events:
         if isinstance(event, UserInputEvent):
+            if not event.content:
+                continue
             block: dict[str, Json] = {"type": "text", "text": event.content}
             if pending_tools:
                 deferred.append(block)
@@ -150,9 +164,7 @@ def _build_messages(value: ModelInput) -> list[Json]:
                 pending_tools.update(
                     (event.call_id, tool.tool_call_id) for tool in event.tool_calls
                 )
-            if not blocks:
-                blocks.append({"type": "text", "text": ""})
-            messages.append({"role": "assistant", "content": blocks})
+            _append_assistant_blocks(messages, blocks)
         elif isinstance(event, ToolResultEvent):
             origin = origins.get(event.call_id)
             if origin is None:
@@ -331,33 +343,46 @@ class AnthropicProvider:
                 )
                 for model_id in self._config.models
             )
-        payload = await send_json_request(
-            method="GET",
-            url=f"{self._config.base_url}/models",
-            headers=self._headers(),
-            timeout=self._config.timeout,
-            provider_name="Anthropic",
-            provider_id=self.provider_id,
-            transport=self._transport,
-        )
-        data = payload.get("data")
-        if not isinstance(data, list):
-            raise ValueError("Anthropic model discovery requires a data array")
         descriptors: list[ModelDescriptor] = []
-        for item in data:
-            if not isinstance(item, dict):
-                raise ValueError("Anthropic model entry must be an object")
-            model_id = item.get("id")
-            if not isinstance(model_id, str) or not model_id.strip():
-                raise ValueError("Anthropic model id must be nonblank text")
-            descriptors.append(
-                ModelDescriptor(
-                    provider_id=self.provider_id,
-                    provider_type=self.provider_type,
-                    vendor=self.vendor,
-                    model_id=model_id,
-                )
+        seen_cursors: set[str] = set()
+        after_id: str | None = None
+        while True:
+            params: dict[str, str | int] = {"limit": 1000}
+            if after_id is not None:
+                params["after_id"] = after_id
+            payload = await send_json_request(
+                method="GET",
+                url=f"{self._config.base_url}/models?{urlencode(params)}",
+                headers=self._headers(),
+                timeout=self._config.timeout,
+                provider_name="Anthropic",
+                provider_id=self.provider_id,
+                transport=self._transport,
             )
+            data = payload.get("data")
+            if not isinstance(data, list):
+                raise ValueError("Anthropic model discovery requires a data array")
+            for item in data:
+                if not isinstance(item, dict):
+                    raise ValueError("Anthropic model entry must be an object")
+                model_id = item.get("id")
+                if not isinstance(model_id, str) or not model_id.strip():
+                    raise ValueError("Anthropic model id must be nonblank text")
+                descriptors.append(
+                    ModelDescriptor(
+                        provider_id=self.provider_id,
+                        provider_type=self.provider_type,
+                        vendor=self.vendor,
+                        model_id=model_id,
+                    )
+                )
+            if payload.get("has_more") is not True:
+                break
+            last_id = payload.get("last_id")
+            if not isinstance(last_id, str) or not last_id.strip() or last_id in seen_cursors:
+                break
+            seen_cursors.add(last_id)
+            after_id = last_id
         if len({descriptor.name for descriptor in descriptors}) != len(descriptors):
             raise ValueError("Anthropic returned duplicate model identities")
         return tuple(descriptors)
