@@ -43,4 +43,4 @@ jobs:
       - name: Run independent pytest projects at every test level
         run: uv run --no-sync python tools/test_projects.py
       - name: Build distributions
-        run: uv build --all-packages
+        run: uv build --all-packages --python "${{ matrix.python-version }}"

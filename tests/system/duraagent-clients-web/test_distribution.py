@@ -27,6 +27,8 @@ def test_web_builds_and_serves_packaged_assets_without_other_workspace_packages(
         "uv",
         "build",
         str(PACKAGE),
+        "--python",
+        sys.executable,
         "--no-build-isolation",
         "--offline",
         "--out-dir",
@@ -56,6 +58,21 @@ def test_web_builds_and_serves_packaged_assets_without_other_workspace_packages(
         entry = next(name for name in names if name.endswith("/entry_points.txt"))
         assert "dura-agent-web = duraagent.clients.web:main" in wheel.read(entry).decode()
 
+    constraints = tmp_path / "constraints.txt"
+    constraints.write_text(
+        run(
+            "uv",
+            "export",
+            "--locked",
+            "--package",
+            "duraagent-clients-web",
+            "--no-emit-workspace",
+            "--no-hashes",
+            "--no-header",
+            "--no-annotate",
+            cwd=ROOT,
+        )
+    )
     environment = tmp_path / "venv"
     run("uv", "venv", "--python", sys.executable, str(environment), cwd=tmp_path)
     python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
@@ -65,7 +82,8 @@ def test_web_builds_and_serves_packaged_assets_without_other_workspace_packages(
         "install",
         "--python",
         str(python),
-        "--offline",
+        "--constraints",
+        str(constraints),
         str(wheels[0]),
         cwd=tmp_path,
     )
