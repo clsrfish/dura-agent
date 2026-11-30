@@ -30,8 +30,12 @@ Browser -> Browser : require snapshot covers N; merge contiguous indices\nvalida
 Browser --> User : live history and separately read resource
 loop new committed batch
   Service --> Browser : contiguous facts and exact batch checkpoint
-  Browser --> User : updated history
+  Browser --> User : updated history (clears committed call ephemeral state)
   Browser -> Service : coalesced public Session-resource GET via Web
+end
+opt live ephemeral progress
+  Service --> Browser : ephemeral model_delta / tool_progress frame (no cursor)
+  Browser --> User : transient live progress (cleared on commit or reconnect)
 end
 alt transient disconnect
   Browser --> User : reconnecting; old displayed facts may be stale

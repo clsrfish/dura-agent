@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from copy import deepcopy
 from dataclasses import dataclass, field
 from urllib.parse import urlencode
@@ -18,12 +19,21 @@ from duraagent.harness.domain import (
     UserInputEvent,
 )
 from duraagent.harness.domain._validation import Json, finite_json, matches_schema, nonblank
-from duraagent.harness.runtime import ModelDescriptor, ModelInput, ModelResponse
+from duraagent.harness.runtime import (
+    EphemeralUpdate,
+    ModelDescriptor,
+    ModelInput,
+    ModelResponse,
+    emit_ephemeral,
+    has_ephemeral_subscribers,
+)
 
 from ._common import (
     canonical_json,
     resolve_api_key,
     send_json_request,
+    send_sse_or_json_request,
+    strict_json_object,
     validate_base_url,
     validate_headers,
     validate_model_input,
@@ -415,28 +425,190 @@ class AnthropicProvider:
                 }
             )
         messages = _build_messages(value)
+        streaming = has_ephemeral_subscribers(session_id)
         request_body: dict[str, Json] = {
             "model": model_id,
             "max_tokens": self._config.max_tokens,
             "messages": messages,
         }
+        if streaming:
+            request_body["stream"] = True
         if value.system_prompt:
             request_body["system"] = value.system_prompt
         if tools:
             request_body["tools"] = tools
-        raw = await send_json_request(
-            method="POST",
-            url=f"{self._config.base_url}/messages",
-            headers=self._headers(idempotency_key=wire_id(session_id, call_id, prefix="toolu_")),
-            timeout=self._config.timeout,
-            provider_name="Anthropic",
-            provider_id=self.provider_id,
-            payload=request_body,
-            transport=self._transport,
-        )
+        url = f"{self._config.base_url}/messages"
+        headers = self._headers(idempotency_key=wire_id(session_id, call_id, prefix="toolu_"))
+        if not streaming:
+            raw = await send_json_request(
+                method="POST",
+                url=url,
+                headers=headers,
+                timeout=self._config.timeout,
+                provider_name="Anthropic",
+                provider_id=self.provider_id,
+                payload=request_body,
+                transport=self._transport,
+            )
+        else:
+            raw = await self._complete_streaming(
+                url=url,
+                headers=headers,
+                request_body=request_body,
+                session_id=session_id,
+                call_id=call_id,
+            )
         return _parse_response(
             session_id=session_id,
             call_id=call_id,
             value=value,
             raw=raw,
         )
+
+    async def _complete_streaming(
+        self,
+        *,
+        url: str,
+        headers: dict[str, str],
+        request_body: dict[str, Json],
+        session_id: str,
+        call_id: str,
+    ) -> dict[str, Json]:
+        response_id: str | None = None
+        response_model: str | None = None
+        role: str = "assistant"
+        stop_reason: str | None = None
+        usage: dict[str, Json] = {}
+        blocks_by_index: dict[int, dict[str, object]] = {}
+
+        def on_event(event_name: str | None, data: str) -> None:
+            nonlocal response_id, response_model, role, stop_reason
+            stripped = data.strip()
+            if not stripped:
+                return
+            payload = json.loads(stripped, object_pairs_hook=strict_json_object)
+            if not isinstance(payload, dict):
+                raise ValueError("Anthropic stream event must be a JSON object")
+            event_type = payload.get("type") or event_name
+            if event_type == "message_start":
+                message = payload.get("message")
+                if isinstance(message, dict):
+                    if isinstance(message.get("id"), str) and message["id"].strip():
+                        response_id = message["id"]
+                    if isinstance(message.get("model"), str) and message["model"].strip():
+                        response_model = message["model"]
+                    if isinstance(message.get("role"), str):
+                        role = message["role"]
+                    if isinstance(message.get("usage"), dict):
+                        usage.update(message["usage"])
+            elif event_type == "content_block_start":
+                idx = payload.get("index")
+                block = payload.get("content_block")
+                if type(idx) is int and idx >= 0 and isinstance(block, dict):
+                    btype = block.get("type")
+                    if btype == "text":
+                        initial_text = block.get("text")
+                        parts = (
+                            [initial_text] if isinstance(initial_text, str) and initial_text else []
+                        )
+                        if parts:
+                            emit_ephemeral(
+                                EphemeralUpdate(
+                                    session_id=session_id,
+                                    call_id=call_id,
+                                    kind="model_delta",
+                                    text=parts[0],
+                                )
+                            )
+                        blocks_by_index[idx] = {"type": "text", "parts": parts}
+                    elif btype == "tool_use":
+                        blocks_by_index[idx] = {
+                            "type": "tool_use",
+                            "id": block.get("id", ""),
+                            "name": block.get("name", ""),
+                            "input": block.get("input"),
+                            "json_parts": [],
+                        }
+            elif event_type == "content_block_delta":
+                idx = payload.get("index")
+                delta = payload.get("delta")
+                if type(idx) is int and idx in blocks_by_index and isinstance(delta, dict):
+                    entry = blocks_by_index[idx]
+                    dtype = delta.get("type")
+                    if dtype == "text_delta" and entry.get("type") == "text":
+                        delta_text = delta.get("text")
+                        if isinstance(delta_text, str) and delta_text:
+                            parts = entry["parts"]
+                            if isinstance(parts, list):
+                                parts.append(delta_text)
+                            emit_ephemeral(
+                                EphemeralUpdate(
+                                    session_id=session_id,
+                                    call_id=call_id,
+                                    kind="model_delta",
+                                    text=delta_text,
+                                )
+                            )
+                    elif dtype == "input_json_delta" and entry.get("type") == "tool_use":
+                        partial = delta.get("partial_json")
+                        if isinstance(partial, str) and partial:
+                            json_parts = entry["json_parts"]
+                            if isinstance(json_parts, list):
+                                json_parts.append(partial)
+            elif event_type == "message_delta":
+                delta = payload.get("delta")
+                if isinstance(delta, dict) and isinstance(delta.get("stop_reason"), str):
+                    stop_reason = delta["stop_reason"]
+                if isinstance(payload.get("usage"), dict):
+                    usage.update(payload["usage"])
+
+        fallback = await send_sse_or_json_request(
+            url=url,
+            headers=headers,
+            timeout=self._config.timeout,
+            provider_name="Anthropic",
+            provider_id=self.provider_id,
+            payload=request_body,
+            on_event=on_event,
+            transport=self._transport,
+        )
+        if fallback is not None:
+            return fallback
+
+        content: list[Json] = []
+        for idx in sorted(blocks_by_index):
+            entry = blocks_by_index[idx]
+            if entry["type"] == "text":
+                parts = entry["parts"]
+                content.append(
+                    {"type": "text", "text": "".join(parts) if isinstance(parts, list) else ""}
+                )
+            elif entry["type"] == "tool_use":
+                json_parts = entry["json_parts"]
+                raw_json = "".join(json_parts) if isinstance(json_parts, list) else ""
+                if raw_json:
+                    parsed_input: Json = json.loads(raw_json, object_pairs_hook=strict_json_object)
+                elif isinstance(entry.get("input"), dict):
+                    parsed_input = entry["input"]  # type: ignore[assignment]
+                else:
+                    parsed_input = {}
+                content.append(
+                    {
+                        "type": "tool_use",
+                        "id": str(entry["id"]),
+                        "name": str(entry["name"]),
+                        "input": parsed_input,
+                    }
+                )
+        assembled: dict[str, Json] = {
+            "role": role,
+            "stop_reason": stop_reason,
+            "content": content,
+        }
+        if response_id is not None:
+            assembled["id"] = response_id
+        if response_model is not None:
+            assembled["model"] = response_model
+        if usage:
+            assembled["usage"] = usage
+        return assembled

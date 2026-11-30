@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+from collections.abc import Callable
 from urllib.parse import urlsplit
 
 import httpx
@@ -167,3 +168,62 @@ async def send_json_request(
         raise ConnectionError(f"{provider_name} service is unreachable: {error}") from error
     raise_for_http_status(response, provider_name=provider_name, provider_id=provider_id)
     return parse_json_response(response, provider_name=provider_name)
+
+
+async def send_sse_or_json_request(
+    *,
+    url: str,
+    headers: dict[str, str],
+    timeout: float,
+    provider_name: str,
+    provider_id: str,
+    payload: dict[str, Json],
+    on_event: Callable[[str | None, str], None],
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Json] | None:
+    """POST and stream SSE events when content-type is text/event-stream, else parse JSON."""
+    try:
+        async with (
+            httpx.AsyncClient(
+                timeout=timeout,
+                follow_redirects=False,
+                transport=transport,
+            ) as client,
+            client.stream("POST", url, headers=headers, json=payload) as response,
+        ):
+            if response.status_code >= 400:
+                await response.aread()
+                raise_for_http_status(
+                    response, provider_name=provider_name, provider_id=provider_id
+                )
+            content_type = response.headers.get("content-type", "").lower()
+            if "text/event-stream" not in content_type:
+                await response.aread()
+                return parse_json_response(response, provider_name=provider_name)
+
+            event_name: str | None = None
+            data_lines: list[str] = []
+            async for raw_line in response.aiter_lines():
+                line = raw_line.rstrip("\r")
+                if not line:
+                    if data_lines:
+                        on_event(event_name, "\n".join(data_lines))
+                    event_name = None
+                    data_lines = []
+                    continue
+                if line.startswith(":"):
+                    continue
+                field, _, value = line.partition(":")
+                if value.startswith(" "):
+                    value = value[1:]
+                if field == "event":
+                    event_name = value
+                elif field == "data":
+                    data_lines.append(value)
+            if data_lines:
+                on_event(event_name, "\n".join(data_lines))
+            return None
+    except httpx.TimeoutException as error:
+        raise TimeoutError(f"{provider_name} request timed out") from error
+    except httpx.TransportError as error:
+        raise ConnectionError(f"{provider_name} service is unreachable: {error}") from error

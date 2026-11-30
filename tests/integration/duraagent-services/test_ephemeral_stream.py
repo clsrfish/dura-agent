@@ -1,0 +1,283 @@
+"""Integration tests for Service WebSocket ephemeral streaming and reconnect catch-up."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+
+from aiohttp import ClientSession
+from aiohttp.test_utils import TestServer
+
+from duraagent.clients.cli.transport import HttpConnection
+from duraagent.harness.domain import ModelToolCall, SessionChoices
+from duraagent.harness.extensions.api import (
+    BoundProvider,
+    BoundTool,
+    Extension,
+    ToolContext,
+    ToolDefinition,
+)
+from duraagent.harness.runtime import (
+    EphemeralUpdate,
+    ModelDescriptor,
+    ModelInput,
+    ModelResponse,
+    create_runtime,
+    emit_ephemeral,
+)
+from duraagent.harness.testing import MOCK_MODEL
+from duraagent.services.bootstrap import create_app
+from duraagent.services.protocol import EphemeralUpdateItem
+
+TOKEN = "test-only-service-token-not-a-credential"
+
+
+@dataclass(frozen=True)
+class WorkArgs:
+    n: int
+
+
+async def test_service_ws_streams_ephemeral_without_persisting_and_reconnect_catches_up(
+    make_store,
+):
+    gate = asyncio.Event()
+    turn = 0
+
+    class StreamingProvider:
+        async def models(self) -> tuple[ModelDescriptor, ...]:
+            return (
+                ModelDescriptor(
+                    provider_id="mock",
+                    provider_type="mock",
+                    vendor="mock",
+                    model_id="default",
+                ),
+            )
+
+        async def complete(
+            self, model_input: ModelInput, *, session_id: str, call_id: str
+        ) -> ModelResponse:
+            nonlocal turn
+            turn += 1
+            if turn == 1:
+                await gate.wait()
+                for part in ("Step ", "1"):
+                    emit_ephemeral(
+                        EphemeralUpdate(
+                            session_id=session_id,
+                            call_id=call_id,
+                            kind="model_delta",
+                            text=part,
+                        )
+                    )
+                    await asyncio.sleep(0.01)
+                return ModelResponse(
+                    session_id=session_id,
+                    call_id=call_id,
+                    content="Step 1",
+                    tool_calls=(
+                        ModelToolCall(tool_call_id="tc1", name="work", arguments={"n": 2}),
+                    ),
+                    stop_reason="tool_calls",
+                )
+            for part in ("All ", "done!"):
+                emit_ephemeral(
+                    EphemeralUpdate(
+                        session_id=session_id,
+                        call_id=call_id,
+                        kind="model_delta",
+                        text=part,
+                    )
+                )
+                await asyncio.sleep(0.01)
+            return ModelResponse(
+                session_id=session_id,
+                call_id=call_id,
+                content="All done!",
+                stop_reason="stop",
+            )
+
+    async def work_tool(arguments: WorkArgs, context: ToolContext):
+        context.emit_progress("running step", data={"n": arguments.n})
+        await asyncio.sleep(0.01)
+        return {"ok": True}
+
+    extension = Extension(
+        id="test.svc.ephemeral",
+        version="1.0",
+        providers=(
+            BoundProvider(
+                provider_id="mock",
+                provider_type="mock",
+                provider=StreamingProvider(),
+            ),
+        ),
+        tools=(
+            BoundTool(
+                definition=ToolDefinition(
+                    name="work",
+                    description="Work with progress",
+                    input_schema={
+                        "type": "object",
+                        "properties": {"n": {"type": "integer"}},
+                        "required": ["n"],
+                    },
+                ),
+                arguments_type=WorkArgs,
+                handler=work_tool,
+            ),
+        ),
+    )
+
+    store = make_store("ephemeral-svc")
+    runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        extensions=(extension,),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
+    )
+    await runtime.initialize()
+    app = create_app({"main": runtime}, token=TOKEN)
+
+    async with TestServer(app) as server:
+        base_url = str(server.make_url("/"))
+        conn = HttpConnection(base_url, runtime="main", token=TOKEN)
+        await conn.create(session_id="s1", model=MOCK_MODEL.name)
+
+        ephemerals: list[EphemeralUpdateItem] = []
+        durable_events = []
+
+        async with conn.events(session_id="s1", on_ephemeral=ephemerals.append) as stream:
+            await conn.send(session_id="s1", content="run work")
+            gate.set()
+            async for item in stream:
+                durable_events.append(item)
+                record = item["event"]["record"]
+                if (
+                    record["type"] == "ModelResultEvent"
+                    and record["fields"].get("content") == "All done!"
+                ):
+                    break
+
+        # Ephemeral chunks flowed over WS
+        assert [e["text"] for e in ephemerals if e["kind"] == "model_delta"] == [
+            "Step ",
+            "1",
+            "All ",
+            "done!",
+        ]
+        assert [(e["text"], e["data"]) for e in ephemerals if e["kind"] == "tool_progress"] == [
+            ("running step", {"n": 2})
+        ]
+
+        # Ephemeral chunks were NEVER persisted in SQLite / REST history
+        history = await conn.history(session_id="s1")
+        assert all(item["index"] == i for i, item in enumerate(history))
+        record_types = [item["event"]["record"]["type"] for item in history]
+        assert "EphemeralUpdate" not in record_types
+        assert "running step" not in str(history)
+        assert history[-1]["event"]["record"]["type"] == "ModelResultEvent"
+        assert history[-1]["event"]["record"]["fields"]["content"] == "All done!"
+
+        # Reconnect starts at durable tail without replaying stale ephemeral chunks
+        reconnected_ephemerals: list[EphemeralUpdateItem] = []
+        async with (
+            ClientSession() as http,
+            http.ws_connect(f"{base_url}v1/runtimes/main/sessions/s1/events") as ws,
+        ):
+            await ws.send_json({"type": "authenticate", "token": TOKEN})
+            initial = await ws.receive_json(timeout=5)
+            assert initial == {"type": "checkpoint", "cursor": len(history) - 1}
+            # No stale ephemeral frames arrive after reconnect
+            try:
+                extra = await ws.receive_json(timeout=0.15)
+                reconnected_ephemerals.append(extra)
+            except TimeoutError:
+                pass
+        assert reconnected_ephemerals == []
+
+
+async def test_disconnected_or_slow_ws_client_never_blocks_harness_execution(make_store):
+    class BurstProvider:
+        async def models(self) -> tuple[ModelDescriptor, ...]:
+            return (
+                ModelDescriptor(
+                    provider_id="mock",
+                    provider_type="mock",
+                    vendor="mock",
+                    model_id="default",
+                ),
+            )
+
+        async def complete(
+            self, model_input: ModelInput, *, session_id: str, call_id: str
+        ) -> ModelResponse:
+            for i in range(400):
+                emit_ephemeral(
+                    EphemeralUpdate(
+                        session_id=session_id,
+                        call_id=call_id,
+                        kind="model_delta",
+                        text=f"tok-{i} ",
+                    )
+                )
+            return ModelResponse(
+                session_id=session_id,
+                call_id=call_id,
+                content="burst complete",
+                stop_reason="stop",
+            )
+
+    store = make_store("ephemeral-burst")
+    runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        extensions=(
+            Extension(
+                id="test.svc.burst",
+                version="1.0",
+                providers=(
+                    BoundProvider(
+                        provider_id="mock",
+                        provider_type="mock",
+                        provider=BurstProvider(),
+                    ),
+                ),
+            ),
+        ),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
+    )
+    await runtime.initialize()
+    app = create_app({"main": runtime}, token=TOKEN)
+
+    async with TestServer(app) as server:
+        base_url = str(server.make_url("/"))
+        conn = HttpConnection(base_url, runtime="main", token=TOKEN)
+        await conn.create(session_id="s-burst", model=MOCK_MODEL.name)
+
+        # Open a slow WS client that authenticates and then stops reading
+        async with (
+            ClientSession() as http,
+            http.ws_connect(f"{base_url}v1/runtimes/main/sessions/s-burst/events") as ws,
+        ):
+            await ws.send_json({"type": "authenticate", "token": TOKEN})
+            initial = await ws.receive_json(timeout=5)
+            assert initial["type"] == "checkpoint"
+
+            # Trigger burst execution while WS client isn't reading
+            await conn.send(session_id="s-burst", content="go")
+            deadline = asyncio.get_running_loop().time() + 5.0
+            history = []
+            while asyncio.get_running_loop().time() < deadline:
+                history = await conn.history(session_id="s-burst")
+                if history and history[-1]["event"]["record"]["type"] == "ModelResultEvent":
+                    break
+                await asyncio.sleep(0.02)
+
+            assert history[-1]["event"]["record"]["type"] == "ModelResultEvent"
+            assert history[-1]["event"]["record"]["fields"]["content"] == "burst complete"
+            assert not runtime.has_ephemeral_subscribers("other-session")
+
+        # After closing WS, subscriber is cleaned up
+        await asyncio.sleep(0.05)
+        assert runtime.has_ephemeral_subscribers("s-burst") is False

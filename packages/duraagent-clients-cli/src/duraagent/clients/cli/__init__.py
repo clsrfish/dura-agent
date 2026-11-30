@@ -7,11 +7,15 @@ import asyncio
 import json
 import logging
 import os
+import sys
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager
+from typing import TextIO, cast
 
 from aiohttp import ClientError
 from jsonschema import ValidationError
 
-from duraagent.services.protocol import Json, RequestError
+from duraagent.services.protocol import EphemeralUpdateItem, HistoryItem, Json, RequestError
 
 from ._wire import load_json
 from .transport import Connection, HttpConnection, ServiceError
@@ -92,7 +96,112 @@ def parser() -> argparse.ArgumentParser:
         "result", type=_json_value, help='Tool result as JSON; inquiry uses {"answer": ...}'
     )
     receipt.add_argument("--outcome", default="succeeded", choices=("succeeded", "failed"))
+    watch = commands.add_parser(
+        "watch", help="Stream live ephemeral progress and committed Events for a Session"
+    )
+    watch.add_argument("session")
+    watch.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Emit one JSON object per line instead of plain text",
+    )
     return parser
+
+
+class StreamRenderer:
+    """Plain-text or NDJSON live stream renderer that reconciles ephemeral deltas on commit."""
+
+    def __init__(self, *, out: TextIO | None = None, json_output: bool = False) -> None:
+        self._out = sys.stdout if out is None else out
+        self._json_output = json_output
+        self._streamed_model_text: dict[str, str] = {}
+        self._open_line = False
+
+    def reset_ephemeral(self) -> None:
+        if self._open_line:
+            self._out.write("\n")
+            self._out.flush()
+            self._open_line = False
+        self._streamed_model_text.clear()
+
+    def _finish_open_line(self) -> None:
+        if self._open_line:
+            self._out.write("\n")
+            self._open_line = False
+
+    def handle_ephemeral(self, item: EphemeralUpdateItem) -> None:
+        if self._json_output:
+            self._out.write(
+                json.dumps({"type": "ephemeral", "item": item}, ensure_ascii=False, allow_nan=False)
+                + "\n"
+            )
+            self._out.flush()
+            return
+        call_id = item["call_id"]
+        if item["kind"] == "model_delta":
+            text = item["text"] or ""
+            if not text:
+                return
+            self._streamed_model_text[call_id] = self._streamed_model_text.get(call_id, "") + text
+            self._out.write(text)
+            self._out.flush()
+            self._open_line = not text.endswith("\n")
+        elif item["kind"] == "tool_progress":
+            self._finish_open_line()
+            parts: list[str] = []
+            if item["text"]:
+                parts.append(item["text"])
+            if item["data"] is not None:
+                parts.append(json.dumps(item["data"], ensure_ascii=False, allow_nan=False))
+            detail = " ".join(parts) if parts else "in progress"
+            self._out.write(f"[tool_progress {call_id}] {detail}\n")
+            self._out.flush()
+
+    def handle_event(self, item: HistoryItem) -> None:
+        if self._json_output:
+            self._out.write(
+                json.dumps({"type": "event", "item": item}, ensure_ascii=False, allow_nan=False)
+                + "\n"
+            )
+            self._out.flush()
+            return
+        event = item["event"]
+        event_type = event.get("type")
+        if event_type == "ModelResultEvent":
+            call_id = str(event.get("call_id", ""))
+            streamed = self._streamed_model_text.pop(call_id, "")
+            content = event.get("content")
+            if isinstance(content, str):
+                if streamed:
+                    if content.startswith(streamed):
+                        remaining = content[len(streamed) :]
+                        if remaining:
+                            self._out.write(remaining)
+                            self._open_line = not remaining.endswith("\n")
+                        self._finish_open_line()
+                    else:
+                        self._finish_open_line()
+                        if content:
+                            self._out.write(content)
+                            if not content.endswith("\n"):
+                                self._out.write("\n")
+                elif content:
+                    self._finish_open_line()
+                    self._out.write(content)
+                    if not content.endswith("\n"):
+                        self._out.write("\n")
+                self._out.flush()
+            else:
+                self._finish_open_line()
+                self._out.flush()
+        elif event_type == "ToolResultEvent":
+            self._finish_open_line()
+            call_id = str(event.get("call_id", ""))
+            outcome = str(event.get("outcome", ""))
+            payload = json.dumps(event.get("result"), ensure_ascii=False, allow_nan=False)
+            self._out.write(f"[tool_result {call_id} {outcome}] {payload}\n")
+            self._out.flush()
 
 
 def _print(value: object) -> None:
@@ -112,6 +221,24 @@ async def execute(args: argparse.Namespace, connection: Connection) -> int:
         return 0
     if args.command == "status":
         _print(await connection.status(session_id=args.session))
+        return 0
+    if args.command == "watch":
+        events_fn = getattr(connection, "events", None)
+        if not callable(events_fn):
+            raise RequestError(
+                code="invalid_request",
+                message="Configured connection does not support live event subscriptions",
+            )
+        subscribe = cast(
+            Callable[..., AbstractAsyncContextManager[AsyncIterator[HistoryItem]]],
+            events_fn,
+        )
+        renderer = StreamRenderer(json_output=bool(getattr(args, "json_output", False)))
+        async with subscribe(
+            session_id=args.session, on_ephemeral=renderer.handle_ephemeral
+        ) as stream:
+            async for item in stream:
+                renderer.handle_event(item)
         return 0
     if args.command == "create":
         report = await connection.create(

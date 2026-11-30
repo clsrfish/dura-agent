@@ -4,6 +4,9 @@ from ._contracts import (
     Await,
     Continue,
     Decision,
+    EphemeralKind,
+    EphemeralSubscriber,
+    EphemeralUpdate,
     ExecutionPoint,
     InputRejectedError,
     InvocationContext,
@@ -25,6 +28,7 @@ from ._contracts import (
     ToolInvocation,
     parse_model_selector,
 )
+from ._ephemeral import emit_ephemeral, has_ephemeral_subscribers
 from ._model_input import ModelInput, prepare_model_input
 from ._observation import current_observation_context
 from ._runtime import Runtime, create_runtime, create_runtime_for_profile
@@ -33,6 +37,9 @@ __all__ = [
     "Await",
     "Continue",
     "Decision",
+    "EphemeralKind",
+    "EphemeralSubscriber",
+    "EphemeralUpdate",
     "ExecutionPoint",
     "InputRejectedError",
     "InvocationContext",
@@ -58,6 +65,8 @@ __all__ = [
     "create_runtime",
     "create_runtime_for_profile",
     "current_observation_context",
+    "emit_ephemeral",
+    "has_ephemeral_subscribers",
     "parse_model_selector",
     "prepare_model_input",
 ]

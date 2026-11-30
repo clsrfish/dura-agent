@@ -45,6 +45,7 @@ from ._contracts import (
     Await,
     Continue,
     Decision,
+    EphemeralUpdate,
     ExecutionPoint,
     InvocationContext,
     InvocationResult,
@@ -187,6 +188,7 @@ class SessionExecution:
         lease_seconds: float,
         observation_context: ObservationContext,
         tool_runtime: ToolRuntimeHandle | None = None,
+        ephemeral_emit: Callable[[EphemeralUpdate], None] | None = None,
     ):
         self.store = store
         self.tool_executions = tool_executions
@@ -195,6 +197,7 @@ class SessionExecution:
         self.lease_seconds = lease_seconds
         self.observation_context = observation_context
         self._tool_runtime = tool_runtime
+        self._ephemeral_emit = ephemeral_emit
         self._commit_lock = asyncio.Lock()
 
     @staticmethod
@@ -703,6 +706,7 @@ class SessionExecution:
                     session_config=session_snapshot.config,
                     cancelled=cancel_event,
                     runtime=self._tool_runtime,
+                    _emit=self._ephemeral_emit,
                 )
                 handler_task = asyncio.create_task(tool.handler(typed_arguments, tool_context))
                 try:
@@ -1493,6 +1497,7 @@ class SessionExecution:
                     session_config=session.config,
                     cancelled=cancel_event,
                     runtime=self._tool_runtime,
+                    _emit=self._ephemeral_emit,
                 )
                 handler_task = asyncio.create_task(tool.handler(typed_arguments, tool_context))
                 try:

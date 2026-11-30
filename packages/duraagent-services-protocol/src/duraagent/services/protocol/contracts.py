@@ -4,6 +4,7 @@ from typing import Literal, NotRequired, TypedDict
 
 type Json = bool | int | float | str | list[Json] | dict[str, Json] | None
 type Outcome = Literal["succeeded", "failed"]
+type EphemeralKind = Literal["model_delta", "tool_progress"]
 type RequestErrorCode = Literal[
     "unauthorized",
     "runtime_not_found",
@@ -130,3 +131,12 @@ class HistoryItem(TypedDict):
     index: int
     recorded_at: str
     event: dict[str, Json]
+
+
+class EphemeralUpdateItem(TypedDict):
+    session_id: str
+    call_id: str
+    kind: EphemeralKind
+    text: str | None
+    data: Json
+    timestamp: str
