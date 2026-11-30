@@ -3,6 +3,8 @@ from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
+
 from duraagent.harness.domain import (
     CallStartedEvent,
     ModelCallRequestEvent,
@@ -15,11 +17,128 @@ from duraagent.harness.domain import (
     UserInputEvent,
 )
 from duraagent.harness.testing import MOCK_MODEL
-from duraagent.services.infrastructure.storage.sqlite import SqliteStore
+from duraagent.services.infrastructure.storage.sqlite import (
+    CURRENT_SCHEMA_VERSION,
+    MIGRATIONS,
+    IncompatibleSchemaVersionError,
+    SchemaMigration,
+    SqliteStore,
+)
+
+
+async def test_sqlite_store_initialize_creates_current_schema_version_and_is_idempotent(
+    tmp_path: Path,
+):
+    """Fresh DB initializes to CURRENT_SCHEMA_VERSION and repeated initialize() is a no-op."""
+    ticks = iter(
+        [
+            datetime(2030, 1, 1, 0, 0, 0, tzinfo=UTC),
+            datetime(2030, 1, 1, 0, 0, 1, tzinfo=UTC),
+            datetime(2030, 1, 1, 0, 0, 2, tzinfo=UTC),
+        ]
+    )
+    store = SqliteStore(location=tmp_path, now=lambda: next(ticks))
+    assert await store.schema_version() == 0
+
+    await store.initialize()
+    assert await store.schema_version() == CURRENT_SCHEMA_VERSION
+
+    with closing(sqlite3.connect(store.path)) as conn:
+        user_version = conn.execute("PRAGMA user_version").fetchone()[0]
+        rows_before = conn.execute(
+            "SELECT version, name, applied_at FROM schema_migrations ORDER BY version"
+        ).fetchall()
+
+    assert user_version == CURRENT_SCHEMA_VERSION
+    assert [(v, n) for v, n, _ in rows_before] == [(m.version, m.name) for m in MIGRATIONS]
+
+    await store.initialize()
+
+    with closing(sqlite3.connect(store.path)) as conn:
+        rows_after = conn.execute(
+            "SELECT version, name, applied_at FROM schema_migrations ORDER BY version"
+        ).fetchall()
+
+    assert rows_after == rows_before
+
+
+@pytest.mark.parametrize("mode", ["table_only", "pragma_only", "both"])
+async def test_sqlite_store_initialize_fails_fast_on_future_schema_version(
+    tmp_path: Path, mode: str
+):
+    """Opening a DB from a newer schema version fails fast with IncompatibleSchemaVersionError."""
+    clock = lambda: datetime(2030, 1, 1, tzinfo=UTC)  # noqa: E731
+    store = SqliteStore(location=tmp_path, now=clock)
+    await store.initialize()
+
+    future_version = CURRENT_SCHEMA_VERSION + 1
+    with closing(sqlite3.connect(store.path)) as conn, conn:
+        if mode in {"table_only", "both"}:
+            conn.execute(
+                "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                (future_version, "future_feature", "2031-01-01T00:00:00+00:00"),
+            )
+        if mode in {"pragma_only", "both"}:
+            conn.execute(f"PRAGMA user_version = {future_version}")
+
+    reopened = SqliteStore(location=tmp_path, now=clock)
+    with pytest.raises(IncompatibleSchemaVersionError) as caught:
+        await reopened.initialize()
+
+    assert caught.value.found_version == future_version
+    assert caught.value.max_supported_version == CURRENT_SCHEMA_VERSION
+    assert str(future_version) in str(caught.value)
+    assert str(CURRENT_SCHEMA_VERSION) in str(caught.value)
+
+
+async def test_sqlite_store_initialize_rolls_back_failed_migration(tmp_path: Path):
+    """A mid-migration failure rolls back DDL/DML and leaves the recorded schema version intact."""
+    clock = lambda: datetime(2030, 1, 1, tzinfo=UTC)  # noqa: E731
+    store = SqliteStore(location=tmp_path, now=clock)
+    await store.initialize()
+    created = SessionCreatedEvent(
+        session_id="session",
+        config=SessionChoices(max_operations_per_run=8, model=MOCK_MODEL),
+    )
+    assert await store.create_session(event=created)
+
+    def broken_migration(conn: sqlite3.Connection) -> None:
+        conn.execute("CREATE TABLE partial_table (id INTEGER PRIMARY KEY)")
+        conn.execute("UPDATE sessions SET idle = 1 WHERE session_id = 'session'")
+        raise RuntimeError("simulated migration failure")
+
+    failing_store = SqliteStore(
+        location=tmp_path,
+        now=clock,
+        migrations=(
+            *MIGRATIONS,
+            SchemaMigration(
+                version=CURRENT_SCHEMA_VERSION + 1,
+                name="broken",
+                apply=broken_migration,
+            ),
+        ),
+    )
+    with pytest.raises(RuntimeError, match="simulated migration failure"):
+        await failing_store.initialize()
+
+    assert await store.schema_version() == CURRENT_SCHEMA_VERSION
+    with closing(sqlite3.connect(store.path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
+        versions = [
+            row[0] for row in conn.execute("SELECT version FROM schema_migrations ORDER BY version")
+        ]
+        assert versions == [m.version for m in MIGRATIONS]
+        partial = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='partial_table'"
+        ).fetchone()
+        assert partial is None
+        idle = conn.execute("SELECT idle FROM sessions WHERE session_id='session'").fetchone()[0]
+        assert idle == 0
 
 
 async def test_sqlite_store_initialize_backfills_legacy_inflight_call_id(tmp_path: Path):
-    """Opening a legacy DB with sessions.inflight_call_id backfills inflight_calls idempotently."""
+    """Opening a legacy v1 DB with sessions.inflight_call_id upgrades and backfills idempotently."""
     clock = lambda: datetime(2030, 1, 1, tzinfo=UTC)  # noqa: E731
     store = SqliteStore(location=tmp_path, now=clock)
     await store.initialize()
@@ -72,9 +191,11 @@ async def test_sqlite_store_initialize_backfills_legacy_inflight_call_id(tmp_pat
         events=(req1, req2),
     )
 
-    # Simulate a legacy DB that only had sessions.inflight_call_id and no inflight_calls table.
+    # Simulate a legacy v1 DB: no inflight_calls, no schema_migrations, user_version=0.
     with closing(sqlite3.connect(store.path)) as conn, conn:
         conn.execute("DROP TABLE inflight_calls")
+        conn.execute("DROP TABLE schema_migrations")
+        conn.execute("PRAGMA user_version = 0")
         conn.execute(
             "UPDATE sessions SET operations=1, inflight_call_id=? WHERE session_id='session'",
             (req1.call_id,),
@@ -84,6 +205,14 @@ async def test_sqlite_store_initialize_backfills_legacy_inflight_call_id(tmp_pat
     await upgraded.initialize()
     # Calling initialize() a second time must be idempotent.
     await upgraded.initialize()
+
+    assert await upgraded.schema_version() == CURRENT_SCHEMA_VERSION
+    with closing(sqlite3.connect(store.path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
+        versions = [
+            row[0] for row in conn.execute("SELECT version FROM schema_migrations ORDER BY version")
+        ]
+        assert versions == [1, 2]
 
     turn_before = await upgraded.read_turn(session_id="session")
     assert turn_before is not None
@@ -102,3 +231,37 @@ async def test_sqlite_store_initialize_backfills_legacy_inflight_call_id(tmp_pat
     assert turn_after.inflight_call_id == req1.call_id
     assert turn_after.inflight_call_ids == (req1.call_id, req2.call_id)
     assert turn_after.operations == 2
+
+
+async def test_sqlite_store_initialize_stamps_legacy_unversioned_db_with_inflight_calls(
+    tmp_path: Path,
+):
+    """A pre-versioning DB that already has inflight_calls upgrades without losing rows."""
+    clock = lambda: datetime(2030, 1, 1, tzinfo=UTC)  # noqa: E731
+    store = SqliteStore(location=tmp_path, now=clock)
+    await store.initialize()
+
+    created = SessionCreatedEvent(
+        session_id="session",
+        config=SessionChoices(max_operations_per_run=8, model=MOCK_MODEL),
+    )
+    assert await store.create_session(event=created)
+    with closing(sqlite3.connect(store.path)) as conn, conn:
+        conn.execute(
+            "UPDATE sessions SET turn_id='t-1', operations=2, inflight_call_id='c-1' "
+            "WHERE session_id='session'"
+        )
+        conn.execute(
+            "INSERT INTO inflight_calls(session_id, call_id, position) VALUES "
+            "('session', 'c-1', 0), ('session', 'c-2', 1)"
+        )
+        conn.execute("DROP TABLE schema_migrations")
+        conn.execute("PRAGMA user_version = 0")
+
+    reopened = SqliteStore(location=tmp_path, now=clock)
+    await reopened.initialize()
+
+    assert await reopened.schema_version() == CURRENT_SCHEMA_VERSION
+    turn = await reopened.read_turn(session_id="session")
+    assert turn is not None
+    assert turn.inflight_call_ids == ("c-1", "c-2")
