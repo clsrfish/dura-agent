@@ -456,3 +456,84 @@ async def test_parallel_tool_crash_recovery_reexecutes_only_unfinished_sibling(m
         "fast-result",
         "slow-result",
     ]
+
+
+@pytest.mark.requirement("RUN-014", "RUN-004")
+@pytest.mark.mechanism("TurnState")
+@pytest.mark.diagram("harness/execution/session-execution.activity:progress")
+async def test_parallel_tool_batch_error_priority_beats_version_conflict(make_runtime):
+    """Given sibling 0 version conflict and sibling 1 error, then raise sibling 1's error."""
+    wrapper_entered = asyncio.Event()
+    sibling_failed = asyncio.Event()
+    proceed_wrapper = asyncio.Event()
+
+    async def delaying_wrapper(session, call_id, point, call_next):
+        call = session.calls[call_id]
+        if call.request.arguments == {"key": "first"}:
+            wrapper_entered.set()
+            await asyncio.wait_for(proceed_wrapper.wait(), timeout=2.0)
+        return await call_next()
+
+    async def work(arguments: KeyArguments, context) -> str:
+        if arguments.key == "second":
+            await asyncio.wait_for(wrapper_entered.wait(), timeout=2.0)
+            sibling_failed.set()
+            raise RuntimeError("real sibling failure")
+        return "first-result"
+
+    extension = Extension(
+        id="parallel-priority",
+        version="1",
+        tools=(
+            BoundTool(
+                definition=ToolDefinition(
+                    name="work",
+                    description="Tool work",
+                    input_schema=_key_schema(),
+                ),
+                arguments_type=KeyArguments,
+                handler=work,
+            ),
+        ),
+        tool_call=CallContributions(wrappers=(delaying_wrapper,)),
+    )
+    provider = MockModelProvider(
+        responses=[
+            ModelResponse(
+                session_id="template",
+                call_id="template",
+                content="",
+                tool_calls=(
+                    ModelToolCall(tool_call_id="tc-1", name="work", arguments={"key": "first"}),
+                    ModelToolCall(tool_call_id="tc-2", name="work", arguments={"key": "second"}),
+                ),
+            ),
+        ]
+    )
+    runtime, _ = await make_runtime(
+        provider,
+        extensions=(extension,),
+        config=SessionChoices(max_operations_per_run=8, model=MOCK_MODEL),
+    )
+    await runtime.submit_message(session_id="session", content="Test error priority")
+
+    run_task = asyncio.create_task(runtime.run(session_id="session"))
+    await asyncio.wait_for(sibling_failed.wait(), timeout=2.0)
+    # Report an external receipt for sibling 0 so its consume() hits ReceiptPendingError ->
+    # SessionVersionConflictError while sibling 1 raises RuntimeError.
+    snapshot = await runtime.restore(session_id="session")
+    first_call = next(
+        call
+        for call in snapshot.calls.values()
+        if isinstance(call.request, ToolCallRequestEvent)
+        and call.request.arguments == {"key": "first"}
+    )
+    await runtime.submit_tool_result(
+        session_id="session",
+        call_id=first_call.request.call_id,
+        result="external-first",
+    )
+    proceed_wrapper.set()
+
+    with pytest.raises(RuntimeError, match="real sibling failure"):
+        await run_task

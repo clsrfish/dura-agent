@@ -134,6 +134,16 @@ class SqliteStore:
         with closing(self._connect()) as connection:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.executescript(_SCHEMA)
+            with connection:
+                connection.execute(
+                    "INSERT OR IGNORE INTO inflight_calls(session_id, call_id, position) "
+                    "SELECT s.session_id, s.inflight_call_id, 0 "
+                    "FROM sessions s "
+                    "WHERE s.inflight_call_id IS NOT NULL "
+                    "AND NOT EXISTS ("
+                    "    SELECT 1 FROM inflight_calls ic WHERE ic.session_id = s.session_id"
+                    ")"
+                )
 
     @staticmethod
     def _history(connection: sqlite3.Connection, session_id: str) -> tuple[HistoryEntry, ...]:

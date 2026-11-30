@@ -490,18 +490,27 @@ class SessionExecution:
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
-        first_error: BaseException | None = None
+        lease_error: RunLeaseLostError | None = None
+        primary_error: BaseException | None = None
+        conflict_error: SessionVersionConflictError | None = None
         any_progressed = False
         for result in results:
-            if isinstance(result, BaseException):
-                if first_error is None:
-                    first_error = result
+            if isinstance(result, RunLeaseLostError):
+                if lease_error is None:
+                    lease_error = result
+            elif isinstance(result, SessionVersionConflictError):
+                if conflict_error is None:
+                    conflict_error = result
+            elif isinstance(result, BaseException):
+                if primary_error is None:
+                    primary_error = result
             elif result:
                 any_progressed = True
-        if deferred_idle[0] and not isinstance(first_error, RunLeaseLostError):
+        error_to_raise = lease_error or primary_error or conflict_error
+        if deferred_idle[0] and lease_error is None:
             await self.store.mark_idle(session_id=session_id, owner=owner)
-        if first_error is not None:
-            raise first_error
+        if error_to_raise is not None:
+            raise error_to_raise
         return any_progressed
 
     async def _advance_concurrent_tool(
