@@ -497,11 +497,13 @@ class SessionExecution:
                     try:
                         retry_decision = self._classify_retry(session, call, error)
                     except Exception as policy_error:
-                        await self._fail(
+                        await self._fail_or_retain(
                             session,
                             call,
                             owner,
-                            str(policy_error) or type(policy_error).__name__,
+                            policy_error,
+                            reason=str(policy_error) or type(policy_error).__name__,
+                            context="Model",
                         )
                         raise policy_error from error
                     if retry_decision.retryable:
@@ -1012,11 +1014,13 @@ class SessionExecution:
                 try:
                     retry_decision = self._classify_retry(session, call, error)
                 except Exception as policy_error:
-                    await self._fail(
+                    await self._fail_or_retain(
                         session,
                         call,
                         owner,
-                        str(policy_error) or type(policy_error).__name__,
+                        policy_error,
+                        reason=str(policy_error) or type(policy_error).__name__,
+                        context="Consumer",
                     )
                     raise policy_error from error
                 if retry_decision.retryable:
@@ -1132,23 +1136,23 @@ class SessionExecution:
             if isinstance(decision, Continue):
                 if decision.model is not None or decision.arguments is not None:
                     raise ValueError("After Interceptor cannot override execution start parameters")
+                working = working.accept(*additions)
+                events.extend(additions)
                 if decision.report is not None:
                     transformed = self._validated_transformed_report(
                         call, staged.response, decision.report
                     )
-                    additions.append(
-                        CallReportTransformedEvent(
-                            session_id=call.request.session_id,
-                            call_id=call.request.call_id,
-                            origin_id=point.origin_id,
-                            origin_version=point.origin_version,
-                            hook=point.hook,
-                            report=transformed,
-                        )
+                    transform_event = CallReportTransformedEvent(
+                        session_id=call.request.session_id,
+                        call_id=call.request.call_id,
+                        origin_id=point.origin_id,
+                        origin_version=point.origin_version,
+                        hook=point.hook,
+                        report=transformed,
                     )
+                    working.accept(transform_event)
+                    events.append(transform_event)
                     current_report = transformed
-                working = working.accept(*additions)
-                events.extend(additions)
             else:
                 additions.extend(self._derived_additions(working, call, decision, point))
                 working = working.accept(*additions)

@@ -2036,6 +2036,86 @@ async def test_retry_policy_scheduled_backoff_survives_restart_without_rerunning
     assert Session.replay(settled.history).history == settled.history
 
 
+@pytest.mark.requirement("RUN-013", "EVT-004")
+@pytest.mark.mechanism("RetryPolicy")
+@pytest.mark.diagram("harness/execution/call-execution.activity:retry")
+@pytest.mark.parametrize("kind", ["model", "tool"])
+async def test_retry_policy_exception_retains_concurrent_receipt(make_runtime, kind):
+    """Given a concurrent receipt, a raising RetryPolicy retains it and exposes the error."""
+    from duraagent.harness.domain import CallAttemptFailedEvent, ModelReportedEvent
+
+    def broken_policy(session, call_id, error, now):
+        raise RuntimeError("retry policy crashed")
+
+    model_calls = 0
+
+    class ConcurrentModelProvider(MockModelProvider):
+        async def complete(self, model_input, *, session_id, call_id):
+            nonlocal model_calls
+            model_calls += 1
+            if kind == "model" and model_calls == 1:
+                await runtime.submit_event(
+                    ModelReportedEvent(
+                        session_id=session_id,
+                        report=ModelResponse(
+                            session_id=session_id,
+                            call_id=call_id,
+                            content="concurrent model receipt",
+                        ),
+                    )
+                )
+                raise RuntimeError("provider failed after concurrent receipt")
+            return await super().complete(model_input, session_id=session_id, call_id=call_id)
+
+    tool_calls = 0
+
+    async def broken_tool(arguments, *, session_id, call_id):
+        nonlocal tool_calls
+        tool_calls += 1
+        await runtime.submit_tool_result(
+            session_id=session_id,
+            call_id=call_id,
+            result=42,
+        )
+        raise RuntimeError("tool failed after concurrent receipt")
+
+    retry_ext = Extension(
+        id="broken-retry",
+        version="1",
+        model_call=CallContributions(retry_policies=(broken_policy,))
+        if kind == "model"
+        else CallContributions(),
+        tool_call=CallContributions(retry_policies=(broken_policy,))
+        if kind == "tool"
+        else CallContributions(),
+    )
+    extensions = (
+        (tool_extension(handler=broken_tool), retry_ext) if kind == "tool" else (retry_ext,)
+    )
+    provider = ConcurrentModelProvider(
+        [model_result(tool=True), model_result()] if kind == "tool" else [model_result()]
+    )
+    runtime, _ = await make_runtime(provider, extensions=extensions)
+    await runtime.submit_message(session_id="session", content="Work")
+    with pytest.raises(RuntimeError, match="retry policy crashed"):
+        await runtime.run(session_id="session")
+
+    failed = await runtime.restore(session_id="session")
+    failures = [event for event in failed.history if isinstance(event, CallAttemptFailedEvent)]
+    assert len(failures) == 1 and "retry policy crashed" in failures[0].reason
+
+    await runtime.run(session_id="session")
+    settled = await runtime.restore(session_id="session")
+    assert settled.quiescent
+    if kind == "model":
+        assert settled.history[-1].content == "concurrent model receipt"
+        assert model_calls == 1
+    else:
+        tool_result = next(event for event in settled.history if isinstance(event, ToolResultEvent))
+        assert tool_result.outcome == "succeeded" and tool_result.result == 42
+        assert tool_calls == 1
+
+
 @pytest.mark.requirement("RUN-003", "RUN-006", "RUN-007")
 @pytest.mark.diagram("harness/execution/call-execution.activity:claim")
 @pytest.mark.parametrize("claim_number", [1, 2])

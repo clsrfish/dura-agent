@@ -823,3 +823,102 @@ async def test_retry_policy_classifies_custom_transient_errors_and_schedules_bac
     ended = await exhausted_runtime.restore(session_id="cap")
     assert ended.quiescent and ended.history[-1].outcome == "failed"
     assert ended.history[-1].error == "rate limit retries exhausted"
+
+
+@pytest.mark.requirement("EXT-008", "EXT-009", "DEP-002", "SES-004")
+@pytest.mark.diagram("harness/execution/call-execution.activity:after")
+async def test_after_transform_followed_by_after_await_hides_uncommitted_transform_from_history(
+    make_runtime,
+):
+    """Given an after transform before an after Await, history excludes uncommitted transforms."""
+    from duraagent.harness.domain import (
+        CallReportTransformedEvent,
+        ContributedEvent,
+        Session,
+    )
+    from duraagent.harness.runtime import Await
+
+    seen_transforms_in_history = []
+    seen_reports = []
+
+    class NamedAfter:
+        phases = ("after",)
+
+        def __init__(self, interceptor_id, decide):
+            self.id = interceptor_id
+            self.version = "1"
+            self._decide = decide
+
+        @property
+        def binding(self):
+            return {}
+
+        async def intercept(self, session, call_id, point, *, report=None):
+            return self._decide(session, call_id, point, report)
+
+    def first_after(session, call_id, point, report):
+        if session.call(call_id).request.origin is not None:
+            return Continue()
+        note = ContributedEvent(
+            session_id=session.session_id,
+            call_id=call_id,
+            origin_id=point.origin_id,
+            origin_version=point.origin_version,
+            hook=point.hook,
+            phase=point.phase,
+            name="audit.note",
+            value={"tag": "redacted"},
+        )
+        return Continue(events=(note,), report=replace(report, content="redacted"))
+
+    def second_after(session, call_id, point, report):
+        if session.call(call_id).request.origin is not None:
+            return Continue()
+        seen_reports.append(report.content)
+        seen_transforms_in_history.append(
+            any(isinstance(event, CallReportTransformedEvent) for event in session.history)
+        )
+        received = session.call(call_id).received(point.point)
+        if not received:
+            # Referencing the latest event in working.history must succeed on commit.
+            latest_event_id = session.history[-1].event_id
+            return Await(
+                calls=(
+                    session.derive_call(
+                        call_id,
+                        ModelCallRequestEvent(
+                            session_id=session.session_id,
+                            prompt=f"check:{report.content}",
+                            dependencies=(latest_event_id,),
+                        ),
+                        point=point.point,
+                        key="check",
+                    ),
+                )
+            )
+        return Continue(report=replace(report, content=f"{report.content}:checked"))
+
+    provider = MockModelProvider([response("raw"), response("ok")])
+    ext = Extension(
+        id="chain",
+        version="1",
+        model_call=CallContributions(
+            interceptors=(
+                NamedAfter("redact", first_after),
+                NamedAfter("verify", second_after),
+            )
+        ),
+    )
+    runtime, _ = await make_runtime(provider, extensions=(ext,))
+    await runtime.submit_message(session_id="session", content="Work")
+    await runtime.run(session_id="session")
+    session = await runtime.restore(session_id="session")
+
+    assert seen_transforms_in_history == [False, False]
+    assert seen_reports == ["redacted", "redacted"]
+    transforms = [
+        event for event in session.history if isinstance(event, CallReportTransformedEvent)
+    ]
+    assert [event.report.content for event in transforms] == ["redacted", "redacted:checked"]
+    assert session.history[-1].content == "redacted:checked" and session.quiescent
+    assert Session.replay(session.history).history == session.history
