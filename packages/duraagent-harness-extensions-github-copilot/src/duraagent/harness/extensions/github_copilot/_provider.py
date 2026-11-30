@@ -105,11 +105,15 @@ def _messages(value: ModelInput) -> list[dict[str, Json]]:
         messages.append({"role": "system", "content": value.system_prompt})
     if value.prompt is not None:
         messages.append({"role": "user", "content": value.prompt})
+    pending_tools: set[tuple[str, str]] = set()
+    deferred: list[dict[str, Json]] = []
     for event in value.events:
         if isinstance(event, UserInputEvent):
-            messages.append({"role": "user", "content": event.content})
+            target = deferred if pending_tools else messages
+            target.append({"role": "user", "content": event.content})
         elif isinstance(event, ExternalInputEvent):
-            messages.append(
+            target = deferred if pending_tools else messages
+            target.append(
                 {
                     "role": "user",
                     "content": _json(
@@ -122,6 +126,9 @@ def _messages(value: ModelInput) -> list[dict[str, Json]]:
                 }
             )
         elif isinstance(event, ModelResultEvent):
+            if deferred:
+                messages.extend(deferred)
+                deferred.clear()
             message: dict[str, Json] = {
                 "role": "assistant",
                 "content": event.content
@@ -140,6 +147,9 @@ def _messages(value: ModelInput) -> list[dict[str, Json]]:
                     }
                     for tool in event.tool_calls
                 ]
+                pending_tools.update(
+                    (event.call_id, tool.tool_call_id) for tool in event.tool_calls
+                )
             messages.append(message)
         elif isinstance(event, ToolResultEvent):
             origin = origins.get(event.call_id)
@@ -152,6 +162,12 @@ def _messages(value: ModelInput) -> list[dict[str, Json]]:
                     "content": _json({"outcome": event.outcome, "result": event.result}),
                 }
             )
+            pending_tools.discard((origin.call_id, origin.key))
+            if not pending_tools and deferred:
+                messages.extend(deferred)
+                deferred.clear()
+    if deferred:
+        messages.extend(deferred)
     if not any(message["role"] == "user" for message in messages):
         raise ValueError("GitHub Copilot input requires a user message or explicit child prompt")
     return messages
