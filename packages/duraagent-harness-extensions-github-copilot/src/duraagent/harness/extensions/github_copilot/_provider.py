@@ -18,6 +18,7 @@ from weakref import WeakKeyDictionary
 import httpx
 
 from duraagent.harness.domain import (
+    ExternalInputEvent,
     ModelResponseMetadata,
     ModelResultEvent,
     ModelToolCall,
@@ -107,6 +108,19 @@ def _messages(value: ModelInput) -> list[dict[str, Json]]:
     for event in value.events:
         if isinstance(event, UserInputEvent):
             messages.append({"role": "user", "content": event.content})
+        elif isinstance(event, ExternalInputEvent):
+            messages.append(
+                {
+                    "role": "user",
+                    "content": _json(
+                        {
+                            "source": event.source,
+                            "name": event.name,
+                            "value": event.value,
+                        }
+                    ),
+                }
+            )
         elif isinstance(event, ModelResultEvent):
             message: dict[str, Json] = {
                 "role": "assistant",

@@ -39,7 +39,7 @@ elseif (Latest ModelCall with ""ModelCall.recipient"" = null\nhas nonempty ""Mod
   :Return a new ModelCallRequestEvent with ""CallRequestEvent.origin"" = null;\nsubsequent Model input includes settled Tool results;
 ' @contract-end
 ' @contract input MOD-001
-elseif (Unserved admitted user input exists\nbeyond the last root Model Call request boundary?) then (yes)
+elseif (Unserved admitted user or external input exists\nbeyond the last root Model Call request boundary?) then (yes)
   :Return a new ModelCallRequestEvent with ""CallRequestEvent.origin"" = null;
 ' @contract-end
 ' @contract continuing SES-001

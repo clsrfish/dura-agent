@@ -336,9 +336,12 @@ async def test_service_startup_advances_durable_input_without_a_client_command(m
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:rest")
 async def test_external_event_endpoint_uses_automatic_harness_ingress(make_runtime, serve):
     """Given an authorized external notification, when posted, then admit and process its event."""
-    from duraagent.harness.domain import ExternalInputEvent
+    from duraagent.harness.domain import ExternalInputEvent, ModelResultEvent
 
-    runtime, _ = await make_runtime(MockModelProvider([]))
+    provider = MockModelProvider(
+        [ModelResponse(session_id="template", call_id="template", content="Build handled")]
+    )
+    runtime, _ = await make_runtime(provider)
     await runtime.create_session(session_id="session")
     url = await serve({"main": runtime})
     event = ExternalInputEvent(
@@ -362,8 +365,15 @@ async def test_external_event_endpoint_uses_automatic_harness_ingress(make_runti
             "created": True,
         }
     async with asyncio.timeout(10):
-        while event not in (await runtime.restore(session_id="session")).history:
+        while True:
+            session = await runtime.restore(session_id="session")
+            if session.quiescent and any(
+                isinstance(item, ModelResultEvent) for item in session.history
+            ):
+                break
             await asyncio.sleep(0.01)
+    assert event in session.history
+    assert len(provider.requests) == 1 and provider.requests[0].events == (event,)
 
 
 @pytest.mark.requirement("SVC-001", "RUN-008", "RUN-001")

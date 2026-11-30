@@ -1,3 +1,5 @@
+import json
+
 from opentelemetry._logs import SeverityNumber
 from opentelemetry.trace import SpanKind
 from opentelemetry.util.types import AnyValue
@@ -5,6 +7,7 @@ from opentelemetry.util.types import AnyValue
 from duraagent.harness.domain import (
     CallAttemptFailedEvent,
     CallRetryScheduledEvent,
+    ExternalInputEvent,
     ModelReportedEvent,
     ModelResultEvent,
     ToolCallRequestEvent,
@@ -134,6 +137,27 @@ def input_content(value: ModelInput) -> Attributes:
     for event in value.events:
         if isinstance(event, UserInputEvent):
             messages.append({"role": "user", "parts": [{"type": "text", "content": event.content}]})
+        elif isinstance(event, ExternalInputEvent):
+            messages.append(
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "type": "text",
+                            "content": json.dumps(
+                                {
+                                    "source": event.source,
+                                    "name": event.name,
+                                    "value": event.value,
+                                },
+                                ensure_ascii=False,
+                                allow_nan=False,
+                                separators=(",", ":"),
+                            ),
+                        }
+                    ],
+                }
+            )
         elif isinstance(event, ModelResultEvent) and event.outcome == "succeeded":
             messages.append(output_message(event))
         elif isinstance(event, ToolResultEvent) and event.outcome == "succeeded":

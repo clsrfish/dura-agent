@@ -344,6 +344,30 @@ async def test_history_pairs_response_scoped_ids_and_preserves_failures(litellm,
     assert json.loads(messages[6]["content"]) == {"outcome": "failed", "error": "Previous failure"}
 
 
+async def test_external_input_event_projects_as_deterministic_user_message(litellm, completion):
+    from duraagent.harness.domain import ExternalInputEvent
+
+    calls, responses = completion
+    responses.append(output(litellm))
+    external = ExternalInputEvent(
+        session_id="session",
+        source="webhook",
+        name="deploy.finished",
+        value={"ok": True, "count": 2},
+    )
+    await GitHubCopilotProvider().complete(
+        model_input(events=(external,)), session_id="session", call_id="current"
+    )
+    messages = calls[0]["messages"]
+    user_messages = [message for message in messages if message["role"] == "user"]
+    assert len(user_messages) == 1
+    assert json.loads(user_messages[0]["content"]) == {
+        "source": "webhook",
+        "name": "deploy.finished",
+        "value": {"ok": True, "count": 2},
+    }
+
+
 async def test_tool_calls_are_proposals_not_effects(litellm, completion):
     _, responses = completion
     responses.append(output(litellm, content=None, reason="tool_calls", calls=wire_calls()))

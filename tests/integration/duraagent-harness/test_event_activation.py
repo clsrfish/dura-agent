@@ -579,14 +579,20 @@ async def test_tool_report_event_reactivates_evicted_external_wait(
     assert resumed_instance.activation_id != original_instance.activation_id
 
 
-@pytest.mark.requirement("EVT-003", "RUN-001", "RUN-011")
-async def test_external_notification_uses_inbox_without_becoming_a_user_message(
+@pytest.mark.requirement("EVT-003", "SES-004", "SES-005", "MOD-001", "RUN-001", "RUN-011")
+@pytest.mark.diagram(
+    "harness/domain/session-progress.activity:input",
+    "harness/runtime/session-activation.sequence:admission",
+)
+async def test_external_input_wakes_session_projects_model_input_and_settles_quiescent(
     make_runtime, start_runtime
 ):
-    """Given an external event, when admitted, then consume it without inventing model input."""
-    from duraagent.harness.domain import ExternalInputEvent
+    """Given an external event, when admitted, then wake Session, project ModelInput, and settle."""
+    from duraagent.harness.domain import ExternalInputEvent, ModelResultEvent, Session
 
-    provider = MockModelProvider([])
+    provider = MockModelProvider(
+        [ModelResponse(session_id="template", call_id="template", content="Build acknowledged")]
+    )
     runtime, store = await make_runtime(provider)
     await runtime.create_session(session_id="session")
     event = ExternalInputEvent(
@@ -599,14 +605,66 @@ async def test_external_notification_uses_inbox_without_becoming_a_user_message(
     admission = await runtime.submit_event(event)
     assert admission.item == event
     assert await store.pending_inputs(session_id="session") == (event,)
-    assert event in (await runtime.restore(session_id="session")).history
+    pending_session = await runtime.restore(session_id="session")
+    assert event in pending_session.history and not pending_session.quiescent
     await start_runtime(runtime)
-    accepted = await eventually(
+    settled = await eventually(
         lambda: runtime.restore(session_id="session"),
-        lambda session: any(item.event_id == event.event_id for item in session.history),
+        lambda session: (
+            session.quiescent
+            and any(isinstance(item, ModelResultEvent) for item in session.history)
+        ),
     )
-    assert event in accepted.history and accepted.calls == {}
-    assert provider.requests == []
+    assert event in settled.history and settled.calls == {}
+    assert await store.pending_inputs(session_id="session") == ()
+    assert len(provider.requests) == 1
+    assert provider.requests[0].events == (event,)
+    assert not isinstance(provider.requests[0].events[0], UserInputEvent)
+    replayed = Session.replay(settled.history)
+    assert replayed.quiescent and replayed.calls == {} and replayed.history == settled.history
+
+
+@pytest.mark.requirement(
+    "EVT-003", "SES-004", "SES-005", "MOD-001", "RUN-001", "RUN-011", "RUN-012"
+)
+@pytest.mark.diagram(
+    "harness/runtime/session-activation.sequence:restart",
+    "harness/domain/session-progress.activity:input",
+)
+async def test_external_input_recovers_after_restart_with_replay_equivalence(
+    make_runtime, start_runtime
+):
+    """Given an external event admitted before restart, when restarted, then process and settle."""
+    from duraagent.harness.domain import ExternalInputEvent, ModelResultEvent, Session
+
+    event = ExternalInputEvent(
+        session_id="session",
+        event_id="webhook-1",
+        source="webhook",
+        name="pr.merged",
+        value={"pr": 42},
+    )
+    first_runtime, _ = await make_runtime(MockModelProvider([]))
+    await first_runtime.create_session(session_id="session")
+    await first_runtime.submit_event(event)
+    await first_runtime.close()
+
+    provider = MockModelProvider(
+        [ModelResponse(session_id="template", call_id="template", content="Merged handled")]
+    )
+    restarted, store = await make_runtime(provider)
+    await start_runtime(restarted)
+    settled = await eventually(
+        lambda: restarted.restore(session_id="session"),
+        lambda session: (
+            session.quiescent
+            and any(isinstance(item, ModelResultEvent) for item in session.history)
+        ),
+    )
+    assert settled.calls == {} and await store.pending_inputs(session_id="session") == ()
+    assert len(provider.requests) == 1 and provider.requests[0].events == (event,)
+    replayed = Session.replay(settled.history)
+    assert replayed.quiescent and replayed.history == settled.history
 
 
 @pytest.mark.requirement("RUN-003", "RUN-006", "RUN-011")
