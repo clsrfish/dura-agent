@@ -9,7 +9,7 @@ from duraagent.harness.domain._validation import Json, finite_json, nonblank
 from duraagent.harness.domain.value_objects import ToolDefinition, ToolResultSpec
 
 if TYPE_CHECKING:
-    from duraagent.harness.domain import Session
+    from duraagent.harness.domain import ModelCallRequestEvent, Session
     from duraagent.harness.runtime._contracts import (
         Decision,
         ExecutionPoint,
@@ -18,6 +18,7 @@ if TYPE_CHECKING:
         Provider,
         Report,
     )
+    from duraagent.harness.runtime._model_input import ModelInput
 
 
 class Interceptor(Protocol):
@@ -33,6 +34,7 @@ class Interceptor(Protocol):
 
 type Wrapper = Callable[..., Awaitable[object]]
 type InvocationObserver = Callable[[InvocationContext], Callable[[InvocationResult], None]]
+type ModelInputProjector = Callable[[Session, ModelCallRequestEvent, ModelInput], ModelInput]
 
 
 class ToolHandler[T](Protocol):
@@ -107,6 +109,7 @@ class Extension:
     config: dict[str, Json] = field(default_factory=dict)
     tools: tuple[BoundTool, ...] = ()
     providers: tuple[BoundProvider, ...] = ()
+    model_input: tuple[ModelInputProjector, ...] = ()
     model_call: CallContributions = field(default_factory=CallContributions)
     tool_call: CallContributions = field(default_factory=CallContributions)
     run: tuple[Wrapper, ...] = ()
@@ -123,6 +126,8 @@ class Extension:
             self.tool_call, CallContributions
         ):
             raise TypeError("Call contributions must be declared explicitly")
+        if any(not callable(projector) for projector in self.model_input):
+            raise TypeError("Model input projectors must be callable")
         if any(not callable(wrapper) for wrapper in (*self.run, *self.event_commit)):
             raise TypeError("Run and event wrappers must be callable")
         if any(not isinstance(provider, BoundProvider) for provider in self.providers):
@@ -130,6 +135,7 @@ class Extension:
         if not (
             self.tools
             or self.providers
+            or self.model_input
             or self.model_call.interceptors
             or self.tool_call.interceptors
             or self.model_call.wrappers
@@ -148,4 +154,5 @@ class Extension:
         ):
             raise ValueError("Tools, providers and durable interceptors must bind to the Session")
         object.__setattr__(self, "providers", tuple(self.providers))
+        object.__setattr__(self, "model_input", tuple(self.model_input))
         object.__setattr__(self, "config", deepcopy(self.config))

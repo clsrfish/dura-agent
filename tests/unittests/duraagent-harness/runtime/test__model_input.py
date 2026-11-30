@@ -233,3 +233,218 @@ def test_model_catalog_respects_recorded_tool_choices(make_session, choices):
     assert tuple(tool.name for tool in prepared.tools) == (
         ("read", "search") if choices is None else choices
     )
+
+
+@pytest.mark.contract
+@pytest.mark.requirement("MOD-001", "MOD-002", "EXT-002")
+@pytest.mark.mechanism("ModelInput", "ModelInputProjector")
+@pytest.mark.diagram(
+    "harness/execution/contracts.class:input",
+    "harness/extensions/contracts.class:projection",
+)
+def test_projection_pipeline_runs_in_order_and_preserves_session_history(
+    make_session, start_model, finish_model
+):
+    """Given ordered projectors, when preparing input, then compose without mutating history."""
+    first_user = UserInputEvent(session_id="session", content="First")
+    first_request = ModelCallRequestEvent(session_id="session")
+    first_result = finish_model(first_request, content="Reply")
+    second_user = UserInputEvent(session_id="session", content="Second")
+    request = ModelCallRequestEvent(session_id="session")
+    session = make_session(
+        first_user,
+        first_request,
+        start_model(first_request),
+        first_result,
+        second_user,
+        request,
+        config=SessionChoices(system_prompt="Base"),
+    )
+    history_before = session.history
+    tools = tuple(ToolDefinition(name=name) for name in ("read", "write", "search"))
+    order: list[str] = []
+
+    def compose_prompt(s, req, model_input):
+        order.append("prompt")
+        assert req == request and s.session_id == "session"
+        return replace(model_input, system_prompt=f"{model_input.system_prompt}\nStage1")
+
+    def summarize_history(s, req, model_input):
+        order.append("history")
+        assert model_input.system_prompt == "Base\nStage1"
+        summary = UserInputEvent(session_id=s.session_id, content="[Summary of earlier turns]")
+        return replace(model_input, events=(summary, model_input.events[-1]))
+
+    def disclose_tools(s, req, model_input):
+        order.append("tools")
+        return replace(
+            model_input,
+            system_prompt=f"{model_input.system_prompt}\nStage3",
+            tools=tuple(tool for tool in model_input.tools if tool.name != "write"),
+        )
+
+    projected = prepare_model_input(
+        request,
+        session,
+        tools,
+        projectors=(compose_prompt, summarize_history, disclose_tools),
+    )
+    assert order == ["prompt", "history", "tools"]
+    assert projected.system_prompt == "Base\nStage1\nStage3"
+    assert [event.content for event in projected.events] == [
+        "[Summary of earlier turns]",
+        "Second",
+    ]
+    assert tuple(tool.name for tool in projected.tools) == ("read", "search")
+    assert session.history == history_before
+
+
+@pytest.mark.contract
+@pytest.mark.requirement("MOD-002", "EXT-002")
+@pytest.mark.mechanism("ModelInput", "ModelInputProjector")
+@pytest.mark.diagram("harness/extensions/contracts.class:projection")
+def test_projection_pipeline_isolates_session_history_and_tools_from_mutation(make_session):
+    """Given projectors mutating inputs, when preparing input, then isolate caller state."""
+    request = ModelCallRequestEvent(session_id="session")
+    session = make_session(
+        UserInputEvent(session_id="session", content="Hello"),
+        request,
+        metadata={"nested": {"count": 1}},
+    )
+    tools = (
+        ToolDefinition(
+            name="read",
+            input_schema={"type": "object", "properties": {"path": {"type": "string"}}},
+        ),
+    )
+
+    def mutating_history_copy(s, req, model_input):
+        s.history[0].metadata["nested"]["count"] = 999
+        return model_input
+
+    prepare_model_input(request, session, tools, projectors=(mutating_history_copy,))
+    assert session.history[0].metadata == {"nested": {"count": 1}}
+
+    def mutating_tool_schema(s, req, model_input):
+        model_input.tools[0].input_schema["properties"]["path"]["type"] = "number"
+        return model_input
+
+    with pytest.raises(ValueError, match="tool"):
+        prepare_model_input(request, session, tools, projectors=(mutating_tool_schema,))
+    assert tools[0].input_schema["properties"]["path"]["type"] == "string"
+
+    def mutating_internal_history(s, req, model_input):
+        s._history[0].metadata["nested"]["count"] = 999
+        return model_input
+
+    with pytest.raises(ValueError, match="mutate"):
+        prepare_model_input(request, session, tools, projectors=(mutating_internal_history,))
+    assert session.history[0].metadata == {"nested": {"count": 1}}
+
+
+@pytest.mark.contract
+@pytest.mark.requirement("MOD-001", "MOD-002", "EXT-002")
+@pytest.mark.mechanism("ModelInput", "ModelInputProjector")
+@pytest.mark.diagram("harness/extensions/contracts.class:projection")
+@pytest.mark.parametrize(
+    ("fault", "expected_error"),
+    [
+        ("non-callable", TypeError),
+        ("non-model-input", TypeError),
+        ("foreign-session", ValueError),
+        ("unmatched-tool-result", ValueError),
+        ("conversation-with-prompt", ValueError),
+        ("local-with-events", ValueError),
+        ("local-blank-prompt", ValueError),
+        ("changed-model", ValueError),
+        ("duplicate-tools", ValueError),
+        ("unauthorized-tool", ValueError),
+        ("altered-tool-schema", ValueError),
+        ("altered-tool-binding", ValueError),
+        ("altered-tool-version", ValueError),
+        ("altered-tool-description", ValueError),
+    ],
+)
+def test_projection_pipeline_rejects_invalid_projections(
+    make_session, policy_session, fault, expected_error
+):
+    """Given a projector violating post-projection invariants, when preparing input, then reject."""
+    tools = (
+        ToolDefinition(
+            name="read",
+            description="Read a file.",
+            version="1",
+            binding={"scope": "workspace"},
+            input_schema={"type": "object", "properties": {"path": {"type": "string"}}},
+        ),
+    )
+    if fault in {"local-with-events", "local-blank-prompt"}:
+        session, source = policy_session
+        request = session.calls[source.call_id].derive(
+            ModelCallRequestEvent(session_id="session", prompt="Local work"),
+            point="policy",
+            key="local",
+        )
+        session = session.accept(request)
+    else:
+        request = ModelCallRequestEvent(session_id="session")
+        session = make_session(
+            UserInputEvent(session_id="session", content="Hi"),
+            request,
+            config=SessionChoices(tools=("read",)),
+        )
+
+    projectors_by_fault = {
+        "non-callable": ("not-callable",),
+        "non-model-input": (lambda s, r, m: "bad",),
+        "foreign-session": (
+            lambda s, r, m: replace(
+                m, events=(UserInputEvent(session_id="other", content="Stolen"),)
+            ),
+        ),
+        "unmatched-tool-result": (
+            lambda s, r, m: replace(
+                m,
+                events=(
+                    ToolResultEvent(
+                        session_id="session",
+                        call_id="ghost-call",
+                        outcome="succeeded",
+                        result="value",
+                    ),
+                ),
+            ),
+        ),
+        "conversation-with-prompt": (lambda s, r, m: replace(m, events=(), prompt="Injected"),),
+        "local-with-events": (
+            lambda s, r, m: replace(
+                m, prompt=None, events=(UserInputEvent(session_id="session", content="Leaked"),)
+            ),
+        ),
+        "local-blank-prompt": (lambda s, r, m: replace(m, prompt="   "),),
+        "changed-model": (lambda s, r, m: replace(m, model=ModelSettings(name="other/model")),),
+        "duplicate-tools": (
+            lambda s, r, m: replace(
+                m, tools=(ToolDefinition(name="read"), ToolDefinition(name="read"))
+            ),
+        ),
+        "unauthorized-tool": (
+            lambda s, r, m: replace(m, tools=(*m.tools, ToolDefinition(name="shell"))),
+        ),
+        "altered-tool-schema": (
+            lambda s, r, m: replace(
+                m, tools=(replace(m.tools[0], input_schema={"type": "object"}),)
+            ),
+        ),
+        "altered-tool-binding": (
+            lambda s, r, m: replace(m, tools=(replace(m.tools[0], binding={"scope": "all"}),)),
+        ),
+        "altered-tool-version": (
+            lambda s, r, m: replace(m, tools=(replace(m.tools[0], version="2"),)),
+        ),
+        "altered-tool-description": (
+            lambda s, r, m: replace(m, tools=(replace(m.tools[0], description="Tampered."),)),
+        ),
+    }
+    with pytest.raises(expected_error):
+        prepare_model_input(request, session, tools, projectors=projectors_by_fault[fault])

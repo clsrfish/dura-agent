@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from duraagent.harness.domain._validation import json_equal, revalidated
 from duraagent.harness.domain.aggregate_roots import Session
@@ -14,6 +16,9 @@ from duraagent.harness.domain.events import (
     UserInputEvent,
 )
 from duraagent.harness.domain.value_objects import ModelSettings, ModelToolCall, ToolDefinition
+
+if TYPE_CHECKING:
+    from duraagent.harness.extensions.api._contracts import ModelInputProjector
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -91,7 +96,11 @@ class ModelInput:
 
 
 def prepare_model_input(
-    request: ModelCallRequestEvent, session: Session, tools: tuple[ToolDefinition, ...]
+    request: ModelCallRequestEvent,
+    session: Session,
+    tools: tuple[ToolDefinition, ...],
+    *,
+    projectors: tuple[ModelInputProjector, ...] = (),
 ) -> ModelInput:
     call = session.calls.get(request.call_id)
     if not isinstance(request, ModelCallRequestEvent) or call is None or call.request != request:
@@ -103,7 +112,8 @@ def prepare_model_input(
             raise ValueError("The Session's selected tools are not available")
         tools = tuple(catalog[name] for name in choices)
     events = []
-    if call.recipient is not None:
+    is_local = call.recipient is not None
+    if is_local:
         if not request.prompt or not request.prompt.strip():
             raise ValueError("A processing-local model requires an explicit prompt")
     else:
@@ -115,10 +125,47 @@ def prepare_model_input(
                 and session.call_recipient(event.call_id) is None
             ):
                 events.append(event)
-    return ModelInput(
+    base = ModelInput(
         events=tuple(events),
-        prompt=request.prompt if call.recipient is not None else None,
+        prompt=request.prompt if is_local else None,
         system_prompt=session.config.system_prompt,
         model=session.config.model,
         tools=tools,
     )
+    if not projectors:
+        return base
+    allowed_tools = {tool.name: tool for tool in base.tools}
+    baseline_history = session.history
+    current = base
+    for projector in projectors:
+        if not callable(projector):
+            raise TypeError("Model input projector must be callable")
+        session_copy = deepcopy(session)
+        request_copy = deepcopy(request)
+        current_copy = deepcopy(current)
+        projected = projector(session_copy, request_copy, current_copy)
+        if not json_equal(session_copy.history, baseline_history) or not json_equal(
+            request_copy, request
+        ):
+            raise ValueError("ModelInput projector must not mutate Session history or request")
+        if not isinstance(projected, ModelInput):
+            raise TypeError("ModelInput projector must return a ModelInput")
+        projected = revalidated(projected)
+        if any(event.session_id != session.session_id for event in projected.events):
+            raise ValueError("Projected conversation events must belong to the owning Session")
+        if is_local:
+            if projected.events:
+                raise ValueError("Processing-local input must not inherit conversation")
+            if projected.prompt is None or not projected.prompt.strip():
+                raise ValueError("A processing-local model requires an explicit prompt")
+        elif projected.prompt is not None:
+            raise ValueError("Conversation input must not set a processing-local prompt")
+        if projected.model != base.model:
+            raise ValueError("ModelInput projector must not change Session model settings")
+        if any(
+            tool.name not in allowed_tools or not json_equal(tool, allowed_tools[tool.name])
+            for tool in projected.tools
+        ):
+            raise ValueError("ModelInput projector introduced or altered an unauthorized tool")
+        current = projected
+    return current

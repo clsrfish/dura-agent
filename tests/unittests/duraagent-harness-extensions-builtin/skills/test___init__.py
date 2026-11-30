@@ -98,7 +98,8 @@ async def test_unknown_and_unselected_names_and_missing_resources_are_explicit(t
     with pytest.raises(ValueError, match="Duplicate selected"):
         SkillsConfig(roots=[str(tmp_path)], selected=["first", "\uff46\uff49\uff52\uff53\uff54"])
     empty = skills(SkillsConfig(roots=[str(tmp_path)], selected=[]))
-    assert empty.tools[0].definition.description.endswith("Catalog (JSON): []")
+    assert "Catalog (JSON):" not in empty.tools[0].definition.description
+    assert len(empty.model_input) == 1
 
 
 @pytest.mark.parametrize(

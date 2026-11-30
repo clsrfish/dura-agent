@@ -167,7 +167,7 @@ legend bottom
   Recovery is evidence-based re-entry into run, _advance and _tool, not a separate recover method.
   Report is the type alias ModelResponse | ToolResponse, not an entity or accepted result.
   Runtime supplies restoration, ports, composition and execution authority.
-  prepare_model_input(request, session, tools) projects domain facts at the execution boundary.
+  prepare_model_input(request, session, tools, *, projectors=()) projects domain facts at the execution boundary.
   Session and ModelCall do not depend on ModelInput; providers encode it for invocation.
   Operations show significant inputs; Session identity, fence and history checks still apply.
   Session, ModelCall and ToolCall are defined in domain/model.class.

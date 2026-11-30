@@ -102,10 +102,17 @@ class SkillsProvider(DeliveryProvider):
         assert json.loads(request.content.decode("utf-8")) == payload
         completed = [event for event in model_input.events if isinstance(event, ToolResultEvent)]
         catalog = next(tool for tool in model_input.tools if tool.name == "load_skill")
-        names = json.loads(catalog.description.split("Catalog (JSON): ", 1)[1])
+        assert "Available skills" not in catalog.description
+        names = json.loads(
+            model_input.system_prompt.split(
+                "Available skills (call `load_skill` to load full instructions):\n", 1
+            )[1]
+        )
         assert len(names) == 1
         assert "installed-body" not in str(model_input.tools)
         assert "installed-resource" not in str(model_input.tools)
+        assert "installed-body" not in model_input.system_prompt
+        assert "installed-resource" not in model_input.system_prompt
         name = names[0]["name"]
         arguments = {"name": name}
         tool = "load_skill"
@@ -200,11 +207,16 @@ class CombinedProvider:
         assert model_input.model.name == self.model.name
         name = self.instance.skill
         catalog = next(tool for tool in model_input.tools if tool.name == "load_skill")
-        assert json.loads(catalog.description.split("Catalog (JSON): ", 1)[1]) == [
-            {"name": name, "description": f"Combined {name} sample. \U0001f989"}
-        ]
+        assert "Available skills" not in catalog.description
+        assert json.loads(
+            model_input.system_prompt.split(
+                "Available skills (call `load_skill` to load full instructions):\n", 1
+            )[1]
+        ) == [{"name": name, "description": f"Combined {name} sample. \U0001f989"}]
         assert "COMBINED_INSTRUCTIONS_" not in str(model_input.tools)
         assert "COMBINED_RESOURCE_" not in str(model_input.tools)
+        assert "COMBINED_INSTRUCTIONS_" not in model_input.system_prompt
+        assert "COMBINED_RESOURCE_" not in model_input.system_prompt
         assert not any(
             isinstance(event, ToolCallRequestEvent) and event.name == "inquire"
             for event in model_input.events

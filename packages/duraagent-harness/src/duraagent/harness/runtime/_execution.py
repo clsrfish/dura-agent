@@ -417,6 +417,7 @@ class SessionExecution:
                     request,
                     session,
                     tuple(tool.definition for tool in self.composition.tools.values()),
+                    projectors=tuple(self.composition.model_input_projectors),
                 )
                 provider = resolve_provider(self.composition.providers, model_input.model.name)
                 binding = self.composition.providers[
