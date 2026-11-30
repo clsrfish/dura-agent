@@ -1455,6 +1455,10 @@ deeply read-only `session_metadata` (recursively frozen `MappingProxyType` /
 
 Mutating `ToolContext` attributes or nested `session_metadata` containers MUST
 fail immediately and MUST NOT alter `Session` or `Runtime` state.
+`ToolContext.emit_progress(text=None, *, data=None)` MAY emit optional
+best-effort `tool_progress` ephemeral updates scoped to `session_id` and
+`call_id`; emission failures MUST NOT abort or alter durable Tool execution, and
+emitted chunks MUST NOT be persisted to `Session.history` or `Store`.
 `ToolRuntimeHandle` exposes only controlled sub-session operations
 (`create_session`, `submit_message`, `submit_event`, `wait_idle`, `inspect`) and
 MUST NOT expose mutable `Session` internals, `RuntimeStore`, `ToolExecutions` or
@@ -1749,6 +1753,9 @@ not production contracts. Concrete store selection belongs to
 | duraagent.harness.runtime.RunContext | One process-local leased invocation identity | harness/extensions/contracts.class:wrapping |
 | duraagent.harness.runtime.ObservationContext | Detached process-local Runtime observation ownership, not durable identity | harness/extensions/contracts.class:observation |
 | duraagent.harness.runtime.current_observation_context | Read the current Runtime observation owner without execution authority | harness/extensions/contracts.class:observation |
+| duraagent.harness.runtime.EphemeralUpdate | Best-effort non-durable model token delta or tool progress chunk, never persisted | harness/extensions/contracts.class:observation |
+| duraagent.harness.runtime.emit_ephemeral | Emit an optional best-effort EphemeralUpdate to active local subscribers | harness/extensions/contracts.class:observation |
+| duraagent.harness.runtime.has_ephemeral_subscribers | Check whether any ephemeral subscriber is active for a Session | harness/extensions/contracts.class:observation |
 | duraagent.harness.extensions.builtin.telemetry.TelemetryConfig | Validated optional observation settings | extensions/builtin/telemetry.sequence:invocation |
 | duraagent.harness.extensions.builtin.telemetry.telemetry | Construct an optional observation bundle without SDK resources | extensions/builtin/telemetry.sequence:invocation |
 | duraagent.harness.extensions.builtin.telemetry.register | Register builtin.telemetry through the ordinary typed registry | extensions/builtin/telemetry.sequence:invocation |
@@ -1806,6 +1813,7 @@ not production contracts. Concrete store selection belongs to
 | duraagent.services.protocol.SessionOverrides | Optional Service creation fields preserving omission separately from explicit values | services/protocol/session-interaction.sequence:rest |
 | duraagent.services.protocol.RequestError | Expected Service request rejection, distinct from an execution outcome or internal fault | services/protocol/session-interaction.sequence:rest |
 | duraagent.services.protocol.SessionIdentity | Persisted Session identity without reconstructed state or presentation metadata | services/protocol/session-interaction.sequence:discovery |
+| duraagent.services.protocol.EphemeralUpdateItem | Transport-independent best-effort ephemeral progress update without a history index | services/protocol/session-interaction.sequence:stream |
 | duraagent.clients.cli.transport.HttpConnection | Client implementation of REST operations and live Event subscriptions | services/protocol/session-interaction.sequence:rest |
 | duraagent.clients.cli.transport.ServiceError | Explicit transport failure, never a successful agent result | services/protocol/session-interaction.sequence:failure |
 | duraagent.clients.web.create_app | Compose the independent local Web host and explicitly mapped upstream transport | clients/web/browse.sequence:read |
@@ -1964,8 +1972,9 @@ under SES-003. GOV-001 defines the suite's evidence boundaries.
 ## Service transport
 
 The v1 baseline uses REST for commands/queries and WebSocket for newly committed
-Events. It does not expose a second agent engine, arbitrary remote method
-invocation, token streaming, runtime scheduler controls or cancellation commands.
+Events plus optional best-effort ephemeral progress updates. It does not expose
+a second agent engine, arbitrary remote method invocation, runtime scheduler
+controls or cancellation commands.
 Automatic activation is a Harness guarantee hosted by Service, not a client command.
 This network API is an adapter over Service capabilities, not the contents of
 `duraagent-services-protocol`. That package contains only transport-independent
@@ -1973,6 +1982,19 @@ Service input/output contracts, which Services and Clients may both use. Neither
 the Service data contracts nor the network API define presentation summaries,
 conversation-answer selection or user interaction flows. Clients own those
 interpretations and any decision to wait, refresh, retry or reconnect.
+
+**Boundary between ephemeral progress streams and durable committed Events:**
+Durable committed Events (`type="event"` with zero-based `index`, closed by
+`type="checkpoint"` with `cursor`) are the sole authoritative record of
+`Session` state, replay, and reconnect catch-up. Ephemeral updates
+(`type="ephemeral"` carrying an `EphemeralUpdateItem` with `session_id`,
+`call_id`, `kind` of `"model_delta"` or `"tool_progress"`, `text`, `data`, and
+`timestamp`) are best-effort, transient live signals from active providers or
+local tools. Ephemeral updates have no history `index` or `cursor`, MUST NOT be
+persisted to `Session.history` or `Store`, MUST NOT advance `after_sequence` or
+WebSocket `checkpoint` cursors, MUST NOT be replayed on reconnect, and MUST NOT
+block, fail, or alter durable `ModelCall` or `ToolCall` execution when delivery
+fails or subscribers are slow or absent.
 
 ### SVC-001 — REST resources preserve Harness semantics
 
@@ -2070,10 +2092,21 @@ That read defines the subscription boundary: Events at or before `N` MUST NOT be
 pushed. Each subsequently committed Event is sent in order as
 `{"type":"event","item":HistoryItem}`, followed by a checkpoint for each nonempty
 batch. Events MUST NOT be coalesced into only the last Event of a batch.
-The source is the complete durable Session stream, not best-effort observers or
-transient model tokens. It includes admitted input/report facts even while their
-processing is pending, and known failure/retry facts without Call completion.
-Each connection has an independent delivery position.
+The durable source is the complete durable Session stream, not best-effort
+observers or transient model tokens. It includes admitted input/report facts
+even while their processing is pending, and known failure/retry facts without
+Call completion. Each connection has an independent delivery position.
+
+After readiness (`checkpoint`), the server MAY additionally forward best-effort
+ephemeral progress updates as `{"type":"ephemeral","item":EphemeralUpdateItem}`
+frames between durable batches (never splitting a durable batch from its closing
+`checkpoint`). Ephemeral frames carry no history `index` and MUST NOT advance
+`cursor`, emit a `checkpoint`, or write to `Store`. Slow or disconnected
+WebSocket subscribers MUST drop ephemeral updates rather than blocking Harness
+execution. Reconnection starts at the durable tail without replaying missed
+ephemeral chunks; clients reconcile live ephemeral text/progress against durable
+committed `ModelResultEvent` / `ToolResultEvent` records and fall back to REST
+history catch-up on reconnect.
 
 History positions and Event identities identify overlap between a history response
 and live delivery. The protocol does not prescribe a client read model, display
@@ -2301,6 +2334,13 @@ deduplicated, conflicting overlap MUST fail, and history behind the initial
 checkpoint MUST NOT be accepted as caught up. Events before readiness,
 noncontiguous events, regressing/repeated/jumping batch checkpoints, invalid
 shapes, non-text frames and unknown envelopes MUST fail explicitly.
+Valid `{"type":"ephemeral","item":EphemeralUpdateItem}` frames received after
+readiness for the selected Session MAY be rendered in a separate transient live
+progress region without altering the durable history buffer or cursor. Ephemeral
+entries for a `call_id` MUST be cleared when the corresponding durable
+`ModelResultEvent` or `ToolResultEvent` commits, and all ephemeral buffers MUST
+be cleared on disconnect, reconnect catch-up, observation stop, or selection
+change so no stale ephemeral text or duplicated output persists.
 Unknown event payloads MUST remain original inspectable JSON, not domain objects.
 
 New facts MUST become visible without manual refresh. Each stream batch MAY

@@ -91,6 +91,11 @@
           <h3>Session resource</h3>
           <p>Configuration, version, metadata, pending inputs and current Calls.</p>
           <pre id="snapshot"></pre>
+          <section id="ephemeral-panel" hidden aria-label="Live progress">
+            <h3>Live progress (ephemeral)</h3>
+            <p class="hint">Best-effort in-flight updates. Not persisted in Session history; cleared when durable results commit or on reconnect.</p>
+            <ol id="ephemeral"></ol>
+          </section>
           <h3>History <span id="count"></span></h3>
           <p class="hint">Events appear in accepted order. The Session resource and history are fetched separately and may reflect different moments.</p>
           <ol id="history"></ol>

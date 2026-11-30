@@ -17,6 +17,7 @@ let observation = null;
 const creations = new Map();
 const inputs = new Map();
 const inquiries = new Map();
+const ephemeral = new Map();
 let activeInquiryGroup = null;
 let refreshingInquiryGroup = null;
 
@@ -41,6 +42,13 @@ const resource = (value) => object(value) && text(value.session_id) && integer(v
   && array(value.pending_inputs, reference) && array(value.calls, call);
 const historyItem = (item) => object(item) && integer(item.index)
   && text(item.recorded_at) && object(item.event);
+const ephemeralItem = (item) => object(item)
+  && Object.keys(item).sort().join(",") === "call_id,data,kind,session_id,text,timestamp"
+  && text(item.session_id) && item.session_id.trim().length > 0
+  && text(item.call_id) && item.call_id.trim().length > 0
+  && ["model_delta", "tool_progress"].includes(item.kind)
+  && nullable(item.text, text)
+  && text(item.timestamp) && item.timestamp.trim().length > 0;
 const history = (value) => array(value, historyItem)
   && value.every((item, index) => item.index === index);
 const identities = (value) => array(value, (item) => object(item) && text(item.session_id))
@@ -229,18 +237,59 @@ async function read(operation, parameters, validate, request) {
   return value;
 }
 
+function renderEphemeral() {
+  const panel = byId("ephemeral-panel");
+  const list = byId("ephemeral");
+  if (!panel || !list) return;
+  if (!ephemeral.size) {
+    list.replaceChildren();
+    panel.hidden = true;
+    return;
+  }
+  const rows = Array.from(ephemeral.values()).map((entry) => {
+    const row = node("li");
+    row.dataset.callId = entry.call_id;
+    row.dataset.kind = entry.kind;
+    const meta = node("span", `${entry.kind} · ${entry.call_id} · ${entry.timestamp}`);
+    meta.className = "ephemeral-meta";
+    row.append(meta);
+    const parts = [];
+    if (entry.text) parts.push(entry.text);
+    if (entry.data !== null && entry.data !== undefined) {
+      parts.push(JSON.stringify(entry.data, null, 2));
+    }
+    const body = node("pre", parts.join("\n"));
+    body.className = "ephemeral-text";
+    row.append(body);
+    return row;
+  });
+  list.replaceChildren(...rows);
+  panel.hidden = false;
+}
+
+function clearEphemeral() {
+  ephemeral.clear();
+  renderEphemeral();
+}
+
 function renderHistory(events) {
   const group = inquiryGroup();
-  if (group) {
-    for (const item of events) {
-      const fields = eventFields(item.event, "ToolResultEvent");
-      if (fields?.session_id === sessionId && nonblank(fields.call_id)
-          && ["succeeded", "failed"].includes(fields.outcome)) {
-        group.closed.add(fields.call_id);
+  let ephemeralChanged = false;
+  for (const item of events) {
+    const toolFields = eventFields(item.event, "ToolResultEvent");
+    if (toolFields?.session_id === sessionId && nonblank(toolFields.call_id)) {
+      if (group && ["succeeded", "failed"].includes(toolFields.outcome)) {
+        group.closed.add(toolFields.call_id);
       }
+      if (ephemeral.delete(toolFields.call_id)) ephemeralChanged = true;
     }
-    renderInquiries();
+    const modelFields = eventFields(item.event, "ModelResultEvent");
+    if (modelFields?.session_id === sessionId && nonblank(modelFields.call_id)) {
+      if (ephemeral.delete(modelFields.call_id)) ephemeralChanged = true;
+    }
   }
+  if (group) renderInquiries();
+  if (ephemeralChanged) renderEphemeral();
   const expanded = new Set(Array.from(byId("history").children)
     .filter((row) => row.querySelector("details").open).map((row) => Number(row.dataset.index)));
   const rows = events.map((item) => {
@@ -290,6 +339,7 @@ function stopStream() {
     old.socket.onopen = old.socket.onmessage = old.socket.onerror = old.socket.onclose = null;
     old.socket.close();
   }
+  clearEphemeral();
   streamStatus("stopped", "Observation stopped. This does not stop Service execution.");
 }
 
@@ -669,6 +719,7 @@ function loadDetails(request, retries = 0) {
       retainHistory(state, events);
       current.buffer = [];
       current.events = events;
+      clearEphemeral();
       renderDetails(snapshot, events, parameters.session);
       status(events.length ? "ready" : "empty", "Loaded Session resource and history.");
       streamStatus("live", "History caught up; receiving updates.");
@@ -732,6 +783,40 @@ function loadDetails(request, retries = 0) {
         if (!current.deadline) current.deadline = setTimeout(
           () => failure(invalid("batch checkpoint timed out")), 10000
         );
+      } else if (frame.type === "ephemeral" && keys === "item,type" && ephemeralItem(frame.item)) {
+        if (current.initial === null || frame.item.session_id !== parameters.session) {
+          throw invalid("ephemeral update before checkpoint or for another Session");
+        }
+        if (current.events) {
+          const committed = current.events.some((ev) => {
+            const fields = eventFields(ev.event, "ModelResultEvent")
+              || eventFields(ev.event, "ToolResultEvent");
+            return fields?.session_id === parameters.session
+              && fields.call_id === frame.item.call_id;
+          });
+          if (!committed) {
+            const existing = ephemeral.get(frame.item.call_id);
+            if (frame.item.kind === "model_delta") {
+              const prev = existing && existing.kind === "model_delta" ? existing.text : "";
+              ephemeral.set(frame.item.call_id, {
+                call_id: frame.item.call_id,
+                kind: "model_delta",
+                text: prev + (frame.item.text || ""),
+                data: frame.item.data,
+                timestamp: frame.item.timestamp,
+              });
+            } else {
+              ephemeral.set(frame.item.call_id, {
+                call_id: frame.item.call_id,
+                kind: "tool_progress",
+                text: frame.item.text || "",
+                data: frame.item.data,
+                timestamp: frame.item.timestamp,
+              });
+            }
+            renderEphemeral();
+          }
+        }
       } else throw invalid("unknown envelope or invalid shape");
     } catch (error) {
       failure(error instanceof ReadError ? error : invalid("invalid JSON"));

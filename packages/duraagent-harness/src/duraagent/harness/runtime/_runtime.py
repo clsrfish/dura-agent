@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime
@@ -31,6 +32,7 @@ from duraagent.harness.extensions.api._composition import Composition, Compositi
 from ._contracts import (
     Activation,
     Admission,
+    EphemeralSubscriber,
     ModelDescriptor,
     ObservationContext,
     RunContext,
@@ -39,6 +41,7 @@ from ._contracts import (
     SessionConfigurationError,
     SessionNotFoundError,
 )
+from ._ephemeral import _bind_ephemeral_hub, _EphemeralHub
 from ._execution import SessionExecution, _invoke, _observe_event
 from ._observation import _bind_observation_context
 from ._ports import RuntimeStore, ToolExecutions
@@ -134,6 +137,16 @@ class Runtime:
         self._lifecycle_lock = asyncio.Lock()
         self._started_extensions: list[Extension] = []
         self._tool_runtime = _ToolRuntimeHandle(self)
+        self._ephemeral_hub = _EphemeralHub()
+
+    def subscribe_ephemeral(
+        self, session_id: str, callback: EphemeralSubscriber
+    ) -> Callable[[], None]:
+        """Subscribe to best-effort non-durable progress updates for a Session."""
+        return self._ephemeral_hub.subscribe(session_id, callback)
+
+    def has_ephemeral_subscribers(self, session_id: str) -> bool:
+        return self._ephemeral_hub.has_subscribers(session_id)
 
     @staticmethod
     def _validated_config(config: SessionChoices, composition: Composition) -> SessionChoices:
@@ -503,10 +516,14 @@ class Runtime:
                     lease_seconds=self.lease_seconds,
                     observation_context=self._observation_context,
                     tool_runtime=self._tool_runtime,
+                    ephemeral_emit=self._ephemeral_hub.emit,
                 )
                 await execution.run(session_id, owner)
 
-            with _bind_observation_context(self._observation_context):
+            with (
+                _bind_observation_context(self._observation_context),
+                _bind_ephemeral_hub(self._ephemeral_hub),
+            ):
                 await _invoke(
                     RunContext(session_id=session_id),
                     composition.wrappers["run"],

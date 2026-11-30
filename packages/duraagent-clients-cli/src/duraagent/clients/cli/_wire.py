@@ -93,3 +93,13 @@ SESSION_SCHEMA = object_schema(
         },
     }
 )
+EPHEMERAL_UPDATE_SCHEMA = object_schema(
+    {
+        "session_id": {"type": "string", "minLength": 1},
+        "call_id": {"type": "string", "minLength": 1},
+        "kind": {"enum": ["model_delta", "tool_progress"]},
+        "text": NULLABLE_TEXT,
+        "data": {},
+        "timestamp": {"type": "string", "minLength": 1},
+    }
+)

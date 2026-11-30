@@ -88,12 +88,14 @@ Service -> Runtime : read accepted durable history
 Runtime --> Service : committed Events with positions
 Service --> Client : history query response
 Service --> Client : ordered new Event frames\nafter N + checkpoints
+Service --> Client : optional best-effort ephemeral frames\n(no index/cursor, never persisted)
 note over Service, Runtime
   No historical Event push, including on reconnect.
   Admitted input/report facts are visible before processing completes.
   Processing metadata is not a fabricated completion Event.
   No tool execution during observation or history reads.
-  Observation does not use best-effort callbacks.
+  Durable stream does not depend on best-effort callbacks.
+  Ephemeral updates are never persisted, replayed, or allowed to block execution.
   Client interpretation and interaction are outside this contract.
 end note
 ' @contract-end

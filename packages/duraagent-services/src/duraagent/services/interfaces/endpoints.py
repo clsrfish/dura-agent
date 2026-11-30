@@ -3,19 +3,24 @@
 import asyncio
 import json
 import logging
+import threading
+from collections import deque
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from typing import Any
 
 from aiohttp import WSMsgType, web
 from jsonschema import Draft202012Validator, ValidationError
 
-from duraagent.services.protocol import RequestError
+from duraagent.services.protocol import EphemeralUpdateItem, RequestError
 
 from ..application.runtime import RuntimeEndpoint
 
 logger = logging.getLogger(__name__)
 PREFIX = "/v1/runtimes/{runtime}/sessions"
 _CLOSED_MESSAGES = {WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED, WSMsgType.ERROR}
+_EPHEMERAL_QUEUE_MAX = 256
+_HISTORY_POLL_INTERVAL = 0.1
 
 
 def _load_json(text: str) -> Any:
@@ -160,8 +165,10 @@ class Endpoints:
                     message="Live subscriptions do not accept query parameters",
                 )
 
+            session_id = request.match_info["session_id"]
+
             async def read_history():
-                history = await target.history(session_id=request.match_info["session_id"])
+                history = await target.history(session_id=session_id)
                 if any(
                     type(item["index"]) is not int or item["index"] != index
                     for index, item in enumerate(history)
@@ -172,21 +179,82 @@ class Endpoints:
             history = await read_history()
             cursor = len(history) - 1
             await ws.send_json({"type": "checkpoint", "cursor": cursor})
-            while not ws.closed:
-                batch = [item for item in history if item["index"] > cursor]
-                for item in batch:
-                    await ws.send_json({"type": "event", "item": item})
-                    cursor = item["index"]
-                if batch:
-                    await ws.send_json({"type": "checkpoint", "cursor": cursor})
-                try:
-                    message = await asyncio.wait_for(ws.receive(), timeout=0.1)
-                except TimeoutError:
+
+            ephemeral_buffer: deque[EphemeralUpdateItem] = deque(maxlen=_EPHEMERAL_QUEUE_MAX)
+            ephemeral_ready = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            loop_thread = threading.get_ident()
+
+            def enqueue_now(item: EphemeralUpdateItem) -> None:
+                ephemeral_buffer.append(item)
+                ephemeral_ready.set()
+
+            def enqueue_ephemeral(item: EphemeralUpdateItem) -> None:
+                if threading.get_ident() == loop_thread:
+                    enqueue_now(item)
+                else:
+                    with suppress(RuntimeError):
+                        loop.call_soon_threadsafe(enqueue_now, item)
+
+            unsubscribe_ephemeral = target.subscribe_ephemeral(
+                session_id=session_id,
+                callback=enqueue_ephemeral,
+            )
+            receive_task = asyncio.create_task(ws.receive())
+            ephemeral_wait_task: asyncio.Task[bool] | None = None
+            try:
+                next_poll = loop.time() + _HISTORY_POLL_INTERVAL
+                while not ws.closed:
+                    batch = [item for item in history if item["index"] > cursor]
+                    for item in batch:
+                        await ws.send_json({"type": "event", "item": item})
+                        cursor = item["index"]
+                    if batch:
+                        await ws.send_json({"type": "checkpoint", "cursor": cursor})
+
+                    drained = 0
+                    while ephemeral_buffer and drained < 64 and not ws.closed:
+                        ephemeral_item = ephemeral_buffer.popleft()
+                        await ws.send_json({"type": "ephemeral", "item": ephemeral_item})
+                        drained += 1
+
+                    if ws.closed:
+                        break
+                    if loop.time() >= next_poll:
+                        history = await read_history()
+                        next_poll = loop.time() + _HISTORY_POLL_INTERVAL
+                        continue
+                    if ephemeral_buffer:
+                        continue
+
+                    ephemeral_ready.clear()
+                    if ephemeral_wait_task is None or ephemeral_wait_task.done():
+                        ephemeral_wait_task = asyncio.create_task(ephemeral_ready.wait())
+                    wait_seconds = max(0.0, next_poll - loop.time())
+                    done, _ = await asyncio.wait(
+                        {receive_task, ephemeral_wait_task},
+                        timeout=wait_seconds,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if receive_task in done:
+                        message = receive_task.result()
+                        if message.type in _CLOSED_MESSAGES:
+                            break
+                        raise RequestError(
+                            code="invalid_request", message="Subscription is read-only"
+                        )
+                    if ephemeral_wait_task in done:
+                        ephemeral_wait_task = None
+                        continue
                     history = await read_history()
-                    continue
-                if message.type in _CLOSED_MESSAGES:
-                    break
-                raise RequestError(code="invalid_request", message="Subscription is read-only")
+                    next_poll = loop.time() + _HISTORY_POLL_INTERVAL
+            finally:
+                unsubscribe_ephemeral()
+                for pending in (receive_task, ephemeral_wait_task):
+                    if pending is not None and not pending.done():
+                        pending.cancel()
+                        with suppress(asyncio.CancelledError, Exception):
+                            await pending
         except RequestError as error:
             await ws.send_json({"type": "error", "error": error.as_dict()})
             await ws.close(code=1008)

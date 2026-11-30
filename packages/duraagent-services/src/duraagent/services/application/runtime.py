@@ -20,6 +20,7 @@ from duraagent.harness.domain import (
 from duraagent.harness.domain._validation import nonblank
 from duraagent.harness.domain.events import Event, new_id
 from duraagent.harness.runtime import (
+    EphemeralUpdate,
     InputRejectedError,
     RunLeaseLostError,
     Runtime,
@@ -29,6 +30,7 @@ from duraagent.harness.runtime import (
     SessionNotFoundError,
 )
 from duraagent.services.protocol.contracts import (
+    EphemeralUpdateItem,
     HistoryItem,
     InputReceipt,
     Json,
@@ -223,6 +225,26 @@ class RuntimeEndpoint:
                 ),
             )
         return await self._admit(event)
+
+    def subscribe_ephemeral(
+        self,
+        *,
+        session_id: str,
+        callback: Callable[[EphemeralUpdateItem], None],
+    ) -> Callable[[], None]:
+        def forward(update: EphemeralUpdate) -> None:
+            callback(
+                {
+                    "session_id": update.session_id,
+                    "call_id": update.call_id,
+                    "kind": update.kind,
+                    "text": update.text,
+                    "data": update.data,
+                    "timestamp": update.timestamp.isoformat(),
+                }
+            )
+
+        return self._runtime.subscribe_ephemeral(session_id, forward)
 
     async def _admit(self, event: Event) -> InputReceipt:
         try:

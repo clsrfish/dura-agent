@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Protocol
+from datetime import UTC, datetime
+from typing import Literal, Protocol
 from urllib.parse import quote, unquote
 
 from duraagent.harness.domain import ToolResponse
@@ -28,6 +29,29 @@ from duraagent.harness.domain.value_objects import ModelSettings, ToolDefinition
 from ._model_input import ModelInput
 
 type Report = ModelResponse | ToolResponse
+type EphemeralKind = Literal["model_delta", "tool_progress"]
+type EphemeralSubscriber = Callable[[EphemeralUpdate], None]
+
+
+@dataclass(frozen=True, kw_only=True)
+class EphemeralUpdate:
+    session_id: str
+    call_id: str
+    kind: EphemeralKind
+    text: str | None = None
+    data: Json = None
+    timestamp: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+    def __post_init__(self):
+        nonblank(self.session_id, "session identity")
+        nonblank(self.call_id, "call identity")
+        if self.kind not in ("model_delta", "tool_progress"):
+            raise ValueError("Ephemeral update kind must be 'model_delta' or 'tool_progress'")
+        if self.text is not None and not isinstance(self.text, str):
+            raise TypeError("Ephemeral update text must be a string or None")
+        finite_json(self.data)
+        aware_time(self.timestamp)
+        object.__setattr__(self, "data", deepcopy(self.data))
 
 
 class SessionConfigurationError(ValueError):

@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from duraagent.harness.runtime._contracts import (
         Admission,
         Decision,
+        EphemeralUpdate,
         ExecutionPoint,
         InvocationContext,
         InvocationResult,
@@ -96,6 +97,7 @@ class ToolContext:
     session_config: SessionChoices = field(default_factory=SessionChoices)
     cancelled: asyncio.Event = field(default_factory=asyncio.Event)
     runtime: ToolRuntimeHandle | None = None
+    _emit: Callable[[EphemeralUpdate], None] | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         nonblank(self.session_id, "session identity")
@@ -112,10 +114,28 @@ class ToolContext:
         object.__setattr__(self, "session_config", revalidated(self.session_config))
         if not isinstance(self.cancelled, asyncio.Event):
             raise TypeError("Cancellation signal must be an asyncio.Event")
+        if self._emit is not None and not callable(self._emit):
+            raise TypeError("Ephemeral emitter must be callable")
 
     @property
     def is_cancelled(self) -> bool:
         return self.cancelled.is_set()
+
+    def emit_progress(self, text: str | None = None, *, data: Json = None) -> None:
+        from duraagent.harness.runtime._contracts import EphemeralUpdate
+        from duraagent.harness.runtime._ephemeral import emit_ephemeral
+
+        update = EphemeralUpdate(
+            session_id=self.session_id,
+            call_id=self.call_id,
+            kind="tool_progress",
+            text=text,
+            data=data,
+        )
+        if self._emit is not None:
+            self._emit(update)
+            return
+        emit_ephemeral(update)
 
 
 class ToolHandler[T](Protocol):

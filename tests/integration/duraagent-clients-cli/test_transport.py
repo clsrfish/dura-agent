@@ -170,3 +170,55 @@ async def test_session_directory_requires_unique_identity_resources(payload):
         connection = HttpConnection(str(server.make_url("/")), runtime="main", token="test-token")
         with pytest.raises(ValidationError):
             await connection.sessions()
+
+
+async def test_live_subscription_handles_ephemeral_frames_without_advancing_cursor():
+    async def events(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json(timeout=5)
+        await ws.send_json({"type": "checkpoint", "cursor": 0})
+        await ws.send_json(
+            {
+                "type": "ephemeral",
+                "item": {
+                    "session_id": "session",
+                    "call_id": "c1",
+                    "kind": "model_delta",
+                    "text": "hi",
+                    "data": None,
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                },
+            }
+        )
+        await ws.send_json(
+            {
+                "type": "event",
+                "item": {
+                    "index": 1,
+                    "recorded_at": "2026-01-01T00:00:01+00:00",
+                    "event": {"type": "ModelResultEvent", "call_id": "c1", "content": "hi"},
+                },
+            }
+        )
+        await ws.send_json({"type": "checkpoint", "cursor": 1})
+        await ws.close(code=1000)
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/v1/runtimes/main/sessions/session/events", events)
+    async with TestServer(app) as server:
+        connection = HttpConnection(str(server.make_url("/")), runtime="main", token="test-token")
+        received_ephemerals = []
+        async with connection.events(
+            session_id="session", on_ephemeral=received_ephemerals.append
+        ) as stream:
+            durable = [item async for item in stream]
+        assert len(received_ephemerals) == 1
+        assert received_ephemerals[0]["text"] == "hi"
+        assert [item["index"] for item in durable] == [1]
+
+        # Backwards-compatible caller omitting on_ephemeral ignores ephemeral frames cleanly
+        async with connection.events(session_id="session") as stream:
+            durable_plain = [item async for item in stream]
+        assert [item["index"] for item in durable_plain] == [1]

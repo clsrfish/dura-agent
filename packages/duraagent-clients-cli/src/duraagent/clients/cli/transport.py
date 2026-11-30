@@ -1,6 +1,6 @@
 """Network client; no Harness objects or server implementation imports."""
 
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import aclosing, asynccontextmanager
 from typing import NoReturn, Protocol, Unpack, cast, get_args
 from urllib.parse import quote
@@ -10,6 +10,7 @@ from jsonschema import Draft202012Validator
 from yarl import URL
 
 from duraagent.services.protocol import (
+    EphemeralUpdateItem,
     HistoryItem,
     InputReceipt,
     Json,
@@ -23,6 +24,7 @@ from duraagent.services.protocol import (
 )
 
 from ._wire import (
+    EPHEMERAL_UPDATE_SCHEMA,
     HISTORY_ITEM_SCHEMA,
     HISTORY_SCHEMA,
     INPUT_RECEIPT_SCHEMA,
@@ -151,7 +153,12 @@ class HttpConnection:
             return payload
 
     @asynccontextmanager
-    async def events(self, *, session_id: str) -> AsyncIterator[AsyncIterator[HistoryItem]]:
+    async def events(
+        self,
+        *,
+        session_id: str,
+        on_ephemeral: Callable[[EphemeralUpdateItem], None] | None = None,
+    ) -> AsyncIterator[AsyncIterator[HistoryItem]]:
         """Establish a live subscription before yielding; callers own history catch-up and state."""
         trace = TraceConfig()
         trace.on_request_redirect.append(_deny_redirect)
@@ -182,6 +189,18 @@ class HttpConnection:
                     elif frame.get("type") == "checkpoint":
                         if type(frame.get("cursor")) is not int or frame["cursor"] != cursor:
                             raise ServiceError("WebSocket checkpoint skips history")
+                    elif frame.get("type") == "ephemeral":
+                        if set(frame) != {"type", "item"}:
+                            raise ServiceError("Malformed WebSocket ephemeral envelope")
+                        raw_item = frame.get("item")
+                        Draft202012Validator(EPHEMERAL_UPDATE_SCHEMA).validate(raw_item)
+                        ephemeral = cast(EphemeralUpdateItem, raw_item)
+                        if ephemeral["session_id"] != session_id:
+                            raise ServiceError(
+                                "WebSocket ephemeral update belongs to another Session"
+                            )
+                        if on_ephemeral is not None:
+                            on_ephemeral(ephemeral)
                     else:
                         raise ServiceError("Unknown WebSocket envelope")
                 if ws.close_code not in {1000, 1001}:

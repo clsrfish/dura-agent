@@ -33,6 +33,12 @@ textarea { width: 100%; resize: vertical; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 1rem; background: #f4f7f9; border-radius: .3rem; font-size: .8rem; }
 #history { list-style: none; padding: 0; }
 #history li { border-top: 1px solid #d5dfe7; padding: .7rem 0; }
+#ephemeral-panel { border: 1px solid #b9d0de; background: #f7fafc; border-radius: .4rem; padding: .8rem 1rem; margin: 1rem 0; }
+#ephemeral { list-style: none; padding: 0; margin: .5rem 0 0; }
+#ephemeral li { border-top: 1px solid #d5dfe7; padding: .5rem 0; }
+#ephemeral li:first-child { border-top: none; }
+.ephemeral-meta { display: block; font-size: .8rem; color: #536579; margin-bottom: .3rem; }
+.ephemeral-text { margin: 0; }
 summary { cursor: pointer; overflow-wrap: anywhere; line-height: 1.6; }
 .event-meta { display: block; font-size: .8rem; color: #536579; margin-left: 1rem; }
 @media (max-width: 650px) {

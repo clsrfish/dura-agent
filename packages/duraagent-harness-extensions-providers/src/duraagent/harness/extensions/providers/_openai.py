@@ -18,12 +18,20 @@ from duraagent.harness.domain import (
     UserInputEvent,
 )
 from duraagent.harness.domain._validation import Json, finite_json, matches_schema, nonblank
-from duraagent.harness.runtime import ModelDescriptor, ModelInput, ModelResponse
+from duraagent.harness.runtime import (
+    EphemeralUpdate,
+    ModelDescriptor,
+    ModelInput,
+    ModelResponse,
+    emit_ephemeral,
+    has_ephemeral_subscribers,
+)
 
 from ._common import (
     canonical_json,
     resolve_api_key,
     send_json_request,
+    send_sse_or_json_request,
     strict_json_object,
     validate_base_url,
     validate_headers,
@@ -33,8 +41,61 @@ from ._common import (
     validate_tool_name,
     wire_id,
 )
+from ._errors import ProviderHTTPError
 
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+
+_OPENAI_STREAM_ERROR_STATUS = {
+    "invalid_request_error": 400,
+    "authentication_error": 401,
+    "permission_error": 403,
+    "not_found_error": 404,
+    "rate_limit_error": 429,
+    "rate_limit_exceeded": 429,
+    "insufficient_quota": 429,
+    "overloaded_error": 503,
+    "overloaded": 503,
+    "server_error": 500,
+}
+
+
+def _raise_stream_error(
+    error: object,
+    *,
+    provider_name: str,
+    provider_id: str,
+    body: str,
+) -> None:
+    if isinstance(error, dict):
+        raw_type = error.get("type")
+        raw_code = error.get("code")
+        err_type = (
+            raw_type.strip()
+            if isinstance(raw_type, str) and raw_type.strip()
+            else str(raw_code).strip()
+            if isinstance(raw_code, str) and raw_code.strip()
+            else "stream_error"
+        )
+        raw_message = error.get("message")
+        err_message = (
+            raw_message.strip()
+            if isinstance(raw_message, str) and raw_message.strip()
+            else json.dumps(error, ensure_ascii=False)
+        )
+        if type(raw_code) is int and 400 <= raw_code <= 599:
+            status_code = raw_code
+        else:
+            status_code = _OPENAI_STREAM_ERROR_STATUS.get(err_type, 500)
+    else:
+        err_type = "stream_error"
+        err_message = str(error)
+        status_code = 500
+    raise ProviderHTTPError(
+        status_code=status_code,
+        message=f"{provider_name} stream error ({err_type}): {err_message}",
+        body=body,
+        provider_id=provider_id,
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -409,26 +470,40 @@ class OpenAIProvider:
                 }
             )
         messages = _build_messages(value, provider_name=self._provider_name)
+        streaming = has_ephemeral_subscribers(session_id)
         request_body: dict[str, Json] = {
             "model": model_id,
             "messages": messages,
             "n": 1,
-            "stream": False,
+            "stream": streaming,
         }
+        if streaming:
+            request_body["stream_options"] = {"include_usage": True}
         if tools:
             request_body["tools"] = tools
         if value.model.reasoning_effort is not None:
             request_body["reasoning_effort"] = value.model.reasoning_effort
-        raw = await send_json_request(
-            method="POST",
-            url=f"{self._config.base_url}/chat/completions",
-            headers=self._headers(idempotency_key=wire_id(session_id, call_id)),
-            timeout=self._config.timeout,
-            provider_name=self._provider_name,
-            provider_id=self.provider_id,
-            payload=request_body,
-            transport=self._transport,
-        )
+        url = f"{self._config.base_url}/chat/completions"
+        headers = self._headers(idempotency_key=wire_id(session_id, call_id))
+        if not streaming:
+            raw = await send_json_request(
+                method="POST",
+                url=url,
+                headers=headers,
+                timeout=self._config.timeout,
+                provider_name=self._provider_name,
+                provider_id=self.provider_id,
+                payload=request_body,
+                transport=self._transport,
+            )
+        else:
+            raw = await self._complete_streaming(
+                url=url,
+                headers=headers,
+                request_body=request_body,
+                session_id=session_id,
+                call_id=call_id,
+            )
         return _parse_response(
             session_id=session_id,
             call_id=call_id,
@@ -436,3 +511,139 @@ class OpenAIProvider:
             raw=raw,
             provider_name=self._provider_name,
         )
+
+    async def _complete_streaming(
+        self,
+        *,
+        url: str,
+        headers: dict[str, str],
+        request_body: dict[str, Json],
+        session_id: str,
+        call_id: str,
+    ) -> dict[str, Json]:
+        response_id: str | None = None
+        response_model: str | None = None
+        usage: dict[str, Json] | None = None
+        finish_reason: str | None = None
+        content_parts: list[str] = []
+        refusal_parts: list[str] = []
+        tool_calls_by_index: dict[int, dict[str, object]] = {}
+
+        def on_event(_event_name: str | None, data: str) -> None:
+            nonlocal response_id, response_model, usage, finish_reason
+            stripped = data.strip()
+            if not stripped or stripped == "[DONE]":
+                return
+            chunk = json.loads(stripped, object_pairs_hook=strict_json_object)
+            if not isinstance(chunk, dict):
+                raise ValueError(f"{self._provider_name} stream chunk must be a JSON object")
+            if chunk.get("error") is not None:
+                _raise_stream_error(
+                    chunk["error"],
+                    provider_name=self._provider_name,
+                    provider_id=self.provider_id,
+                    body=stripped,
+                )
+            if isinstance(chunk.get("id"), str) and chunk["id"].strip():
+                response_id = chunk["id"]
+            if isinstance(chunk.get("model"), str) and chunk["model"].strip():
+                response_model = chunk["model"]
+            if isinstance(chunk.get("usage"), dict):
+                usage = chunk["usage"]
+            choices = chunk.get("choices")
+            if not isinstance(choices, list) or not choices:
+                return
+            choice = choices[0]
+            if not isinstance(choice, dict):
+                return
+            if isinstance(choice.get("finish_reason"), str) and choice["finish_reason"].strip():
+                finish_reason = choice["finish_reason"]
+            delta = choice.get("delta")
+            if not isinstance(delta, dict):
+                return
+            delta_content = delta.get("content")
+            if isinstance(delta_content, str) and delta_content:
+                content_parts.append(delta_content)
+                emit_ephemeral(
+                    EphemeralUpdate(
+                        session_id=session_id,
+                        call_id=call_id,
+                        kind="model_delta",
+                        text=delta_content,
+                    )
+                )
+            delta_refusal = delta.get("refusal")
+            if isinstance(delta_refusal, str) and delta_refusal:
+                refusal_parts.append(delta_refusal)
+            delta_tool_calls = delta.get("tool_calls")
+            if isinstance(delta_tool_calls, list):
+                for item in delta_tool_calls:
+                    if not isinstance(item, dict):
+                        continue
+                    idx = item.get("index", 0)
+                    if type(idx) is not int or idx < 0:
+                        continue
+                    entry = tool_calls_by_index.setdefault(
+                        idx,
+                        {"id": "", "type": "function", "name": "", "arguments": []},
+                    )
+                    if isinstance(item.get("id"), str) and item["id"]:
+                        entry["id"] = item["id"]
+                    if isinstance(item.get("type"), str) and item["type"]:
+                        entry["type"] = item["type"]
+                    fn = item.get("function")
+                    if isinstance(fn, dict):
+                        if isinstance(fn.get("name"), str) and fn["name"]:
+                            entry["name"] = str(entry["name"]) + fn["name"]
+                        if isinstance(fn.get("arguments"), str) and fn["arguments"]:
+                            args_list = entry["arguments"]
+                            if isinstance(args_list, list):
+                                args_list.append(fn["arguments"])
+
+        fallback = await send_sse_or_json_request(
+            url=url,
+            headers=headers,
+            timeout=self._config.timeout,
+            provider_name=self._provider_name,
+            provider_id=self.provider_id,
+            payload=request_body,
+            on_event=on_event,
+            transport=self._transport,
+        )
+        if fallback is not None:
+            return fallback
+
+        message: dict[str, Json] = {
+            "role": "assistant",
+            "content": "".join(content_parts),
+        }
+        if refusal_parts:
+            message["refusal"] = "".join(refusal_parts)
+        if tool_calls_by_index:
+            assembled_calls: list[Json] = []
+            for idx in sorted(tool_calls_by_index):
+                entry = tool_calls_by_index[idx]
+                args_parts = entry["arguments"]
+                assembled_calls.append(
+                    {
+                        "id": str(entry["id"]),
+                        "type": str(entry["type"]),
+                        "function": {
+                            "name": str(entry["name"]),
+                            "arguments": "".join(args_parts)
+                            if isinstance(args_parts, list)
+                            else "",
+                        },
+                    }
+                )
+            message["tool_calls"] = assembled_calls
+        assembled: dict[str, Json] = {
+            "choices": [{"finish_reason": finish_reason, "message": message}],
+        }
+        if response_id is not None:
+            assembled["id"] = response_id
+        if response_model is not None:
+            assembled["model"] = response_model
+        if usage is not None:
+            assembled["usage"] = usage
+        return assembled
