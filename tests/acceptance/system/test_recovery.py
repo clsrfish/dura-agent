@@ -898,7 +898,11 @@ async def test_installed_browser_and_cli_recover_durable_approval_across_process
         final_effects = effects.read_text().splitlines()
         assert final_effects[:1] == initial_effects and len(final_effects) == 2
         assert len({json.loads(line)["call_id"] for line in final_effects}) == 2
-        assert await cli("sessions") == [{"session_id": "delivery"}]
+        sessions = await cli("sessions")
+        assert [item["session_id"] for item in sessions] == ["delivery"]
+        assert sessions[0]["execution_state"] == "idle"
+        assert sessions[0]["waiting_call_count"] == 0
+        assert sessions[0]["pending_input_count"] == 0
         retry = await cli("receipt", "delivery", inquiry_id, '{"answer":true}')
         assert not retry["created"]
         assert await cli("history", "delivery") == completed
