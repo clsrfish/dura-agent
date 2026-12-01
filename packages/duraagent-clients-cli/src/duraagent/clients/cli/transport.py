@@ -31,6 +31,7 @@ from ._wire import (
     INPUT_RECEIPT_SCHEMA,
     MODELS_SCHEMA,
     RUNTIME_OBSERVATION_ITEM_SCHEMA,
+    RUNTIMES_SCHEMA,
     SESSION_SCHEMA,
     SESSION_SUMMARY_SCHEMA,
     SESSIONS_SCHEMA,
@@ -40,6 +41,8 @@ from ._wire import (
 
 class Connection(Protocol):
     """Client-side access to Service operations using transport-independent input/output data."""
+
+    async def runtimes(self) -> list[str]: ...
 
     async def models(self) -> list[ModelResource]: ...
 
@@ -98,6 +101,13 @@ class Connection(Protocol):
         outcome: Outcome = "succeeded",
     ) -> InputReceipt: ...
 
+    def events(
+        self,
+        *,
+        session_id: str,
+        on_ephemeral: Callable[[EphemeralUpdateItem], None] | None = None,
+    ) -> AbstractAsyncContextManager[AsyncIterator[HistoryItem]]: ...
+
     def runtime_events(
         self,
     ) -> AbstractAsyncContextManager[AsyncIterator[RuntimeObservationItem]]: ...
@@ -140,12 +150,20 @@ class HttpConnection:
     def __init__(self, base_url: str, *, runtime: str, token: str):
         if not base_url.startswith(("http://", "https://")) or not runtime.strip() or not token:
             raise ValueError("Connection requires an HTTP(S) URL, Runtime name and token")
-        self._runtime_url = f"{base_url.rstrip('/')}/v1/runtimes/{_segment(runtime)}"
+        self._base_url = base_url.rstrip("/")
+        self._runtime_url = f"{self._base_url}/v1/runtimes/{_segment(runtime)}"
         self._root = self._runtime_url + "/sessions"
         self._token = token
 
     def session_url(self, session_id: str) -> str:
         return f"{self._root}/{_segment(session_id)}"
+
+    async def runtimes(self) -> list[str]:
+        payload = cast(
+            dict[str, list[str]],
+            await self._request("GET", self._base_url + "/v1/runtimes", schema=RUNTIMES_SCHEMA),
+        )
+        return payload["runtimes"]
 
     async def models(self) -> list[ModelResource]:
         return cast(

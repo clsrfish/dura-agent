@@ -36,9 +36,10 @@ def main(argv=None):
     args = cli.parser().parse_args(arguments)
 
     async def invoke():
+        is_readonly_session = args.resource == "session" and args.action in {"status", "history"}
         registry, declarations = (
             (ExtensionRegistry(), ())
-            if args.command in {"status", "history"}
+            if is_readonly_session
             else bootstrap._extensions(
                 [*host.extension, "duraagent.harness.extensions.github_copilot:register"]
             )
@@ -55,7 +56,12 @@ def main(argv=None):
             result = await cli.execute(
                 args, HttpConnection(str(server.make_url("/")), runtime="main", token=TOKEN)
             )
-            if args.command in {"send", "resume", "receipt"}:
+            if args.resource == "session" and args.action in {
+                "send",
+                "resume",
+                "receipt",
+                "external-event",
+            }:
                 try:
                     await runtime.wait_idle(session_id=args.session)
                 except Exception:

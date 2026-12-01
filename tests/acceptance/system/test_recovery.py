@@ -249,7 +249,7 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
                     await asyncio.sleep(0.02)
 
         async def agrees_with_clients(identity):
-            history = await cli("history", identity)
+            history = await cli("session", "history", identity)
             assert history == await api("GET", f"{prefix}/{identity}/history")
             await expect(page.locator("#selected")).to_have_text(identity)
             await expect(page.locator("#history li")).to_have_count(len(history))
@@ -305,7 +305,7 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
         await ready(service, url + "/v1/runtimes", token=TOKEN)
         web = start(web_arguments, process_environment(tmp_path), "installed-combined-web-1")
         await ready(web, address)
-        catalog = await cli("models")
+        catalog = await cli("model", "list")
         assert {item["name"] for item in catalog} == {selectors["inherited"], selectors["scoped"]}
         assert {item["provider_type"] for item in catalog} == {"installed-combination"}
         assert all(
@@ -316,7 +316,9 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
             for item in catalog
         )
         original = {
-            "inherited": await cli("create", "inherited", "--model", selectors["inherited"])
+            "inherited": await cli(
+                "session", "create", "inherited", "--model", selectors["inherited"]
+            )
         }
         await choose_runtime(page, address)
         await page.get_by_label("New Session ID", exact=True).fill("scoped")
@@ -345,7 +347,7 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
         )
         await page.get_by_role("button", name="Create Session", exact=True).click()
         await expect(page.locator("#create-status")).to_have_text("Session created.")
-        original["scoped"] = await cli("status", "scoped")
+        original["scoped"] = await cli("session", "status", "scoped")
         for identity in original:
             config = original[identity]["config"]
             assert config["model"]["name"] == selectors[identity]
@@ -369,7 +371,12 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
         )
         receipts = {}
         receipts["input-inherited"] = await cli(
-            "send", "inherited", "PRIVATE_PROMPT_inherited", "--input-id", "input-inherited"
+            "session",
+            "send",
+            "inherited",
+            "PRIVATE_PROMPT_inherited",
+            "--event-id",
+            "input-inherited",
         )
         await page.get_by_label("User message", exact=True).fill("PRIVATE_PROMPT_scoped")
         async with page.expect_response(
@@ -388,12 +395,12 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
         await agrees_with_clients("scoped")
         receipts["load-scoped"] = await answer_web(initial_inquiries["scoped"])
         receipts["load-inherited"] = await cli(
-            "receipt", "inherited", initial_inquiries["inherited"], '{"answer":true}'
+            "session", "receipt", "inherited", initial_inquiries["inherited"], '{"answer":true}'
         )
         pending, inquiries, before = {}, {}, {}
         for identity in original:
             pending[identity], inquiries[identity] = await waiting(identity, "read_skill_resource")
-            before[identity] = await cli("history", identity)
+            before[identity] = await cli("session", "history", identity)
             assert [(entry["kind"], entry.get("tool")) for entry in journal(identity)] == [
                 ("model", None),
                 ("tool", "load_skill"),
@@ -419,20 +426,21 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
             assert inquiry == inquiries[identity]
             assert restored["config"] == original[identity]["config"]
             assert restored["calls"] == pending[identity]["calls"]
-            assert await cli("history", identity) == before[identity]
+            assert await cli("session", "history", identity) == before[identity]
             repeated = await cli(
+                "session",
                 "send",
                 identity,
                 f"PRIVATE_PROMPT_{identity}",
-                "--input-id",
+                "--event-id",
                 receipts[f"input-{identity}"]["event_id"],
             )
             assert repeated == {**receipts[f"input-{identity}"], "created": False}
             repeated = await cli(
-                "receipt", identity, initial_inquiries[identity], '{"answer":true}'
+                "session", "receipt", identity, initial_inquiries[identity], '{"answer":true}'
             )
             assert repeated == {**receipts[f"load-{identity}"], "created": False}
-            assert await cli("history", identity) == before[identity]
+            assert await cli("session", "history", identity) == before[identity]
         assert invocations.read_bytes() == recorded_before
         web = start(web_arguments, process_environment(tmp_path), "installed-combined-web-2")
         await ready(web, address)
@@ -449,7 +457,7 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
         assert await agrees_with_clients("scoped") == before["scoped"]
         await page.get_by_role("button", name="Stop observation", exact=True).click()
         receipts["resource-scoped"] = await cli(
-            "receipt", "scoped", inquiries["scoped"], '{"answer":true}'
+            "session", "receipt", "scoped", inquiries["scoped"], '{"answer":true}'
         )
         histories = {"scoped": await completed("scoped")}
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "stopped")
@@ -464,7 +472,7 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
         await screenshot(page, "installed-combined-recovered.png")
 
         for identity in ("fresh", "failed-export"):
-            created = await cli("create", identity, "--model", selectors["fresh"])
+            created = await cli("session", "create", identity, "--model", selectors["fresh"])
             extensions = created["config"]["extension_config"]
             assert extensions["combined-provider"]["instances"] == [
                 {"provider_id": providers["fresh"], "skill": names["fresh"]}
@@ -475,7 +483,9 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
             if identity == "failed-export":
                 behavior["status"] = 503
             began = monotonic()
-            await cli("send", identity, f"PRIVATE_PROMPT_{identity}", "--input-id", identity)
+            await cli(
+                "session", "send", identity, f"PRIVATE_PROMPT_{identity}", "--event-id", identity
+            )
             histories[identity] = await completed(identity, "fresh")
             await exported(identity, histories[identity])
             assert monotonic() - began < 15
@@ -686,13 +696,13 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
         )
         stable = invocations.read_bytes(), len(requests)
         for identity, history in histories.items():
-            assert await cli("history", identity) == history
-            assert not (await cli("status", identity))["pending_inputs"]
+            assert await cli("session", "history", identity) == history
+            assert not (await cli("session", "status", identity))["pending_inputs"]
         await page.get_by_role("button", name="Refresh", exact=True).click()
         assert await agrees_with_clients("inherited") == histories["inherited"]
         assert (invocations.read_bytes(), len(requests)) == stable
 
-        session_list = await cli("sessions")
+        session_list = await cli("session", "list", "--json")
         for index, invalid in enumerate(
             (
                 {"combined-provider": {"instances": [{"provider_id": 3, "skill": names["fresh"]}]}},
@@ -716,7 +726,7 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
             for suffix in ("", "/history"):
                 missing = await api("GET", f"{prefix}/{identity}{suffix}", status=404)
                 assert missing["error"]["code"] == "session_not_found"
-        assert await cli("sessions") == session_list
+        assert await cli("session", "list", "--json") == session_list
         assert (invocations.read_bytes(), len(requests)) == stable
 
         completed_logs = [item.SerializeToString() for item in logs(requests)]
@@ -724,9 +734,11 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
             item.SerializeToString() for item in spans(requests) if item.name != "invoke_agent"
         ]
         for identity in original:
-            repeated = await cli("receipt", identity, inquiries[identity], '{"answer":true}')
+            repeated = await cli(
+                "session", "receipt", identity, inquiries[identity], '{"answer":true}'
+            )
             assert repeated == {**receipts[f"resource-{identity}"], "created": False}
-            assert await cli("history", identity) == histories[identity]
+            assert await cli("session", "history", identity) == histories[identity]
         await service.stop()
         assert [item.SerializeToString() for item in logs(requests)] == completed_logs
         assert [
@@ -745,11 +757,18 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
             ):
                 rejected = await api("POST", f"{prefix}/{identity}/{action}", body=body, status=409)
                 assert rejected["error"]["code"] == "binding_mismatch"
-            assert await cli("history", identity) == histories[identity]
-            assert not (await cli("status", identity))["pending_inputs"]
+            assert await cli("session", "history", identity) == histories[identity]
+            assert not (await cli("session", "status", identity))["pending_inputs"]
         assert invocations.read_bytes() == stable[0]
-        await cli("create", "still-valid", "--model", selectors["fresh"])
-        await cli("send", "still-valid", "Valid sources remain usable", "--input-id", "still-valid")
+        await cli("session", "create", "still-valid", "--model", selectors["fresh"])
+        await cli(
+            "session",
+            "send",
+            "still-valid",
+            "Valid sources remain usable",
+            "--event-id",
+            "still-valid",
+        )
         histories["still-valid"] = await completed("still-valid", "fresh")
         await exported("still-valid", histories["still-valid"])
         assert len(journal("still-valid")) == 5
@@ -820,7 +839,7 @@ async def test_installed_browser_and_cli_recover_durable_approval_across_process
         return json.loads(result.stdout)
 
     async def agrees_with_cli():
-        history = await cli("history", "delivery")
+        history = await cli("session", "history", "delivery")
         await expect(page.locator("#history li")).to_have_count(len(history))
         shown = [
             json.loads(text) for text in await page.locator("#history pre").all_text_contents()
@@ -834,8 +853,8 @@ async def test_installed_browser_and_cli_recover_durable_approval_across_process
         await ready(service, service_url + "/v1/runtimes", token=TOKEN)
         web = start(web_arguments, env, f"installed-{recovery}-web-1")
         assert "Dura" in await ready(web, address)
-        assert await cli("sessions") == []
-        models = await cli("models")
+        assert await cli("session", "list", "--json") == []
+        models = await cli("model", "list")
         assert len(models) == 1
         model = models[0]["name"]
         await choose_runtime(page, address)
@@ -852,7 +871,7 @@ async def test_installed_browser_and_cli_recover_durable_approval_across_process
         before = await agrees_with_cli()
         initial_effects = effects.read_text().splitlines()
         assert len(initial_effects) == 1
-        state = await cli("status", "delivery")
+        state = await cli("session", "status", "delivery")
         guarded = next(
             call
             for call in state["calls"]
@@ -877,7 +896,7 @@ async def test_installed_browser_and_cli_recover_durable_approval_across_process
         assert service.process.pid != old_pid
         await ready(service, service_url + "/v1/runtimes", token=TOKEN)
         if recovery == "explicit":
-            receipt = await cli("resume", "delivery", "--input-id", "offline-resume")
+            receipt = await cli("session", "resume", "delivery", "--event-id", "offline-resume")
             assert receipt["created"]
             await page.get_by_role("button", name="Reconnect observation", exact=True).click()
         await expect(page.locator("#stream-status")).to_have_attribute(
@@ -898,28 +917,30 @@ async def test_installed_browser_and_cli_recover_durable_approval_across_process
         final_effects = effects.read_text().splitlines()
         assert final_effects[:1] == initial_effects and len(final_effects) == 2
         assert len({json.loads(line)["call_id"] for line in final_effects}) == 2
-        sessions = await cli("sessions")
+        sessions = await cli("session", "list", "--json")
         assert [item["session_id"] for item in sessions] == ["delivery"]
         assert sessions[0]["execution_state"] == "idle"
         assert sessions[0]["waiting_call_count"] == 0
         assert sessions[0]["pending_input_count"] == 0
-        retry = await cli("receipt", "delivery", inquiry_id, '{"answer":true}')
+        retry = await cli("session", "receipt", "delivery", inquiry_id, '{"answer":true}')
         assert not retry["created"]
-        assert await cli("history", "delivery") == completed
+        assert await cli("session", "history", "delivery") == completed
 
         await page.get_by_role("button", name="Stop observation", exact=True).click()
         await service.stop()
         service = start(host_arguments, authorized, f"installed-{recovery}-service-3")
         await ready(service, service_url + "/v1/runtimes", token=TOKEN)
-        assert await cli("history", "delivery") == completed
-        receipt = await cli("send", "delivery", "Offline continuation", "--input-id", "offline")
+        assert await cli("session", "history", "delivery") == completed
+        receipt = await cli(
+            "session", "send", "delivery", "Offline continuation", "--event-id", "offline"
+        )
         assert receipt["created"]
         await page.get_by_role("button", name="Reconnect observation", exact=True).click()
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
         await expect(page.locator("#history")).to_contain_text("Offline continuation")
         async with asyncio.timeout(15):
             while True:
-                state = await cli("status", "delivery")
+                state = await cli("session", "status", "delivery")
                 if not state["calls"] and not state["pending_inputs"]:
                     break
                 await asyncio.sleep(0.05)
