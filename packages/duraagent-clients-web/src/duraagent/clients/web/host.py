@@ -246,11 +246,7 @@ def create_app(service_url: str = "http://127.0.0.1:8765") -> web.Application:
         except (ClientError, TimeoutError):
             return _error(502, "unavailable", "Service is unavailable or the request timed out")
 
-    async def events(request: web.Request) -> web.WebSocketResponse | web.Response:
-        if request.method != "GET":
-            raise web.HTTPMethodNotAllowed(request.method, ["GET"])
-        if set(request.query) != {"runtime", "session"} or len(request.query) != 2:
-            return _error(400, "invalid_request", "Expected only runtime and session")
+    async def _relay_ws(request: web.Request, path: str) -> web.WebSocketResponse | web.Response:
         if request.can_read_body or request.headers.get("Sec-WebSocket-Protocol"):
             return _error(400, "invalid_request", "No body or subprotocol is allowed")
         if len(sockets) >= MAX_STREAMS:
@@ -274,10 +270,6 @@ def create_app(service_url: str = "http://127.0.0.1:8765") -> web.Application:
                 await fail("invalid_request", "Subscription is read-only")
 
         async def relay(credentials):
-            path = (
-                f"/v1/runtimes/{_component(request.query['runtime'])}/sessions/"
-                f"{_component(request.query['session'])}/events"
-            )
             target = URL(str(upstream.origin()) + path, encoded=True)
             try:
                 source = await asyncio.wait_for(
@@ -349,6 +341,25 @@ def create_app(service_url: str = "http://127.0.0.1:8765") -> web.Application:
                 await ws.close()
         return ws
 
+    async def events(request: web.Request) -> web.WebSocketResponse | web.Response:
+        if request.method != "GET":
+            raise web.HTTPMethodNotAllowed(request.method, ["GET"])
+        if set(request.query) != {"runtime", "session"} or len(request.query) != 2:
+            return _error(400, "invalid_request", "Expected only runtime and session")
+        path = (
+            f"/v1/runtimes/{_component(request.query['runtime'])}/sessions/"
+            f"{_component(request.query['session'])}/events"
+        )
+        return await _relay_ws(request, path)
+
+    async def runtime_events(request: web.Request) -> web.WebSocketResponse | web.Response:
+        if request.method != "GET":
+            raise web.HTTPMethodNotAllowed(request.method, ["GET"])
+        if set(request.query) != {"runtime"} or len(request.query) != 1:
+            return _error(400, "invalid_request", "Expected only runtime")
+        path = f"/v1/runtimes/{_component(request.query['runtime'])}/events"
+        return await _relay_ws(request, path)
+
     async def shutdown(app: web.Application):
         await asyncio.gather(*(ws.close(code=1001) for ws in tuple(sockets) if ws.prepared))
 
@@ -387,6 +398,7 @@ def create_app(service_url: str = "http://127.0.0.1:8765") -> web.Application:
     app.router.add_get("/", assets, allow_head=False)
     app.router.add_get("/assets/{asset}", assets, allow_head=False)
     app.router.add_route("*", "/api/events", events)
+    app.router.add_route("*", "/api/runtime-events", runtime_events)
     app.router.add_route("*", "/api/{operation}", proxy)
     return app
 

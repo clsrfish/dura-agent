@@ -1,7 +1,7 @@
 """Network client; no Harness objects or server implementation imports."""
 
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
-from contextlib import aclosing, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager
 from typing import NoReturn, Protocol, Unpack, cast, get_args
 from urllib.parse import quote
 
@@ -18,6 +18,7 @@ from duraagent.services.protocol import (
     Outcome,
     RequestError,
     RequestErrorCode,
+    RuntimeObservationItem,
     SessionOverrides,
     SessionResource,
     SessionSummary,
@@ -29,6 +30,7 @@ from ._wire import (
     HISTORY_SCHEMA,
     INPUT_RECEIPT_SCHEMA,
     MODELS_SCHEMA,
+    RUNTIME_OBSERVATION_ITEM_SCHEMA,
     SESSION_SCHEMA,
     SESSION_SUMMARY_SCHEMA,
     SESSIONS_SCHEMA,
@@ -83,6 +85,10 @@ class Connection(Protocol):
         result: Json,
         outcome: Outcome = "succeeded",
     ) -> InputReceipt: ...
+
+    def runtime_events(
+        self,
+    ) -> AbstractAsyncContextManager[AsyncIterator[RuntimeObservationItem]]: ...
 
 
 class ServiceError(RuntimeError):
@@ -219,6 +225,44 @@ class HttpConnection:
                     raise ServiceError(f"WebSocket closed unexpectedly: {ws.close_code}")
 
             async with aclosing(read_events()) as stream:
+                yield stream
+
+    @asynccontextmanager
+    async def runtime_events(self) -> AsyncIterator[AsyncIterator[RuntimeObservationItem]]:
+        """Establish a live Runtime observation subscription before yielding."""
+        trace = TraceConfig()
+        trace.on_request_redirect.append(_deny_redirect)
+        async with (
+            ClientSession(
+                timeout=ClientTimeout(total=None, sock_connect=30), trace_configs=[trace]
+            ) as client,
+            client.ws_connect(URL(self._runtime_url + "/events", encoded=True)) as ws,
+        ):
+            await ws.send_json({"type": "authenticate", "token": self._token})
+            initial = _frame(await ws.receive())
+            if initial != {"type": "ready"}:
+                raise ServiceError("WebSocket runtime subscription requires an initial ready frame")
+
+            async def read_observations() -> AsyncGenerator[RuntimeObservationItem, None]:
+                async for message in ws:
+                    frame = _frame(message)
+                    if frame.get("type") == "observation":
+                        if set(frame) != {"type", "item"}:
+                            raise ServiceError("Malformed WebSocket observation envelope")
+                        raw_item = frame.get("item")
+                        Draft202012Validator(RUNTIME_OBSERVATION_ITEM_SCHEMA).validate(raw_item)
+                        observation = cast(RuntimeObservationItem, raw_item)
+                        if observation["summary"]["session_id"] != observation["session_id"]:
+                            raise ServiceError(
+                                "WebSocket runtime observation session_id does not match summary"
+                            )
+                        yield observation
+                    else:
+                        raise ServiceError("Unknown WebSocket envelope")
+                if ws.close_code not in {1000, 1001}:
+                    raise ServiceError(f"WebSocket closed unexpectedly: {ws.close_code}")
+
+            async with aclosing(read_observations()) as stream:
                 yield stream
 
     async def create(

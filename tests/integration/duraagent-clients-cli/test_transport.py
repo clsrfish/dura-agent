@@ -278,3 +278,115 @@ async def test_live_subscription_handles_ephemeral_frames_without_advancing_curs
         async with connection.events(session_id="session") as stream:
             durable_plain = [item async for item in stream]
         assert [item["index"] for item in durable_plain] == [1]
+
+
+@pytest.mark.parametrize("code", ["unauthorized", "runtime_not_found", "invalid_request"])
+async def test_runtime_events_propagates_request_errors(code):
+    async def reject(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        await ws.send_json({"type": "error", "error": {"code": code, "message": "Rejected"}})
+        await ws.close(code=1008)
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/v1/runtimes/main/events", reject)
+    async with TestServer(app) as server:
+        connection = HttpConnection(str(server.make_url("/")), runtime="main", token="test-token")
+        with pytest.raises(RequestError) as caught:
+            async with connection.runtime_events():
+                pytest.fail("Rejected runtime subscription must not yield")
+        assert caught.value.code == code and caught.value.message == "Rejected"
+
+
+@pytest.mark.parametrize(
+    "initial",
+    [
+        {"type": "checkpoint", "cursor": 0},
+        {"type": "ready", "extra": True},
+        {"type": "observation", "item": {}},
+        [],
+    ],
+)
+async def test_runtime_events_requires_exact_initial_ready_frame(initial):
+    async def runtime_events(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json(timeout=5)
+        await ws.send_json(initial)
+        await ws.close()
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/v1/runtimes/main/events", runtime_events)
+    async with TestServer(app) as server:
+        connection = HttpConnection(str(server.make_url("/")), runtime="main", token="test-token")
+        with pytest.raises(ServiceError):
+            async with connection.runtime_events():
+                pytest.fail("Invalid ready frame must not yield")
+
+
+async def test_runtime_events_validates_and_streams_observations():
+    observation = {
+        "kind": "session_created",
+        "session_id": "session",
+        "summary": _VALID_SUMMARY,
+        "timestamp": "2026-01-01T00:00:00+00:00",
+    }
+
+    async def runtime_events(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        auth = await ws.receive_json(timeout=5)
+        assert auth == {"type": "authenticate", "token": "test-token"}
+        await ws.send_json({"type": "ready"})
+        await ws.send_json({"type": "observation", "item": observation})
+        await ws.close(code=1000)
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/v1/runtimes/main/events", runtime_events)
+    async with TestServer(app) as server:
+        connection = HttpConnection(str(server.make_url("/")), runtime="main", token="test-token")
+        async with connection.runtime_events() as stream:
+            items = [item async for item in stream]
+        assert items == [observation]
+
+
+@pytest.mark.parametrize(
+    ("frame", "match"),
+    [
+        ({"type": "unknown"}, "Unknown WebSocket envelope"),
+        ({"type": "observation", "item": {}, "extra": 1}, "Malformed WebSocket observation"),
+        (
+            {
+                "type": "observation",
+                "item": {
+                    "kind": "session_created",
+                    "session_id": "other",
+                    "summary": _VALID_SUMMARY,
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                },
+            },
+            "does not match summary",
+        ),
+    ],
+)
+async def test_runtime_events_rejects_malformed_or_mismatched_frames(frame, match):
+    async def runtime_events(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json(timeout=5)
+        await ws.send_json({"type": "ready"})
+        await ws.send_json(frame)
+        await ws.close(code=1000)
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/v1/runtimes/main/events", runtime_events)
+    async with TestServer(app) as server:
+        connection = HttpConnection(str(server.make_url("/")), runtime="main", token="test-token")
+        async with connection.runtime_events() as stream:
+            with pytest.raises(ServiceError, match=match):
+                await anext(stream)

@@ -1,6 +1,8 @@
 from duraagent.services.protocol import (
     CreateSessionInput,
     RequestError,
+    RuntimeObservationItem,
+    RuntimeObservationKind,
     SessionExecutionState,
     SessionSummary,
     UpdateSessionMetadataInput,
@@ -40,3 +42,25 @@ def test_session_summary_and_metadata_contracts_are_plain_mappings():
     assert create_input["metadata"] == {"parent_id": "root", "tags": ["a"]}
     assert update_input["event_id"] == "evt-1"
     assert summary["execution_state"] == "waiting"
+
+
+def test_runtime_observation_contract_is_a_plain_mapping():
+    kind: RuntimeObservationKind = "session_state_changed"
+    summary: SessionSummary = {
+        "session_id": "s1",
+        "model": "mock/vendor/model",
+        "metadata": {},
+        "execution_state": "running",
+        "waiting_call_count": 0,
+        "pending_input_count": 1,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "2026-01-01T00:01:00+00:00",
+    }
+    item: RuntimeObservationItem = {
+        "kind": kind,
+        "session_id": "s1",
+        "summary": summary,
+        "timestamp": "2026-01-01T00:01:00+00:00",
+    }
+    assert item["kind"] == "session_state_changed"
+    assert item["summary"]["execution_state"] == "running"

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+import threading
+from collections import deque
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import aclosing, asynccontextmanager, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import replace
 from functools import wraps
@@ -25,6 +28,7 @@ from duraagent.harness.runtime import (
     InputRejectedError,
     RunLeaseLostError,
     Runtime,
+    RuntimeNotification,
     SessionAlreadyExistsError,
     SessionBindingError,
     SessionConfigurationError,
@@ -39,10 +43,13 @@ from duraagent.services.protocol.contracts import (
     ModelResource,
     Outcome,
     RequestError,
+    RuntimeObservationItem,
     SessionOverrides,
     SessionResource,
     SessionSummary,
 )
+
+_RUNTIME_OBSERVATION_BUFFER_MAX = 256
 
 
 def _operation[**P, R](
@@ -285,6 +292,57 @@ class RuntimeEndpoint:
             )
 
         return self._runtime.subscribe_ephemeral(session_id, forward)
+
+    def subscribe_runtime(
+        self,
+        *,
+        callback: Callable[[RuntimeObservationItem], None],
+    ) -> Callable[[], None]:
+        def forward(notification: RuntimeNotification) -> None:
+            callback(
+                {
+                    "kind": notification.kind,
+                    "session_id": notification.session_id,
+                    "summary": _summary(notification.summary),
+                    "timestamp": notification.timestamp.isoformat(),
+                }
+            )
+
+        return self._runtime.subscribe_runtime(forward)
+
+    @asynccontextmanager
+    async def runtime_events(self) -> AsyncIterator[AsyncIterator[RuntimeObservationItem]]:
+        buffer: deque[RuntimeObservationItem] = deque(maxlen=_RUNTIME_OBSERVATION_BUFFER_MAX)
+        ready = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        loop_thread = threading.get_ident()
+
+        def enqueue_now(item: RuntimeObservationItem) -> None:
+            buffer.append(item)
+            ready.set()
+
+        def enqueue(item: RuntimeObservationItem) -> None:
+            if threading.get_ident() == loop_thread:
+                enqueue_now(item)
+            else:
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(enqueue_now, item)
+
+        unsubscribe = self.subscribe_runtime(callback=enqueue)
+        try:
+
+            async def read_observations() -> AsyncGenerator[RuntimeObservationItem, None]:
+                while True:
+                    while buffer:
+                        yield buffer.popleft()
+                    ready.clear()
+                    if not buffer:
+                        await ready.wait()
+
+            async with aclosing(read_observations()) as stream:
+                yield stream
+        finally:
+            unsubscribe()
 
     async def _admit(self, event: Event) -> InputReceipt:
         try:

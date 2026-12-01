@@ -6,6 +6,11 @@ type Json = bool | int | float | str | list[Json] | dict[str, Json] | None
 type Outcome = Literal["succeeded", "failed"]
 type EphemeralKind = Literal["model_delta", "tool_progress"]
 type SessionExecutionState = Literal["running", "waiting", "idle"]
+type RuntimeObservationKind = Literal[
+    "session_created",
+    "session_metadata_updated",
+    "session_state_changed",
+]
 type RequestErrorCode = Literal[
     "unauthorized",
     "runtime_not_found",
@@ -157,4 +162,11 @@ class EphemeralUpdateItem(TypedDict):
     kind: EphemeralKind
     text: str | None
     data: Json
+    timestamp: str
+
+
+class RuntimeObservationItem(TypedDict):
+    kind: RuntimeObservationKind
+    session_id: str
+    summary: SessionSummary
     timestamp: str
