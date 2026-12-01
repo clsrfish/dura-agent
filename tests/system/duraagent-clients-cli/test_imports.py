@@ -16,7 +16,8 @@ for module in (
     sys.modules[module] = None
 from duraagent.clients import cli
 from duraagent.clients.cli import console
-assert cli.parser().parse_args(['status', 'session']).command == 'status'
+parsed = cli.parser().parse_args(['session', 'status', 'session'])
+assert (parsed.resource, parsed.action) == ('session', 'status')
 assert callable(console.run)
 """
     result = subprocess.run(

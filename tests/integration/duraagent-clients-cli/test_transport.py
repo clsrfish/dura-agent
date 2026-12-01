@@ -429,3 +429,27 @@ async def test_runtime_events_rejects_malformed_or_mismatched_frames(frame, matc
         async with connection.runtime_events() as stream:
             with pytest.raises(ServiceError, match=match):
                 await anext(stream)
+
+
+async def test_runtimes_lists_available_runtime_names_and_validates_schema():
+    async def runtimes(request):
+        return web.json_response({"runtimes": ["alpha", "main"]})
+
+    app = web.Application()
+    app.router.add_get("/v1/runtimes", runtimes)
+    async with TestServer(app) as server:
+        connection = HttpConnection(str(server.make_url("/")), runtime="main", token="test-token")
+        assert await connection.runtimes() == ["alpha", "main"]
+
+
+@pytest.mark.parametrize("payload", [{}, {"runtimes": "main"}, {"runtimes": ["a", "a"]}])
+async def test_runtimes_rejects_invalid_payloads(payload):
+    async def runtimes(request):
+        return web.json_response(payload)
+
+    app = web.Application()
+    app.router.add_get("/v1/runtimes", runtimes)
+    async with TestServer(app) as server:
+        connection = HttpConnection(str(server.make_url("/")), runtime="main", token="test-token")
+        with pytest.raises(ValidationError):
+            await connection.runtimes()

@@ -123,6 +123,7 @@ def restored(store):
 def test_create_send_and_idempotent_resume_use_fixed_choices(invoke, store, provider):
     requests, responses = provider
     code, report, error = invoke(
+        "session",
         "create",
         "demo",
         "--model",
@@ -133,26 +134,28 @@ def test_create_send_and_idempotent_resume_use_fixed_choices(invoke, store, prov
         "low",
     )
     assert code == 0 and not error and report["calls"] == [] and report["version"] == 1
-    code, _, error = invoke("create", "demo", "--model", "github-copilot/openai/another")
+    code, _, error = invoke("session", "create", "demo", "--model", "github-copilot/openai/another")
     assert code == 1 and "already exists" in error
     responses.append({"content": "5"})
-    code, report, error = invoke("send", "demo", "2 + 3?", "--input-id", "message-1")
+    code, report, error = invoke("session", "send", "demo", "2 + 3?", "--event-id", "message-1")
     assert code == 0 and not error
     assert report == {"session_id": "demo", "created": True, "event_id": "message-1"}
     assert restored(store).history[-1].content == "5"
     original = restored(store).history
-    code, report, _ = invoke("send", "demo", "ignored replacement", "--input-id", "message-1")
+    code, report, _ = invoke(
+        "session", "send", "demo", "ignored replacement", "--event-id", "message-1"
+    )
     assert code == 0 and not report["created"]
-    assert invoke("resume", "demo", "--input-id", "resume-1")[0] == 0
+    assert invoke("session", "resume", "demo", "--event-id", "resume-1")[0] == 0
     assert restored(store).history[:-1] == original
     assert isinstance(restored(store).history[-1], ResumeRequestedEvent)
     original = restored(store).history
-    assert invoke("resume", "demo", "--input-id", "resume-1")[0] == 0
+    assert invoke("session", "resume", "demo", "--event-id", "resume-1")[0] == 0
     assert restored(store).history == original
     assert len(requests) == 1
     assert requests[0].system_prompt == "Be brief"
     assert requests[0].model == ModelSettings(name=MODEL, reasoning_effort="low")
-    code, history, _ = invoke("history", "demo")
+    code, history, _ = invoke("session", "history", "demo")
     assert code == 0 and len(history) == len(original)
     assert [entry["index"] for entry in history] == list(range(len(history)))
     assert history[-1]["event"]["record"]["type"] == "ResumeRequestedEvent"
@@ -164,31 +167,31 @@ def test_missing_session_is_not_created_by_a_non_creation_request(invoke, store,
         "send": ["message"],
         "receipt": ["call", '{"answer":true}'],
     }.get(command, [])
-    code, report, error = invoke(command, "demo", *trailing)
+    code, report, error = invoke("session", command, "demo", *trailing)
     assert code == 1 and report is None and "Unknown Session" in error
     assert asyncio.run(store.read_history(session_id="demo")) == ()
 
 
 def test_missing_session_is_not_implicitly_created(invoke, store, provider):
-    assert invoke("create", "another", "--model", MODEL)[0] == 0
-    assert invoke("send", "demo", "message")[0] == 1
+    assert invoke("session", "create", "another", "--model", MODEL)[0] == 0
+    assert invoke("session", "send", "demo", "message")[0] == 1
     assert asyncio.run(store.read_history(session_id="demo")) == ()
     assert not provider[0]
 
 
 def test_lease_competition_reports_pending_admission(invoke, store, provider):
     requests, responses = provider
-    invoke("create", "demo", "--model", MODEL)
+    invoke("session", "create", "demo", "--model", MODEL)
     assert asyncio.run(store.acquire_run(session_id="demo", owner="other", lease_seconds=60))
-    code, report, _ = invoke("send", "demo", "queued", "--input-id", "queued")
+    code, report, _ = invoke("session", "send", "demo", "queued", "--event-id", "queued")
     assert code == 0 and report == {"session_id": "demo", "event_id": "queued", "created": True}
     assert requests == []
-    assert invoke("status", "demo")[1]["pending_inputs"] == [
+    assert invoke("session", "status", "demo")[1]["pending_inputs"] == [
         {"event_id": "queued", "type": "UserInputEvent"}
     ]
     asyncio.run(store.release_run(session_id="demo", owner="other"))
     responses.append({"content": "done"})
-    assert invoke("resume", "demo")[0] == 0
+    assert invoke("session", "resume", "demo")[0] == 0
     assert len(requests) == 1
 
 
@@ -239,21 +242,22 @@ def test_inquiry_receipts_preserve_protocol_and_resume(
             model_call=CallContributions(interceptors=(Approval(),)),
         )
     )
-    invoke(*flags, "create", "demo", "--model", MODEL)
-    code, report, _ = invoke(*flags, "send", "demo", "work")
+    invoke(*flags, "session", "create", "demo", "--model", MODEL)
+    code, report, _ = invoke(*flags, "session", "send", "demo", "work")
     assert code == 0 and report["created"] and not requests
-    report = invoke(*flags, "status", "demo")[1]
+    report = invoke(*flags, "session", "status", "demo")[1]
     inquiry = next(
         call for call in report["calls"] if call["kind"] == "tool" and call["start"] is not None
     )
     assert inquiry["start"]["record"]["fields"]["call_id"] == inquiry["call_id"]
-    assert invoke(*flags, "resume", "demo")[1]["created"]
-    assert invoke(*flags, "status", "demo")[1]["calls"] == report["calls"]
-    code, _, error = invoke(*flags, "receipt", "demo", "absent", '{"answer":true}')
+    assert invoke(*flags, "session", "resume", "demo")[1]["created"]
+    assert invoke(*flags, "session", "status", "demo")[1]["calls"] == report["calls"]
+    code, _, error = invoke(*flags, "session", "receipt", "demo", "absent", '{"answer":true}')
     assert code == 1 and "[invalid_request]" in error
     responses.append({"content": "approved"})
     code, report, _ = invoke(
         *flags,
+        "session",
         "receipt",
         "demo",
         inquiry["call_id"],
@@ -270,6 +274,7 @@ def test_inquiry_receipts_preserve_protocol_and_resume(
     assert isinstance(answer, ToolResultEvent) and answer.result == {"answer": approved}
     retry = invoke(
         *flags,
+        "session",
         "receipt",
         "demo",
         inquiry["call_id"],
@@ -289,12 +294,12 @@ def test_inspection_does_not_load_capabilities_but_execution_requires_binding(
             model_call=CallContributions(interceptors=(Approval(),)),
         )
     )
-    invoke(*flags, "create", "demo", "--model", MODEL)
-    invoke(*flags, "send", "demo", "work")
+    invoke(*flags, "session", "create", "demo", "--model", MODEL)
+    invoke(*flags, "session", "send", "demo", "work")
     before = restored(store).history
     for command in ("status", "history"):
-        assert invoke("--extension", "missing_module:factory", command, "demo")[0] == 0
-    code, _, error = invoke("send", "demo", "should not enter the inbox")
+        assert invoke("--extension", "missing_module:factory", "session", command, "demo")[0] == 0
+    code, _, error = invoke("session", "send", "demo", "should not enter the inbox")
     assert code == 1 and "[binding_mismatch]" in error
     assert restored(store).history == before and not provider[0]
     assert asyncio.run(store.pending_inputs(session_id="demo")) == ()
@@ -302,15 +307,15 @@ def test_inspection_does_not_load_capabilities_but_execution_requires_binding(
 
 def test_incomplete_model_report_fails_without_exposing_partial_output(invoke, store, provider):
     requests, responses = provider
-    invoke("create", "demo", "--model", MODEL)
+    invoke("session", "create", "demo", "--model", MODEL)
     responses.append({"content": "partial", "stop_reason": "length"})
-    code, report, _ = invoke("send", "demo", "work")
+    code, report, _ = invoke("session", "send", "demo", "work")
     assert code == 0 and report["created"]
-    report = invoke("status", "demo")[1]
+    report = invoke("session", "status", "demo")[1]
     assert report["calls"] == []
     assert restored(store).history[-1].content is None
     assert restored(store).history[-1].outcome == "failed"
-    assert invoke("resume", "demo")[0] == 0
+    assert invoke("session", "resume", "demo")[0] == 0
     assert len(requests) == 1
 
 
@@ -334,13 +339,13 @@ def test_after_policy_recovery_reuses_known_staged_result(
             id="after", version="1", model_call=CallContributions(interceptors=(BrokenAfter(),))
         )
     )
-    invoke(*flags, "create", "demo", "--model", MODEL)
+    invoke(*flags, "session", "create", "demo", "--model", MODEL)
     provider[1].append({"content": "authoritative"})
-    code, _, error = invoke(*flags, "send", "demo", "work")
+    code, _, error = invoke(*flags, "session", "send", "demo", "work")
     assert code == 0
     assert restored(store).active_call.result is None
     BrokenAfter.broken = False
-    code, report, error = invoke(*flags, "resume", "demo")
+    code, report, error = invoke(*flags, "session", "resume", "demo")
     assert code == 0 and not error
     result = next(
         event for event in reversed(restored(store).history) if isinstance(event, ModelResultEvent)
@@ -417,15 +422,15 @@ def test_operation_bound_preserves_work_and_requires_fresh_input(
 
     asyncio.run(create())
     provider[1].extend([tool_response(), {"content": "5"}])
-    code, report, _ = invoke(*flags, "send", "demo", "add")
+    code, report, _ = invoke(*flags, "session", "send", "demo", "add")
     assert code == 0 and report["created"]
     assert isinstance(restored(store).history[-1], TurnLimitReachedEvent)
     assert effects == []
-    assert invoke(*flags, "resume", "demo")[0] == 0
+    assert invoke(*flags, "session", "resume", "demo")[0] == 0
     assert effects == [4]
-    assert invoke(*flags, "resume", "demo")[0] == 0
+    assert invoke(*flags, "session", "resume", "demo")[0] == 0
     before = restored(store).history
-    assert invoke(*flags, "resume", "demo")[0] == 0
+    assert invoke(*flags, "session", "resume", "demo")[0] == 0
     assert restored(store).history[:-1] == before and len(provider[0]) == 2 and effects == [4]
 
 
@@ -451,11 +456,11 @@ def test_lost_tool_reply_retries_the_same_execution_without_repeating_the_effect
             tool_call=CallContributions(wrappers=(record_execution,)),
         )
     )
-    invoke(*flags, "create", "demo", "--model", MODEL)
+    invoke(*flags, "session", "create", "demo", "--model", MODEL)
     provider[1].extend([tool_response(), {"content": "5"}])
-    code, _, _ = invoke(*flags, "send", "demo", "add")
+    code, _, _ = invoke(*flags, "session", "send", "demo", "add")
     assert code == 0
-    code, report, _ = invoke(*flags, "resume", "demo")
+    code, report, _ = invoke(*flags, "session", "resume", "demo")
     assert code == 0 and report["created"] and restored(store).history[-1].content == "5"
     assert effects == [4] and len(provider[0]) == 2
     assert len(call_ids) == 2 and len(set(call_ids)) == 1
@@ -464,14 +469,14 @@ def test_lost_tool_reply_retries_the_same_execution_without_repeating_the_effect
 @pytest.mark.parametrize("value", ["not-json", "NaN", "Infinity", "1e999", '{"a":1,"a":2}'])
 def test_invalid_json_fails_before_creating_a_store(invoke, store, value):
     with pytest.raises(SystemExit) as error:
-        invoke("receipt", "demo", "call", value)
+        invoke("session", "receipt", "demo", "call", value)
     assert error.value.code == 2 and not store.path.exists()
 
 
 @pytest.mark.parametrize("value", ["", " "])
 def test_create_requires_a_nonblank_provider_independent_model(invoke, store, value):
     with pytest.raises(SystemExit) as error:
-        invoke("create", "demo", "--model", value)
+        invoke("session", "create", "demo", "--model", value)
     assert error.value.code == 2 and not store.path.exists()
 
 
@@ -482,20 +487,22 @@ def test_invalid_extension_fails_before_store_creation(
     invoke, store, install_extension, specification
 ):
     install_extension(object())
-    code, _, error = invoke("--extension", specification, "create", "demo", "--model", MODEL)
+    code, _, error = invoke(
+        "--extension", specification, "session", "create", "demo", "--model", MODEL
+    )
     assert code == 1 and error and not store.path.exists()
 
 
 def test_provider_failure_is_durable_and_new_input_can_continue(invoke, store, provider):
-    invoke("create", "demo", "--model", MODEL)
+    invoke("session", "create", "demo", "--model", MODEL)
     provider[1].append(ValueError("Protocol error"))
-    code, _, _ = invoke("send", "demo", "fail", "--input-id", "failed-message")
+    code, _, _ = invoke("session", "send", "demo", "fail", "--event-id", "failed-message")
     assert code == 0
     before = restored(store).history
-    assert invoke("resume", "demo")[0] == 0
+    assert invoke("session", "resume", "demo")[0] == 0
     assert restored(store).history[:-1] == before and len(provider[0]) == 1
     provider[1].append({"content": "recovered"})
-    assert invoke("send", "demo", "try again", "--input-id", "new-message")[0] == 0
+    assert invoke("session", "send", "demo", "try again", "--event-id", "new-message")[0] == 0
     assert len(provider[0]) == 2
 
 
@@ -506,10 +513,10 @@ def test_create_inspect_and_idle_resume_do_not_authenticate_or_invoke_models(
         raise AssertionError("Idle operations must not authenticate with GitHub Copilot")
 
     monkeypatch.setattr(Authenticator, "get_access_token", unexpected_login)
-    assert invoke("create", "demo", "--model", MODEL)[0] == 0
-    assert invoke("status", "demo")[0] == 0
-    assert invoke("history", "demo")[0] == 0
-    assert invoke("resume", "demo")[0] == 0
+    assert invoke("session", "create", "demo", "--model", MODEL)[0] == 0
+    assert invoke("session", "status", "demo")[0] == 0
+    assert invoke("session", "history", "demo")[0] == 0
+    assert invoke("session", "resume", "demo")[0] == 0
     assert provider[0] == []
 
 
@@ -547,9 +554,9 @@ def test_login_is_synchronous_and_requires_saved_credentials(
 
 
 def test_module_entrypoint_restores_completed_history_in_a_new_process(invoke, store, provider):
-    invoke("create", "demo", "--model", MODEL)
+    invoke("session", "create", "demo", "--model", MODEL)
     provider[1].append({"content": "persisted"})
-    invoke("send", "demo", "message")
+    invoke("session", "send", "demo", "message")
     before = restored(store).history
     environment = {
         **os.environ,
@@ -561,6 +568,7 @@ def test_module_entrypoint_restores_completed_history_in_a_new_process(invoke, s
         "tests._support.service_harness",
         "--store",
         str(store.path.parent),
+        "session",
         "resume",
         "demo",
     ]

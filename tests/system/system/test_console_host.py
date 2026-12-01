@@ -96,7 +96,7 @@ async def network_hosts():
     [
         (
             "duraagent.clients.cli",
-            ["models"],
+            ["model", "list"],
             "Connection requires an HTTP(S) URL, Runtime name and token",
         ),
         (
@@ -155,15 +155,15 @@ def test_host_console_entrypoint_keeps_distinct_stores_and_restores_after_restar
         return reports
 
     reports = invoke(
-        "left create same --model github-copilot/openai/left\n"
-        "right create same --model github-copilot/openai/right\n"
-        "left status same\nright status same\nquit\n"
+        "left session create same --model github-copilot/openai/left\n"
+        "right session create same --model github-copilot/openai/right\n"
+        "left session status same\nright session status same\nquit\n"
     )
     assert len(reports) == 4
     assert reports[0] == reports[2] and reports[1] == reports[3]
     assert reports[2]["config"]["model"]["name"] == "github-copilot/openai/left"
     assert reports[3]["config"]["model"]["name"] == "github-copilot/openai/right"
-    assert invoke("left status same\nright status same\nquit\n") == reports[2:]
+    assert invoke("left session status same\nright session status same\nquit\n") == reports[2:]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX terminal input and signals")
@@ -252,9 +252,9 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
     await console.run(
         connections,
         commands(
-            "left create same --model github-copilot/openai/model",
-            "right create same --model github-copilot/openai/model",
-            'left send same "Add 2 and 3" --input-id same-input',
+            "left session create same --model github-copilot/openai/model",
+            "right session create same --model github-copilot/openai/model",
+            'left session send same "Add 2 and 3" --event-id same-input',
             "quit",
         ),
     )
@@ -284,7 +284,9 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
     )
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
-        await console.run(connections, commands("left status same", "right status same", "quit"))
+        await console.run(
+            connections, commands("left session status same", "right session status same", "quit")
+        )
         output = capsys.readouterr().out
         assert output.count('"status": "executing"') == 2
         assert (await asyncio.wait_for(executing, timeout=5))["created"]
@@ -296,7 +298,7 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
     await console.run(
         connections,
         commands(
-            f"right receipt same {right_inquiry['call_id']} "
+            f"right session receipt same {right_inquiry['call_id']} "
             """'{"answer":false}'""",
             "quit",
         ),
@@ -325,8 +327,8 @@ async def test_provider_failure_over_http_keeps_console_and_host_available(
     await console.run(
         connections,
         commands(
-            "left create same --model github-copilot/openai/model",
-            "left send same message --input-id first",
+            "left session create same --model github-copilot/openai/model",
+            "left session send same message --event-id first",
             "quit",
         ),
     )
@@ -339,7 +341,7 @@ async def test_provider_failure_over_http_keeps_console_and_host_available(
     history = await final_history(connections["left"])
     assert history[-1]["event"]["record"]["fields"]["outcome"] == "failed"
     assert history[-1]["event"]["record"]["fields"]["error"] == str(failure)
-    await console.run(connections, commands("left status same", "quit"))
+    await console.run(connections, commands("left session status same", "quit"))
     inspected = json.loads(capsys.readouterr().out)
     assert inspected == await connections["left"].status(session_id="same")
     assert inspected["calls"] == []

@@ -26,11 +26,11 @@ async def test_console_selects_an_endpoint_on_every_command(capsys):
         {"left": left, "right": right},
         commands(
             "runtimes",
-            "left status same",
-            "right status same",
-            "left status same",
+            "left session status same",
+            "right session status same",
+            "left session status same",
             "quit",
-            "right status never",
+            "right session status never",
         ),
     )
     assert left.status.await_count == 2
@@ -44,9 +44,9 @@ async def test_console_selects_an_endpoint_on_every_command(capsys):
 @pytest.mark.parametrize(
     ("line", "message"),
     [
-        ("left send same 'unterminated", "error: No closing quotation"),
-        ("missing status same", "error: Unknown Runtime endpoint: 'missing'; use runtimes"),
-        ("left resume absent", "error: [session_not_found] Unknown Session"),
+        ("left session send same 'unterminated", "error: No closing quotation"),
+        ("missing session status same", "error: Unknown Runtime endpoint: 'missing'; use runtimes"),
+        ("left session resume absent", "error: [session_not_found] Unknown Session"),
     ],
 )
 async def test_command_errors_are_logged_and_do_not_disconnect_client(
@@ -55,7 +55,7 @@ async def test_command_errors_are_logged_and_do_not_disconnect_client(
     endpoint = Mock(spec_set=Connection)
     endpoint.resume.side_effect = RequestError(code="session_not_found", message="Unknown Session")
     endpoint.status.return_value = {"session_id": "same"}
-    await console.run({"left": endpoint}, commands(line, "left status same"))
+    await console.run({"left": endpoint}, commands(line, "left session status same"))
     output = capsys.readouterr()
     assert caplog.record_tuples == [(console.__name__, logging.ERROR, message)]
     assert output.err == ""
@@ -69,7 +69,7 @@ async def test_command_errors_are_logged_and_do_not_disconnect_client(
     ("line", "message"),
     [
         ("left", "required"),
-        ("left receipt same call start NaN", "error:"),
+        ("left session receipt same call NaN", "error:"),
         ("left login", "invalid choice"),
     ],
 )
@@ -78,7 +78,7 @@ async def test_argument_errors_use_stderr_and_do_not_disconnect_client(
 ):
     endpoint = Mock(spec_set=Connection)
     endpoint.status.return_value = {"session_id": "same"}
-    await console.run({"left": endpoint}, commands(line, "left status same"))
+    await console.run({"left": endpoint}, commands(line, "left session status same"))
     output = capsys.readouterr()
     assert "usage:" in output.err and message in output.err
     assert caplog.records == []
@@ -93,7 +93,7 @@ async def test_blank_help_and_eof_do_not_call_the_core(capsys):
     await console.run({"left": endpoint}, commands("", "help", "left --help"))
     output = capsys.readouterr()
     assert "<runtime> <command>" in output.err
-    assert "create" in output.out
+    assert "session" in output.out
     assert endpoint.mock_calls == []
 
 
@@ -112,7 +112,11 @@ async def test_transport_errors_leave_console_available_without_retry(failure, c
     endpoint.status.return_value = {"session_id": "same"}
     await console.run(
         {"left": endpoint},
-        commands("left send same message", "left status same", "quit"),
+        commands(
+            "left session send same message --event-id evt-1",
+            "left session status same",
+            "quit",
+        ),
     )
     output = capsys.readouterr()
     assert caplog.record_tuples == [
@@ -120,7 +124,7 @@ async def test_transport_errors_leave_console_available_without_retry(failure, c
     ]
     assert output.err == ""
     assert json.loads(output.out) == {"session_id": "same"}
-    endpoint.send.assert_awaited_once_with(session_id="same", content="message", input_id=None)
+    endpoint.send.assert_awaited_once_with(session_id="same", content="message", input_id="evt-1")
     endpoint.status.assert_awaited_once_with(session_id="same")
 
 
@@ -165,7 +169,7 @@ async def test_client_cancellation_is_not_swallowed_or_retried():
     endpoint = Mock(spec_set=Connection)
     endpoint.send.side_effect = sending
     client = asyncio.create_task(
-        console.run({"left": endpoint}, commands("left send same message"))
+        console.run({"left": endpoint}, commands("left session send same message --event-id evt-1"))
     )
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
@@ -173,7 +177,7 @@ async def test_client_cancellation_is_not_swallowed_or_retried():
         client.cancel()
         with pytest.raises(asyncio.CancelledError):
             await client
-    endpoint.send.assert_awaited_once_with(session_id="same", content="message", input_id=None)
+    endpoint.send.assert_awaited_once_with(session_id="same", content="message", input_id="evt-1")
 
 
 @pytest.mark.parametrize("failure", [ValueError("Invalid history"), LookupError("Internal lookup")])
@@ -182,8 +186,8 @@ async def test_console_does_not_swallow_unexpected_endpoint_faults(failure, caps
     endpoint.resume.side_effect = failure
 
     async def commands():
-        yield "left resume session"
-        yield "left status session"
+        yield "left session resume session"
+        yield "left session status session"
 
     with pytest.raises(type(failure)) as caught:
         await console.run({"left": endpoint}, commands())

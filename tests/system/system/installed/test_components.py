@@ -52,7 +52,7 @@ async def test_installed_stock_entries_validate_configuration_without_model_cred
             {**env, "DURA_AGENT_TOKEN": TOKEN},
             "MODULE:REGISTER",
         ),
-        ([cli, "sessions"], env, "token"),
+        ([cli, "session", "list"], env, "token"),
         ([web, "--service-url", "http://127.0.0.1/path"], env, "origin"),
     )
     for arguments, environment, message in cases:
@@ -78,13 +78,13 @@ async def test_installed_stock_entries_validate_configuration_without_model_cred
             "runtimes": ["main"]
         }
         result = await invoke(
-            [cli, "--url", url, "sessions"],
+            [cli, "--url", url, "session", "list", "--json"],
             tmp_path,
             {**env, "DURA_AGENT_TOKEN": TOKEN},
         )
         assert json.loads(result.stdout) == []
         result = await invoke(
-            [cli, "--url", url, "models"],
+            [cli, "--url", url, "model", "list"],
             tmp_path,
             {**env, "DURA_AGENT_TOKEN": TOKEN},
         )
@@ -146,6 +146,7 @@ async def test_installed_copilot_registration_and_saved_configuration_restore_wi
         service = start(arguments, env, "installed-provider-1")
         await ready(service, url + "/v1/runtimes", token=TOKEN)
         original = await client(
+            "session",
             "create",
             "saved",
             "--model",
@@ -166,7 +167,7 @@ async def test_installed_copilot_registration_and_saved_configuration_restore_wi
                 {"provider_id": "work", "timeout": 60.0},
             ]
         }
-        before = await client("history", "saved")
+        before = await client("session", "history", "saved")
         binding = before[0]["event"]["record"]["fields"]["binding"]["fields"]
         assert binding["providers"]["tuple"][0]["fields"] == {
             "provider_id": "work",
@@ -189,10 +190,12 @@ async def test_installed_copilot_registration_and_saved_configuration_restore_wi
         )
         service = start(arguments, env, "installed-provider-2")
         await ready(service, url + "/v1/runtimes", token=TOKEN)
-        assert (await client("resume", "saved", "--input-id", "offline-resume"))["created"]
-        restored = await client("status", "saved")
+        assert (await client("session", "resume", "saved", "--event-id", "offline-resume"))[
+            "created"
+        ]
+        restored = await client("session", "status", "saved")
         assert restored["config"] == original["config"]
-        fresh = await client("create", "new", "--model", "today/vendor/offline")
+        fresh = await client("session", "create", "new", "--model", "today/vendor/offline")
         assert fresh["config"]["extension_config"]["github-copilot"] == {
             "instances": [
                 {"provider_id": "today", "timeout": 5.0},
@@ -270,6 +273,7 @@ async def test_installed_stock_telemetry_registration_exports_and_restores_scope
         service = start(arguments, env, "installed-telemetry-1")
         await ready(service, url + "/v1/runtimes", token=TOKEN)
         original = await client(
+            "session",
             "create",
             "scoped",
             "--model",
@@ -277,8 +281,9 @@ async def test_installed_stock_telemetry_registration_exports_and_restores_scope
             "--extension-config",
             '{"builtin.telemetry":{"service_name":"session","capture_content":"SPAN_ONLY"}}',
         )
-        await client("create", "inherited", "--model", "installed-test/test/delivery")
+        await client("session", "create", "inherited", "--model", "installed-test/test/delivery")
         await client(
+            "session",
             "create",
             "disabled",
             "--model",
@@ -287,13 +292,15 @@ async def test_installed_stock_telemetry_registration_exports_and_restores_scope
             '{"builtin.telemetry":{"enabled":false}}',
         )
         for identity in ("scoped", "inherited", "disabled"):
-            await client("send", identity, "installed-private-prompt", "--input-id", identity)
+            await client(
+                "session", "send", identity, "installed-private-prompt", "--event-id", identity
+            )
         await wait_spans("scoped", 1)
         await wait_spans("inherited", 1)
         async with asyncio.timeout(10):
             while not any(
                 item["event"]["record"]["type"] == "ModelResultEvent"
-                for item in await client("history", "disabled")
+                for item in await client("session", "history", "disabled")
             ):
                 await asyncio.sleep(0.01)
         assert model_spans("disabled") == []
@@ -302,7 +309,7 @@ async def test_installed_stock_telemetry_registration_exports_and_restores_scope
         assert "gen_ai.input.messages" in scoped and "gen_ai.input.messages" not in inherited
         assert scoped["gen_ai.usage.input_tokens"].int_value == 0
         assert scoped["gen_ai.response.model"].string_value == "actual-model"
-        before = await client("history", "scoped")
+        before = await client("session", "history", "scoped")
         assert "test-only-otlp-secret" not in json.dumps(before)
         await service.stop()
         configuration.write_text(
@@ -319,8 +326,8 @@ async def test_installed_stock_telemetry_registration_exports_and_restores_scope
         )
         service = start(arguments, env, "installed-telemetry-2")
         await ready(service, url + "/v1/runtimes", token=TOKEN)
-        assert (await client("status", "scoped"))["config"] == original["config"]
-        await client("send", "scoped", "again", "--input-id", "again")
+        assert (await client("session", "status", "scoped"))["config"] == original["config"]
+        await client("session", "send", "scoped", "again", "--event-id", "again")
         await wait_spans("scoped", 2)
         services = {
             attribute.value.string_value
@@ -402,7 +409,7 @@ async def test_installed_stock_skills_registration_calls_tools_and_restores_acce
     async def completed(identity):
         async with asyncio.timeout(15):
             while True:
-                history = await client("history", identity)
+                history = await client("session", "history", identity)
                 if any(
                     item["event"]["record"]["type"] == "ModelResultEvent"
                     and item["event"]["record"]["fields"]["content"]
@@ -415,8 +422,9 @@ async def test_installed_stock_skills_registration_calls_tools_and_restores_acce
     async with processes(tmp_path) as start:
         service = start(arguments, env, "installed-skills-1")
         await ready(service, url + "/v1/runtimes", token=TOKEN)
-        await client("create", "inherited", "--model", "installed-test/test/delivery")
+        await client("session", "create", "inherited", "--model", "installed-test/test/delivery")
         await client(
+            "session",
             "create",
             "scoped",
             "--model",
@@ -427,7 +435,9 @@ async def test_installed_stock_skills_registration_calls_tools_and_restores_acce
             ),
         )
         for identity in ("inherited", "scoped"):
-            await client("send", identity, "Use the installed skill", "--input-id", identity)
+            await client(
+                "session", "send", identity, "Use the installed skill", "--event-id", identity
+            )
         before = {identity: await completed(identity) for identity in ("inherited", "scoped")}
         for identity, name in (("inherited", "alpha"), ("scoped", "beta")):
             results = [
@@ -452,7 +462,7 @@ async def test_installed_stock_skills_registration_calls_tools_and_restores_acce
         service = start(arguments, env, "installed-skills-2")
         await ready(service, url + "/v1/runtimes", token=TOKEN)
         for identity in ("inherited", "scoped"):
-            assert await client("history", identity) == before[identity]
+            assert await client("session", "history", identity) == before[identity]
         (tmp_path / "alpha" / "alpha" / "note.txt").write_text("changed")
         async with ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as http:
             async with http.post(
@@ -514,7 +524,7 @@ async def test_installed_stock_skills_registration_calls_tools_and_restores_acce
             ) as result:
                 assert result.status == 409
                 assert (await result.json())["error"]["code"] == "binding_mismatch"
-        assert await client("history", "inherited") == before["inherited"]
-        assert await client("history", "scoped") == before["scoped"]
+        assert await client("session", "history", "inherited") == before["inherited"]
+        assert await client("session", "history", "scoped") == before["scoped"]
         assert not (tmp_path / "unused-credentials").exists()
         service.check()

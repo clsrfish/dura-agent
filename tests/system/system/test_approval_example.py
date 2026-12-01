@@ -70,6 +70,7 @@ def application(tmp_path):
 
 def create(command):
     return command(
+        "session",
         "create",
         "approval",
         "--model",
@@ -84,9 +85,9 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
     command, session, effects = application
     assert create(command)["calls"] == []
     assert effects() == []
-    receipt = command("send", "approval", "Add 2 and 3", "--input-id", "addition-1")
+    receipt = command("session", "send", "approval", "Add 2 and 3", "--event-id", "addition-1")
     assert receipt["created"]
-    waiting = command("status", "approval")
+    waiting = command("session", "status", "approval")
     inquiry = next(
         call for call in waiting["calls"] if call["kind"] == "tool" and call["start"] is not None
     )
@@ -104,19 +105,23 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
     )
 
     before = session().history
-    assert command("status", "approval", factory="missing:factory")["calls"] == waiting["calls"]
-    assert command("resume", "approval")["created"]
-    assert command("status", "approval")["calls"] == waiting["calls"]
+    assert (
+        command("session", "status", "approval", factory="missing:factory")["calls"]
+        == waiting["calls"]
+    )
+    assert command("session", "resume", "approval")["created"]
+    assert command("session", "status", "approval")["calls"] == waiting["calls"]
     assert session().history[:-1] == before
     assert isinstance(session().history[-1], ResumeRequestedEvent) and len(effects()) == 1
     completed = command(
+        "session",
         "receipt",
         "approval",
         inquiry["call_id"],
         json.dumps({"answer": json.loads(answer)}),
         factory="duraagent.harness.extensions.builtin:register",
     )
-    assert completed["created"] and command("status", "approval")["calls"] == []
+    assert completed["created"] and command("session", "status", "approval")["calls"] == []
     calls = effects()
     approved = answer == "true"
     assert [entry["kind"] for entry in calls] == (
@@ -158,11 +163,12 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
     assert accepted_answer.result == {"answer": json.loads(answer)}
 
     before = session().history
-    resumed = command("resume", "approval")
-    assert resumed["created"] and command("status", "approval")["calls"] == []
+    resumed = command("session", "resume", "approval")
+    assert resumed["created"] and command("session", "status", "approval")["calls"] == []
     before = session().history
-    assert len(command("history", "approval")) == len(before)
+    assert len(command("session", "history", "approval")) == len(before)
     duplicate = command(
+        "session",
         "receipt",
         "approval",
         inquiry["call_id"],
@@ -175,25 +181,31 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
 def test_approval_is_scoped_to_each_tool_call_not_the_whole_session(application):
     command, session, effects = application
     create(command)
-    assert command("send", "approval", "First addition", "--input-id", "first")["created"]
-    first = command("status", "approval")
+    assert command("session", "send", "approval", "First addition", "--event-id", "first")[
+        "created"
+    ]
+    first = command("session", "status", "approval")
     first_question = next(
         call for call in first["calls"] if call["kind"] == "tool" and call["start"] is not None
     )
     command(
+        "session",
         "receipt",
         "approval",
         first_question["call_id"],
         '{"answer":true}',
     )
-    assert command("send", "approval", "Second addition", "--input-id", "second")["created"]
-    second = command("status", "approval")
+    assert command("session", "send", "approval", "Second addition", "--event-id", "second")[
+        "created"
+    ]
+    second = command("session", "status", "approval")
     second_question = next(
         call for call in second["calls"] if call["kind"] == "tool" and call["start"] is not None
     )
     assert second_question != first_question
     assert [item["kind"] for item in effects()] == ["model", "tool", "model", "model"]
     command(
+        "session",
         "receipt",
         "approval",
         second_question["call_id"],

@@ -84,8 +84,9 @@ def test_stream_renderer_plain_text_reconciles_model_and_tool_without_duplicatio
 
 
 def test_stream_renderer_json_outputs_ndjson_and_watch_subcommand_parses():
-    args = parser().parse_args(["watch", "s1", "--json"])
-    assert args.command == "watch"
+    args = parser().parse_args(["session", "watch", "s1", "--json"])
+    assert args.resource == "session"
+    assert args.action == "watch"
     assert args.session == "s1"
     assert args.json_output is True
 

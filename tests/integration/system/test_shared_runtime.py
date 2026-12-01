@@ -84,7 +84,9 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(
     connection = RuntimeEndpoint(runtime)
     assert (
         await cli.execute(
-            cli.parser().parse_args(["create", "shared", "--model", "mock/vendor/cli-model"]),
+            cli.parser().parse_args(
+                ["session", "create", "shared", "--model", "mock/vendor/cli-model"]
+            ),
             connection,
         )
         == 0
@@ -92,7 +94,9 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(
     capsys.readouterr()
     assert (
         await cli.execute(
-            cli.parser().parse_args(["send", "shared", "Add 2 and 3", "--input-id", "message"]),
+            cli.parser().parse_args(
+                ["session", "send", "shared", "Add 2 and 3", "--event-id", "message"]
+            ),
             connection,
         )
         == 0
@@ -118,7 +122,10 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(
     )
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
-        assert await cli.execute(cli.parser().parse_args(["status", "shared"]), connection) == 0
+        assert (
+            await cli.execute(cli.parser().parse_args(["session", "status", "shared"]), connection)
+            == 0
+        )
         current = json.loads(capsys.readouterr().out)
         assert any(
             call["start"] is not None and call["result"] is None for call in current["calls"]
@@ -130,7 +137,9 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(
     assert effects == [(os.getpid(), asyncio.get_running_loop())]
     assert len(provider.requests) == 2
     before = (await runtime.restore(session_id="shared")).history
-    assert await cli.execute(cli.parser().parse_args(["resume", "shared"]), connection) == 0
+    assert (
+        await cli.execute(cli.parser().parse_args(["session", "resume", "shared"]), connection) == 0
+    )
     assert json.loads(capsys.readouterr().out)["created"]
     await runtime.wait_idle(session_id="shared")
     assert before[-1].content == "5"
@@ -162,6 +171,7 @@ async def test_clients_can_choose_session_models_without_mutating_shared_default
     await cli.execute(
         cli.parser().parse_args(
             [
+                "session",
                 "create",
                 "cli",
                 "--model",
@@ -179,7 +189,7 @@ async def test_clients_can_choose_session_models_without_mutating_shared_default
     )
     await connection.send(session_id="api", content="API input")
     await runtime.wait_idle(session_id="api")
-    await cli.execute(cli.parser().parse_args(["send", "cli", "CLI input"]), connection)
+    await cli.execute(cli.parser().parse_args(["session", "send", "cli", "CLI input"]), connection)
     await runtime.wait_idle(session_id="cli")
     capsys.readouterr()
     assert [(request.model.name, request.system_prompt) for request in provider.requests] == [
@@ -253,6 +263,7 @@ async def test_cli_and_python_clients_target_multiple_runtimes_with_the_same_ses
             await cli.execute(
                 cli.parser().parse_args(
                     [
+                        "session",
                         "create",
                         "same-session",
                         "--model",
@@ -277,10 +288,11 @@ async def test_cli_and_python_clients_target_multiple_runtimes_with_the_same_ses
 
     arguments = cli.parser().parse_args(
         [
+            "session",
             "send",
             "same-session",
             "CLI input",
-            "--input-id",
+            "--event-id",
             "same-cli-input",
         ]
     )
@@ -312,7 +324,7 @@ async def test_cli_and_python_clients_target_multiple_runtimes_with_the_same_ses
         runtime = runtimes[name]
         assert (
             await cli.execute(
-                cli.parser().parse_args(["resume", "same-session"]), connections[name]
+                cli.parser().parse_args(["session", "resume", "same-session"]), connections[name]
             )
             == 0
         )
@@ -361,7 +373,7 @@ async def test_inquiry_routing_uses_target_runtime_not_session_id_alone(tmp_path
         connections[name] = RuntimeEndpoint(runtime)
         assert (
             await cli.execute(
-                cli.parser().parse_args(["send", "same-session", "Add 2 and 3"]),
+                cli.parser().parse_args(["session", "send", "same-session", "Add 2 and 3"]),
                 connections[name],
             )
             == 0
@@ -379,6 +391,7 @@ async def test_inquiry_routing_uses_target_runtime_not_session_id_alone(tmp_path
     def receipt_arguments(name):
         inquiry = questions[name]
         return [
+            "session",
             "receipt",
             "same-session",
             inquiry["call_id"],

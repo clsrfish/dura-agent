@@ -29,6 +29,15 @@ def object_schema(properties: dict[str, Any]) -> dict[str, Any]:
 
 TEXT = {"type": "string"}
 NULLABLE_TEXT = {"type": ["string", "null"]}
+RUNTIMES_SCHEMA = object_schema(
+    {
+        "runtimes": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "uniqueItems": True,
+        }
+    }
+)
 MODEL_SCHEMA = object_schema(
     {
         field: {"type": "string", "minLength": 1}
