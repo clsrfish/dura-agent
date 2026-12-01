@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from duraagent.harness.extensions.api import ExtensionRegistry, ExtensionSpec
 from duraagent.harness.extensions.providers import (
     AnthropicConfig,
@@ -80,3 +82,18 @@ def test_registry_builds_all_three_provider_extensions():
         ).id
         == "providers.anthropic"
     )
+
+
+@pytest.mark.parametrize(
+    ("factory", "kwargs"),
+    [
+        (OpenAIConfig, {"base_url": "ftp://example.test/v1"}),
+        (OpenAIConfig, {"timeout": 0}),
+        (OpenAIConfig, {"models": ["gpt-4o", "gpt-4o"]}),
+        (OpenAICompatibleConfig, {"provider_id": "vllm", "base_url": "http://127.0.0.1/v1?x=1"}),
+        (AnthropicConfig, {"max_tokens": 0}),
+    ],
+)
+def test_provider_configs_reject_invalid_boundaries(factory, kwargs):
+    with pytest.raises(ValueError):
+        factory(**kwargs)

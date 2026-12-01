@@ -29,7 +29,12 @@ from ._contracts import (
     parse_model_selector,
 )
 from ._ephemeral import emit_ephemeral, has_ephemeral_subscribers
-from ._model_input import ModelInput, prepare_model_input
+from ._model_input import (
+    ConversationEvent,
+    ModelInput,
+    canonicalize_conversation_events,
+    prepare_model_input,
+)
 from ._observation import current_observation_context
 from ._runtime import (
     Runtime,
@@ -41,6 +46,7 @@ from ._runtime import (
 __all__ = [
     "Await",
     "Continue",
+    "ConversationEvent",
     "Decision",
     "EphemeralKind",
     "EphemeralSubscriber",
@@ -67,6 +73,7 @@ __all__ = [
     "SessionVersionConflictError",
     "ToolInvocation",
     "ToolResultSpec",
+    "canonicalize_conversation_events",
     "create_runtime",
     "create_runtime_for_profile",
     "current_observation_context",

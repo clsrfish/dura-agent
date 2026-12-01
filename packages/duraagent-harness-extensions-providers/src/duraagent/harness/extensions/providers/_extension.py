@@ -22,7 +22,6 @@ def openai(
 ) -> Extension:
     """Create a Harness Extension backed by the OpenAI Chat Completions API."""
     settings = OpenAIConfig() if config is None else config
-    settings.__post_init__()
     provider = OpenAIProvider(
         settings,
         provider_type="openai",
@@ -49,7 +48,6 @@ def openai_compatible(
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> Extension:
     """Create a Harness Extension backed by an OpenAI-compatible Chat Completions endpoint."""
-    config.__post_init__()
     provider = OpenAIProvider(
         config,
         provider_type="openai-compatible",
@@ -77,7 +75,6 @@ def anthropic(
 ) -> Extension:
     """Create a Harness Extension backed by the Anthropic Messages API."""
     settings = AnthropicConfig() if config is None else config
-    settings.__post_init__()
     provider = AnthropicProvider(settings, transport=transport)
     return Extension(
         id="providers.anthropic",
