@@ -404,7 +404,7 @@ export class WebClientStore {
             this.disconnect(`Unauthorized: ${msg}`, "unauthorized");
             return;
           }
-          if ((code === "unavailable" || code === "internal_error") && wasReady) {
+          if ((code === "unavailable" || code === "internal_error") && (wasReady || retries > 0)) {
             scheduleReconnect();
             return;
           }
@@ -417,7 +417,7 @@ export class WebClientStore {
     };
     socket.onerror = () => {
       if (!isActive()) return;
-      if (wasReady) {
+      if (wasReady || retries > 0) {
         scheduleReconnect();
       } else {
         this.stopRuntimeStream();
@@ -425,7 +425,7 @@ export class WebClientStore {
     };
     socket.onclose = () => {
       if (!isActive()) return;
-      if (wasReady) {
+      if (wasReady || retries > 0) {
         scheduleReconnect();
       } else {
         this.runtimeSocket = null;
@@ -469,6 +469,7 @@ export class WebClientStore {
   }
 
   connect(inputToken: string): void {
+    this.stopRuntimeStream();
     this.token = inputToken;
     this.emit();
     void this.run((req) => this.loadRuntimes(req));
@@ -683,8 +684,10 @@ export class WebClientStore {
       this.modeUpdateError = `Failed to update session mode: ${reason}`;
     } finally {
       clearTimeout(deadline);
-      this.modeUpdatingIds.delete(sessionId);
-      this.emit();
+      if (this.token === token && this.runtimeId === runtime) {
+        this.modeUpdatingIds.delete(sessionId);
+        this.emit();
+      }
     }
   }
 
