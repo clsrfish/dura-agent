@@ -207,6 +207,7 @@ export class WebClientStore {
     if (!state) {
       state = {
         session_id: "",
+        title: "",
         model: null,
         system_prompt: null,
         reasoning_effort: null,
@@ -482,7 +483,7 @@ export class WebClientStore {
   // --- Creation form mutations ---
 
   setCreationField(
-    field: "session_id" | "system_prompt" | "reasoning_effort" | "configuration",
+    field: "session_id" | "title" | "system_prompt" | "reasoning_effort" | "configuration",
     value: string,
   ): void {
     if (this.runtimeId === null) return;
@@ -490,6 +491,29 @@ export class WebClientStore {
     state[field] = value;
     this.createValidationErrors.delete(this.runtimeId);
     this.emit();
+  }
+
+  generateCreationSessionId(): void {
+    if (this.runtimeId === null) return;
+    const state = this.creationState(this.runtimeId);
+    if (state.attempt && state.attempt.state !== "accepted") return;
+    state.session_id = crypto.randomUUID();
+    this.createValidationErrors.delete(this.runtimeId);
+    this.emit();
+  }
+
+  quickCreateSession(): void {
+    if (!this.token || this.runtimeId === null) return;
+    const state = this.creationState(this.runtimeId);
+    if (state.attempt && state.attempt.state !== "accepted") return;
+    const model =
+      state.model && state.models.includes(state.model) ? state.model : (state.models[0] ?? null);
+    if (!model) return;
+    const sessionId = crypto.randomUUID();
+    const body = JSON.stringify({ session_id: sessionId, model });
+    this.createValidationErrors.delete(this.runtimeId);
+    state.attempt = this.createAttempt("create", { runtime: this.runtimeId }, body);
+    void this.submit(state, state.attempt);
   }
 
   setCreationModel(modelName: string): void {
@@ -518,6 +542,12 @@ export class WebClientStore {
         session_id: state.session_id,
         model: state.model,
       };
+      if (state.title.trim()) {
+        if (Object.hasOwn(overrides.value, "metadata")) {
+          throw new Error("Set metadata/title in only one input");
+        }
+        payload.metadata = { title: state.title.trim() };
+      }
       for (const field of ["system_prompt", "reasoning_effort"] as const) {
         if (state[field] === null) continue;
         if (Object.hasOwn(overrides.value, field)) {
@@ -632,6 +662,11 @@ export class WebClientStore {
     entry.draft = String(value);
     entry.error = "";
     this.emit();
+  }
+
+  submitInquiryBoolean(callId: string, value: boolean): void {
+    this.setInquiryBoolean(callId, value);
+    this.submitInquiryAnswer(callId);
   }
 
   submitInquiryAnswer(callId: string): void {

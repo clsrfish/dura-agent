@@ -1,7 +1,8 @@
-import { ChevronDown, ChevronRight, Plus, Radio, X } from "lucide-react";
-import { type FormEvent, useState } from "react";
+import { Plus, Radio, Shuffle, SlidersHorizontal, X } from "lucide-react";
+import { type FormEvent, useEffect, useState } from "react";
 import { formatRequestDescriptor } from "../api/client";
 import type { SessionExecutionState, StreamState } from "../api/types";
+import { isString } from "../api/validators";
 import type { WebClientStore, WebClientViewState } from "../state/WebClientStore";
 
 interface SidebarProps {
@@ -26,7 +27,7 @@ const EXEC_STATE_STYLE: Record<SessionExecutionState, string> = {
 };
 
 export function Sidebar({ state, store, open, onCloseMobile }: SidebarProps) {
-  const [createExpanded, setCreateExpanded] = useState(true);
+  const [popoverOpen, setPopoverOpen] = useState(false);
 
   const creation = state.creation;
   const createLocked = Boolean(creation?.attempt && creation.attempt.state !== "accepted");
@@ -39,6 +40,37 @@ export function Sidebar({ state, store, open, onCloseMobile }: SidebarProps) {
   const showCreateRetry = Boolean(
     createAttempt && (createAttempt.state === "unknown" || createAttempt.state === "rejected"),
   );
+  const canQuickCreate = Boolean(
+    state.connected &&
+      state.runtimeId !== null &&
+      !createLocked &&
+      creation &&
+      creation.models.length > 0,
+  );
+
+  // Auto-close the custom options popover when creation succeeds.
+  useEffect(() => {
+    if (createAttempt?.state === "accepted") {
+      setPopoverOpen(false);
+    }
+  }, [createAttempt, createAttempt?.state]);
+
+  // Keep the popover visible if a creation attempt needs retry or has validation feedback.
+  const effectivePopoverOpen =
+    state.connected &&
+    state.runtimeId !== null &&
+    (popoverOpen || showCreateRetry || Boolean(state.createValidationError));
+
+  useEffect(() => {
+    if (!effectivePopoverOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setPopoverOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [effectivePopoverOpen]);
 
   const handleCreateSubmit = (event: FormEvent) => {
     event.preventDefault();
@@ -78,6 +110,255 @@ export function Sidebar({ state, store, open, onCloseMobile }: SidebarProps) {
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-3">
+          {/* Primary one-click New Session + restrained Options popover */}
+          {state.connected && state.runtimeId !== null && (
+            <div className="space-y-2">
+              <div className="flex items-center gap-1.5">
+                <button
+                  id="quick-new-session"
+                  type="button"
+                  disabled={!canQuickCreate}
+                  onClick={() => {
+                    store.quickCreateSession();
+                    onCloseMobile();
+                  }}
+                  className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-lg bg-neutral-900 px-3 text-xs font-medium text-white shadow-xs transition-colors hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  New Session
+                </button>
+                <button
+                  id="new-session-options"
+                  type="button"
+                  aria-label="New Session options"
+                  aria-expanded={effectivePopoverOpen}
+                  title="Custom session options"
+                  onClick={() => setPopoverOpen((prev) => !prev)}
+                  className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition-colors ${
+                    effectivePopoverOpen
+                      ? "border-neutral-400 bg-neutral-200/70 text-neutral-900"
+                      : "border-neutral-200 bg-white text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900"
+                  }`}
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              {creation && creation.models.length === 0 && creation.modelMessage && (
+                <p id="model-status" aria-live="polite" className="px-0.5 text-[11px] text-neutral-500">
+                  {creation.modelMessage}
+                </p>
+              )}
+
+              <p
+                id="create-status"
+                aria-live="polite"
+                data-state={createAttemptState}
+                className="px-0.5 text-[11px] leading-relaxed break-words text-neutral-600 empty:hidden"
+              >
+                {state.createValidationError || createAttempt?.message || ""}
+              </p>
+
+              {/* Restrained New Session Options Popover */}
+              {effectivePopoverOpen && (
+                <section
+                  id="create-panel"
+                  aria-label="New Session options"
+                  className="space-y-3 rounded-xl border border-neutral-200 bg-white p-3 shadow-sm"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-xs font-semibold text-neutral-900">Session options</h2>
+                    <button
+                      type="button"
+                      onClick={() => setPopoverOpen(false)}
+                      aria-label="Close new session options"
+                      className="inline-flex h-6 w-6 items-center justify-center rounded-md text-neutral-400 hover:bg-neutral-100 hover:text-neutral-800"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  {creation && creation.models.length > 0 && creation.modelMessage && (
+                    <p id="model-status" aria-live="polite" className="text-[11px] text-neutral-500">
+                      {creation.modelMessage}
+                    </p>
+                  )}
+
+                  <form id="create-form" onSubmit={handleCreateSubmit} className="space-y-2.5">
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between">
+                        <label
+                          htmlFor="new-session"
+                          className="block text-[11px] font-medium text-neutral-700"
+                        >
+                          New Session ID
+                        </label>
+                        <button
+                          type="button"
+                          disabled={createLocked}
+                          onClick={() => store.generateCreationSessionId()}
+                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-neutral-500 hover:bg-neutral-100 hover:text-neutral-800 disabled:opacity-40"
+                        >
+                          <Shuffle className="h-2.5 w-2.5" />
+                          UUID
+                        </button>
+                      </div>
+                      <input
+                        id="new-session"
+                        required
+                        disabled={createLocked}
+                        value={creation?.session_id ?? ""}
+                        onChange={(e) => store.setCreationField("session_id", e.target.value)}
+                        placeholder="Auto-generate or custom ID"
+                        className="h-7 w-full rounded-md border border-neutral-200 bg-neutral-50 px-2 text-xs text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-400 focus:bg-white focus:outline-none disabled:opacity-50"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label
+                        htmlFor="model"
+                        className="block text-[11px] font-medium text-neutral-700"
+                      >
+                        Model
+                      </label>
+                      <select
+                        id="model"
+                        required
+                        disabled={createLocked || !creation || creation.models.length === 0}
+                        value={modelIdx >= 0 ? String(modelIdx) : ""}
+                        onChange={(e) => {
+                          const chosen = creation?.models[Number(e.target.value)];
+                          if (chosen !== undefined) store.setCreationModel(chosen);
+                        }}
+                        className="h-7 w-full rounded-md border border-neutral-200 bg-neutral-50 px-2 text-xs text-neutral-900 focus:border-neutral-400 focus:bg-white focus:outline-none disabled:opacity-50"
+                      >
+                        <option value="" disabled>
+                          Select a model
+                        </option>
+                        {(creation?.models ?? []).map((name, index) => (
+                          <option key={name} value={String(index)}>
+                            {name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label
+                        htmlFor="session-title"
+                        className="block text-[11px] font-medium text-neutral-700"
+                      >
+                        Title (optional)
+                      </label>
+                      <input
+                        id="session-title"
+                        disabled={createLocked}
+                        value={creation?.title ?? ""}
+                        onChange={(e) => store.setCreationField("title", e.target.value)}
+                        placeholder="Saved into metadata.title"
+                        className="h-7 w-full rounded-md border border-neutral-200 bg-neutral-50 px-2 text-xs text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-400 focus:bg-white focus:outline-none disabled:opacity-50"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label
+                        htmlFor="system-prompt"
+                        className="block text-[11px] font-medium text-neutral-700"
+                      >
+                        System prompt
+                      </label>
+                      <textarea
+                        id="system-prompt"
+                        rows={2}
+                        disabled={createLocked}
+                        value={creation?.system_prompt ?? ""}
+                        onChange={(e) => store.setCreationField("system_prompt", e.target.value)}
+                        className="w-full rounded-md border border-neutral-200 bg-neutral-50 px-2 py-1 text-xs text-neutral-900 focus:border-neutral-400 focus:bg-white focus:outline-none disabled:opacity-50"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label
+                        htmlFor="reasoning"
+                        className="block text-[11px] font-medium text-neutral-700"
+                      >
+                        Reasoning effort (optional)
+                      </label>
+                      <input
+                        id="reasoning"
+                        disabled={createLocked}
+                        value={creation?.reasoning_effort ?? ""}
+                        onChange={(e) => store.setCreationField("reasoning_effort", e.target.value)}
+                        className="h-7 w-full rounded-md border border-neutral-200 bg-neutral-50 px-2 text-xs text-neutral-900 focus:border-neutral-400 focus:bg-white focus:outline-none disabled:opacity-50"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label
+                        htmlFor="configuration-overrides"
+                        className="block text-[11px] font-medium text-neutral-700"
+                      >
+                        Configuration overrides (JSON)
+                      </label>
+                      <textarea
+                        id="configuration-overrides"
+                        rows={3}
+                        spellCheck={false}
+                        disabled={createLocked}
+                        value={creation?.configuration ?? ""}
+                        onChange={(e) => store.setCreationField("configuration", e.target.value)}
+                        className="font-mono-code w-full rounded-md border border-neutral-200 bg-neutral-50 px-2 py-1 text-[11px] text-neutral-900 focus:border-neutral-400 focus:bg-white focus:outline-none disabled:opacity-50"
+                      />
+                    </div>
+
+                    <button
+                      id="create"
+                      type="submit"
+                      disabled={
+                        createLocked ||
+                        !creation ||
+                        !creation.model ||
+                        !creation.models.includes(creation.model)
+                      }
+                      className="h-7 w-full rounded-md bg-neutral-900 px-3 text-xs font-medium text-white hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      Create Session
+                    </button>
+                  </form>
+
+                  <pre
+                    id="create-payload"
+                    hidden={!createAttempt}
+                    className="font-mono-code max-h-32 overflow-auto rounded-md border border-neutral-200 bg-neutral-50 p-2 text-[10px] text-neutral-700"
+                  >
+                    {createAttempt ? formatRequestDescriptor(createAttempt.request) : ""}
+                  </pre>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      id="retry-create"
+                      type="button"
+                      hidden={!showCreateRetry}
+                      onClick={() => store.retryWrite("create")}
+                      className="rounded-md bg-neutral-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-neutral-800"
+                    >
+                      Retry original creation
+                    </button>
+                    <button
+                      id="edit-create"
+                      type="button"
+                      hidden={!showCreateRetry}
+                      onClick={() => store.editWrite("create")}
+                      className="rounded-md border border-neutral-200 bg-white px-2.5 py-1 text-xs font-medium text-neutral-700 hover:bg-neutral-50"
+                    >
+                      Edit creation
+                    </button>
+                  </div>
+                </section>
+              )}
+            </div>
+          )}
+
           {/* Sessions list */}
           <section aria-label="Sessions" className="space-y-1.5">
             <div className="flex items-center justify-between">
@@ -98,6 +379,10 @@ export function Sidebar({ state, store, open, onCloseMobile }: SidebarProps) {
               <ul className="space-y-1">
                 {state.sessions.map((item) => {
                   const selected = item.session_id === state.sessionId;
+                  const title =
+                    item.metadata && isString(item.metadata.title) && item.metadata.title.trim()
+                      ? item.metadata.title.trim()
+                      : null;
                   return (
                     <li key={item.session_id}>
                       <button
@@ -106,7 +391,7 @@ export function Sidebar({ state, store, open, onCloseMobile }: SidebarProps) {
                           store.selectSession(item.session_id);
                           onCloseMobile();
                         }}
-                        className={`flex w-full items-start justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
+                        className={`flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
                           selected
                             ? "bg-neutral-900 text-white"
                             : "text-neutral-700 hover:bg-neutral-200/60"
@@ -120,8 +405,19 @@ export function Sidebar({ state, store, open, onCloseMobile }: SidebarProps) {
                                 title="Needs attention"
                               />
                             )}
-                            <span className="truncate font-medium">{item.session_id}</span>
+                            <span className="truncate font-medium">
+                              {title ?? item.session_id}
+                            </span>
                           </div>
+                          {title && (
+                            <p
+                              className={`font-mono-code truncate text-[10px] ${
+                                selected ? "text-neutral-300" : "text-neutral-400"
+                              }`}
+                            >
+                              {item.session_id}
+                            </p>
+                          )}
                           {item.model && (
                             <p
                               className={`truncate text-[11px] ${
@@ -188,188 +484,6 @@ export function Sidebar({ state, store, open, onCloseMobile }: SidebarProps) {
                 Stop observation
               </button>
             </div>
-          </section>
-
-          {/* Create Session panel */}
-          <section
-            id="create-panel"
-            hidden={!state.connected || state.runtimeId === null}
-            aria-label="Create Session"
-            className="rounded-lg border border-neutral-200 bg-white"
-          >
-            <button
-              type="button"
-              onClick={() => setCreateExpanded((prev) => !prev)}
-              className="flex w-full items-center justify-between px-2.5 py-2 text-left text-xs font-semibold text-neutral-800 hover:bg-neutral-50"
-            >
-              <span className="inline-flex items-center gap-1.5">
-                <Plus className="h-3.5 w-3.5 text-neutral-500" />
-                New Session
-              </span>
-              {createExpanded ? (
-                <ChevronDown className="h-3.5 w-3.5 text-neutral-400" />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5 text-neutral-400" />
-              )}
-            </button>
-
-            {createExpanded && (
-              <div className="space-y-2.5 border-t border-neutral-100 p-2.5">
-                <p id="model-status" aria-live="polite" className="text-[11px] text-neutral-500">
-                  {creation?.modelMessage ?? ""}
-                </p>
-                <form id="create-form" onSubmit={handleCreateSubmit} className="space-y-2">
-                  <div className="space-y-1">
-                    <label
-                      htmlFor="new-session"
-                      className="block text-[11px] font-medium text-neutral-700"
-                    >
-                      New Session ID
-                    </label>
-                    <input
-                      id="new-session"
-                      required
-                      disabled={createLocked}
-                      value={creation?.session_id ?? ""}
-                      onChange={(e) => store.setCreationField("session_id", e.target.value)}
-                      className="h-8 w-full rounded-md border border-neutral-200 bg-neutral-50 px-2 text-xs text-neutral-900 focus:border-neutral-400 focus:bg-white focus:outline-none disabled:opacity-50"
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label
-                      htmlFor="model"
-                      className="block text-[11px] font-medium text-neutral-700"
-                    >
-                      Model
-                    </label>
-                    <select
-                      id="model"
-                      required
-                      disabled={createLocked || !creation || creation.models.length === 0}
-                      value={modelIdx >= 0 ? String(modelIdx) : ""}
-                      onChange={(e) => {
-                        const chosen = creation?.models[Number(e.target.value)];
-                        if (chosen !== undefined) store.setCreationModel(chosen);
-                      }}
-                      className="h-8 w-full rounded-md border border-neutral-200 bg-neutral-50 px-2 text-xs text-neutral-900 focus:border-neutral-400 focus:bg-white focus:outline-none disabled:opacity-50"
-                    >
-                      <option value="" disabled>
-                        Select a model
-                      </option>
-                      {(creation?.models ?? []).map((name, index) => (
-                        <option key={name} value={String(index)}>
-                          {name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div className="space-y-1">
-                    <label
-                      htmlFor="system-prompt"
-                      className="block text-[11px] font-medium text-neutral-700"
-                    >
-                      System prompt
-                    </label>
-                    <textarea
-                      id="system-prompt"
-                      rows={2}
-                      disabled={createLocked}
-                      value={creation?.system_prompt ?? ""}
-                      onChange={(e) => store.setCreationField("system_prompt", e.target.value)}
-                      className="w-full rounded-md border border-neutral-200 bg-neutral-50 px-2 py-1.5 text-xs text-neutral-900 focus:border-neutral-400 focus:bg-white focus:outline-none disabled:opacity-50"
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label
-                      htmlFor="reasoning"
-                      className="block text-[11px] font-medium text-neutral-700"
-                    >
-                      Reasoning effort (optional)
-                    </label>
-                    <input
-                      id="reasoning"
-                      disabled={createLocked}
-                      value={creation?.reasoning_effort ?? ""}
-                      onChange={(e) => store.setCreationField("reasoning_effort", e.target.value)}
-                      className="h-8 w-full rounded-md border border-neutral-200 bg-neutral-50 px-2 text-xs text-neutral-900 focus:border-neutral-400 focus:bg-white focus:outline-none disabled:opacity-50"
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label
-                      htmlFor="configuration-overrides"
-                      className="block text-[11px] font-medium text-neutral-700"
-                    >
-                      Configuration overrides (JSON)
-                    </label>
-                    <textarea
-                      id="configuration-overrides"
-                      rows={3}
-                      spellCheck={false}
-                      disabled={createLocked}
-                      value={creation?.configuration ?? ""}
-                      onChange={(e) => store.setCreationField("configuration", e.target.value)}
-                      className="font-mono-code w-full rounded-md border border-neutral-200 bg-neutral-50 px-2 py-1.5 text-[11px] text-neutral-900 focus:border-neutral-400 focus:bg-white focus:outline-none disabled:opacity-50"
-                    />
-                  </div>
-
-                  <button
-                    id="create"
-                    type="submit"
-                    disabled={
-                      createLocked ||
-                      !creation ||
-                      !creation.model ||
-                      !creation.models.includes(creation.model)
-                    }
-                    className="h-8 w-full rounded-md bg-neutral-900 px-3 text-xs font-medium text-white hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-40"
-                  >
-                    Create Session
-                  </button>
-                </form>
-
-                <p
-                  id="create-status"
-                  aria-live="polite"
-                  data-state={createAttemptState}
-                  className="text-[11px] leading-relaxed break-words text-neutral-600 empty:hidden"
-                >
-                  {state.createValidationError || createAttempt?.message || ""}
-                </p>
-
-                <pre
-                  id="create-payload"
-                  hidden={!createAttempt}
-                  className="font-mono-code max-h-36 overflow-auto rounded-md border border-neutral-200 bg-neutral-50 p-2 text-[10px] text-neutral-700"
-                >
-                  {createAttempt ? formatRequestDescriptor(createAttempt.request) : ""}
-                </pre>
-
-                <div className="flex flex-wrap gap-1.5">
-                  <button
-                    id="retry-create"
-                    type="button"
-                    hidden={!showCreateRetry}
-                    onClick={() => store.retryWrite("create")}
-                    className="rounded-md bg-neutral-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-neutral-800"
-                  >
-                    Retry original creation
-                  </button>
-                  <button
-                    id="edit-create"
-                    type="button"
-                    hidden={!showCreateRetry}
-                    onClick={() => store.editWrite("create")}
-                    className="rounded-md border border-neutral-200 bg-white px-2.5 py-1 text-[11px] font-medium text-neutral-700 hover:bg-neutral-50"
-                  >
-                    Edit creation
-                  </button>
-                </div>
-              </div>
-            )}
           </section>
 
           <p className="px-1 text-[11px] leading-relaxed text-neutral-400">

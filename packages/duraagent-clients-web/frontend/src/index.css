@@ -21,3 +21,86 @@
 .font-mono-code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
 }
+
+/* Auto-grow textarea via pure CSS Grid (CSP style-src 'self' safe, zero inline styles) */
+.composer-grow {
+  display: grid;
+}
+.composer-grow::after {
+  content: attr(data-replicated-value) " ";
+  white-space: pre-wrap;
+  word-break: break-word;
+  visibility: hidden;
+  grid-area: 1 / 1 / 2 / 2;
+}
+.composer-grow > textarea {
+  resize: none;
+  overflow-y: auto;
+  grid-area: 1 / 1 / 2 / 2;
+}
+
+/* Restrained light-mode highlight.js theme (compiled into style.css, no inline styles) */
+.hljs {
+  color: #1f2328;
+  background: transparent;
+}
+.hljs-comment,
+.hljs-quote {
+  color: #6e7781;
+  font-style: italic;
+}
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-subst,
+.hljs-doctag,
+.hljs-template-tag,
+.hljs-template-variable,
+.hljs-type {
+  color: #cf222e;
+}
+.hljs-title,
+.hljs-title\.class_,
+.hljs-title\.function_,
+.hljs-section {
+  color: #8250df;
+}
+.hljs-attr,
+.hljs-attribute,
+.hljs-literal,
+.hljs-meta,
+.hljs-number,
+.hljs-operator,
+.hljs-variable,
+.hljs-selector-attr,
+.hljs-selector-class,
+.hljs-selector-id {
+  color: #0550ae;
+}
+.hljs-regexp,
+.hljs-string,
+.hljs-meta .hljs-string {
+  color: #0a3069;
+}
+.hljs-built_in,
+.hljs-symbol {
+  color: #953800;
+}
+.hljs-name,
+.hljs-tag,
+.hljs-selector-pseudo {
+  color: #116329;
+}
+.hljs-addition {
+  color: #116329;
+  background-color: #dafbe1;
+}
+.hljs-deletion {
+  color: #82071e;
+  background-color: #ffebe9;
+}
+.hljs-emphasis {
+  font-style: italic;
+}
+.hljs-strong {
+  font-weight: 600;
+}
