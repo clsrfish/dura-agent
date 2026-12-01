@@ -982,6 +982,16 @@ async def test_session_metadata_create_and_patch_round_trip_over_http(make_runti
     assert replayed == updated
     assert len(await store.read_history(session_id="meta/session")) == history_len
 
+    # Reusing the same event_id with a different metadata payload returns 400 invalid_request
+    with pytest.raises(RequestError) as conflicting:
+        await connection.update_metadata(
+            session_id="meta/session",
+            metadata={"drop": None, "tag": "different"},
+            event_id="patch-1",
+        )
+    assert conflicting.value.code == "invalid_request"
+    assert len(await store.read_history(session_id="meta/session")) == history_len
+
     # Listed summary reflects updated metadata
     summaries = await connection.sessions()
     assert summaries == [updated]

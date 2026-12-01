@@ -179,11 +179,11 @@ class RuntimeEndpoint:
             finite_json(metadata)
             if event_id is not None:
                 nonblank(event_id, "event_id")
-        await self._runtime.update_session_metadata(
-            session_id,
-            metadata,
-            event_id=event_id,
-        )
+            await self._runtime.update_session_metadata(
+                session_id,
+                metadata,
+                event_id=event_id,
+            )
         return _summary(await self._runtime.summarize_session(session_id=session_id))
 
     @_operation
