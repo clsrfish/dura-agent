@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import io
 import json
 import logging
@@ -397,7 +398,7 @@ async def test_session_chat_handles_inline_inquiry_and_messages(snapshot):
             },
             "start": {
                 "version": 1,
-                "record": {"type": "ToolStartEvent", "fields": {"call_id": "inq-initial"}},
+                "record": {"type": "CallStartedEvent", "fields": {"call_id": "inq-initial"}},
             },
             "result": None,
             "attempt_failure": None,
@@ -466,6 +467,122 @@ async def test_session_chat_handles_inline_inquiry_and_messages(snapshot):
     assert connection.send.await_args.kwargs["session_id"] == "demo"
     assert connection.send.await_args.kwargs["content"] == "follow up question"
     assert uuid.UUID(connection.send.await_args.kwargs["input_id"]).version == 4
+
+
+async def test_session_chat_handles_live_and_inflight_inquiries(snapshot):
+    call_order: list[str] = []
+    inflight_snapshot = deepcopy(snapshot)
+    inflight_snapshot["calls"] = [
+        {
+            "call_id": "inq-inflight",
+            "kind": "tool",
+            "status": "requested",
+            "waiting": False,
+            "request": {
+                "version": 1,
+                "record": {
+                    "type": "ToolCallRequestEvent",
+                    "fields": {
+                        "call_id": "inq-inflight",
+                        "name": "inquire",
+                        "arguments": {"object": {"prompt": "Confirm inflight step?"}},
+                    },
+                },
+            },
+            "start": None,
+            "result": None,
+            "attempt_failure": None,
+            "retry": None,
+        }
+    ]
+    delivered = asyncio.Event()
+
+    async def status(*, session_id: str):
+        call_order.append("status")
+        return inflight_snapshot
+
+    @asynccontextmanager
+    async def events(*, session_id: str, on_ephemeral=None):
+        call_order.append("events")
+
+        async def stream():
+            yield HistoryItem(
+                index=1,
+                recorded_at="2026-01-01T00:00:01+00:00",
+                event={
+                    "version": 1,
+                    "record": {
+                        "type": "CallStartedEvent",
+                        "fields": {"session_id": session_id, "call_id": "inq-inflight"},
+                    },
+                },
+            )
+            yield HistoryItem(
+                index=2,
+                recorded_at="2026-01-01T00:00:02+00:00",
+                event={
+                    "version": 1,
+                    "record": {
+                        "type": "ToolCallRequestEvent",
+                        "fields": {
+                            "session_id": session_id,
+                            "call_id": "inq-live",
+                            "name": "inquire",
+                            "arguments": {"object": {"prompt": "Approve live deploy?"}},
+                        },
+                    },
+                },
+            )
+            yield HistoryItem(
+                index=3,
+                recorded_at="2026-01-01T00:00:03+00:00",
+                event={
+                    "version": 1,
+                    "record": {
+                        "type": "CallStartedEvent",
+                        "fields": {"session_id": session_id, "call_id": "inq-live"},
+                    },
+                },
+            )
+            delivered.set()
+
+        yield stream()
+
+    connection = Mock(spec_set=Connection)
+    connection.status.side_effect = status
+    connection.events.side_effect = events
+    connection.submit_tool_result.return_value = {
+        "session_id": "demo",
+        "event_id": "e1",
+        "created": True,
+    }
+
+    async def user_lines():
+        await delivered.wait()
+        yield "yes"
+        yield "false"
+        yield "/quit"
+
+    out, err = io.StringIO(), io.StringIO()
+    code = await cli.run_chat(connection, session_id="demo", lines=user_lines(), out=out, err=err)
+    assert code == 0
+    assert call_order == ["events", "status"]
+    output = out.getvalue()
+    assert "[inquiry inq-inflight] Confirm inflight step?" in output
+    assert "[inquiry inq-live] Approve live deploy?" in output
+    assert connection.submit_tool_result.await_count == 2
+    assert connection.submit_tool_result.await_args_list[0].kwargs == {
+        "session_id": "demo",
+        "call_id": "inq-inflight",
+        "result": {"answer": "yes"},
+        "outcome": "succeeded",
+    }
+    assert connection.submit_tool_result.await_args_list[1].kwargs == {
+        "session_id": "demo",
+        "call_id": "inq-live",
+        "result": {"answer": False},
+        "outcome": "succeeded",
+    }
 
 
 @pytest.mark.parametrize("created", [False, True])

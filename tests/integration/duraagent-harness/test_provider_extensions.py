@@ -433,7 +433,7 @@ async def test_public_cli_catalog_and_creation_use_typed_multi_instance_contribu
         },
     )
     connection = HttpConnection(await serve({"main": runtime}), runtime="main", token=TOKEN)
-    assert await cli.execute(cli.parser().parse_args(["models"]), connection) == 0
+    assert await cli.execute(cli.parser().parse_args(["model", "list"]), connection) == 0
     assert [item["name"] for item in json.loads(capsys.readouterr().out)] == [
         "work/vendor/model",
         "personal/vendor/model",
@@ -441,6 +441,7 @@ async def test_public_cli_catalog_and_creation_use_typed_multi_instance_contribu
     assert attempts == [] and await runtime.store.list_sessions() == ()
     arguments = cli.parser().parse_args(
         [
+            "session",
             "create",
             "cli",
             "--model",

@@ -26,16 +26,14 @@ def _extract_inquiry_prompt(arguments: object) -> str:
     return json.dumps(unwrapped, ensure_ascii=False, allow_nan=False)
 
 
-def pending_inquiries_from_status(resource: SessionResource) -> dict[str, str]:
-    """Return waiting inquire calls (call_id -> prompt) from a SessionResource snapshot."""
+def _inquiries_from_status(
+    resource: SessionResource,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Return (pending, known) inquire calls (call_id -> prompt) from a SessionResource snapshot."""
     pending: dict[str, str] = {}
+    known: dict[str, str] = {}
     for call in resource["calls"]:
-        if (
-            call["kind"] != "tool"
-            or not call["waiting"]
-            or call["start"] is None
-            or call["result"] is not None
-        ):
+        if call["kind"] != "tool" or call["result"] is not None:
             continue
         record = call["request"].get("record")
         if not isinstance(record, dict):
@@ -43,7 +41,16 @@ def pending_inquiries_from_status(resource: SessionResource) -> dict[str, str]:
         fields = record.get("fields")
         if not isinstance(fields, dict) or fields.get("name") != "inquire":
             continue
-        pending[call["call_id"]] = _extract_inquiry_prompt(fields.get("arguments"))
+        prompt = _extract_inquiry_prompt(fields.get("arguments"))
+        known[call["call_id"]] = prompt
+        if call["waiting"] and call["start"] is not None:
+            pending[call["call_id"]] = prompt
+    return pending, known
+
+
+def pending_inquiries_from_status(resource: SessionResource) -> dict[str, str]:
+    """Return waiting inquire calls (call_id -> prompt) from a SessionResource snapshot."""
+    pending, _ = _inquiries_from_status(resource)
     return pending
 
 
@@ -99,15 +106,8 @@ async def run_chat(
     stdout = sys.stdout if out is None else out
     stderr = sys.stderr if err is None else err
     renderer = StreamRenderer(out=stdout, json_output=False)
-
-    status = await connection.status(session_id=session_id)
-    pending_inquiries = pending_inquiries_from_status(status)
-    known_inquiry_prompts: dict[str, str] = dict(pending_inquiries)
-
-    for call_id, prompt in pending_inquiries.items():
-        stdout.write(f"[inquiry {call_id}] {prompt}\n")
-    if pending_inquiries:
-        stdout.flush()
+    pending_inquiries: dict[str, str] = {}
+    known_inquiry_prompts: dict[str, str] = {}
 
     def handle_history_item(item: HistoryItem) -> None:
         renderer.handle_event(item)
@@ -122,7 +122,7 @@ async def run_chat(
             call_id = fields.get("call_id")
             if isinstance(call_id, str) and call_id:
                 known_inquiry_prompts[call_id] = _extract_inquiry_prompt(fields.get("arguments"))
-        elif event_type == "ToolStartEvent":
+        elif event_type == "CallStartedEvent":
             call_id = fields.get("call_id")
             if isinstance(call_id, str) and call_id in known_inquiry_prompts:
                 prompt = known_inquiry_prompts[call_id]
@@ -150,6 +150,15 @@ async def run_chat(
     async with connection.events(
         session_id=session_id, on_ephemeral=renderer.handle_ephemeral
     ) as stream:
+        status = await connection.status(session_id=session_id)
+        initial_pending, initial_known = _inquiries_from_status(status)
+        known_inquiry_prompts.update(initial_known)
+        pending_inquiries.update(initial_pending)
+        for call_id, prompt in pending_inquiries.items():
+            stdout.write(f"[inquiry {call_id}] {prompt}\n")
+        if pending_inquiries:
+            stdout.flush()
+
         stream_task = asyncio.create_task(pump_stream(stream))
         try:
             input_ctx = (

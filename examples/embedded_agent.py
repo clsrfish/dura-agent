@@ -66,7 +66,7 @@ def main():
     parser.add_argument(
         "--model",
         required=True,
-        help="Exact instance/vendor/model name returned by dura-agent models",
+        help="Exact instance/vendor/model name returned by dura-agent model list",
     )
     parser.add_argument("--provider-id", default="github-copilot")
     parser.add_argument("--store", type=Path, default=Path(".local/embedded-agent-example"))

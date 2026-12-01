@@ -698,7 +698,7 @@ async def test_public_creation_inherits_omitted_globals_and_preserves_explicit_e
         elif entrypoint == "http":
             await connection.create(session_id=identity, model="chosen", **overrides)
         else:
-            arguments = ["create", identity, "--model", "chosen"]
+            arguments = ["session", "create", identity, "--model", "chosen"]
             for key, value in overrides.items():
                 argument = value if isinstance(value, str) else json.dumps(value)
                 arguments.extend(["--" + key.replace("_", "-"), argument])
