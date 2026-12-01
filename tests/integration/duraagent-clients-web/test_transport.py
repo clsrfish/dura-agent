@@ -714,3 +714,72 @@ async def test_browser_close_cancels_pending_upstream_handshake(monkeypatch):
         # Capacity is returned, not retained by an orphaned handshake.
         async with http.ws_connect(host.make_url("/api/events?runtime=a&session=b")):
             pass
+
+
+async def test_runtime_events_proxy_encodes_identity_forwards_frames_and_rejects_bad_queries():
+    received, closed = [], asyncio.Event()
+    observation = {
+        "type": "observation",
+        "item": {
+            "kind": "session_created",
+            "session_id": "s1",
+            "summary": {
+                "session_id": "s1",
+                "model": "mock/vendor/model",
+                "metadata": {},
+                "execution_state": "idle",
+                "waiting_call_count": 0,
+                "pending_input_count": 0,
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "updated_at": "2026-01-01T00:00:00+00:00",
+            },
+            "timestamp": "2026-01-01T00:00:00+00:00",
+        },
+    }
+
+    async def upstream(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        received.append((request.raw_path, dict(request.headers), await ws.receive_json()))
+        await ws.send_json({"type": "ready"})
+        await ws.send_json(observation)
+        try:
+            async for message in ws:
+                pytest.fail(f"Unexpected forwarded browser message: {message}")
+        finally:
+            closed.set()
+        return ws
+
+    service = web.Application()
+    service.router.add_get("/{tail:.*}", upstream)
+    async with (
+        TestServer(service) as target,
+        TestServer(create_app(str(target.make_url("/")))) as host,
+        ClientSession() as http,
+    ):
+        async with http.ws_connect(
+            host.make_url("/api/runtime-events"),
+            params={"runtime": "a/研究%"},
+            headers={"Cookie": "browser=private"},
+        ) as ws:
+            await ws.send_json({"type": "authenticate", "token": TOKEN})
+            assert await ws.receive_json(timeout=2) == {"type": "ready"}
+            assert await ws.receive_json(timeout=2) == observation
+            path, headers, frame = received[0]
+            assert path == "/v1/runtimes/a%2F%E7%A0%94%E7%A9%B6%25/events"
+            assert (
+                not {"Authorization", "Cookie", "Origin", "Sec-WebSocket-Protocol"} & headers.keys()
+            )
+            assert frame == {"type": "authenticate", "token": TOKEN}
+        await asyncio.wait_for(closed.wait(), 2)
+
+        for path in [
+            "/api/runtime-events",
+            "/api/runtime-events?runtime=main&session=s1",
+            "/api/runtime-events?runtime=a&runtime=b",
+        ]:
+            with pytest.raises(WSServerHandshakeError) as error:
+                await http.ws_connect(host.make_url(path))
+            assert error.value.status == 400
+        async with http.post(host.make_url("/api/runtime-events?runtime=main")) as response:
+            assert response.status == 405

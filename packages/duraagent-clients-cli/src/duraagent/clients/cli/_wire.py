@@ -115,3 +115,17 @@ EPHEMERAL_UPDATE_SCHEMA = object_schema(
         "timestamp": {"type": "string", "minLength": 1},
     }
 )
+RUNTIME_OBSERVATION_ITEM_SCHEMA = object_schema(
+    {
+        "kind": {
+            "enum": [
+                "session_created",
+                "session_metadata_updated",
+                "session_state_changed",
+            ]
+        },
+        "session_id": {"type": "string", "pattern": r"\S"},
+        "summary": SESSION_SUMMARY_SCHEMA,
+        "timestamp": {"type": "string", "minLength": 1},
+    }
+)

@@ -60,7 +60,7 @@ def create_app(runtimes: Mapping[str, Runtime], *, token: str) -> web.Applicatio
             origin = request.headers.get("Origin")
             if origin is not None and origin != f"{request.scheme}://{request.host}":
                 raise RequestError(code="unauthorized", message="Cross-origin access is disabled")
-            if request.match_info.route.name != "events":
+            if request.match_info.route.name not in {"events", "runtime_events"}:
                 supplied = request.headers.get("Authorization", "")
                 if not supplied.startswith("Bearer ") or not authorized(supplied[7:]):
                     raise RequestError(
