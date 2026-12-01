@@ -26,7 +26,7 @@ from duraagent.harness.extensions.mcp import (
     mcp,
     register,
 )
-from duraagent.harness.runtime import ModelResponse, create_runtime
+from duraagent.harness.runtime import ModelResponse, SessionConfigurationError, create_runtime
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 
 FAKE_STDIO_SERVER = Path(__file__).with_name("_fake_mcp_stdio_server.py")
@@ -535,3 +535,78 @@ async def test_stdio_mcp_request_timeout_and_cancellation(make_runtime):
         await runtime.submit_message(session_id="timeout-session", content="Run slow")
         with pytest.raises(MCPTimeoutError):
             await runtime.wait_idle(session_id="timeout-session")
+
+
+async def test_runtime_composition_and_session_tool_selection_include_mcp_tools_after_start(
+    make_store,
+    tmp_path,
+):
+    """Refresh Runtime.composition after start so MCP tools are visible and selectable."""
+    store = make_store()
+    await store.initialize()
+
+    provider = MockModelProvider(
+        [
+            ModelResponse(
+                session_id="template",
+                call_id="template",
+                content="",
+                tool_calls=(
+                    ModelToolCall(
+                        tool_call_id="tc-echo",
+                        name="docs__echo",
+                        arguments={"message": "selected"},
+                    ),
+                ),
+            ),
+            ModelResponse(session_id="template", call_id="template", content="done"),
+        ]
+    )
+    runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        extensions=(
+            provider.extension(),
+            mcp(MCPConfig(servers=[_stdio_server_config()])),
+        ),
+        default_session_config=SessionChoices(model=MOCK_MODEL, tools=("docs__echo",)),
+    )
+    assert "docs__echo" not in runtime.composition.tools
+
+    async with runtime:
+        assert "docs__echo" in runtime.composition.tools
+        assert "docs__write_note" in runtime.composition.tools
+
+        # Explicit SessionChoices selecting an MCP tool succeeds and exposes only that tool.
+        session = await runtime.create_session(
+            session_id="selected-mcp",
+            config=SessionChoices(model=MOCK_MODEL, tools=("docs__echo",)),
+        )
+        assert session.config.tools == ("docs__echo",)
+        await runtime.submit_message(session_id="selected-mcp", content="Echo")
+        await runtime.wait_idle(session_id="selected-mcp")
+        assert [t.name for t in provider.requests[0].tools] == ["docs__echo"]
+
+        with pytest.raises(SessionConfigurationError, match="Selected tools are not available"):
+            await runtime.create_session(
+                session_id="unknown-mcp",
+                config=SessionChoices(model=MOCK_MODEL, tools=("docs__does_not_exist",)),
+            )
+
+    assert "docs__echo" not in runtime.composition.tools
+
+    # Unknown tool in default_session_config fails on start() and rolls back MCP subprocesses.
+    pid_file = tmp_path / "rollback.pid"
+    bad_runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        extensions=(
+            provider.extension(),
+            mcp(MCPConfig(servers=[_stdio_server_config(pid_file=pid_file)])),
+        ),
+        default_session_config=SessionChoices(model=MOCK_MODEL, tools=("docs__missing",)),
+    )
+    with pytest.raises(ValueError, match="Selected tools are not available"):
+        await bad_runtime.start()
+    pid = int(pid_file.read_text(encoding="utf-8").strip())
+    assert not _process_exists(pid)

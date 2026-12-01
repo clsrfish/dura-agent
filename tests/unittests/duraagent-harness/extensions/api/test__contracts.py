@@ -89,6 +89,34 @@ def test_extension_lifecycle_hooks_validate_callability_and_allow_nonbinding():
 
 
 @pytest.mark.contract
+@pytest.mark.requirement("EXT-002", "EXT-003")
+def test_extension_tools_provider_validates_callability_binding_and_immutability():
+    """Given tools_provider and static tools, enforce callability, binding, and tuple storage."""
+    provided = tool()
+    extension = Extension(id="dynamic", version="1", tools_provider=lambda: (provided,))
+    assert extension.tools == ()
+    assert extension.tools_provider is not None
+    assert tuple(extension.tools_provider()) == (provided,)
+
+    static_list = [provided]
+    static_ext = Extension(id="static", version="1", tools=static_list)  # type: ignore[arg-type]
+    static_list.clear()
+    assert static_ext.tools == (provided,)
+
+    with pytest.raises(TypeError, match="Tool provider"):
+        Extension(id="bad-provider", version="1", tools_provider="not-callable")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="BoundTool"):
+        Extension(id="bad-tool", version="1", tools=(object(),))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="bind"):
+        Extension(
+            id="unbound-provider",
+            version="1",
+            tools_provider=lambda: (),
+            bind_to_session=False,
+        )
+
+
+@pytest.mark.contract
 @pytest.mark.requirement("EXT-012")
 @pytest.mark.mechanism("ToolContext", "ToolHandler", "ToolRuntimeHandle")
 @pytest.mark.diagram("harness/extensions/contracts.class:tool-context")

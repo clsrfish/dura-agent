@@ -25,7 +25,7 @@ def skill_name(value: str) -> str:
 
 
 class _Loader(yaml.SafeLoader):
-    def construct_scalar(self, node: ScalarNode) -> str:
+    def construct_scalar(self, node: ScalarNode | MappingNode) -> str:
         value = super().construct_scalar(node)
         try:
             value.encode("utf-8")

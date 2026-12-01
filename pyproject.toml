@@ -59,6 +59,6 @@ known-first-party = ["duraagent"]
 [tool.pyright]
 include = ["packages", "examples", "tools/test_projects.py"]
 pythonVersion = "3.12"
-typeCheckingMode = "basic"
+typeCheckingMode = "standard"
 venvPath = "."
 venv = ".venv"

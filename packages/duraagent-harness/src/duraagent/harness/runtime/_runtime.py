@@ -155,9 +155,13 @@ class Runtime:
             else ()
         )
         self.composition = self._configured_composition({})
+        has_dynamic_tools = any(
+            extension.tools_provider is not None for extension in self.composition.extensions
+        )
         self.defaults = self._validated_config(
             SessionChoices() if default_session_config is None else default_session_config,
             self.composition,
+            defer_tool_check=has_dynamic_tools,
         )
         self.lease_seconds = 60.0
         self._loop: asyncio.Task[None] | None = None
@@ -182,11 +186,20 @@ class Runtime:
         return self._ephemeral_hub.has_subscribers(session_id)
 
     @staticmethod
-    def _validated_config(config: SessionChoices, composition: Composition) -> SessionChoices:
+    def _validated_config(
+        config: SessionChoices,
+        composition: Composition,
+        *,
+        defer_tool_check: bool = False,
+    ) -> SessionChoices:
         config = revalidated(config)
         if not isinstance(config, SessionChoices):
             raise ValueError("Session configuration must be SessionChoices")
-        if config.tools is not None and not set(config.tools) <= composition.tools.keys():
+        if (
+            not defer_tool_check
+            and config.tools is not None
+            and not set(config.tools) <= composition.tools.keys()
+        ):
             raise ValueError("Selected tools are not available in the execution capabilities")
         return config
 
@@ -316,6 +329,12 @@ class Runtime:
                             if extension.start is not None:
                                 await extension.start()
                             started.append(extension)
+                        try:
+                            refreshed = Composition(self.composition.extensions)
+                        except CompositionConflict as error:
+                            raise SessionConfigurationError(str(error)) from error
+                        self.defaults = self._validated_config(self.defaults, refreshed)
+                        self.composition = refreshed
                     except BaseException:
                         for extension in reversed(started):
                             if extension.stop is not None:
@@ -356,6 +375,10 @@ class Runtime:
                         except Exception as error:
                             logger.exception("Extension %s failed to stop", extension.id)
                             errors.append(error)
+            if any(
+                extension.tools_provider is not None for extension in self.composition.extensions
+            ):
+                self.composition = Composition(self.composition.extensions)
             if len(errors) == 1:
                 raise errors[0]
             if len(errors) > 1:
