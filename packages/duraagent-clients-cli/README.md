@@ -25,7 +25,9 @@ Global routing options precede the command:
 dura-agent --url http://127.0.0.1:8765 --runtime main status demo
 ```
 
-Use `receipt` to answer an inquiry and `resume` to continue after a turn limit.
+Use `dura-agent watch <session>` to stream live ephemeral updates and committed
+events, `receipt` to answer an inquiry, and `resume` to continue after a turn
+limit.
 Admission is not completion; inspect status/history before retrying uncertain
 writes. Run `dura-agent --help` or `dura-agent COMMAND --help` for options.
 
