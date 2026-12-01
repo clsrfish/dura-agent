@@ -38,6 +38,7 @@ async def _select(page, address, identity="saved", runtime="main"):
     await expect(page.locator("#selected")).to_have_text(identity)
 
 
+@pytest.mark.requirement("WEB-001", "WEB-002")
 async def test_markdown_rendering_syntax_highlight_copy_and_xss_safety(
     make_runtime, serve, browser_page
 ):
@@ -100,6 +101,7 @@ async def test_markdown_rendering_syntax_highlight_copy_and_xss_safety(
         await screenshot(page, "web-conversation-markdown.png")
 
 
+@pytest.mark.requirement("WEB-004", "WEB-005")
 async def test_composer_enter_shift_enter_and_ime_composition_safety(
     make_runtime, serve, browser_page
 ):
@@ -144,6 +146,7 @@ async def test_composer_enter_shift_enter_and_ime_composition_safety(
         assert len(provider.requests) == 1
 
 
+@pytest.mark.requirement("WEB-004")
 async def test_one_click_new_session_and_custom_title_options(make_runtime, serve, browser_page):
     """Given advertised models, one-click New Session creates a UUID v4 and options saves title."""
     provider = MockModelProvider(
@@ -156,8 +159,7 @@ async def test_one_click_new_session_and_custom_title_options(make_runtime, serv
         await choose_runtime(page, address)
         await page.locator("#quick-new-session").click()
         await expect(page.locator("#create-status")).to_have_text("Session created.")
-        quick_id = (await page.locator("#selected").inner_text()).strip()
-        assert UUID_V4_RE.match(quick_id), f"expected UUID v4, got {quick_id!r}"
+        await expect(page.locator("#selected")).to_have_text(UUID_V4_RE)
 
         # Custom options popover saves metadata.title and auto-closes on success.
         await page.get_by_role("button", name="New Session options", exact=True).click()
@@ -175,6 +177,7 @@ async def test_one_click_new_session_and_custom_title_options(make_runtime, serv
         assert saved.metadata.get("title") == "Release Planning"
 
 
+@pytest.mark.requirement("WEB-007", "WEB-008")
 async def test_collapsible_tool_timeline_and_inline_approval_card(
     make_runtime, serve, browser_page
 ):
