@@ -321,6 +321,8 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
             )
         }
         await choose_runtime(page, address)
+        await page.get_by_role("button", name="New Session options", exact=True).click()
+        await expect(page.locator("#create-panel")).to_be_visible()
         await page.get_by_label("New Session ID", exact=True).fill("scoped")
         await page.get_by_label("Model", exact=True).select_option(label=selectors["scoped"])
         await page.get_by_label("Configuration overrides (JSON)", exact=True).fill(
@@ -858,6 +860,8 @@ async def test_installed_browser_and_cli_recover_durable_approval_across_process
         assert len(models) == 1
         model = models[0]["name"]
         await choose_runtime(page, address)
+        await page.get_by_role("button", name="New Session options", exact=True).click()
+        await expect(page.locator("#create-panel")).to_be_visible()
         await page.get_by_label("New Session ID", exact=True).fill("delivery")
         await page.get_by_label("Model", exact=True).select_option(label=model)
         await page.get_by_label("System prompt", exact=True).fill("Use deterministic test tools.")

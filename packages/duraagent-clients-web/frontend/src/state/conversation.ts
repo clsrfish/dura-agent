@@ -1,0 +1,239 @@
+import type {
+  CallResource,
+  HistoryItem,
+  JsonObject,
+  JsonValue,
+  SessionResource,
+} from "../api/types";
+import { isObject, isString } from "../api/validators";
+
+export type ToolCallStatus = "running" | "waiting" | "succeeded" | "failed";
+
+export type ConversationItem =
+  | {
+      kind: "user";
+      id: string;
+      content: string;
+      recordedAt: string;
+    }
+  | {
+      kind: "assistant";
+      id: string;
+      callId: string;
+      content: string;
+      outcome: "succeeded" | "failed";
+      error: string | null;
+      recordedAt: string;
+    }
+  | {
+      kind: "tool";
+      id: string;
+      callId: string;
+      name: string;
+      arguments: JsonObject;
+      status: ToolCallStatus;
+      result: JsonValue | undefined;
+      hasResult: boolean;
+      failureReason: string | null;
+      retryAt: string | null;
+      originCallId: string | null;
+      recordedAt: string;
+    }
+  | {
+      kind: "turn_limit";
+      id: string;
+      limit: number | null;
+      operations: number | null;
+      recordedAt: string;
+    }
+  | {
+      kind: "external";
+      id: string;
+      source: string;
+      name: string;
+      value: JsonValue;
+      recordedAt: string;
+    }
+  | {
+      kind: "model_retry";
+      id: string;
+      callId: string;
+      reason: string;
+      recordedAt: string;
+    };
+
+function extractEvent(item: HistoryItem): { type: string; fields: JsonObject } | null {
+  if (item.event.version !== 1 || !isObject(item.event.record)) return null;
+  const record = item.event.record;
+  if (!isString(record.type) || !isObject(record.fields)) return null;
+  return { type: record.type, fields: record.fields };
+}
+
+export function formatArgPreview(args: JsonObject): string {
+  const source =
+    Object.keys(args).length === 1 && isObject(args.object) ? args.object : args;
+  const entries = Object.entries(source);
+  if (entries.length === 0) return "{}";
+  const parts = entries.map(([key, value]) => {
+    const rendered =
+      typeof value === "string"
+        ? JSON.stringify(value.length > 48 ? `${value.slice(0, 48)}…` : value)
+        : JSON.stringify(value);
+    return `${key}: ${rendered}`;
+  });
+  const joined = parts.join(", ");
+  return joined.length > 120 ? `${joined.slice(0, 120)}…` : joined;
+}
+
+export function buildConversationItems(
+  history: HistoryItem[],
+  snapshot: SessionResource | null,
+): ConversationItem[] {
+  const items: ConversationItem[] = [];
+  const toolIndexByCallId = new Map<string, number>();
+  const callsById = new Map<string, CallResource>(
+    (snapshot?.calls ?? []).map((call) => [call.call_id, call]),
+  );
+
+  for (const entry of history) {
+    const parsed = extractEvent(entry);
+    if (!parsed) continue;
+    const { type, fields } = parsed;
+    const eventId = isString(fields.event_id) ? fields.event_id : `idx-${entry.index}`;
+
+    if (type === "UserInputEvent" && isString(fields.content)) {
+      items.push({
+        kind: "user",
+        id: `user-${eventId}`,
+        content: fields.content,
+        recordedAt: entry.recorded_at,
+      });
+      continue;
+    }
+
+    if (type === "ModelResultEvent" && isString(fields.call_id)) {
+      const outcome = fields.outcome === "failed" ? "failed" : "succeeded";
+      const content = isString(fields.content) ? fields.content : "";
+      const error = isString(fields.error) ? fields.error : null;
+      // Omit empty successful model responses that only triggered tool calls.
+      if (outcome === "succeeded" && content.trim() === "") {
+        continue;
+      }
+      items.push({
+        kind: "assistant",
+        id: `assistant-${eventId}`,
+        callId: fields.call_id,
+        content,
+        outcome,
+        error,
+        recordedAt: entry.recorded_at,
+      });
+      continue;
+    }
+
+    if (type === "ToolCallRequestEvent" && isString(fields.call_id) && isString(fields.name)) {
+      const callId = fields.call_id;
+      const args = isObject(fields.arguments) ? fields.arguments : {};
+      const origin = isObject(fields.origin) && isString(fields.origin.call_id)
+        ? fields.origin.call_id
+        : null;
+      const liveCall = callsById.get(callId);
+      const initialStatus: ToolCallStatus = liveCall?.waiting ? "waiting" : "running";
+      const toolItem: Extract<ConversationItem, { kind: "tool" }> = {
+        kind: "tool",
+        id: `tool-${callId}`,
+        callId,
+        name: fields.name,
+        arguments: args,
+        status: initialStatus,
+        result: undefined,
+        hasResult: false,
+        failureReason: null,
+        retryAt: null,
+        originCallId: origin,
+        recordedAt: entry.recorded_at,
+      };
+      toolIndexByCallId.set(callId, items.length);
+      items.push(toolItem);
+      continue;
+    }
+
+    if (type === "CallStartedEvent" && isString(fields.call_id)) {
+      const idx = toolIndexByCallId.get(fields.call_id);
+      if (idx !== undefined) {
+        const existing = items[idx];
+        if (existing?.kind === "tool" && isObject(fields.arguments)) {
+          existing.arguments = fields.arguments;
+        }
+      }
+      continue;
+    }
+
+    if (type === "ToolResultEvent" && isString(fields.call_id)) {
+      const idx = toolIndexByCallId.get(fields.call_id);
+      if (idx !== undefined) {
+        const existing = items[idx];
+        if (existing?.kind === "tool") {
+          existing.status = fields.outcome === "failed" ? "failed" : "succeeded";
+          existing.result = fields.result;
+          existing.hasResult = true;
+        }
+      }
+      continue;
+    }
+
+    if (type === "CallAttemptFailedEvent" && isString(fields.call_id) && isString(fields.reason)) {
+      const idx = toolIndexByCallId.get(fields.call_id);
+      if (idx !== undefined) {
+        const existing = items[idx];
+        if (existing?.kind === "tool") {
+          existing.failureReason = fields.reason;
+        }
+      } else {
+        items.push({
+          kind: "model_retry",
+          id: `retry-${eventId}`,
+          callId: fields.call_id,
+          reason: fields.reason,
+          recordedAt: entry.recorded_at,
+        });
+      }
+      continue;
+    }
+
+    if (type === "CallRetryScheduledEvent" && isString(fields.call_id) && isString(fields.retry_at)) {
+      const idx = toolIndexByCallId.get(fields.call_id);
+      if (idx !== undefined) {
+        const existing = items[idx];
+        if (existing?.kind === "tool") {
+          existing.retryAt = fields.retry_at;
+        }
+      }
+      continue;
+    }
+
+    if (type === "TurnLimitReachedEvent") {
+      items.push({
+        kind: "turn_limit",
+        id: `turn-limit-${eventId}`,
+        limit: typeof fields.limit === "number" ? fields.limit : null,
+        operations: typeof fields.operations === "number" ? fields.operations : null,
+        recordedAt: entry.recorded_at,
+      });
+      continue;
+    }
+
+    if (type === "ExternalInputEvent" && isString(fields.source) && isString(fields.name)) {
+      items.push({
+        kind: "external",
+        id: `external-${eventId}`,
+        source: fields.source,
+        name: fields.name,
+        value: fields.value ?? null,
+        recordedAt: entry.recorded_at,
+      });
+    }
+  }
+
+  return items;
+}

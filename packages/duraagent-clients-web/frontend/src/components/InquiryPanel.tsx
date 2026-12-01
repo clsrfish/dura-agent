@@ -1,3 +1,4 @@
+import { Check, MessageSquareMore, ShieldAlert, X } from "lucide-react";
 import type { FormEvent } from "react";
 import { formatRequestDescriptor } from "../api/client";
 import type { InquiryEntry } from "../api/types";
@@ -16,6 +17,7 @@ function InquiryCard({ entry, available, active, store }: InquiryCardProps) {
   const attemptState = attempt?.uncertain ? "unknown" : attempt?.state ?? "";
   const showRetry = Boolean(attempt && (attempt.state === "unknown" || attempt.state === "rejected"));
   const showEdit = Boolean(available && attempt?.state === "rejected" && !attempt.uncertain);
+  const isApproval = entry.fact.origin !== null;
 
   const availabilityText = available
     ? active
@@ -32,26 +34,74 @@ function InquiryCard({ entry, available, active, store }: InquiryCardProps) {
 
   return (
     <article
-      className="inquiry space-y-2.5 rounded-lg border border-amber-200/80 bg-white p-3.5 shadow-xs"
+      className={`inquiry space-y-3 rounded-xl border bg-white p-4 shadow-xs ${
+        isApproval ? "border-amber-300/90" : "border-neutral-200"
+      }`}
       data-call-id={callId}
+      data-kind={isApproval ? "approval" : "inquiry"}
     >
-      <div className="space-y-1">
-        <h4 className="text-xs font-semibold text-neutral-900">{`Inquiry Call: ${callId}`}</h4>
-        <p className="text-sm text-neutral-800 whitespace-pre-wrap break-words">
-          {entry.fact.prompt}
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          {isApproval ? (
+            <ShieldAlert className="h-4 w-4 shrink-0 text-amber-600" />
+          ) : (
+            <MessageSquareMore className="h-4 w-4 shrink-0 text-neutral-600" />
+          )}
+          <div className="min-w-0">
+            <h4 className="truncate text-xs font-semibold text-neutral-900">
+              {`Inquiry Call: ${callId}`}
+            </h4>
+            {entry.fact.origin && (
+              <p className="font-mono-code truncate text-[11px] text-amber-800">
+                {`Derived from call: ${entry.fact.origin.call_id} (${entry.fact.origin.point})`}
+              </p>
+            )}
+          </div>
+        </div>
+        <span
+          className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+            isApproval
+              ? "border-amber-200 bg-amber-50 text-amber-800"
+              : "border-neutral-200 bg-neutral-100 text-neutral-600"
+          }`}
+        >
+          {isApproval ? "Approval required" : "Inquiry"}
+        </span>
       </div>
 
-      <pre className="font-mono-code max-h-32 overflow-auto rounded-md border border-neutral-100 bg-neutral-50 p-2 text-[11px] text-neutral-600">
-        {JSON.stringify({ ...entry.parameters, origin: entry.fact.origin }, null, 2)}
-      </pre>
+      <p className="text-sm leading-relaxed text-neutral-900 whitespace-pre-wrap break-words">
+        {entry.fact.prompt}
+      </p>
+
+      {isApproval && available && !attempt && (
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={!active}
+            onClick={() => store.submitInquiryBoolean(callId, true)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Check className="h-3.5 w-3.5" />
+            Approve
+          </button>
+          <button
+            type="button"
+            disabled={!active}
+            onClick={() => store.submitInquiryBoolean(callId, false)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <X className="h-3.5 w-3.5" />
+            Deny
+          </button>
+        </div>
+      )}
 
       {availabilityText && (
         <p className="text-xs text-amber-800">{availabilityText}</p>
       )}
 
-      <form hidden={!available || Boolean(attempt)} onSubmit={handleSubmit} className="space-y-2">
-        <div className="flex flex-wrap items-center gap-2">
+      <form hidden={!available || Boolean(attempt)} onSubmit={handleSubmit} className="space-y-2.5 border-t border-neutral-100 pt-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <label className="flex items-center gap-1.5 text-xs font-medium text-neutral-700">
             Answer mode
             <select
@@ -64,42 +114,44 @@ function InquiryCard({ entry, available, active, store }: InquiryCardProps) {
               <option value="json">JSON value</option>
             </select>
           </label>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => store.setInquiryBoolean(callId, true)}
+              className="rounded-md border border-neutral-200 bg-white px-2 py-1 text-[11px] font-medium text-neutral-700 hover:bg-neutral-50"
+            >
+              Use boolean true
+            </button>
+            <button
+              type="button"
+              onClick={() => store.setInquiryBoolean(callId, false)}
+              className="rounded-md border border-neutral-200 bg-white px-2 py-1 text-[11px] font-medium text-neutral-700 hover:bg-neutral-50"
+            >
+              Use boolean false
+            </button>
+          </div>
         </div>
 
         <label className="block space-y-1 text-xs font-medium text-neutral-700">
           Answer
           <textarea
             aria-label="Answer"
-            rows={3}
+            rows={2}
             value={entry.draft}
             onChange={(e) => store.setInquiryDraft(callId, e.target.value)}
-            className="w-full rounded-md border border-neutral-200 bg-neutral-50 px-2.5 py-1.5 text-xs text-neutral-900 focus:border-neutral-400 focus:bg-white focus:outline-none"
+            placeholder="Type an answer…"
+            className="w-full rounded-lg border border-neutral-200 bg-neutral-50 px-2.5 py-1.5 text-xs text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-400 focus:bg-white focus:outline-none"
           />
         </label>
 
-        <p className="text-[11px] text-neutral-500">
-          {'JSON true / false are booleans; "true" / "false" are strings. Text mode always sends a string.'}
-        </p>
-
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => store.setInquiryBoolean(callId, true)}
-            className="rounded-md border border-neutral-200 bg-white px-2.5 py-1 text-xs font-medium text-neutral-700 hover:bg-neutral-50"
-          >
-            Use boolean true
-          </button>
-          <button
-            type="button"
-            onClick={() => store.setInquiryBoolean(callId, false)}
-            className="rounded-md border border-neutral-200 bg-white px-2.5 py-1 text-xs font-medium text-neutral-700 hover:bg-neutral-50"
-          >
-            Use boolean false
-          </button>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-[11px] text-neutral-500">
+            {'JSON true / false are booleans; "true" / "false" are strings. Text mode always sends a string.'}
+          </p>
           <button
             type="submit"
             disabled={!active}
-            className="rounded-md bg-neutral-900 px-3 py-1 text-xs font-medium text-white hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-40"
+            className="rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-40"
           >
             Submit answer
           </button>
@@ -139,6 +191,15 @@ function InquiryCard({ entry, available, active, store }: InquiryCardProps) {
           Edit rejected answer
         </button>
       </div>
+
+      <details className="text-[11px] text-neutral-500">
+        <summary className="cursor-pointer select-none hover:text-neutral-700">
+          Protocol metadata
+        </summary>
+        <pre className="font-mono-code mt-1.5 max-h-32 overflow-auto rounded-md border border-neutral-100 bg-neutral-50 p-2 text-[11px] text-neutral-600">
+          {JSON.stringify({ ...entry.parameters, origin: entry.fact.origin }, null, 2)}
+        </pre>
+      </details>
     </article>
   );
 }
@@ -155,15 +216,15 @@ export function InquiryPanel({ state, store }: InquiryPanelProps) {
   return (
     <section
       id="inquiry-panel"
-      hidden={!group}
+      hidden={!group || entries.length === 0}
       aria-label="Inquiry answers"
-      className="space-y-2.5 rounded-xl border border-neutral-200 bg-neutral-50/70 p-3.5"
+      className="space-y-3"
     >
-      <div className="space-y-0.5">
-        <h3 className="text-xs font-semibold uppercase tracking-wider text-neutral-700">
-          Inquiry answers
+      <div className="flex items-baseline justify-between gap-2">
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-amber-800">
+          Action required
         </h3>
-        <p id="inquiry-notice" className="text-xs text-neutral-500">
+        <p id="inquiry-notice" className="text-[11px] text-neutral-500">
           {group?.notice ?? ""}
         </p>
       </div>

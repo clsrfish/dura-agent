@@ -347,7 +347,14 @@ MODEL = ModelDescriptor(
 )
 
 
+async def open_creation_options(page):
+    if not await page.locator("#create-panel").is_visible():
+        await page.get_by_role("button", name="New Session options", exact=True).click()
+        await expect(page.locator("#create-panel")).to_be_visible()
+
+
 async def fill_creation(page, identity="new"):
+    await open_creation_options(page)
     await page.get_by_label("New Session ID", exact=True).fill(identity)
     await page.get_by_label("Model", exact=True).select_option(label=MODEL.name)
     await page.get_by_label("System prompt", exact=True).fill("Be deterministic.")
@@ -369,6 +376,7 @@ async def test_browser_selects_a_contributed_provider_and_executes_its_session_c
     page = browser_page
     async with running_web(url) as address:
         await choose_runtime(page, address)
+        await open_creation_options(page)
         await expect(page.get_by_label("Model", exact=True).locator("option")).to_have_count(3)
         await page.get_by_label("New Session ID", exact=True).fill("selected-provider")
         await page.get_by_label("Model", exact=True).select_option(label="personal/vendor/model")
@@ -442,6 +450,7 @@ async def test_browser_configuration_inherits_globals_and_rejects_invalid_overri
     )
     async with running_web(url) as address:
         await choose_runtime(page, address)
+        await open_creation_options(page)
         await page.get_by_label("New Session ID", exact=True).fill("inherited")
         await page.get_by_label("Model", exact=True).select_option(label=MODEL.name)
         overrides = page.get_by_label("Configuration overrides (JSON)", exact=True)
@@ -472,6 +481,7 @@ async def test_browser_configuration_inherits_globals_and_rejects_invalid_overri
             item.config for item in inherited.binding.extensions if item.id == "builtin"
         ) == {"require_approval": ["delete"]}
 
+        await open_creation_options(page)
         await page.get_by_label("New Session ID", exact=True).fill("overridden")
         await page.get_by_label("System prompt", exact=True).fill("temporary")
         await page.get_by_label("System prompt", exact=True).fill("")
@@ -820,6 +830,7 @@ async def test_model_discovery_failure_never_invents_models_or_blocks_browsing(
         await expect(page.locator("#model-status")).to_contain_text(
             "No models" if failure == "empty" else "Model discovery failed"
         )
+        await open_creation_options(page)
         await expect(page.locator("#model")).to_be_disabled()
         await expect(page.locator("#create")).to_be_disabled()
         await page.get_by_label("Saved Session", exact=True).select_option(label="saved")
@@ -1115,6 +1126,7 @@ async def test_model_discovery_survives_session_selection_but_not_runtime_switch
         finally:
             release.set()
         await asyncio.wait_for(completed.wait(), 5)
+        await open_creation_options(page)
         await expect(page.locator("#model")).to_be_enabled()
         await page.get_by_label("Model", exact=True).select_option(label=MODEL.name)
         entered.clear()
@@ -1173,6 +1185,7 @@ async def test_creation_uses_service_value_validation_and_preserves_rejected_fie
                 status=500, json={"error": {"code": "internal_error", "message": "Read failed"}}
             ),
         )
+        await open_creation_options(page)
         await page.get_by_label("New Session ID", exact=True).fill("another")
         await page.locator("#create").click()
         await expect(page.get_by_role("status")).to_contain_text("Read failed")
