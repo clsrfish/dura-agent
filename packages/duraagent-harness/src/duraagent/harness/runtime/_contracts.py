@@ -31,6 +31,73 @@ from ._model_input import ModelInput
 type Report = ModelResponse | ToolResponse
 type EphemeralKind = Literal["model_delta", "tool_progress"]
 type EphemeralSubscriber = Callable[[EphemeralUpdate], None]
+type SessionExecutionState = Literal["running", "waiting", "idle"]
+type RuntimeNotificationKind = Literal[
+    "session_created",
+    "session_metadata_updated",
+    "session_state_changed",
+]
+type RuntimeSubscriber = Callable[[RuntimeNotification], None]
+
+
+@dataclass(frozen=True, kw_only=True)
+class SessionSummary:
+    session_id: str
+    model: str | None = None
+    metadata: dict[str, Json] = field(default_factory=dict)
+    execution_state: SessionExecutionState = "idle"
+    activation_state: str = "absent"
+    waiting_call_count: int = 0
+    pending_input_count: int = 0
+    history_version: int = 0
+    created_at: datetime
+    updated_at: datetime
+
+    def __post_init__(self):
+        nonblank(self.session_id, "session identity")
+        if self.model is not None:
+            nonblank(self.model, "model selector")
+        if not isinstance(self.metadata, dict):
+            raise ValueError("Session metadata must be a JSON object")
+        finite_json(self.metadata)
+        if self.execution_state not in ("running", "waiting", "idle"):
+            raise ValueError("Session execution state must be 'running', 'waiting', or 'idle'")
+        if self.activation_state not in ("active", "idle", "absent"):
+            raise ValueError("Session activation state must be 'active', 'idle', or 'absent'")
+        for count_name in ("waiting_call_count", "pending_input_count", "history_version"):
+            count = getattr(self, count_name)
+            if type(count) is not int or count < 0:
+                raise ValueError(f"{count_name} must be a nonnegative integer")
+        if not isinstance(self.created_at, datetime) or not isinstance(self.updated_at, datetime):
+            raise ValueError("Session timestamps must be aware datetimes")
+        aware_time(self.created_at)
+        aware_time(self.updated_at)
+        object.__setattr__(self, "metadata", deepcopy(self.metadata))
+
+
+@dataclass(frozen=True, kw_only=True)
+class RuntimeNotification:
+    kind: RuntimeNotificationKind
+    session_id: str
+    summary: SessionSummary
+    timestamp: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+    def __post_init__(self):
+        if self.kind not in (
+            "session_created",
+            "session_metadata_updated",
+            "session_state_changed",
+        ):
+            raise ValueError("Invalid Runtime notification kind")
+        nonblank(self.session_id, "session identity")
+        if not isinstance(self.summary, SessionSummary):
+            raise TypeError("Runtime notification summary must be a SessionSummary")
+        if self.summary.session_id != self.session_id:
+            raise ValueError("Runtime notification session_id must match summary.session_id")
+        if not isinstance(self.timestamp, datetime):
+            raise ValueError("Runtime notification timestamp must be an aware datetime")
+        aware_time(self.timestamp)
+        object.__setattr__(self, "summary", deepcopy(self.summary))
 
 
 @dataclass(frozen=True, kw_only=True)

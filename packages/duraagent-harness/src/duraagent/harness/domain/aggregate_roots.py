@@ -24,6 +24,7 @@ from .events import (
     ModelResultEvent,
     ResumeRequestedEvent,
     SessionCreatedEvent,
+    SessionMetadataUpdatedEvent,
     ToolCallRequestEvent,
     ToolReportedEvent,
     ToolResultEvent,
@@ -41,6 +42,7 @@ from .value_objects import (
 
 _RECORDS = (
     SessionCreatedEvent,
+    SessionMetadataUpdatedEvent,
     UserInputEvent,
     ResumeRequestedEvent,
     ExternalInputEvent,
@@ -65,6 +67,7 @@ class Session:
         self._events: dict[str, Event] = {}
         self._requests: dict[str, CallRequestEvent] = {}
         self._calls: dict[str, ModelCall | ToolCall] = {}
+        self._metadata: dict[str, Json] = {}
         for candidate in history:
             if type(candidate) not in _RECORDS:
                 raise ValueError("Only declared accepted Events can enter Session history")
@@ -101,7 +104,7 @@ class Session:
 
     @property
     def metadata(self) -> dict[str, Json]:
-        return deepcopy(self._creation.metadata)
+        return deepcopy(self._metadata)
 
     @property
     def history(self) -> tuple[Event, ...]:
@@ -345,7 +348,15 @@ class Session:
             ):
                 raise ValueError("The exhausted turn already has its notification")
         self._events[event.event_id] = event
-        if isinstance(event, CallRequestEvent):
+        if isinstance(event, SessionCreatedEvent):
+            self._metadata = deepcopy(event.metadata)
+        elif isinstance(event, SessionMetadataUpdatedEvent):
+            for key, value in event.metadata.items():
+                if value is None:
+                    self._metadata.pop(key, None)
+                else:
+                    self._metadata[key] = deepcopy(value)
+        elif isinstance(event, CallRequestEvent):
             self._requests[event.call_id] = event
             if isinstance(event, ModelCallRequestEvent):
                 self._calls[event.call_id] = ModelCall(self, event)

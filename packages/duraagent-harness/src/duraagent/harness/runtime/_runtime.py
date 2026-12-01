@@ -16,6 +16,7 @@ from duraagent.harness.domain import (
     Session,
     SessionChoices,
     SessionCreatedEvent,
+    SessionMetadataUpdatedEvent,
     ToolReportedEvent,
     ToolResponse,
     UserInputEvent,
@@ -38,14 +39,20 @@ from ._contracts import (
     ModelDescriptor,
     ObservationContext,
     RunContext,
+    RuntimeNotification,
+    RuntimeNotificationKind,
+    RuntimeSubscriber,
     SessionAlreadyExistsError,
     SessionBindingError,
     SessionConfigurationError,
+    SessionExecutionState,
     SessionNotFoundError,
+    SessionSnapshot,
+    SessionSummary,
 )
 from ._ephemeral import _bind_ephemeral_hub, _EphemeralHub
 from ._execution import SessionExecution, _invoke, _observe_event
-from ._observation import _bind_observation_context
+from ._observation import _bind_observation_context, _RuntimeObservationHub
 from ._ports import RuntimeStore, ToolExecutions
 from ._providers import model_catalog
 
@@ -105,6 +112,24 @@ class _ToolRuntimeHandle:
 
     async def list_sessions(self) -> tuple[str, ...]:
         return await self._runtime.store.list_sessions()
+
+    async def update_session_metadata(
+        self,
+        session_id: str,
+        metadata: dict[str, Json],
+        *,
+        event_id: str | None = None,
+    ) -> Session:
+        return await self._runtime.update_session_metadata(session_id, metadata, event_id=event_id)
+
+    async def summarize_session(self, *, session_id: str) -> SessionSummary:
+        return await self._runtime.summarize_session(session_id=session_id)
+
+    async def list_session_summaries(self) -> tuple[SessionSummary, ...]:
+        return await self._runtime.list_session_summaries()
+
+    def subscribe_runtime(self, callback: RuntimeSubscriber) -> Callable[[], None]:
+        return self._runtime.subscribe_runtime(callback)
 
     async def activate(self, *, session_id: str) -> None:
         await self._runtime.activate(session_id=session_id)
@@ -175,6 +200,7 @@ class Runtime:
         self._started_extensions: list[Extension] = []
         self._tool_runtime = _ToolRuntimeHandle(self)
         self._ephemeral_hub = _EphemeralHub()
+        self._runtime_hub = _RuntimeObservationHub()
 
     def subscribe_ephemeral(
         self, session_id: str, callback: EphemeralSubscriber
@@ -184,6 +210,76 @@ class Runtime:
 
     def has_ephemeral_subscribers(self, session_id: str) -> bool:
         return self._ephemeral_hub.has_subscribers(session_id)
+
+    def subscribe_runtime(self, callback: RuntimeSubscriber) -> Callable[[], None]:
+        """Subscribe to best-effort process-local Runtime-level Session notifications."""
+        return self._runtime_hub.subscribe(callback)
+
+    def has_runtime_subscribers(self) -> bool:
+        return self._runtime_hub.has_subscribers()
+
+    def _build_summary(
+        self, snapshot: SessionSnapshot, *, session: Session | None = None
+    ) -> SessionSummary:
+        if not snapshot.history:
+            raise SessionNotFoundError("Session has no accepted history")
+        resolved = (
+            session
+            if session is not None
+            else Session.replay(entry.event for entry in snapshot.history)
+        )
+        activation = self._instances.get(resolved.session_id, Activation(state="absent"))
+        unfinished_count = sum(1 for call in resolved.calls.values() if not call.finished)
+        pending_count = len(snapshot.pending_inputs)
+        if activation.state == "active":
+            execution_state: SessionExecutionState = "running"
+            waiting_call_count = len(resolved.waiting_calls)
+        elif unfinished_count > 0 or pending_count > 0 or not resolved.quiescent:
+            execution_state = "waiting"
+            waiting_call_count = unfinished_count
+        else:
+            execution_state = "idle"
+            waiting_call_count = 0
+        return SessionSummary(
+            session_id=resolved.session_id,
+            model=resolved.config.model.name if resolved.config.model is not None else None,
+            metadata=resolved.metadata,
+            execution_state=execution_state,
+            activation_state=activation.state,
+            waiting_call_count=waiting_call_count,
+            pending_input_count=pending_count,
+            history_version=resolved.version,
+            created_at=snapshot.history[0].recorded_at,
+            updated_at=snapshot.history[-1].recorded_at,
+        )
+
+    def _emit_runtime_notification(
+        self, kind: RuntimeNotificationKind, summary: SessionSummary
+    ) -> None:
+        if not self._runtime_hub.has_subscribers():
+            return
+        self._runtime_hub.emit(
+            RuntimeNotification(
+                kind=kind,
+                session_id=summary.session_id,
+                summary=summary,
+                timestamp=self.store.now(),
+            )
+        )
+
+    async def _notify_session_state(self, session_id: str) -> None:
+        if not self._runtime_hub.has_subscribers():
+            return
+        try:
+            summary = await self.summarize_session(session_id=session_id)
+        except Exception:
+            logger.warning(
+                "Failed to build SessionSummary for Runtime notification on %s",
+                session_id,
+                exc_info=True,
+            )
+            return
+        self._emit_runtime_notification("session_state_changed", summary)
 
     @staticmethod
     def _validated_config(
@@ -424,6 +520,7 @@ class Runtime:
                     ):
                         self._instances.pop(session_id, None)
                         self._idle_since.pop(session_id, None)
+                        await self._notify_session_state(session_id)
             except Exception:
                 logger.exception("Automatic Session discovery failed")
             with suppress(TimeoutError):
@@ -435,8 +532,9 @@ class Runtime:
         identity = current.activation_id if current is not None else new_id()
         self._instances[session_id] = Activation(state="active", activation_id=identity)
         self._idle_since.pop(session_id, None)
+        await self._notify_session_state(session_id)
         try:
-            await self.run(session_id=session_id)
+            await self._run_session(session_id=session_id, emit_state=False)
         except Exception as error:
             self._errors[session_id] = error
             logger.exception("Session %s background execution failed", session_id)
@@ -445,6 +543,8 @@ class Runtime:
             self._instances[session_id] = Activation(state="idle", activation_id=identity)
             self._idle_since[session_id] = self.store.now()
             self._workers.pop(session_id, None)
+            if self._loop is not None:
+                await self._notify_session_state(session_id)
 
     async def create_session(
         self,
@@ -482,7 +582,62 @@ class Runtime:
                 next(entry for entry in history if entry.event.event_id == event.event_id),
                 context=self._observation_context,
             )
+            if self._runtime_hub.has_subscribers():
+                self._emit_runtime_notification(
+                    "session_created",
+                    await self.summarize_session(session_id=session_id),
+                )
         return await self.restore(session_id=session_id)
+
+    async def update_session_metadata(
+        self,
+        session_id: str,
+        metadata: dict[str, Json],
+        *,
+        event_id: str | None = None,
+    ) -> Session:
+        """Durably merge metadata into an existing Session without waking execution."""
+        event = SessionMetadataUpdatedEvent(
+            session_id=session_id,
+            metadata=metadata,
+            event_id=new_id() if event_id is None else event_id,
+        )
+        created = await self.store.update_metadata(session_id=session_id, event=event)
+        if type(created) is not bool:
+            raise TypeError("Metadata update must report whether it recorded a new Event")
+        snapshot = await self.store.read_snapshot(session_id=session_id)
+        if not snapshot.history:
+            raise SessionNotFoundError(f"Unknown Session: {session_id}")
+        session = Session.replay(entry.event for entry in snapshot.history)
+        if created:
+            try:
+                composition = self._session_composition(session)
+            except SessionBindingError:
+                composition = self.composition
+            await _observe_event(
+                composition,
+                next(entry for entry in snapshot.history if entry.event.event_id == event.event_id),
+                context=self._observation_context,
+            )
+            self._emit_runtime_notification(
+                "session_metadata_updated",
+                self._build_summary(snapshot, session=session),
+            )
+        return session
+
+    async def summarize_session(self, *, session_id: str) -> SessionSummary:
+        """Summarize one persisted Session from a consistent snapshot."""
+        snapshot = await self.store.read_snapshot(session_id=session_id)
+        if not snapshot.history:
+            raise SessionNotFoundError(f"Unknown Session: {session_id}")
+        return self._build_summary(snapshot)
+
+    async def list_session_summaries(self) -> tuple[SessionSummary, ...]:
+        """Summarize all persisted Sessions in ascending ID order from one consistent read."""
+        snapshots = await self.store.read_snapshots()
+        return tuple(
+            self._build_summary(snapshot) for snapshot in snapshots.values() if snapshot.history
+        )
 
     async def inspect(self, *, session_id: str) -> Session:
         history = await self.store.read_history(session_id=session_id)
@@ -532,6 +687,7 @@ class Runtime:
                 next(entry for entry in history if entry.event.event_id == admission.item.event_id),
                 context=self._observation_context,
             )
+            await self._notify_session_state(event.session_id)
         await self.activate(session_id=event.session_id)
         return admission
 
@@ -556,6 +712,9 @@ class Runtime:
         )
 
     async def run(self, *, session_id: str) -> None:
+        await self._run_session(session_id=session_id, emit_state=True)
+
+    async def _run_session(self, *, session_id: str, emit_state: bool) -> None:
         session = await self.inspect(session_id=session_id)
         composition = self._session_composition(session)
         owner = new_id()
@@ -592,6 +751,8 @@ class Runtime:
                 )
         finally:
             await self.store.release_run(session_id=session_id, owner=owner)
+            if emit_state:
+                await self._notify_session_state(session_id)
 
 
 def create_runtime(
