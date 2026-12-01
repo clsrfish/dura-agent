@@ -478,7 +478,15 @@ async def test_agent_view_live_external_event_lifecycle_and_disconnect_disables_
         await expect(child_node).to_have_attribute("data-execution-state", "idle")
         await expect(page.locator("#attention-count")).to_have_text("0")
 
-        # Disconnect clears authority and prevents any mode mutations.
+        # Mode mutation control is live on Agent View before disconnecting.
+        mode_button = child_node.get_by_role("button", name="Bring to Foreground")
+        await expect(mode_button).to_be_visible()
+        await expect(mode_button).to_be_enabled()
+        await expect(page.locator("#attention-button")).to_be_enabled()
+
+        # Disconnect clears authority and removes/disables session controls.
         await page.get_by_role("button", name="Disconnect", exact=True).click()
         await expect(page.locator("#status")).to_have_attribute("data-state", "disconnected")
+        await expect(page.locator("[data-agent-node]")).to_have_count(0)
         await expect(page.locator("#session-mode-toggle")).to_have_count(0)
+        await expect(page.locator("#attention-button")).to_be_disabled()
