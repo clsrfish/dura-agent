@@ -1,0 +1,280 @@
+"""Integration contract tests for durable Session metadata updates and Runtime observation."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from datetime import timedelta
+
+import pytest
+
+from duraagent.harness.domain import (
+    ModelToolCall,
+    SessionMetadataUpdatedEvent,
+)
+from duraagent.harness.extensions.api import (
+    BoundTool,
+    Extension,
+    ToolContext,
+    ToolDefinition,
+)
+from duraagent.harness.runtime import (
+    ModelResponse,
+    RuntimeNotification,
+    SessionNotFoundError,
+    create_runtime,
+)
+from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
+
+pytestmark = pytest.mark.contract
+
+
+def _response(
+    content: str = "done", *, tool_calls: tuple[ModelToolCall, ...] = ()
+) -> ModelResponse:
+    return ModelResponse(
+        session_id="template",
+        call_id="template",
+        content=content,
+        tool_calls=tool_calls,
+    )
+
+
+async def _eventually(read, predicate):
+    async with asyncio.timeout(10):
+        while True:
+            value = await read()
+            if predicate(value):
+                return value
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.requirement("SES-007", "EXT-006")
+async def test_update_session_metadata_is_durable_idempotent_and_does_not_wake_execution(
+    make_runtime, storage_clock
+):
+    """Given a Session, when metadata is updated, then persist durably without waking execution."""
+    observed_events = []
+
+    async def observe_commit(entry, call_next):
+        observed_events.append(entry.event)
+        return await call_next(entry)
+
+    observer_ext = Extension(
+        id="test.observer",
+        version="1",
+        event_commit=(observe_commit,),
+        bind_to_session=False,
+    )
+    provider = MockModelProvider([])
+    runtime, store = await make_runtime(provider, extensions=(observer_ext,))
+
+    with pytest.raises(SessionNotFoundError):
+        await runtime.update_session_metadata("missing", {"k": "v"})
+
+    await runtime.create_session(session_id="s1", metadata={"a": 1, "b": "old"})
+    storage_clock.current = storage_clock.current + timedelta(seconds=5)
+
+    updated = await runtime.update_session_metadata(
+        "s1",
+        {"b": "new", "c": {"nested": True}},
+        event_id="meta-1",
+    )
+    assert updated.metadata == {"a": 1, "b": "new", "c": {"nested": True}}
+    assert await store.pending_inputs(session_id="s1") == ()
+    assert await store.pending_sessions() == ()
+
+    # Idempotent replay with the same event_id and payload
+    replayed = await runtime.update_session_metadata(
+        "s1",
+        {"b": "new", "c": {"nested": True}},
+        event_id="meta-1",
+    )
+    assert replayed.version == updated.version
+    assert replayed.metadata == updated.metadata
+
+    # Conflicting payload for an existing event_id is rejected
+    with pytest.raises(ValueError):
+        await runtime.update_session_metadata("s1", {"b": "conflict"}, event_id="meta-1")
+
+    # Key deletion via None
+    removed = await runtime.update_session_metadata("s1", {"a": None})
+    assert removed.metadata == {"b": "new", "c": {"nested": True}}
+
+    # Persists across a fresh Runtime instance
+    restarted = create_runtime(
+        store=store,
+        tool_executions=store,
+        extensions=(provider.extension(),),
+    )
+    restored = await restarted.inspect(session_id="s1")
+    assert restored.metadata == {"b": "new", "c": {"nested": True}}
+    assert sum(isinstance(e, SessionMetadataUpdatedEvent) for e in restored.history) == 2
+    assert sum(isinstance(e, SessionMetadataUpdatedEvent) for e in observed_events) == 2
+
+
+@pytest.mark.requirement("SES-007", "RUN-015")
+async def test_concurrent_metadata_update_and_tool_runtime_handle_during_active_run(make_runtime):
+    """Given an active tool execution, when metadata is updated concurrently, then both succeed."""
+    started = asyncio.Event()
+    proceed = asyncio.Event()
+    observed_summaries = []
+
+    @dataclass(frozen=True)
+    class NoArgs:
+        pass
+
+    async def blocking_tool(_args: NoArgs, context: ToolContext):
+        assert context.runtime is not None
+        started.set()
+        await proceed.wait()
+        await context.runtime.update_session_metadata(
+            context.session_id,
+            {"from_tool": True},
+        )
+        observed_summaries.append(
+            await context.runtime.summarize_session(session_id=context.session_id)
+        )
+        return {"ok": True}
+
+    tool_ext = Extension(
+        id="test.blocking",
+        version="1",
+        tools=(
+            BoundTool(
+                definition=ToolDefinition(name="block"),
+                arguments_type=NoArgs,
+                handler=blocking_tool,
+            ),
+        ),
+    )
+    provider = MockModelProvider(
+        [
+            _response(
+                "",
+                tool_calls=(ModelToolCall(tool_call_id="tc1", name="block", arguments={}),),
+            ),
+            _response("finished"),
+        ]
+    )
+    runtime, _store = await make_runtime(provider, extensions=(tool_ext,))
+    await runtime.create_session(session_id="s1", metadata={"initial": 1})
+    await runtime.start(idle_retention=60)
+    try:
+        await runtime.submit_message(session_id="s1", content="run tool")
+        await asyncio.wait_for(started.wait(), timeout=5)
+
+        running_summary = await runtime.summarize_session(session_id="s1")
+        assert running_summary.execution_state == "running"
+        assert running_summary.activation_state == "active"
+
+        await runtime.update_session_metadata("s1", {"concurrent": "yes"})
+        proceed.set()
+
+        await _eventually(
+            lambda: runtime.summarize_session(session_id="s1"),
+            lambda summary: summary.execution_state == "idle",
+        )
+        final_session = await runtime.inspect(session_id="s1")
+        assert final_session.metadata == {"initial": 1, "concurrent": "yes", "from_tool": True}
+        assert len(observed_summaries) == 1
+        assert observed_summaries[0].execution_state == "running"
+        assert observed_summaries[0].metadata["from_tool"] is True
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.requirement("RUN-015", "RUN-009")
+async def test_session_summaries_and_live_runtime_notifications(
+    make_runtime, external_tool, storage_clock
+):
+    """Given multiple Sessions, when states evolve, then summaries and notifications stay exact."""
+    provider = MockModelProvider(
+        [
+            _response(
+                "",
+                tool_calls=(ModelToolCall(tool_call_id="ext-1", name="external", arguments={}),),
+            ),
+            _response("completed"),
+        ]
+    )
+    runtime, store = await make_runtime(provider, extensions=(external_tool,))
+
+    notifications: list[RuntimeNotification] = []
+
+    def failing_subscriber(_notification: RuntimeNotification) -> None:
+        raise RuntimeError("broken observer must not break runtime")
+
+    unsub_bad = runtime.subscribe_runtime(failing_subscriber)
+    unsub_ok = runtime.subscribe_runtime(notifications.append)
+
+    try:
+        with pytest.raises(SessionNotFoundError):
+            await runtime.summarize_session(session_id="nope")
+
+        t0 = storage_clock.current
+        await runtime.create_session(session_id="b-session", metadata={"role": "worker"})
+        storage_clock.current = t0 + timedelta(seconds=10)
+        await runtime.create_session(session_id="a-session", metadata={"role": "idle"})
+        storage_clock.current = t0 + timedelta(seconds=20)
+        await runtime.update_session_metadata("b-session", {"stage": "ready"})
+
+        await runtime.start(idle_retention=60)
+        try:
+            await runtime.submit_message(session_id="b-session", content="trigger external")
+
+            # Wait until b-session pauses on the external tool call
+            waiting_summary = await _eventually(
+                lambda: runtime.summarize_session(session_id="b-session"),
+                lambda s: s.execution_state == "waiting" and s.waiting_call_count == 1,
+            )
+            assert waiting_summary.model == MOCK_MODEL.name
+            assert waiting_summary.metadata == {"role": "worker", "stage": "ready"}
+            assert waiting_summary.created_at == t0
+            assert waiting_summary.updated_at >= t0 + timedelta(seconds=20)
+
+            # list_session_summaries returns all sessions in ascending order via one snapshot read
+            summaries = await runtime.list_session_summaries()
+            assert [s.session_id for s in summaries] == ["a-session", "b-session"]
+            assert summaries[0].execution_state == "idle"
+            assert summaries[0].waiting_call_count == 0
+            assert summaries[1].execution_state == "waiting"
+            assert summaries[1].waiting_call_count == 1
+
+            # Complete the external tool call and wait for idle
+            session_b = await runtime.inspect(session_id="b-session")
+            ext_call_id = next(
+                call_id for call_id, call in session_b.calls.items() if not call.finished
+            )
+            await runtime.submit_tool_result(
+                session_id="b-session",
+                call_id=ext_call_id,
+                result={"approved": True},
+            )
+            done_summary = await _eventually(
+                lambda: runtime.summarize_session(session_id="b-session"),
+                lambda s: s.execution_state == "idle" and s.waiting_call_count == 0,
+            )
+            assert done_summary.pending_input_count == 0
+        finally:
+            await runtime.close()
+    finally:
+        unsub_bad()
+        unsub_ok()
+
+    # Verify notification kinds and that notifications were never persisted to history
+    kinds = [(n.kind, n.session_id) for n in notifications]
+    assert ("session_created", "b-session") in kinds
+    assert ("session_created", "a-session") in kinds
+    assert ("session_metadata_updated", "b-session") in kinds
+    b_states = [
+        n.summary.execution_state
+        for n in notifications
+        if n.kind == "session_state_changed" and n.session_id == "b-session"
+    ]
+    assert "running" in b_states
+    assert "waiting" in b_states
+    assert b_states[-1] == "idle"
+
+    snapshot = await store.read_snapshot(session_id="b-session")
+    assert all(type(entry.event).__name__ != "RuntimeNotification" for entry in snapshot.history)

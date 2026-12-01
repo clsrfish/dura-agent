@@ -517,6 +517,19 @@ current-work retirement MUST preserve Inbox ownership and any pending inputs.
 RUN-001, RUN-002 and RUN-012 define the durable mechanisms; they do not make the
 Agent Inbox a Runtime-owned mailbox or a second Event history.
 
+### SES-007 — Durable Session metadata updates
+
+`Session.metadata` MAY evolve durably after creation through
+`SessionMetadataUpdatedEvent`, without mutating fixed creation configuration or
+execution binding (`SES-001`), without entering the Agent Inbox (`SES-006`), and
+without waking Session execution. Each `SessionMetadataUpdatedEvent` carries a
+finite JSON object (`EVT-002`) applied as a shallow merge onto `Session.metadata`:
+non-null values add or overwrite keys, `null` (`None`) removes keys, and omitted
+keys remain unchanged. Replay and incremental application MUST yield identical
+detached metadata (`SES-003`, `SES-004`). Replaying an update with an already
+committed `event_id` and identical metadata payload MUST be idempotent; reusing an
+existing `event_id` with a different payload MUST be rejected.
+
 ## Profile and binding requirements
 
 ### PRO-001 — Configuration, not execution
@@ -1125,6 +1138,24 @@ without re-executing already-completed siblings (`RUN-003`, `RUN-010`).
 Both legacy sequential histories and interleaved concurrent histories MUST replay
 deterministically to equivalent `Session` state (`SES-004`).
 
+### RUN-015 — Multi-Session summaries and live Runtime observation
+
+Runtime provides client-agnostic `SessionSummary` inspection (`summarize_session`,
+`list_session_summaries`) across persisted Sessions from consistent storage
+snapshots (`RUN-009`), without requiring N+1 per-Session store round-trips,
+execution ownership, or execution binding compatibility checks. Each
+`SessionSummary` reports Session identity, configured model selector, current
+metadata, derived execution state (`running`, `waiting`, `idle`), local
+activation state, waiting call count, pending input count, history version, and
+creation/update timestamps.
+
+Runtime provides best-effort, process-local live observation (`subscribe_runtime`)
+emitting immutable `RuntimeNotification` records (`session_created`,
+`session_metadata_updated`, `session_state_changed`) carrying the updated
+`SessionSummary`. Runtime notifications are never persisted to Session history;
+subscriber failures MUST be isolated so they never abort Runtime execution or
+prevent delivery to sibling subscribers.
+
 ## Extension mechanism
 
 This is a Harness composition mechanism, not another domain aggregate or a
@@ -1728,6 +1759,7 @@ not production contracts. Concrete store selection belongs to
 | duraagent.harness.domain.CallStartedEvent | Shared accepted execution start; records durable before overrides (`model`/`arguments`) and Tool result constraints | harness/domain/call.state:start |
 | duraagent.harness.domain.SessionRepository | Domain-owned atomic creation and committed-history persistence contract | architecture/layers.component:repository |
 | duraagent.harness.domain.SessionCreatedEvent | Creation Event with choices, binding and metadata | harness/domain/records.class:events |
+| duraagent.harness.domain.SessionMetadataUpdatedEvent | Durable shallow-merge metadata update Event for an existing Session | harness/domain/records.class:events |
 | duraagent.harness.domain.UserInputEvent | User-provided conversation Event | harness/domain/records.class:events |
 | duraagent.harness.domain.ResumeRequestedEvent | Input event requesting a new processing turn without adding a prompt | harness/runtime/session-activation.sequence:limit |
 | duraagent.harness.domain.TurnLimitReachedEvent | Persisted user-facing notification of an exhausted turn, never a self-activation input | harness/runtime/session-activation.sequence:limit |
@@ -1760,6 +1792,8 @@ not production contracts. Concrete store selection belongs to
 | duraagent.harness.runtime.EphemeralUpdate | Best-effort non-durable model token delta or tool progress chunk, never persisted | harness/extensions/contracts.class:observation |
 | duraagent.harness.runtime.emit_ephemeral | Emit an optional best-effort EphemeralUpdate to active local subscribers | harness/extensions/contracts.class:observation |
 | duraagent.harness.runtime.has_ephemeral_subscribers | Check whether any ephemeral subscriber is active for a Session | harness/extensions/contracts.class:observation |
+| duraagent.harness.runtime.SessionSummary | Client-agnostic persisted and local-activation summary for one Session | harness/runtime/session-access.sequence:inspection |
+| duraagent.harness.runtime.RuntimeNotification | Best-effort process-local Runtime notification carrying an updated SessionSummary | harness/extensions/contracts.class:observation |
 | duraagent.harness.extensions.builtin.telemetry.TelemetryConfig | Validated optional observation settings | extensions/builtin/telemetry.sequence:invocation |
 | duraagent.harness.extensions.builtin.telemetry.telemetry | Construct an optional observation bundle without SDK resources | extensions/builtin/telemetry.sequence:invocation |
 | duraagent.harness.extensions.builtin.telemetry.register | Register builtin.telemetry through the ordinary typed registry | extensions/builtin/telemetry.sequence:invocation |
@@ -1784,6 +1818,7 @@ not production contracts. Concrete store selection belongs to
 | duraagent.harness.runtime.create_runtime | Assemble Harness execution around injected infrastructure ports | harness/runtime/session-activation.sequence:admission |
 | duraagent.harness.runtime.Runtime | Harness environment and Session-coordination facade with host-supplied ports | harness/runtime/session-activation.sequence:admission |
 | duraagent.harness.runtime.SessionAlreadyExistsError | Strict creation did not create the requested Session | harness/runtime/session-access.sequence:creation |
+| duraagent.harness.runtime.SessionNotFoundError | The requested Session has no accepted history | harness/runtime/session-access.sequence:inspection |
 | duraagent.harness.runtime.SessionBindingError | Reject execution with capabilities that differ from the accepted Session binding | harness/extensions/contracts.class:binding |
 | duraagent.harness.runtime.SessionConfigurationError | Reject invalid settings before Session creation without masking storage failures | harness/extensions/contracts.class:resolution |
 | duraagent.harness.runtime.InputRejectedError | Reject invalid or conflicting input without reclassifying storage or execution failures | harness/runtime/session-activation.sequence:admission |

@@ -17,6 +17,7 @@ from duraagent.harness.domain import (
     ResumeRequestedEvent,
     Session,
     SessionCreatedEvent,
+    SessionMetadataUpdatedEvent,
     ToolCall,
     ToolCallRequestEvent,
     ToolReportedEvent,
@@ -41,6 +42,7 @@ from duraagent.harness.runtime._contracts import (
     ReceiptPendingError,
     Report,
     RunLeaseLostError,
+    SessionNotFoundError,
     SessionSnapshot,
     SessionVersionConflictError,
     StagedResult,
@@ -387,6 +389,83 @@ class SqliteStore:
             )
             self._check_pending(snapshot.history, snapshot.pending_inputs)
             return snapshot
+
+    async def read_snapshots(self) -> dict[str, SessionSnapshot]:
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN")
+            session_ids = [
+                row["session_id"]
+                for row in connection.execute("SELECT session_id FROM sessions ORDER BY session_id")
+            ]
+            histories: dict[str, list[HistoryEntry]] = {sid: [] for sid in session_ids}
+            for row in connection.execute(
+                "SELECT session_id, position, data, recorded_at "
+                "FROM history ORDER BY session_id, position"
+            ):
+                bucket = histories.get(row["session_id"])
+                if bucket is not None:
+                    bucket.append(
+                        HistoryEntry(
+                            index=row["position"],
+                            event=decode_event(row["data"]),
+                            recorded_at=datetime.fromisoformat(row["recorded_at"]),
+                        )
+                    )
+            pendings: dict[str, list[Event]] = {sid: [] for sid in session_ids}
+            for row in connection.execute(
+                "SELECT session_id, data FROM inbox "
+                "WHERE state!='consumed' ORDER BY session_id, position"
+            ):
+                bucket = pendings.get(row["session_id"])
+                if bucket is not None:
+                    bucket.append(decode_event(row["data"]))
+            snapshots: dict[str, SessionSnapshot] = {}
+            for sid in session_ids:
+                history = tuple(histories[sid])
+                pending = tuple(pendings[sid])
+                self._check_pending(history, pending)
+                snapshots[sid] = SessionSnapshot(history=history, pending_inputs=pending)
+            return snapshots
+
+    async def update_metadata(self, *, session_id: str, event: SessionMetadataUpdatedEvent) -> bool:
+        event = revalidated(event)
+        if not isinstance(event, SessionMetadataUpdatedEvent):
+            raise ValueError("Metadata update requires a SessionMetadataUpdatedEvent")
+        if event.session_id != session_id:
+            raise ValueError("Metadata update belongs to another Session")
+        with self._transaction() as connection:
+            if not connection.execute(
+                "SELECT 1 FROM sessions WHERE session_id=?", (session_id,)
+            ).fetchone():
+                raise SessionNotFoundError(f"Unknown Session: {session_id}")
+            existing = connection.execute(
+                "SELECT data FROM history WHERE session_id=? AND event_id=?",
+                (session_id, event.event_id),
+            ).fetchone()
+            if existing is not None:
+                accepted = decode_event(existing["data"])
+                if isinstance(accepted, SessionMetadataUpdatedEvent) and json_equal(
+                    accepted.metadata, event.metadata
+                ):
+                    return False
+                raise ValueError("Event identity is already used by a different Event")
+            session = self._session(connection, session_id)
+            session.accept(event)
+            position = connection.execute(
+                "SELECT COALESCE(MAX(position), -1)+1 FROM history WHERE session_id=?",
+                (session_id,),
+            ).fetchone()[0]
+            connection.execute(
+                "INSERT INTO history VALUES (?, ?, ?, ?, ?)",
+                (
+                    session_id,
+                    position,
+                    event.event_id,
+                    encode_event(event),
+                    self.now().isoformat(),
+                ),
+            )
+            return True
 
     async def acquire_run(self, *, session_id: str, owner: str, lease_seconds: float) -> bool:
         nonblank(owner, "lease owner")

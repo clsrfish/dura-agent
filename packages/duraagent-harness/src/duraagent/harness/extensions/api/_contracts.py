@@ -26,6 +26,8 @@ if TYPE_CHECKING:
         Provider,
         Report,
         RetryDecision,
+        RuntimeSubscriber,
+        SessionSummary,
     )
     from duraagent.harness.runtime._model_input import ModelInput
 
@@ -95,6 +97,20 @@ class ToolRuntimeHandle(Protocol):
     async def inspect_activation(self, *, session_id: str) -> Activation: ...
 
     async def list_sessions(self) -> tuple[str, ...]: ...
+
+    async def update_session_metadata(
+        self,
+        session_id: str,
+        metadata: dict[str, Json],
+        *,
+        event_id: str | None = None,
+    ) -> Session: ...
+
+    async def summarize_session(self, *, session_id: str) -> SessionSummary: ...
+
+    async def list_session_summaries(self) -> tuple[SessionSummary, ...]: ...
+
+    def subscribe_runtime(self, callback: RuntimeSubscriber) -> Callable[[], None]: ...
 
     async def activate(self, *, session_id: str) -> None: ...
 

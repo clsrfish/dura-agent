@@ -70,6 +70,18 @@ class SessionCreatedEvent(Event):
 
 
 @dataclass(frozen=True, kw_only=True)
+class SessionMetadataUpdatedEvent(Event):
+    metadata: dict[str, Json]
+
+    def __post_init__(self):
+        super().__post_init__()
+        if not isinstance(self.metadata, dict):
+            raise ValueError("Session metadata update must be a JSON object")
+        finite_json(self.metadata)
+        object.__setattr__(self, "metadata", deepcopy(self.metadata))
+
+
+@dataclass(frozen=True, kw_only=True)
 class UserInputEvent(Event):
     content: str
 

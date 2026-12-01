@@ -5,7 +5,7 @@ from typing import Protocol
 
 from duraagent.harness.domain import SessionRepository, ToolResponse
 from duraagent.harness.domain._validation import Json
-from duraagent.harness.domain.events import CallRequestEvent, Event
+from duraagent.harness.domain.events import CallRequestEvent, Event, SessionMetadataUpdatedEvent
 
 from ._contracts import (
     Admission,
@@ -28,6 +28,14 @@ class RuntimeStore(SessionRepository, Protocol):
 
     async def read_snapshot(self, *, session_id: str) -> SessionSnapshot:
         """Read history and pending inputs from one consistent, read-only snapshot."""
+        ...
+
+    async def read_snapshots(self) -> dict[str, SessionSnapshot]:
+        """Read all persisted Sessions' snapshots in ascending ID order from one transaction."""
+        ...
+
+    async def update_metadata(self, *, session_id: str, event: SessionMetadataUpdatedEvent) -> bool:
+        """Append a SessionMetadataUpdatedEvent atomically; return False on idempotent replay."""
         ...
 
     async def enqueue(self, *, session_id: str, item: Event) -> Admission:
