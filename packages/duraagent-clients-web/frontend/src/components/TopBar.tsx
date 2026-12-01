@@ -382,7 +382,7 @@ export function TopBar({
           Refresh
         </button>
 
-        <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:justify-end">
+        <div className="flex w-full min-w-0 items-center gap-1.5 sm:w-auto sm:flex-1 sm:justify-end">
           <span
             className={`h-2 w-2 shrink-0 rounded-full ${STATUS_DOT[state.statusState]}`}
             aria-hidden="true"

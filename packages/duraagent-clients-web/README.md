@@ -1,7 +1,8 @@
 # DuraAgent Web client
 
-`duraagent-clients-web` provides a local browser UI for Sessions, messages,
-inquiries and live history. The wheel includes its assets; no Node build is needed.
+`duraagent-clients-web` provides a local browser UI for DuraAgent Sessions,
+messages, inquiries, approvals, and live agent trees. The wheel bundles its
+compiled static assets; end users need no Node.js toolchain.
 
 ## Start and browse
 
@@ -12,12 +13,38 @@ After [workspace setup](../../README.md#set-up-locally) and
 dura-agent-web --service-url http://127.0.0.1:8765 --port 8766
 ```
 
-Open **http://127.0.0.1:8766**, enter the Service token and connect. Select a Runtime
-and an existing Session, or create one using an advertised model. Send messages,
-answer inquiry forms and inspect history; use **Resume** after a turn limit.
+Open **http://127.0.0.1:8766**, enter the Service token, connect, and select a
+Runtime.
 
-Reloading the page clears its token and drafts, not the Service's durable history.
-Inspect history before resending an uncertain write. Keep both hosts local.
+## Key capabilities
+
+- **Conversation View**: safe Markdown rendering with syntax highlighting, live
+  streaming deltas, collapsible Tool Call rows, inline inquiry and approval
+  cards, a slide-over Protocol Inspector, and an IME-safe composer (`Enter` to
+  send, `Shift+Enter` for newline, **Resume** after a turn limit).
+- **Agent View**: live parent/child Session tree updated over
+  `WS /api/runtime-events`, showing execution states (`running`, `waiting`,
+  `idle`) and direct drill-down into any Session.
+- **Foreground / Background & Needs Attention**: organize Sessions into
+  foreground and background workflows, switch modes in place, and jump directly
+  to waiting inquiries or approvals from the global **Needs Attention** queue.
+- **Security model**: fixed-upstream loopback transport, strict CSP with zero
+  inline styles, sanitized Markdown and inert tool/metadata rendering, and
+  in-memory-only Bearer tokens (never written to `localStorage`,
+  `sessionStorage`, or cookies; cleared on reload or disconnect).
+
+## Frontend development
+
+The browser SPA lives under [`frontend/`](frontend/) (Vite + React + TypeScript
++ Tailwind CSS) and builds static assets into
+`src/duraagent/clients/web/static/`.
+
+```bash
+cd packages/duraagent-clients-web/frontend
+npm install
+npm run typecheck
+npm run build
+```
 
 ## Local host and tests
 
@@ -29,24 +56,10 @@ LITELLM_LOCAL_MODEL_COST_MAP=True uv run --no-sync pytest \
   tests/system/duraagent-clients-web
 ```
 
-Linux CI uses `playwright install --with-deps chromium`. To use installed Chrome,
-set `DURA_WEB_TEST_BROWSER_CHANNEL=chrome`. Set
-`DURA_WEB_TEST_ARTIFACTS=/absolute/output/path` to retain browser screenshots.
-These tests use deterministic providers, not live model requests.
-
-## Frontend development
-
-The browser SPA source lives under [`frontend/`](frontend/) (Vite + React +
-TypeScript + Tailwind CSS) and compiles static assets into
-`src/duraagent/clients/web/static/`. End users and Python wheel builds require
-no Node.js toolchain.
-
-```bash
-cd packages/duraagent-clients-web/frontend
-npm install
-npm run typecheck
-npm run build
-```
+Linux CI uses `playwright install --with-deps chromium`. Set
+`DURA_WEB_TEST_BROWSER_CHANNEL=chrome` to use installed Chrome, or
+`DURA_WEB_TEST_ARTIFACTS=/absolute/output/path` to save screenshots. Tests run
+against deterministic providers without live model requests.
 
 ## Further reading
 
