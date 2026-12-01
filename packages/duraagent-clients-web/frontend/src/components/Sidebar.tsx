@@ -1,14 +1,29 @@
-import { Plus, Radio, Shuffle, SlidersHorizontal, X } from "lucide-react";
-import { type FormEvent, useEffect, useState } from "react";
+import {
+  AlertCircle,
+  GitBranch,
+  Plus,
+  Radio,
+  Shuffle,
+  SlidersHorizontal,
+  X,
+} from "lucide-react";
+import { type FormEvent, useEffect, useMemo, useState } from "react";
 import { formatRequestDescriptor } from "../api/client";
-import type { SessionExecutionState, StreamState } from "../api/types";
-import { isString } from "../api/validators";
+import type { SessionExecutionState, SessionSummary, StreamState } from "../api/types";
+import {
+  getSessionTitle,
+  getSubagentMeta,
+  groupSidebarSessions,
+  type SessionMode,
+  type SessionTreeNode,
+} from "../state/sessionTree";
 import type { WebClientStore, WebClientViewState } from "../state/WebClientStore";
 
 interface SidebarProps {
   state: WebClientViewState;
   store: WebClientStore;
   open: boolean;
+  onSelectSession: (sessionId: string) => void;
   onCloseMobile: () => void;
 }
 
@@ -26,8 +41,124 @@ const EXEC_STATE_STYLE: Record<SessionExecutionState, string> = {
   idle: "bg-neutral-100 text-neutral-600",
 };
 
-export function Sidebar({ state, store, open, onCloseMobile }: SidebarProps) {
+const DEPTH_INDENT = ["", "pl-3", "pl-6", "pl-9"] as const;
+
+function SidebarSessionRow({
+  item,
+  selected,
+  depth = 0,
+  isChild = false,
+  onSelect,
+}: {
+  item: SessionSummary;
+  selected: boolean;
+  depth?: number;
+  isChild?: boolean;
+  onSelect: (sessionId: string) => void;
+}) {
+  const title = getSessionTitle(item.metadata);
+  const subagent = getSubagentMeta(item.metadata);
+  const indentClass = DEPTH_INDENT[Math.min(depth, DEPTH_INDENT.length - 1)] ?? "";
+
+  return (
+    <div className={indentClass}>
+      <button
+        type="button"
+        data-session-item={item.session_id}
+        onClick={() => onSelect(item.session_id)}
+        className={`flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+          selected
+            ? "bg-neutral-900 text-white"
+            : "text-neutral-700 hover:bg-neutral-200/60"
+        }`}
+      >
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            {isChild && (
+              <GitBranch
+                className={`h-3 w-3 shrink-0 ${selected ? "text-neutral-400" : "text-neutral-400"}`}
+                aria-hidden="true"
+              />
+            )}
+            {item.needs_attention && (
+              <span
+                className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500"
+                title="Needs attention"
+              />
+            )}
+            <span className="truncate font-medium">{title ?? item.session_id}</span>
+          </div>
+          {title && (
+            <p
+              className={`font-mono-code truncate text-[10px] ${
+                selected ? "text-neutral-300" : "text-neutral-400"
+              }`}
+            >
+              {item.session_id}
+            </p>
+          )}
+          {(item.model || subagent?.name) && (
+            <p
+              className={`truncate text-[11px] ${
+                selected ? "text-neutral-300" : "text-neutral-400"
+              }`}
+            >
+              {[subagent?.name, item.model].filter(Boolean).join(" · ")}
+            </p>
+          )}
+        </div>
+        {item.execution_state && (
+          <span
+            className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+              selected
+                ? "bg-white/15 text-neutral-100"
+                : EXEC_STATE_STYLE[item.execution_state]
+            }`}
+          >
+            {item.execution_state}
+          </span>
+        )}
+      </button>
+    </div>
+  );
+}
+
+function SidebarTreeList({
+  nodes,
+  selectedId,
+  onSelect,
+}: {
+  nodes: SessionTreeNode[];
+  selectedId: string | null;
+  onSelect: (sessionId: string) => void;
+}) {
+  const renderNode = (node: SessionTreeNode): React.ReactNode => (
+    <li key={node.session.session_id} className="space-y-1">
+      <SidebarSessionRow
+        item={node.session}
+        selected={node.session.session_id === selectedId}
+        depth={node.depth}
+        isChild={node.subagent !== null}
+        onSelect={onSelect}
+      />
+      {node.children.length > 0 && (
+        <ul className="space-y-1">{node.children.map((child) => renderNode(child))}</ul>
+      )}
+    </li>
+  );
+
+  return <ul className="space-y-1">{nodes.map((node) => renderNode(node))}</ul>;
+}
+
+export function Sidebar({
+  state,
+  store,
+  open,
+  onSelectSession,
+  onCloseMobile,
+}: SidebarProps) {
   const [popoverOpen, setPopoverOpen] = useState(false);
+  const groups = useMemo(() => groupSidebarSessions(state.sessions), [state.sessions]);
 
   const creation = state.creation;
   const createLocked = Boolean(creation?.attempt && creation.attempt.state !== "accepted");
@@ -262,6 +393,25 @@ export function Sidebar({ state, store, open, onCloseMobile }: SidebarProps) {
 
                     <div className="space-y-1">
                       <label
+                        htmlFor="session-mode"
+                        className="block text-[11px] font-medium text-neutral-700"
+                      >
+                        Mode
+                      </label>
+                      <select
+                        id="session-mode"
+                        disabled={createLocked}
+                        value={creation?.mode ?? "foreground"}
+                        onChange={(e) => store.setCreationMode(e.target.value as SessionMode)}
+                        className="h-7 w-full rounded-md border border-neutral-200 bg-neutral-50 px-2 text-xs text-neutral-900 focus:border-neutral-400 focus:bg-white focus:outline-none disabled:opacity-50"
+                      >
+                        <option value="foreground">Foreground</option>
+                        <option value="background">Background</option>
+                      </select>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label
                         htmlFor="system-prompt"
                         className="block text-[11px] font-medium text-neutral-700"
                       >
@@ -359,8 +509,8 @@ export function Sidebar({ state, store, open, onCloseMobile }: SidebarProps) {
             </div>
           )}
 
-          {/* Sessions list */}
-          <section aria-label="Sessions" className="space-y-1.5">
+          {/* Sessions list grouped into Needs Attention, Foreground, and Background */}
+          <section aria-label="Sessions" className="space-y-3">
             <div className="flex items-center justify-between">
               <h2 className="text-[11px] font-semibold uppercase tracking-wider text-neutral-500">
                 Sessions
@@ -376,74 +526,78 @@ export function Sidebar({ state, store, open, onCloseMobile }: SidebarProps) {
                   : "No saved Sessions yet."}
               </p>
             ) : (
-              <ul className="space-y-1">
-                {state.sessions.map((item) => {
-                  const selected = item.session_id === state.sessionId;
-                  const title =
-                    item.metadata && isString(item.metadata.title) && item.metadata.title.trim()
-                      ? item.metadata.title.trim()
-                      : null;
-                  return (
-                    <li key={item.session_id}>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          store.selectSession(item.session_id);
-                          onCloseMobile();
-                        }}
-                        className={`flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
-                          selected
-                            ? "bg-neutral-900 text-white"
-                            : "text-neutral-700 hover:bg-neutral-200/60"
-                        }`}
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5">
-                            {item.needs_attention && (
-                              <span
-                                className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500"
-                                title="Needs attention"
-                              />
-                            )}
-                            <span className="truncate font-medium">
-                              {title ?? item.session_id}
-                            </span>
-                          </div>
-                          {title && (
-                            <p
-                              className={`font-mono-code truncate text-[10px] ${
-                                selected ? "text-neutral-300" : "text-neutral-400"
-                              }`}
-                            >
-                              {item.session_id}
-                            </p>
-                          )}
-                          {item.model && (
-                            <p
-                              className={`truncate text-[11px] ${
-                                selected ? "text-neutral-300" : "text-neutral-400"
-                              }`}
-                            >
-                              {item.model}
-                            </p>
-                          )}
-                        </div>
-                        {item.execution_state && (
-                          <span
-                            className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                              selected
-                                ? "bg-white/15 text-neutral-100"
-                                : EXEC_STATE_STYLE[item.execution_state]
-                            }`}
-                          >
-                            {item.execution_state}
-                          </span>
-                        )}
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
+              <div className="space-y-3">
+                {groups.attention.length > 0 && (
+                  <div data-session-group="attention" className="space-y-1">
+                    <div className="flex items-center justify-between px-1">
+                      <h3 className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-amber-700">
+                        <AlertCircle className="h-3 w-3" />
+                        Needs Attention
+                      </h3>
+                      <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+                        {groups.attention.length}
+                      </span>
+                    </div>
+                    <ul className="space-y-1">
+                      {groups.attention.map((item) => (
+                        <li key={`attention-${item.session_id}`}>
+                          <SidebarSessionRow
+                            item={item}
+                            selected={item.session_id === state.sessionId}
+                            isChild={getSubagentMeta(item.metadata) !== null}
+                            onSelect={(sid) => {
+                              onSelectSession(sid);
+                              onCloseMobile();
+                            }}
+                          />
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {groups.foreground.length > 0 && (
+                  <div data-session-group="foreground" className="space-y-1">
+                    <div className="flex items-center justify-between px-1">
+                      <h3 className="text-[10px] font-semibold uppercase tracking-wider text-neutral-500">
+                        Foreground
+                      </h3>
+                      <span className="text-[10px] text-neutral-400">
+                        {groups.foreground.length}
+                      </span>
+                    </div>
+                    <SidebarTreeList
+                      nodes={groups.foreground}
+                      selectedId={state.sessionId}
+                      onSelect={(sid) => {
+                        onSelectSession(sid);
+                        onCloseMobile();
+                      }}
+                    />
+                  </div>
+                )}
+
+                {groups.background.length > 0 && (
+                  <div data-session-group="background" className="space-y-1">
+                    <div className="flex items-center justify-between px-1">
+                      <h3 className="text-[10px] font-semibold uppercase tracking-wider text-neutral-500">
+                        Background
+                      </h3>
+                      <span className="text-[10px] text-neutral-400">
+                        {groups.background.length}
+                      </span>
+                    </div>
+                    <SidebarTreeList
+                      nodes={groups.background}
+                      selectedId={state.sessionId}
+                      onSelect={(sid) => {
+                        onSelectSession(sid);
+                        onCloseMobile();
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
             )}
           </section>
 

@@ -1,0 +1,198 @@
+import type { JsonObject, SessionSummary } from "../api/types";
+import { isObject, isString } from "../api/validators";
+
+export const SUBAGENT_METADATA_KEY = "duraagent.subagent";
+
+export type SessionMode = "foreground" | "background";
+
+export interface SubagentMeta {
+  parentSessionId: string;
+  spawnCallId: string | null;
+  depth: number | null;
+  name: string | null;
+}
+
+export interface SessionTreeNode {
+  session: SessionSummary;
+  parentSessionId: string | null;
+  subagent: SubagentMeta | null;
+  children: SessionTreeNode[];
+  depth: number;
+}
+
+export function getSessionTitle(metadata?: JsonObject): string | null {
+  if (!metadata) return null;
+  const raw = metadata.title;
+  return isString(raw) && raw.trim().length > 0 ? raw.trim() : null;
+}
+
+export function getSessionMode(metadata?: JsonObject): SessionMode | null {
+  if (!metadata) return null;
+  if (metadata.mode === "foreground") return "foreground";
+  if (metadata.mode === "background") return "background";
+  return null;
+}
+
+export function getSubagentMeta(metadata?: JsonObject): SubagentMeta | null {
+  if (!metadata) return null;
+  const raw = metadata[SUBAGENT_METADATA_KEY];
+  if (!isObject(raw)) return null;
+  const parent = raw.parent_session_id;
+  if (!isString(parent) || parent.trim().length === 0) return null;
+  const spawnCallId =
+    isString(raw.spawn_call_id) && raw.spawn_call_id.trim().length > 0
+      ? raw.spawn_call_id.trim()
+      : null;
+  const depth =
+    typeof raw.depth === "number" && Number.isSafeInteger(raw.depth) && raw.depth >= 1
+      ? raw.depth
+      : null;
+  const name = isString(raw.name) && raw.name.trim().length > 0 ? raw.name.trim() : null;
+  return {
+    parentSessionId: parent.trim(),
+    spawnCallId,
+    depth,
+    name,
+  };
+}
+
+/**
+ * Determine the target mode for the Foreground/Background toggle action.
+ * - Background sessions promote to "foreground".
+ * - Child sessions without explicit "foreground" mode promote to "foreground".
+ * - Foreground sessions move to "background".
+ */
+export function getNextSessionMode(session: SessionSummary): SessionMode {
+  const mode = getSessionMode(session.metadata);
+  if (mode === "background") return "foreground";
+  if (mode === "foreground") return "background";
+  if (getSubagentMeta(session.metadata) !== null) return "foreground";
+  return "background";
+}
+
+export function isBackgroundSession(session: SessionSummary): boolean {
+  return getSessionMode(session.metadata) === "background";
+}
+
+/**
+ * Build a cycle-safe forest of sessions from `duraagent.subagent.parent_session_id`.
+ * Preserves input ordering and guarantees every session appears exactly once even in pure cycles.
+ */
+export function buildSessionTree(sessions: readonly SessionSummary[]): SessionTreeNode[] {
+  const byId = new Map<string, SessionSummary>();
+  const childrenOf = new Map<string, string[]>();
+  const parentOf = new Map<string, string | null>();
+
+  for (const item of sessions) {
+    byId.set(item.session_id, item);
+    childrenOf.set(item.session_id, []);
+  }
+
+  for (const item of sessions) {
+    const sid = item.session_id;
+    const subagent = getSubagentMeta(item.metadata);
+    const parentId = subagent?.parentSessionId ?? null;
+    if (parentId !== null && byId.has(parentId) && parentId !== sid) {
+      parentOf.set(sid, parentId);
+      childrenOf.get(parentId)!.push(sid);
+    } else {
+      parentOf.set(sid, null);
+    }
+  }
+
+  const visited = new Set<string>();
+
+  const buildNode = (sid: string, ancestry: Set<string>, depth: number): SessionTreeNode => {
+    visited.add(sid);
+    const nextAncestry = new Set(ancestry);
+    nextAncestry.add(sid);
+    const childNodes: SessionTreeNode[] = [];
+    for (const childId of childrenOf.get(sid) ?? []) {
+      if (nextAncestry.has(childId) || visited.has(childId)) continue;
+      childNodes.push(buildNode(childId, nextAncestry, depth + 1));
+    }
+    const session = byId.get(sid)!;
+    const subagent = getSubagentMeta(session.metadata);
+    return {
+      session,
+      parentSessionId: subagent?.parentSessionId ?? null,
+      subagent,
+      children: childNodes,
+      depth,
+    };
+  };
+
+  const roots: SessionTreeNode[] = [];
+  for (const item of sessions) {
+    const sid = item.session_id;
+    if (parentOf.get(sid) === null && !visited.has(sid)) {
+      roots.push(buildNode(sid, new Set(), 0));
+    }
+  }
+  // Break any remaining pure cycles deterministically so no session is ever dropped.
+  for (const item of sessions) {
+    const sid = item.session_id;
+    if (!visited.has(sid)) {
+      roots.push(buildNode(sid, new Set(), 0));
+    }
+  }
+  return roots;
+}
+
+export interface SidebarSessionGroups {
+  attention: SessionSummary[];
+  foreground: SessionTreeNode[];
+  background: SessionTreeNode[];
+}
+
+/**
+ * Partition sessions for the sidebar:
+ * - `attention`: flat list of all sessions with `needs_attention === true`
+ * - `foreground` & `background`: cycle-safe trees partitioned by effective mode;
+ *   children with an explicit mode opposite their parent are lifted to that group.
+ */
+export function groupSidebarSessions(sessions: readonly SessionSummary[]): SidebarSessionGroups {
+  const attention = sessions.filter((item) => item.needs_attention === true);
+  const fullTree = buildSessionTree(sessions);
+
+  const foreground: SessionTreeNode[] = [];
+  const background: SessionTreeNode[] = [];
+
+  const splitSubtree = (
+    node: SessionTreeNode,
+    groupMode: SessionMode,
+    depth: number,
+  ): SessionTreeNode => {
+    const keptChildren: SessionTreeNode[] = [];
+    for (const child of node.children) {
+      const explicitChildMode = getSessionMode(child.session.metadata);
+      if (explicitChildMode !== null && explicitChildMode !== groupMode) {
+        const lifted = splitSubtree(child, explicitChildMode, 0);
+        if (explicitChildMode === "background") {
+          background.push(lifted);
+        } else {
+          foreground.push(lifted);
+        }
+      } else {
+        keptChildren.push(splitSubtree(child, groupMode, depth + 1));
+      }
+    }
+    return {
+      ...node,
+      depth,
+      children: keptChildren,
+    };
+  };
+
+  for (const root of fullTree) {
+    const rootMode: SessionMode = isBackgroundSession(root.session) ? "background" : "foreground";
+    const built = splitSubtree(root, rootMode, 0);
+    if (rootMode === "background") {
+      background.push(built);
+    } else {
+      foreground.push(built);
+    }
+  }
+
+  return { attention, foreground, background };
+}

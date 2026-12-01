@@ -75,6 +75,7 @@ export interface WebClientViewState {
   statusMessage: string;
   streamState: StreamState;
   streamMessage: string;
+  runtimeStreamState: StreamState;
   canReconnect: boolean;
   canStopStream: boolean;
   runtimes: string[];
@@ -96,6 +97,8 @@ export interface WebClientViewState {
   inquiryGroup: InquiryGroupState | null;
   inquiryActive: boolean;
   inquiryRefreshing: boolean;
+  modeUpdatingIds: string[];
+  modeUpdateError: string;
 }
 
 export class WebClientStore {
@@ -115,7 +118,11 @@ export class WebClientStore {
   private subscription: ActiveSubscription | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private runtimeSocket: WebSocket | null = null;
+  private runtimeReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private runtimeStreamState: StreamState = "stopped";
   private observation: ObservationState | null = null;
+  private modeUpdatingIds = new Set<string>();
+  private modeUpdateError = "";
 
   private runtimes: string[] = [];
   private runtimesPlaceholder = "Select a Runtime";
@@ -176,6 +183,7 @@ export class WebClientStore {
       statusMessage: this.statusMessage,
       streamState: this.streamState,
       streamMessage: this.streamMessage,
+      runtimeStreamState: this.runtimeStreamState,
       canReconnect: connected && this.sessionId !== null,
       canStopStream: Boolean(this.subscription || this.reconnectTimer),
       runtimes: [...this.runtimes],
@@ -198,6 +206,8 @@ export class WebClientStore {
       inquiryGroup: group,
       inquiryActive: Boolean(group && this.activeInquiryGroup === group),
       inquiryRefreshing: Boolean(group && this.refreshingInquiryGroup === group),
+      modeUpdatingIds: Array.from(this.modeUpdatingIds),
+      modeUpdateError: this.modeUpdateError,
     };
     return this.cachedSnapshot;
   };
@@ -208,6 +218,7 @@ export class WebClientStore {
       state = {
         session_id: "",
         title: "",
+        mode: "foreground",
         model: null,
         system_prompt: null,
         reasoning_effort: null,
@@ -293,23 +304,55 @@ export class WebClientStore {
   }
 
   private stopRuntimeStream(): void {
+    if (this.runtimeReconnectTimer !== null) {
+      clearTimeout(this.runtimeReconnectTimer);
+      this.runtimeReconnectTimer = null;
+    }
     const old = this.runtimeSocket;
     this.runtimeSocket = null;
     if (old) {
       old.onopen = old.onmessage = old.onerror = old.onclose = null;
       old.close();
     }
+    if (this.runtimeStreamState !== "stopped") {
+      this.runtimeStreamState = "stopped";
+      this.emit();
+    }
   }
 
-  private startRuntimeStream(runtime: string): void {
+  private startRuntimeStream(runtime: string, retries = 0): void {
     this.stopRuntimeStream();
-    if (!this.token) return;
+    if (!this.token || this.runtimeId !== runtime) return;
     const token = this.token;
     const url = buildWebSocketUrl("/api/runtime-events", { runtime });
     const socket = new WebSocket(url);
     this.runtimeSocket = socket;
+    let wasReady = false;
+    this.runtimeStreamState = retries > 0 ? "reconnecting" : "connecting";
+    this.emit();
+
     const isActive = () =>
       this.runtimeSocket === socket && this.token === token && this.runtimeId === runtime;
+
+    const scheduleReconnect = () => {
+      if (!isActive()) return;
+      this.runtimeSocket = null;
+      socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
+      socket.close();
+      if (retries < 5) {
+        this.runtimeStreamState = "reconnecting";
+        this.emit();
+        this.runtimeReconnectTimer = setTimeout(() => {
+          this.runtimeReconnectTimer = null;
+          if (this.token === token && this.runtimeId === runtime) {
+            this.startRuntimeStream(runtime, retries + 1);
+          }
+        }, 500 * 2 ** retries);
+      } else {
+        this.runtimeStreamState = "error";
+        this.emit();
+      }
+    };
 
     socket.onopen = () => {
       if (isActive()) {
@@ -320,30 +363,75 @@ export class WebClientStore {
       if (!isActive() || !isString(event.data)) return;
       try {
         const frame: unknown = JSON.parse(event.data);
-        if (!isObject(frame)) return;
-        if (frame.type === "ready") return;
+        if (!isObject(frame)) {
+          this.stopRuntimeStream();
+          return;
+        }
+        if (frame.type === "ready") {
+          wasReady = true;
+          retries = 0;
+          this.runtimeStreamState = "live";
+          this.emit();
+          return;
+        }
         if (frame.type === "observation" && validateRuntimeObservationItem(frame.item)) {
           const summary = frame.item.summary;
           const idx = this.sessions.findIndex((s) => s.session_id === summary.session_id);
           if (idx >= 0) {
-            this.sessions[idx] = summary;
+            const next = [...this.sessions];
+            next[idx] = summary;
+            this.sessions = next;
           } else {
             this.sessions = [...this.sessions, summary];
+          }
+          if (
+            this.snapshot &&
+            this.snapshot.session_id === summary.session_id &&
+            summary.metadata
+          ) {
+            this.snapshot = { ...this.snapshot, metadata: summary.metadata };
+            this.snapshotText = JSON.stringify(this.snapshot, null, 2);
           }
           this.emit();
           return;
         }
-        // Any unexpected frame (e.g. error or mock non-runtime endpoint): quietly stop.
+        if (frame.type === "error" && isObject(frame.error) && isString(frame.error.code)) {
+          const code = frame.error.code;
+          if (code === "unauthorized") {
+            const msg = isString(frame.error.message)
+              ? frame.error.message
+              : "WebSocket authentication required";
+            this.disconnect(`Unauthorized: ${msg}`, "unauthorized");
+            return;
+          }
+          if ((code === "unavailable" || code === "internal_error") && wasReady) {
+            scheduleReconnect();
+            return;
+          }
+        }
+        // Any unexpected frame (e.g. mock non-runtime endpoint): quietly stop without looping.
         this.stopRuntimeStream();
       } catch {
         this.stopRuntimeStream();
       }
     };
     socket.onerror = () => {
-      if (this.runtimeSocket === socket) this.stopRuntimeStream();
+      if (!isActive()) return;
+      if (wasReady) {
+        scheduleReconnect();
+      } else {
+        this.stopRuntimeStream();
+      }
     };
     socket.onclose = () => {
-      if (this.runtimeSocket === socket) this.runtimeSocket = null;
+      if (!isActive()) return;
+      if (wasReady) {
+        scheduleReconnect();
+      } else {
+        this.runtimeSocket = null;
+        this.runtimeStreamState = "stopped";
+        this.emit();
+      }
     };
   }
 
@@ -420,6 +508,8 @@ export class WebClientStore {
     this.runtimesPlaceholder = "Select a Runtime";
     this.sessions = [];
     this.sessionsPlaceholder = "Select a Session";
+    this.modeUpdatingIds.clear();
+    this.modeUpdateError = "";
     this.clearContent("Connect to browse saved work.");
     this.setStatus(state, message);
   }
@@ -432,6 +522,8 @@ export class WebClientStore {
     this.observation = null;
     this.sessions = [];
     this.sessionsPlaceholder = "Select a Session";
+    this.modeUpdatingIds.clear();
+    this.modeUpdateError = "";
     this.emit();
     this.startRuntimeStream(nextRuntime);
     void this.run((req) => this.loadRuntime(req));
@@ -524,6 +616,78 @@ export class WebClientStore {
     this.emit();
   }
 
+  setCreationMode(mode: "foreground" | "background"): void {
+    if (this.runtimeId === null) return;
+    const state = this.creationState(this.runtimeId);
+    state.mode = mode;
+    this.createValidationErrors.delete(this.runtimeId);
+    this.emit();
+  }
+
+  async updateSessionMode(
+    sessionId: string,
+    mode: "foreground" | "background",
+  ): Promise<void> {
+    if (!this.token || this.runtimeId === null || this.modeUpdatingIds.has(sessionId)) return;
+    const runtime = this.runtimeId;
+    const token = this.token;
+    this.modeUpdatingIds.add(sessionId);
+    this.modeUpdateError = "";
+    this.emit();
+
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), 15000);
+    try {
+      const descriptor = makeWriteDescriptor(
+        "metadata",
+        { runtime, session: sessionId },
+        JSON.stringify({ metadata: { mode }, event_id: crypto.randomUUID() }),
+      );
+      const response = await sendWriteRequest(descriptor, token, controller.signal);
+      const value: unknown = await response.json();
+      if (this.token !== token || this.runtimeId !== runtime) return;
+      if (!response.ok) {
+        const errObj = isObject(value) && isObject(value.error) ? value.error : null;
+        const msg =
+          errObj && isString(errObj.message) ? errObj.message : `HTTP ${response.status}`;
+        if (response.status === 401) {
+          this.disconnect(`Unauthorized: ${msg}`, "unauthorized");
+          return;
+        }
+        this.modeUpdateError = `Failed to update session mode: ${msg}`;
+        return;
+      }
+      if (!isObject(value) || value.session_id !== sessionId) {
+        this.modeUpdateError = "Invalid response: session metadata update mismatch.";
+        return;
+      }
+      const updated = value as unknown as SessionSummary;
+      const idx = this.sessions.findIndex((item) => item.session_id === sessionId);
+      if (idx >= 0) {
+        const next = [...this.sessions];
+        next[idx] = updated;
+        this.sessions = next;
+      }
+      if (this.snapshot && this.snapshot.session_id === sessionId && updated.metadata) {
+        this.snapshot = { ...this.snapshot, metadata: updated.metadata };
+        this.snapshotText = JSON.stringify(this.snapshot, null, 2);
+      }
+    } catch (error) {
+      if (this.token !== token || this.runtimeId !== runtime) return;
+      const reason =
+        error instanceof DOMException && error.name === "AbortError"
+          ? "Request timed out."
+          : error instanceof Error
+            ? error.message
+            : String(error);
+      this.modeUpdateError = `Failed to update session mode: ${reason}`;
+    } finally {
+      clearTimeout(deadline);
+      this.modeUpdatingIds.delete(sessionId);
+      this.emit();
+    }
+  }
+
   submitCreation(): void {
     if (!this.token || this.runtimeId === null) return;
     const state = this.creationState(this.runtimeId);
@@ -542,11 +706,14 @@ export class WebClientStore {
         session_id: state.session_id,
         model: state.model,
       };
-      if (state.title.trim()) {
+      if (state.title.trim() || state.mode === "background") {
         if (Object.hasOwn(overrides.value, "metadata")) {
-          throw new Error("Set metadata/title in only one input");
+          throw new Error("Set metadata/title/mode in only one input");
         }
-        payload.metadata = { title: state.title.trim() };
+        const meta: Record<string, string> = {};
+        if (state.title.trim()) meta.title = state.title.trim();
+        if (state.mode === "background") meta.mode = "background";
+        payload.metadata = meta;
       }
       for (const field of ["system_prompt", "reasoning_effort"] as const) {
         if (state[field] === null) continue;
@@ -905,6 +1072,13 @@ export class WebClientStore {
   }
 
   private async loadRuntime(request: ReadRequest): Promise<void> {
+    if (
+      this.runtimeId !== null &&
+      this.runtimeSocket === null &&
+      this.runtimeReconnectTimer === null
+    ) {
+      this.startRuntimeStream(this.runtimeId);
+    }
     await Promise.all([this.loadSessions(request), this.loadModels()]);
   }
 
