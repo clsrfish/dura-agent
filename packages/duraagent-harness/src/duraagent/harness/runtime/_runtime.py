@@ -12,13 +12,19 @@ from datetime import datetime
 from math import isfinite
 
 from duraagent.harness.domain import (
+    ExternalInputEvent,
+    ModelCallRequestEvent,
     Profile,
+    ResumeRequestedEvent,
     Session,
     SessionChoices,
     SessionCreatedEvent,
     SessionMetadataUpdatedEvent,
+    ToolCall,
+    ToolCallRequestEvent,
     ToolReportedEvent,
     ToolResponse,
+    TurnLimitReachedEvent,
     UserInputEvent,
 )
 from duraagent.harness.domain._validation import Json, finite_json, revalidated
@@ -57,6 +63,33 @@ from ._ports import RuntimeStore, ToolExecutions
 from ._providers import model_catalog
 
 logger = logging.getLogger(__name__)
+
+
+def _derive_last_wake_source(history: tuple[Event, ...]) -> str | None:
+    for event in reversed(history):
+        if isinstance(event, UserInputEvent):
+            return "user"
+        if isinstance(event, ExternalInputEvent):
+            if event.source in {"subagent", "builtin.subagents"}:
+                return "subagent"
+            return f"external:{event.source}/{event.name}"
+    return None
+
+
+def _paused_at_turn_limit(history: tuple[Event, ...]) -> bool:
+    for event in reversed(history):
+        if isinstance(event, TurnLimitReachedEvent):
+            return True
+        if isinstance(
+            event,
+            UserInputEvent
+            | ExternalInputEvent
+            | ResumeRequestedEvent
+            | ModelCallRequestEvent
+            | ToolCallRequestEvent,
+        ):
+            return False
+    return False
 
 
 class _ToolRuntimeHandle:
@@ -240,6 +273,18 @@ class Runtime:
         else:
             execution_state = "idle"
             waiting_call_count = 0
+        has_awaiting_receipt = any(
+            isinstance(call, ToolCall)
+            and call.status == "executing"
+            and not call.waiting
+            and call.attempt_failure is None
+            for call in resolved.calls.values()
+        )
+        needs_attention = (
+            execution_state == "waiting"
+            and pending_count == 0
+            and (has_awaiting_receipt or _paused_at_turn_limit(resolved.history))
+        )
         return SessionSummary(
             session_id=resolved.session_id,
             model=resolved.config.model.name if resolved.config.model is not None else None,
@@ -248,6 +293,8 @@ class Runtime:
             activation_state=activation.state,
             waiting_call_count=waiting_call_count,
             pending_input_count=pending_count,
+            last_wake_source=_derive_last_wake_source(resolved.history),
+            needs_attention=needs_attention,
             history_version=resolved.version,
             created_at=snapshot.history[0].recorded_at,
             updated_at=snapshot.history[-1].recorded_at,

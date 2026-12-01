@@ -16,6 +16,7 @@ from typing import Any, Unpack
 
 from duraagent.harness.codec import decode_event, encode_event
 from duraagent.harness.domain import (
+    ExternalInputEvent,
     ResumeRequestedEvent,
     ToolReportedEvent,
     ToolResponse,
@@ -96,6 +97,8 @@ def _summary(summary: HarnessSessionSummary) -> SessionSummary:
         "execution_state": summary.execution_state,
         "waiting_call_count": summary.waiting_call_count,
         "pending_input_count": summary.pending_input_count,
+        "last_wake_source": summary.last_wake_source,
+        "needs_attention": summary.needs_attention,
         "created_at": summary.created_at.isoformat(),
         "updated_at": summary.updated_at.isoformat(),
     }
@@ -251,6 +254,30 @@ class RuntimeEndpoint:
             if incoming.session_id != session_id:
                 raise ValueError("Event belongs to another Session")
         return await self._admit(incoming)
+
+    @_operation
+    async def submit_external_event(
+        self,
+        *,
+        session_id: str,
+        source: str,
+        name: str,
+        value: Json,
+        event_id: str | None = None,
+        causation_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> InputReceipt:
+        with _request_values():
+            event = ExternalInputEvent(
+                session_id=session_id,
+                source=source,
+                name=name,
+                value=value,
+                event_id=new_id() if event_id is None else event_id,
+                causation_id=causation_id,
+                correlation_id=correlation_id,
+            )
+        return await self._admit(event)
 
     @_operation
     async def submit_tool_result(

@@ -43,6 +43,7 @@ _OPERATIONS = {
     "create": ("POST", ("runtime",)),
     "send": ("POST", ("runtime", "session")),
     "resume": ("POST", ("runtime", "session")),
+    "external-event": ("POST", ("runtime", "session")),
     "answer": ("POST", ("runtime", "session", "call")),
 }
 
@@ -86,11 +87,17 @@ def _validate_write_body(body: str, operation: str) -> None:
         ),
         "send": ({"content"}, {"input_id"}),
         "resume": (set(), {"input_id"}),
+        "external-event": (
+            {"source", "name", "value"},
+            {"event_id", "causation_id", "correlation_id"},
+        ),
     }[operation]
     if not isinstance(value, dict) or not required <= value.keys() <= required | optional:
         raise ValueError("Invalid request body")
     for key, item in value.items():
-        if key == "extension_config":
+        if key == "value":
+            valid = True
+        elif key == "extension_config":
             valid = isinstance(item, dict) and all(
                 isinstance(config, dict) for config in item.values()
             )
@@ -102,7 +109,7 @@ def _validate_write_body(body: str, operation: str) -> None:
             valid = (type(item) is int and item > 0) or (
                 key == "context_window_tokens" and item is None
             )
-        elif key in {"input_id", "reasoning_effort"}:
+        elif key in {"input_id", "reasoning_effort", "event_id", "causation_id", "correlation_id"}:
             valid = item is None or isinstance(item, str)
         else:
             valid = isinstance(item, str)
@@ -213,9 +220,12 @@ def create_app(service_url: str = "http://127.0.0.1:8765") -> web.Application:
             path += f"/{_component(request.query['session'])}"
         if "call" in keys:
             path += f"/calls/{_component(request.query['call'])}/receipts"
-        path += {"history": "/history", "send": "/messages", "resume": "/continuations"}.get(
-            operation, ""
-        )
+        path += {
+            "history": "/history",
+            "send": "/messages",
+            "resume": "/continuations",
+            "external-event": "/events/external",
+        }.get(operation, "")
         target = URL(str(upstream.origin()) + path, encoded=True)
         try:
             async with request.app[_HTTP].request(

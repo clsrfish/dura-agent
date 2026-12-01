@@ -75,6 +75,31 @@ from tests._support.cli_resources import snapshot as snapshot
                 "result": {"total": 5},
             },
         ),
+        (
+            [
+                "external-event",
+                "session",
+                "webhook",
+                "pr.opened",
+                '{"pr":42}',
+                "--event-id",
+                "ext-1",
+                "--causation-id",
+                "cause-1",
+                "--correlation-id",
+                "corr-1",
+            ],
+            "submit_external_event",
+            {
+                "session_id": "session",
+                "source": "webhook",
+                "name": "pr.opened",
+                "value": {"pr": 42},
+                "event_id": "ext-1",
+                "causation_id": "cause-1",
+                "correlation_id": "corr-1",
+            },
+        ),
     ],
 )
 async def test_cli_uses_only_protocol_operations(arguments, method, parameters, snapshot, capsys):

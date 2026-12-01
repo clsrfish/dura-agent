@@ -269,6 +269,18 @@ async def test_runtime_events_streams_child_session_spawned_by_builtin_subagents
             )
             assert child_idle["summary"]["execution_state"] == "idle"
 
+            # Parent is woken by the subagent outcome and attributed as "subagent"
+            parent_done, _ = await _next_matching(
+                stream,
+                lambda item: (
+                    item["kind"] == "session_state_changed"
+                    and item["session_id"] == "parent"
+                    and item["summary"]["execution_state"] == "idle"
+                    and item["summary"]["last_wake_source"] == "subagent"
+                ),
+            )
+            assert parent_done["summary"]["needs_attention"] is False
+
         deadline = asyncio.get_running_loop().time() + 2.0
         while runtime.has_runtime_subscribers() and asyncio.get_running_loop().time() < deadline:
             await asyncio.sleep(0.02)
@@ -303,3 +315,133 @@ async def test_slow_runtime_ws_client_never_blocks_runtime_and_shutdown_closes_s
             assert message.type == WSMsgType.CLOSE and ws.close_code == 1001
     assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
     assert runtime.has_runtime_subscribers() is False
+
+
+async def test_external_event_ingress_idempotency_wakeup_attribution_and_attention(
+    make_runtime, external_tool, serve
+):
+    provider = MockModelProvider(
+        [
+            ModelResponse(
+                session_id="template",
+                call_id="template",
+                content="user reply",
+                stop_reason="stop",
+            ),
+            ModelResponse(
+                session_id="template",
+                call_id="template",
+                content="",
+                tool_calls=(ModelToolCall(tool_call_id="tc-ext", name="external", arguments={}),),
+                stop_reason="tool_calls",
+            ),
+            ModelResponse(
+                session_id="template",
+                call_id="template",
+                content="external handled",
+                stop_reason="stop",
+            ),
+        ]
+    )
+    runtime, _ = await make_runtime(provider, extensions=(external_tool,))
+    url = await serve({"main": runtime})
+    conn = HttpConnection(url, runtime="main", token=TOKEN)
+
+    async with conn.runtime_events() as stream:
+        await conn.create(session_id="s1", model=MOCK_MODEL.name)
+        created, _ = await _next_matching(
+            stream,
+            lambda item: item["kind"] == "session_created" and item["session_id"] == "s1",
+        )
+        assert created["summary"]["last_wake_source"] is None
+        assert created["summary"]["needs_attention"] is False
+
+        # User wake-up
+        await conn.send(session_id="s1", content="hi")
+        after_user, _ = await _next_matching(
+            stream,
+            lambda item: (
+                item["kind"] == "session_state_changed"
+                and item["session_id"] == "s1"
+                and item["summary"]["execution_state"] == "idle"
+                and item["summary"]["last_wake_source"] == "user"
+            ),
+        )
+        assert after_user["summary"]["needs_attention"] is False
+
+        # External event wakes idle session, idempotent on identical event_id
+        receipt1 = await conn.submit_external_event(
+            session_id="s1",
+            source="webhook",
+            name="github.pr",
+            value={"number": 43},
+            event_id="ext-evt-1",
+            correlation_id="corr-43",
+        )
+        assert receipt1 == {"session_id": "s1", "event_id": "ext-evt-1", "created": True}
+
+        receipt2 = await conn.submit_external_event(
+            session_id="s1",
+            source="webhook",
+            name="github.pr",
+            value={"number": 43},
+            event_id="ext-evt-1",
+            correlation_id="corr-43",
+        )
+        assert receipt2 == {"session_id": "s1", "event_id": "ext-evt-1", "created": False}
+
+        # Conflicting payload for same event_id -> 400 invalid_request
+        with pytest.raises(RequestError) as conflict:
+            await conn.submit_external_event(
+                session_id="s1",
+                source="webhook",
+                name="github.pr",
+                value={"number": 99},
+                event_id="ext-evt-1",
+            )
+        assert conflict.value.code == "invalid_request"
+
+        # Runtime WS observes waiting + needs_attention=True + external wake source
+        waiting, _ = await _next_matching(
+            stream,
+            lambda item: (
+                item["kind"] == "session_state_changed"
+                and item["session_id"] == "s1"
+                and item["summary"]["execution_state"] == "waiting"
+                and item["summary"]["needs_attention"] is True
+            ),
+        )
+        assert waiting["summary"]["last_wake_source"] == "external:webhook/github.pr"
+        assert waiting["summary"]["waiting_call_count"] == 1
+
+        # Submitting receipt resolves attention and settles to idle
+        status = await conn.status(session_id="s1")
+        waiting_call = next(
+            c for c in status["calls"] if c["kind"] == "tool" and c["status"] == "executing"
+        )
+        await conn.submit_tool_result(
+            session_id="s1",
+            call_id=waiting_call["call_id"],
+            result={"ok": True},
+        )
+        settled, _ = await _next_matching(
+            stream,
+            lambda item: (
+                item["kind"] == "session_state_changed"
+                and item["session_id"] == "s1"
+                and item["summary"]["execution_state"] == "idle"
+                and item["summary"]["needs_attention"] is False
+            ),
+        )
+        assert settled["summary"]["last_wake_source"] == "external:webhook/github.pr"
+
+        # Invalid source / missing session errors
+        with pytest.raises(RequestError) as blank_source:
+            await conn.submit_external_event(session_id="s1", source="   ", name="ev", value=None)
+        assert blank_source.value.code == "invalid_request"
+
+        with pytest.raises(RequestError) as missing_session:
+            await conn.submit_external_event(
+                session_id="missing", source="webhook", name="ev", value=None
+            )
+        assert missing_session.value.code == "session_not_found"

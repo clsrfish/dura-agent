@@ -49,6 +49,8 @@ class SessionSummary:
     activation_state: str = "absent"
     waiting_call_count: int = 0
     pending_input_count: int = 0
+    last_wake_source: str | None = None
+    needs_attention: bool = False
     history_version: int = 0
     created_at: datetime
     updated_at: datetime
@@ -68,6 +70,10 @@ class SessionSummary:
             count = getattr(self, count_name)
             if type(count) is not int or count < 0:
                 raise ValueError(f"{count_name} must be a nonnegative integer")
+        if self.last_wake_source is not None:
+            nonblank(self.last_wake_source, "last wake source")
+        if type(self.needs_attention) is not bool:
+            raise ValueError("needs_attention must be a boolean")
         if not isinstance(self.created_at, datetime) or not isinstance(self.updated_at, datetime):
             raise ValueError("Session timestamps must be aware datetimes")
         aware_time(self.created_at)

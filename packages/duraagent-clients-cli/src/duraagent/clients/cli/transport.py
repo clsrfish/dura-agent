@@ -77,6 +77,18 @@ class Connection(Protocol):
 
     async def submit_event(self, *, session_id: str, event: dict[str, Json]) -> InputReceipt: ...
 
+    async def submit_external_event(
+        self,
+        *,
+        session_id: str,
+        source: str,
+        name: str,
+        value: Json,
+        event_id: str | None = None,
+        causation_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> InputReceipt: ...
+
     async def submit_tool_result(
         self,
         *,
@@ -353,6 +365,34 @@ class HttpConnection:
                 "POST",
                 self.session_url(session_id) + "/events",
                 body={"event": event},
+                schema=INPUT_RECEIPT_SCHEMA,
+            ),
+        )
+
+    async def submit_external_event(
+        self,
+        *,
+        session_id: str,
+        source: str,
+        name: str,
+        value: Json,
+        event_id: str | None = None,
+        causation_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> InputReceipt:
+        body: dict[str, Json] = {"source": source, "name": name, "value": value}
+        if event_id is not None:
+            body["event_id"] = event_id
+        if causation_id is not None:
+            body["causation_id"] = causation_id
+        if correlation_id is not None:
+            body["correlation_id"] = correlation_id
+        return cast(
+            InputReceipt,
+            await self._request(
+                "POST",
+                self.session_url(session_id) + "/events/external",
+                body=body,
                 schema=INPUT_RECEIPT_SCHEMA,
             ),
         )

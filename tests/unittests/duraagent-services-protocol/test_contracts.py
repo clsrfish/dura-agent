@@ -5,6 +5,7 @@ from duraagent.services.protocol import (
     RuntimeObservationKind,
     SessionExecutionState,
     SessionSummary,
+    SubmitExternalEventInput,
     UpdateSessionMetadataInput,
 )
 
@@ -29,6 +30,15 @@ def test_session_summary_and_metadata_contracts_are_plain_mappings():
         "metadata": {"parent_id": None, "label": "updated"},
         "event_id": "evt-1",
     }
+    external_input: SubmitExternalEventInput = {
+        "session_id": "s1",
+        "source": "email",
+        "name": "received",
+        "value": {"subject": "hello"},
+        "event_id": "ext-1",
+        "causation_id": "cause-1",
+        "correlation_id": "corr-1",
+    }
     summary: SessionSummary = {
         "session_id": "s1",
         "model": "mock/vendor/model",
@@ -36,12 +46,17 @@ def test_session_summary_and_metadata_contracts_are_plain_mappings():
         "execution_state": state,
         "waiting_call_count": 1,
         "pending_input_count": 0,
+        "last_wake_source": "external:email/received",
+        "needs_attention": True,
         "created_at": "2026-01-01T00:00:00+00:00",
         "updated_at": "2026-01-01T00:01:00+00:00",
     }
     assert create_input["metadata"] == {"parent_id": "root", "tags": ["a"]}
     assert update_input["event_id"] == "evt-1"
+    assert external_input["source"] == "email"
     assert summary["execution_state"] == "waiting"
+    assert summary["last_wake_source"] == "external:email/received"
+    assert summary["needs_attention"] is True
 
 
 def test_runtime_observation_contract_is_a_plain_mapping():
@@ -53,6 +68,8 @@ def test_runtime_observation_contract_is_a_plain_mapping():
         "execution_state": "running",
         "waiting_call_count": 0,
         "pending_input_count": 1,
+        "last_wake_source": "user",
+        "needs_attention": False,
         "created_at": "2026-01-01T00:00:00+00:00",
         "updated_at": "2026-01-01T00:01:00+00:00",
     }
