@@ -152,12 +152,12 @@ async def test_concurrent_receipts_deduplicate_equal_results_and_reject_conflict
 @pytest.mark.usefixtures("console_stderr")
 async def test_console_remains_connected_after_receipt_conflict(waiting, capsys):
     runtime, store, provider, effects, inquiry = waiting
-    prefix = f"shared receipt session {inquiry.request.call_id}"
+    prefix = f"shared session receipt session {inquiry.request.call_id}"
 
     async def commands():
         yield prefix + """ '{"answer":true}'"""
         yield prefix + """ '{"answer":false}'"""
-        yield "shared status session"
+        yield "shared session status session"
         yield "quit"
 
     await console.run({"shared": RuntimeEndpoint(runtime)}, commands())
