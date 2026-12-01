@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -46,6 +46,7 @@ type InvocationObserver = Callable[[InvocationContext], Callable[[InvocationResu
 type ModelInputProjector = Callable[[Session, ModelCallRequestEvent, ModelInput], ModelInput]
 type RetryPolicy = Callable[[Session, str, Exception, datetime], RetryDecision | None]
 type LifecycleHook = Callable[[], Awaitable[None]]
+type ToolProvider = Callable[[], Sequence[BoundTool]]
 
 
 def _freeze_json(value: object) -> object:
@@ -222,6 +223,7 @@ class Extension:
     version: str
     config: dict[str, Json] = field(default_factory=dict)
     tools: tuple[BoundTool, ...] = ()
+    tools_provider: ToolProvider | None = None
     providers: tuple[BoundProvider, ...] = ()
     model_input: tuple[ModelInputProjector, ...] = ()
     model_call: CallContributions = field(default_factory=CallContributions)
@@ -242,6 +244,10 @@ class Extension:
             self.tool_call, CallContributions
         ):
             raise TypeError("Call contributions must be declared explicitly")
+        if any(not isinstance(tool, BoundTool) for tool in self.tools):
+            raise TypeError("Tool contributions must be BoundTool values")
+        if self.tools_provider is not None and not callable(self.tools_provider):
+            raise TypeError("Tool provider must be callable")
         if any(not callable(projector) for projector in self.model_input):
             raise TypeError("Model input projectors must be callable")
         if any(not callable(wrapper) for wrapper in (*self.run, *self.event_commit)):
@@ -254,6 +260,7 @@ class Extension:
             raise TypeError("Provider contributions must be BoundProvider values")
         if not (
             self.tools
+            or self.tools_provider is not None
             or self.providers
             or self.model_input
             or self.model_call.interceptors
@@ -272,11 +279,13 @@ class Extension:
             raise ValueError("An Extension must contribute a capability")
         if not self.bind_to_session and (
             self.tools
+            or self.tools_provider is not None
             or self.providers
             or self.model_call.interceptors
             or self.tool_call.interceptors
         ):
             raise ValueError("Tools, providers and durable interceptors must bind to the Session")
+        object.__setattr__(self, "tools", tuple(self.tools))
         object.__setattr__(self, "providers", tuple(self.providers))
         object.__setattr__(self, "model_input", tuple(self.model_input))
         object.__setattr__(self, "config", deepcopy(self.config))

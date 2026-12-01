@@ -47,13 +47,19 @@ class Composition:
         requirements = []
         for original in extensions:
             extension = replace(original)
-            for tool in extension.tools:
+            resolved_tools: list[BoundTool] = list(extension.tools)
+            if extension.tools_provider is not None:
+                dynamic_tools = extension.tools_provider()
+                if any(not isinstance(tool, BoundTool) for tool in dynamic_tools):
+                    raise TypeError("Tool contributions must be BoundTool values")
+                resolved_tools.extend(dynamic_tools)
+            for tool in resolved_tools:
                 tool = replace(tool, definition=revalidated(tool.definition))
                 if tool.definition.name in self.tools:
                     raise CompositionConflict("Duplicate tool names")
                 self.tools[tool.definition.name] = tool
             points = []
-            if extension.tools:
+            if resolved_tools:
                 points.append("tools")
             for contribution in extension.providers:
                 provider = replace(contribution)

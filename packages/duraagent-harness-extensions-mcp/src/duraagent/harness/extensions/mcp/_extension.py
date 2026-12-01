@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import json
 from dataclasses import asdict
-from typing import Any, cast
+from typing import Any
 
 import httpx
 
@@ -108,15 +108,16 @@ class MCPManager:
             if len(errors) > 1:
                 raise ExceptionGroup("One or more MCP servers failed to close", errors)
 
+    def _current_tools(self) -> tuple[BoundTool[Any], ...]:
+        return tuple(self._tools)
+
     def extension(self) -> Extension:
         """Build a Harness Extension backed by this manager's lifecycle and live tool catalog."""
-        # Runtime copies Extension via dataclasses.replace() and builds fresh Compositions per
-        # Session after Runtime.start(), so sharing self._tools exposes discovered tools cleanly.
         return Extension(
             id="mcp",
             version="1",
             config=self._config.public_config(),
-            tools=cast(tuple[BoundTool[Any], ...], self._tools),
+            tools_provider=self._current_tools,
             start=self.start,
             stop=self.stop,
         )

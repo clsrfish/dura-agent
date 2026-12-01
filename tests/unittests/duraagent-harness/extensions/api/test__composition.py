@@ -107,3 +107,31 @@ def test_retry_policies_compose_in_declaration_order_and_bind_as_non_deriving_po
     assert composed.binding.extensions[0].points == ("model_call:retry:0",)
     assert composed.binding.extensions[1].points == ("model_call:retry:0", "tool_call:retry:0")
     assert runtime(first).composition.binding.matches(composed.binding)
+
+
+@pytest.mark.contract
+@pytest.mark.requirement("EXT-002", "EXT-003")
+def test_dynamic_tools_provider_composes_tools_and_rejects_conflicts():
+    """Given a tools_provider, Composition resolves tools, binds them, and rejects duplicates."""
+    from tests._support.extension_contracts import tool
+
+    catalog = []
+    dynamic = Extension(id="dyn", version="1", tools_provider=lambda: tuple(catalog))
+    empty = runtime(dynamic).composition
+    assert empty.tools == {}
+    assert empty.binding.extensions[0].points == ()
+    assert not empty.binding.extensions[0].required
+
+    catalog.append(tool())
+    populated = runtime(dynamic).composition
+    assert "calculate" in populated.tools
+    assert populated.binding.extensions[0].points == ("tools",)
+    assert populated.binding.extensions[0].required
+
+    static = Extension(id="static", version="1", tools=(tool(),))
+    with pytest.raises(SessionConfigurationError, match="Duplicate tool names"):
+        runtime(static, dynamic)
+
+    invalid = Extension(id="bad", version="1", tools_provider=lambda: (object(),))  # type: ignore[arg-type,return-value]
+    with pytest.raises(TypeError, match="BoundTool"):
+        runtime(invalid)

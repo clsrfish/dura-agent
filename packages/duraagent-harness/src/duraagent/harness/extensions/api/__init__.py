@@ -18,6 +18,7 @@ from ._contracts import (
     RetryPolicy,
     ToolContext,
     ToolHandler,
+    ToolProvider,
     ToolRuntimeHandle,
 )
 from ._registry import ExtensionConfigurationError, ExtensionRegistry, typed_value
@@ -41,6 +42,7 @@ __all__ = [
     "ToolContext",
     "ToolDefinition",
     "ToolHandler",
+    "ToolProvider",
     "ToolRuntimeHandle",
     "typed_value",
 ]
