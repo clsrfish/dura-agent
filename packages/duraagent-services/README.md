@@ -36,12 +36,17 @@ and extension defaults. No configuration file is auto-discovered.
 ```
 
 Only trusted host code selects extensions through `--extension MODULE:REGISTER`.
-See [builtin configuration](../duraagent-harness-extensions-builtin/README.md) and
-[provider configuration](../duraagent-harness-extensions-github-copilot/README.md).
+See the extension READMEs for registration and configuration:
+[builtin](../duraagent-harness-extensions-builtin/README.md),
+[workspace](../duraagent-harness-extensions-workspace/README.md),
+[providers](../duraagent-harness-extensions-providers/README.md),
+[MCP](../duraagent-harness-extensions-mcp/README.md), and
+[GitHub Copilot](../duraagent-harness-extensions-github-copilot/README.md).
 Keep credentials out of configuration: accepted settings are saved with Sessions.
 Run `dura-agent-service --help` for all host options.
 
-Stop with Ctrl-C. Restart with the same absolute store path and compatible
+SQLite stores apply automatic forward schema migrations on startup. Stop with
+Ctrl-C. Restart with the same absolute store path and compatible
 extension/provider bindings; do not run competing hosts against one store.
 
 ## Further reading
