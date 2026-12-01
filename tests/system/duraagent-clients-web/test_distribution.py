@@ -47,8 +47,8 @@ def test_web_builds_and_serves_packaged_assets_without_other_workspace_packages(
             "duraagent/clients/web/host.py",
             "duraagent/clients/web/py.typed",
             "duraagent/clients/web/static/index.html",
-            "duraagent/clients/web/static/app.js",
-            "duraagent/clients/web/static/style.css",
+            "duraagent/clients/web/static/assets/app.js",
+            "duraagent/clients/web/static/assets/style.css",
         }
         metadata_path = next(name for name in names if name.endswith("/METADATA"))
         metadata = BytesParser().parsebytes(wheel.read(metadata_path))
@@ -113,7 +113,7 @@ assert find_spec("duraagent.clients.web.__main__") is not None
 async def check():
     async with TestServer(duraagent.clients.web.create_app()) as host, ClientSession() as http:
         for path, content in [
-            ("/", "Service token"), ("/assets/app.js", "AbortController"),
+            ("/", "/assets/app.js"), ("/assets/app.js", "Service token"),
             ("/assets/style.css", "@media"),
         ]:
             async with http.get(host.make_url(path)) as response:
@@ -144,7 +144,7 @@ asyncio.run(check())
             assert process.poll() is None, process.communicate()
             try:
                 with urlopen(f"http://127.0.0.1:{port}/", timeout=1) as response:
-                    assert response.status == 200 and b"Service token" in response.read()
+                    assert response.status == 200 and b"/assets/app.js" in response.read()
                 break
             except URLError:
                 if time.monotonic() >= deadline:

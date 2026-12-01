@@ -17,3 +17,4 @@ dist/
 *.db-shm
 *.db-wal
 .local/copilot-example/
+packages/duraagent-clients-web/frontend/node_modules/
