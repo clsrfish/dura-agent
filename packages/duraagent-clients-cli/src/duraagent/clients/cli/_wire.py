@@ -36,9 +36,21 @@ MODEL_SCHEMA = object_schema(
     }
 )
 MODELS_SCHEMA = {"type": "array", "items": MODEL_SCHEMA}
+SESSION_SUMMARY_SCHEMA = object_schema(
+    {
+        "session_id": {"type": "string", "pattern": r"\S"},
+        "model": NULLABLE_TEXT,
+        "metadata": {"type": "object"},
+        "execution_state": {"enum": ["running", "waiting", "idle"]},
+        "waiting_call_count": {"type": "integer", "minimum": 0},
+        "pending_input_count": {"type": "integer", "minimum": 0},
+        "created_at": {"type": "string", "minLength": 1},
+        "updated_at": {"type": "string", "minLength": 1},
+    }
+)
 SESSIONS_SCHEMA = {
     "type": "array",
-    "items": object_schema({"session_id": {"type": "string", "pattern": r"\S"}}),
+    "items": SESSION_SUMMARY_SCHEMA,
     "uniqueItems": True,
 }
 HISTORY_ITEM_SCHEMA = object_schema(

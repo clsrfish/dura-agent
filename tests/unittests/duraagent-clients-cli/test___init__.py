@@ -28,6 +28,31 @@ from tests._support.cli_resources import snapshot as snapshot
             },
         ),
         (
+            [
+                "create",
+                "session",
+                "--model",
+                "github-copilot/openai/model",
+                "--metadata",
+                '{"tag":"v1"}',
+            ],
+            "create",
+            {
+                "session_id": "session",
+                "model": "github-copilot/openai/model",
+                "metadata": {"tag": "v1"},
+            },
+        ),
+        (
+            ["metadata", "session", '{"tag":"v2","old":null}', "--event-id", "evt-1"],
+            "update_metadata",
+            {
+                "session_id": "session",
+                "metadata": {"tag": "v2", "old": None},
+                "event_id": "evt-1",
+            },
+        ),
+        (
             ["send", "session", "message", "--input-id", "input"],
             "send",
             {"session_id": "session", "content": "message", "input_id": "input"},

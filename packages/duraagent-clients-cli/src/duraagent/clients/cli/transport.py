@@ -6,7 +6,7 @@ from typing import NoReturn, Protocol, Unpack, cast, get_args
 from urllib.parse import quote
 
 from aiohttp import ClientSession, ClientTimeout, TraceConfig, WSMessage, WSMsgType
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, ValidationError
 from yarl import URL
 
 from duraagent.services.protocol import (
@@ -18,9 +18,9 @@ from duraagent.services.protocol import (
     Outcome,
     RequestError,
     RequestErrorCode,
-    SessionIdentity,
     SessionOverrides,
     SessionResource,
+    SessionSummary,
 )
 
 from ._wire import (
@@ -30,6 +30,7 @@ from ._wire import (
     INPUT_RECEIPT_SCHEMA,
     MODELS_SCHEMA,
     SESSION_SCHEMA,
+    SESSION_SUMMARY_SCHEMA,
     SESSIONS_SCHEMA,
     load_json,
 )
@@ -40,7 +41,7 @@ class Connection(Protocol):
 
     async def models(self) -> list[ModelResource]: ...
 
-    async def sessions(self) -> list[SessionIdentity]: ...
+    async def sessions(self) -> list[SessionSummary]: ...
 
     async def create(
         self,
@@ -49,6 +50,14 @@ class Connection(Protocol):
         model: str,
         **overrides: Unpack[SessionOverrides],
     ) -> SessionResource: ...
+
+    async def update_metadata(
+        self,
+        *,
+        session_id: str,
+        metadata: dict[str, Json],
+        event_id: str | None = None,
+    ) -> SessionSummary: ...
 
     async def send(
         self,
@@ -126,11 +135,14 @@ class HttpConnection:
             await self._request("GET", self._runtime_url + "/models", schema=MODELS_SCHEMA),
         )
 
-    async def sessions(self) -> list[SessionIdentity]:
-        return cast(
-            list[SessionIdentity],
+    async def sessions(self) -> list[SessionSummary]:
+        result = cast(
+            list[SessionSummary],
             await self._request("GET", self._root, schema=SESSIONS_SCHEMA),
         )
+        if len({item["session_id"] for item in result}) != len(result):
+            raise ValidationError("Session directory contains duplicate session_id entries")
+        return result
 
     async def _request(self, method: str, url: str, *, body=None, schema=SESSION_SCHEMA):
         async with (
@@ -226,6 +238,26 @@ class HttpConnection:
                     "model": model,
                     **overrides,
                 },
+            ),
+        )
+
+    async def update_metadata(
+        self,
+        *,
+        session_id: str,
+        metadata: dict[str, Json],
+        event_id: str | None = None,
+    ) -> SessionSummary:
+        body: dict[str, Json] = {"metadata": metadata}
+        if event_id is not None:
+            body["event_id"] = event_id
+        return cast(
+            SessionSummary,
+            await self._request(
+                "PATCH",
+                self.session_url(session_id) + "/metadata",
+                body=body,
+                schema=SESSION_SUMMARY_SCHEMA,
             ),
         )
 

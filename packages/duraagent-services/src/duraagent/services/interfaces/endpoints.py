@@ -62,8 +62,13 @@ _REQUEST_SCHEMAS = {
                 "type": "object",
                 "additionalProperties": {"type": "object"},
             },
+            "metadata": {"type": "object"},
         },
         ["session_id", "model"],
+    ),
+    "update_metadata": _object(
+        {"metadata": {"type": "object"}, "event_id": _NULLABLE_TEXT},
+        ["metadata"],
     ),
     "send": _object({"content": _TEXT, "input_id": _NULLABLE_TEXT}, ["content"]),
     "resume": _object({"input_id": _NULLABLE_TEXT}, []),
@@ -93,6 +98,7 @@ class Endpoints:
             web.get(PREFIX, self.operate, name="sessions"),
             web.post(PREFIX, self.operate, name="create"),
             web.get(PREFIX + "/{session_id}", self.operate, name="status"),
+            web.patch(PREFIX + "/{session_id}/metadata", self.operate, name="update_metadata"),
             web.get(PREFIX + "/{session_id}/history", self.operate, name="history"),
             web.post(PREFIX + "/{session_id}/messages", self.operate, name="send"),
             web.post(PREFIX + "/{session_id}/continuations", self.operate, name="resume"),
@@ -117,7 +123,7 @@ class Endpoints:
         if operation is None:
             raise RuntimeError("Operation route has no name")
         arguments = {key: value for key, value in request.match_info.items() if key != "runtime"}
-        if request.method == "POST":
+        if request.method in {"POST", "PATCH"}:
             if request.content_type != "application/json":
                 raise RequestError(code="invalid_request", message="Expected application/json")
             try:

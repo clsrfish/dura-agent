@@ -5,6 +5,7 @@ from typing import Literal, NotRequired, TypedDict
 type Json = bool | int | float | str | list[Json] | dict[str, Json] | None
 type Outcome = Literal["succeeded", "failed"]
 type EphemeralKind = Literal["model_delta", "tool_progress"]
+type SessionExecutionState = Literal["running", "waiting", "idle"]
 type RequestErrorCode = Literal[
     "unauthorized",
     "runtime_not_found",
@@ -44,10 +45,16 @@ class SessionOverrides(TypedDict, total=False):
     max_operations_per_run: int
     tools: list[str] | None
     extension_config: dict[str, dict[str, Json]]
+    metadata: dict[str, Json]
 
 
 class CreateSessionInput(SessionInput, SessionOverrides):
     model: str
+
+
+class UpdateSessionMetadataInput(SessionInput):
+    metadata: dict[str, Json]
+    event_id: NotRequired[str | None]
 
 
 class SendMessageInput(SessionInput):
@@ -116,6 +123,17 @@ class InputReceipt(TypedDict):
 
 class SessionIdentity(TypedDict):
     session_id: str
+
+
+class SessionSummary(TypedDict):
+    session_id: str
+    model: str | None
+    metadata: dict[str, Json]
+    execution_state: SessionExecutionState
+    waiting_call_count: int
+    pending_input_count: int
+    created_at: str
+    updated_at: str
 
 
 class SessionResource(TypedDict):
