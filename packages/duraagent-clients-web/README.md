@@ -34,8 +34,23 @@ set `DURA_WEB_TEST_BROWSER_CHANNEL=chrome`. Set
 `DURA_WEB_TEST_ARTIFACTS=/absolute/output/path` to retain browser screenshots.
 These tests use deterministic providers, not live model requests.
 
+## Frontend development
+
+The browser SPA source lives under [`frontend/`](frontend/) (Vite + React +
+TypeScript + Tailwind CSS) and compiles static assets into
+`src/duraagent/clients/web/static/`. End users and Python wheel builds require
+no Node.js toolchain.
+
+```bash
+cd packages/duraagent-clients-web/frontend
+npm install
+npm run typecheck
+npm run build
+```
+
 ## Further reading
 
+- [Frontend SPA source](frontend/)
 - [Browser and local host source](src/duraagent/clients/web/)
 - [Web behavior specification](../../docs/ubiquitous-language.md#local-web-client)
 - [Installed-product acceptance](../../tests/acceptance/system/test_recovery.py)

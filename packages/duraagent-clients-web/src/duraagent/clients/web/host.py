@@ -29,10 +29,14 @@ MAX_FRAME_BYTES = 1024 * 1024
 STREAM_DEADLINE = 5
 _HTTP = web.AppKey("http", ClientSession)
 _STREAM_HTTP = web.AppKey("stream_http", ClientSession)
-_ASSETS = {
-    "": ("index.html", "text/html"),
-    "app.js": ("app.js", "text/javascript"),
-    "style.css": ("style.css", "text/css"),
+_CONTENT_TYPES = {
+    ".js": "text/javascript",
+    ".css": "text/css",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".woff2": "font/woff2",
+    ".json": "application/json",
 }
 _OPERATIONS = {
     "runtimes": ("GET", ()),
@@ -41,6 +45,7 @@ _OPERATIONS = {
     "session": ("GET", ("runtime", "session")),
     "history": ("GET", ("runtime", "session")),
     "create": ("POST", ("runtime",)),
+    "metadata": ("PATCH", ("runtime", "session")),
     "send": ("POST", ("runtime", "session")),
     "resume": ("POST", ("runtime", "session")),
     "external-event": ("POST", ("runtime", "session")),
@@ -83,8 +88,10 @@ def _validate_write_body(body: str, operation: str) -> None:
                 "max_operations_per_run",
                 "tools",
                 "extension_config",
+                "metadata",
             },
         ),
+        "metadata": ({"metadata"}, {"event_id"}),
         "send": ({"content"}, {"input_id"}),
         "resume": (set(), {"input_id"}),
         "external-event": (
@@ -97,6 +104,8 @@ def _validate_write_body(body: str, operation: str) -> None:
     for key, item in value.items():
         if key == "value":
             valid = True
+        elif key == "metadata":
+            valid = isinstance(item, dict)
         elif key == "extension_config":
             valid = isinstance(item, dict) and all(
                 isinstance(config, dict) for config in item.values()
@@ -180,12 +189,24 @@ def create_app(service_url: str = "http://127.0.0.1:8765") -> web.Application:
         return response
 
     async def assets(request: web.Request) -> web.Response:
-        asset = _ASSETS.get(request.match_info.get("asset", ""))
-        if asset is None or request.query:
+        if request.query:
             raise web.HTTPNotFound()
-        name, content_type = asset
-        content = files("duraagent.clients.web").joinpath("static", name).read_bytes()
-        return web.Response(body=content, content_type=content_type)
+        name = request.match_info.get("asset", "")
+        static_root = files("duraagent.clients.web").joinpath("static")
+        if name == "":
+            content = static_root.joinpath("index.html").read_bytes()
+            return web.Response(body=content, content_type="text/html")
+        if "/" in name or "\\" in name or name in {".", ".."}:
+            raise web.HTTPNotFound()
+        suffix = "." + name.rsplit(".", 1)[-1].lower() if "." in name else ""
+        content_type = _CONTENT_TYPES.get(suffix)
+        if content_type is None:
+            raise web.HTTPNotFound()
+        assets_dir = static_root.joinpath("assets")
+        target = assets_dir.joinpath(name)
+        if not target.is_file():
+            raise web.HTTPNotFound()
+        return web.Response(body=target.read_bytes(), content_type=content_type)
 
     async def proxy(request: web.Request) -> web.Response:
         operation = request.match_info["operation"]
@@ -202,7 +223,7 @@ def create_app(service_url: str = "http://127.0.0.1:8765") -> web.Application:
         if not authorization.startswith("Bearer ") or not authorization[7:].strip():
             return _error(401, "unauthorized", "Enter a Service token to connect")
         body = None
-        if method == "POST":
+        if method in {"POST", "PATCH"}:
             if request.content_type != "application/json":
                 return _error(415, "invalid_request", "Expected application/json")
             if request.headers.get("Content-Encoding", "identity") != "identity":
@@ -222,6 +243,7 @@ def create_app(service_url: str = "http://127.0.0.1:8765") -> web.Application:
             path += f"/calls/{_component(request.query['call'])}/receipts"
         path += {
             "history": "/history",
+            "metadata": "/metadata",
             "send": "/messages",
             "resume": "/continuations",
             "external-event": "/events/external",

@@ -825,3 +825,30 @@ async def test_external_event_proxy_validates_and_forwards_to_service():
             async with http.post(url, json=bad_body, headers=HEADERS) as response:
                 assert response.status == 400
                 assert (await response.json())["error"]["code"] == "invalid_request"
+
+
+async def test_metadata_proxy_validates_and_forwards_to_service():
+    received = []
+
+    async def upstream(request):
+        received.append((request.method, request.raw_path, await request.json()))
+        return web.json_response({"session_id": "s1", "metadata": {"title": "Renamed"}})
+
+    service = web.Application()
+    service.router.add_patch("/v1/runtimes/main/sessions/s1/metadata", upstream)
+    async with (
+        TestServer(service) as target,
+        TestServer(create_app(str(target.make_url("/")))) as host,
+        ClientSession() as http,
+    ):
+        url = host.make_url("/api/metadata?runtime=main&session=s1")
+        payload = {"metadata": {"title": "Renamed"}}
+        async with http.patch(url, json=payload, headers=HEADERS) as response:
+            assert response.status == 200
+            assert await response.json() == {"session_id": "s1", "metadata": {"title": "Renamed"}}
+        assert received == [("PATCH", "/v1/runtimes/main/sessions/s1/metadata", payload)]
+
+        for bad_body in ({}, {"metadata": "not-an-object"}, {"metadata": {}, "extra": 1}):
+            async with http.patch(url, json=bad_body, headers=HEADERS) as response:
+                assert response.status == 400
+                assert (await response.json())["error"]["code"] == "invalid_request"

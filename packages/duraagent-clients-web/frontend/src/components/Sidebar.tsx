@@ -1,0 +1,382 @@
+import { ChevronDown, ChevronRight, Plus, Radio, X } from "lucide-react";
+import { type FormEvent, useState } from "react";
+import { formatRequestDescriptor } from "../api/client";
+import type { SessionExecutionState, StreamState } from "../api/types";
+import type { WebClientStore, WebClientViewState } from "../state/WebClientStore";
+
+interface SidebarProps {
+  state: WebClientViewState;
+  store: WebClientStore;
+  open: boolean;
+  onCloseMobile: () => void;
+}
+
+const STREAM_BADGE: Record<StreamState, string> = {
+  stopped: "bg-neutral-100 text-neutral-600 border-neutral-200",
+  connecting: "bg-amber-50 text-amber-800 border-amber-200",
+  reconnecting: "bg-amber-50 text-amber-800 border-amber-200",
+  live: "bg-emerald-50 text-emerald-800 border-emerald-200",
+  error: "bg-red-50 text-red-800 border-red-200",
+};
+
+const EXEC_STATE_STYLE: Record<SessionExecutionState, string> = {
+  running: "bg-emerald-50 text-emerald-700",
+  waiting: "bg-amber-50 text-amber-700",
+  idle: "bg-neutral-100 text-neutral-600",
+};
+
+export function Sidebar({ state, store, open, onCloseMobile }: SidebarProps) {
+  const [createExpanded, setCreateExpanded] = useState(true);
+
+  const creation = state.creation;
+  const createLocked = Boolean(creation?.attempt && creation.attempt.state !== "accepted");
+  const modelIdx =
+    creation && creation.model !== null ? creation.models.indexOf(creation.model) : -1;
+  const createAttempt = creation?.attempt ?? null;
+  const createAttemptState = createAttempt?.uncertain
+    ? "unknown"
+    : createAttempt?.state ?? "";
+  const showCreateRetry = Boolean(
+    createAttempt && (createAttempt.state === "unknown" || createAttempt.state === "rejected"),
+  );
+
+  const handleCreateSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    store.submitCreation();
+  };
+
+  return (
+    <>
+      {/* Mobile backdrop */}
+      {open && (
+        <div
+          onClick={onCloseMobile}
+          aria-hidden="true"
+          className="fixed inset-0 z-30 bg-black/25 backdrop-blur-[1px] min-[901px]:hidden"
+        />
+      )}
+
+      <aside
+        aria-label="Resource selection"
+        className={`flex flex-col border-r border-neutral-200 bg-neutral-50/95 transition-transform duration-200 ease-out
+          fixed inset-y-0 left-0 z-40 w-[85vw] max-w-xs
+          min-[901px]:static min-[901px]:z-auto min-[901px]:w-72 min-[901px]:max-w-none min-[901px]:shrink-0
+          ${open ? "translate-x-0" : "-translate-x-full min-[901px]:hidden"}`}
+      >
+        <div className="flex items-center justify-between border-b border-neutral-200 px-3 py-2 min-[901px]:hidden">
+          <span className="text-xs font-semibold uppercase tracking-wider text-neutral-500">
+            Workspace
+          </span>
+          <button
+            type="button"
+            onClick={onCloseMobile}
+            aria-label="Close sidebar"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-neutral-500 hover:bg-neutral-200/70 hover:text-neutral-900"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="flex-1 space-y-4 overflow-y-auto p-3">
+          {/* Sessions list */}
+          <section aria-label="Sessions" className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-[11px] font-semibold uppercase tracking-wider text-neutral-500">
+                Sessions
+              </h2>
+              {state.sessions.length > 0 && (
+                <span className="text-[11px] text-neutral-400">{state.sessions.length}</span>
+              )}
+            </div>
+            {state.sessions.length === 0 ? (
+              <p className="rounded-md border border-dashed border-neutral-200 px-2.5 py-2 text-xs text-neutral-500">
+                {state.runtimeId === null
+                  ? "Select a Runtime to list Sessions."
+                  : "No saved Sessions yet."}
+              </p>
+            ) : (
+              <ul className="space-y-1">
+                {state.sessions.map((item) => {
+                  const selected = item.session_id === state.sessionId;
+                  return (
+                    <li key={item.session_id}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          store.selectSession(item.session_id);
+                          onCloseMobile();
+                        }}
+                        className={`flex w-full items-start justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
+                          selected
+                            ? "bg-neutral-900 text-white"
+                            : "text-neutral-700 hover:bg-neutral-200/60"
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            {item.needs_attention && (
+                              <span
+                                className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500"
+                                title="Needs attention"
+                              />
+                            )}
+                            <span className="truncate font-medium">{item.session_id}</span>
+                          </div>
+                          {item.model && (
+                            <p
+                              className={`truncate text-[11px] ${
+                                selected ? "text-neutral-300" : "text-neutral-400"
+                              }`}
+                            >
+                              {item.model}
+                            </p>
+                          )}
+                        </div>
+                        {item.execution_state && (
+                          <span
+                            className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                              selected
+                                ? "bg-white/15 text-neutral-100"
+                                : EXEC_STATE_STYLE[item.execution_state]
+                            }`}
+                          >
+                            {item.execution_state}
+                          </span>
+                        )}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+
+          {/* Observation stream controls */}
+          <section
+            aria-label="Live observation"
+            className="space-y-2 rounded-lg border border-neutral-200 bg-white p-2.5"
+          >
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-neutral-500">
+              <Radio className="h-3 w-3" />
+              Observation
+            </div>
+            <p
+              id="stream-status"
+              aria-live="polite"
+              data-state={state.streamState}
+              className={`rounded-md border px-2 py-1.5 text-[11px] leading-relaxed break-words ${STREAM_BADGE[state.streamState]}`}
+            >
+              {`${state.streamState}: ${state.streamMessage}`}
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                id="reconnect"
+                type="button"
+                disabled={!state.canReconnect}
+                onClick={() => store.reconnectObservation()}
+                className="flex-1 rounded-md border border-neutral-200 bg-white px-2 py-1 text-[11px] font-medium text-neutral-700 hover:bg-neutral-50 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Reconnect observation
+              </button>
+              <button
+                id="stop-stream"
+                type="button"
+                disabled={!state.canStopStream}
+                onClick={() => store.stopObservation()}
+                className="flex-1 rounded-md border border-neutral-200 bg-white px-2 py-1 text-[11px] font-medium text-neutral-700 hover:bg-neutral-50 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Stop observation
+              </button>
+            </div>
+          </section>
+
+          {/* Create Session panel */}
+          <section
+            id="create-panel"
+            hidden={!state.connected || state.runtimeId === null}
+            aria-label="Create Session"
+            className="rounded-lg border border-neutral-200 bg-white"
+          >
+            <button
+              type="button"
+              onClick={() => setCreateExpanded((prev) => !prev)}
+              className="flex w-full items-center justify-between px-2.5 py-2 text-left text-xs font-semibold text-neutral-800 hover:bg-neutral-50"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Plus className="h-3.5 w-3.5 text-neutral-500" />
+                New Session
+              </span>
+              {createExpanded ? (
+                <ChevronDown className="h-3.5 w-3.5 text-neutral-400" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5 text-neutral-400" />
+              )}
+            </button>
+
+            {createExpanded && (
+              <div className="space-y-2.5 border-t border-neutral-100 p-2.5">
+                <p id="model-status" aria-live="polite" className="text-[11px] text-neutral-500">
+                  {creation?.modelMessage ?? ""}
+                </p>
+                <form id="create-form" onSubmit={handleCreateSubmit} className="space-y-2">
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="new-session"
+                      className="block text-[11px] font-medium text-neutral-700"
+                    >
+                      New Session ID
+                    </label>
+                    <input
+                      id="new-session"
+                      required
+                      disabled={createLocked}
+                      value={creation?.session_id ?? ""}
+                      onChange={(e) => store.setCreationField("session_id", e.target.value)}
+                      className="h-8 w-full rounded-md border border-neutral-200 bg-neutral-50 px-2 text-xs text-neutral-900 focus:border-neutral-400 focus:bg-white focus:outline-none disabled:opacity-50"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="model"
+                      className="block text-[11px] font-medium text-neutral-700"
+                    >
+                      Model
+                    </label>
+                    <select
+                      id="model"
+                      required
+                      disabled={createLocked || !creation || creation.models.length === 0}
+                      value={modelIdx >= 0 ? String(modelIdx) : ""}
+                      onChange={(e) => {
+                        const chosen = creation?.models[Number(e.target.value)];
+                        if (chosen !== undefined) store.setCreationModel(chosen);
+                      }}
+                      className="h-8 w-full rounded-md border border-neutral-200 bg-neutral-50 px-2 text-xs text-neutral-900 focus:border-neutral-400 focus:bg-white focus:outline-none disabled:opacity-50"
+                    >
+                      <option value="" disabled>
+                        Select a model
+                      </option>
+                      {(creation?.models ?? []).map((name, index) => (
+                        <option key={name} value={String(index)}>
+                          {name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="system-prompt"
+                      className="block text-[11px] font-medium text-neutral-700"
+                    >
+                      System prompt
+                    </label>
+                    <textarea
+                      id="system-prompt"
+                      rows={2}
+                      disabled={createLocked}
+                      value={creation?.system_prompt ?? ""}
+                      onChange={(e) => store.setCreationField("system_prompt", e.target.value)}
+                      className="w-full rounded-md border border-neutral-200 bg-neutral-50 px-2 py-1.5 text-xs text-neutral-900 focus:border-neutral-400 focus:bg-white focus:outline-none disabled:opacity-50"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="reasoning"
+                      className="block text-[11px] font-medium text-neutral-700"
+                    >
+                      Reasoning effort (optional)
+                    </label>
+                    <input
+                      id="reasoning"
+                      disabled={createLocked}
+                      value={creation?.reasoning_effort ?? ""}
+                      onChange={(e) => store.setCreationField("reasoning_effort", e.target.value)}
+                      className="h-8 w-full rounded-md border border-neutral-200 bg-neutral-50 px-2 text-xs text-neutral-900 focus:border-neutral-400 focus:bg-white focus:outline-none disabled:opacity-50"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="configuration-overrides"
+                      className="block text-[11px] font-medium text-neutral-700"
+                    >
+                      Configuration overrides (JSON)
+                    </label>
+                    <textarea
+                      id="configuration-overrides"
+                      rows={3}
+                      spellCheck={false}
+                      disabled={createLocked}
+                      value={creation?.configuration ?? ""}
+                      onChange={(e) => store.setCreationField("configuration", e.target.value)}
+                      className="font-mono-code w-full rounded-md border border-neutral-200 bg-neutral-50 px-2 py-1.5 text-[11px] text-neutral-900 focus:border-neutral-400 focus:bg-white focus:outline-none disabled:opacity-50"
+                    />
+                  </div>
+
+                  <button
+                    id="create"
+                    type="submit"
+                    disabled={
+                      createLocked ||
+                      !creation ||
+                      !creation.model ||
+                      !creation.models.includes(creation.model)
+                    }
+                    className="h-8 w-full rounded-md bg-neutral-900 px-3 text-xs font-medium text-white hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    Create Session
+                  </button>
+                </form>
+
+                <p
+                  id="create-status"
+                  aria-live="polite"
+                  data-state={createAttemptState}
+                  className="text-[11px] leading-relaxed break-words text-neutral-600 empty:hidden"
+                >
+                  {state.createValidationError || createAttempt?.message || ""}
+                </p>
+
+                <pre
+                  id="create-payload"
+                  hidden={!createAttempt}
+                  className="font-mono-code max-h-36 overflow-auto rounded-md border border-neutral-200 bg-neutral-50 p-2 text-[10px] text-neutral-700"
+                >
+                  {createAttempt ? formatRequestDescriptor(createAttempt.request) : ""}
+                </pre>
+
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    id="retry-create"
+                    type="button"
+                    hidden={!showCreateRetry}
+                    onClick={() => store.retryWrite("create")}
+                    className="rounded-md bg-neutral-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-neutral-800"
+                  >
+                    Retry original creation
+                  </button>
+                  <button
+                    id="edit-create"
+                    type="button"
+                    hidden={!showCreateRetry}
+                    onClick={() => store.editWrite("create")}
+                    className="rounded-md border border-neutral-200 bg-white px-2.5 py-1 text-[11px] font-medium text-neutral-700 hover:bg-neutral-50"
+                  >
+                    Edit creation
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
+
+          <p className="px-1 text-[11px] leading-relaxed text-neutral-400">
+            Token stays in page memory only. Reloading clears token, drafts and retry details.
+          </p>
+        </div>
+      </aside>
+    </>
+  );
+}
