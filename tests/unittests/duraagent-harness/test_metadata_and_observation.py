@@ -86,12 +86,16 @@ def test_session_summary_and_runtime_notification_validation_and_hub():
         activation_state="idle",
         waiting_call_count=1,
         pending_input_count=0,
+        last_wake_source="external:webhook/pr.opened",
+        needs_attention=True,
         history_version=4,
         created_at=now,
         updated_at=now,
     )
     raw_meta["nested"].append(3)
     assert summary.metadata == {"nested": [1, 2]}
+    assert summary.last_wake_source == "external:webhook/pr.opened"
+    assert summary.needs_attention is True
 
     with pytest.raises(ValueError):
         SessionSummary(
@@ -104,6 +108,20 @@ def test_session_summary_and_runtime_notification_validation_and_hub():
         SessionSummary(
             session_id="s1",
             waiting_call_count=-1,
+            created_at=now,
+            updated_at=now,
+        )
+    with pytest.raises(ValueError):
+        SessionSummary(
+            session_id="s1",
+            last_wake_source="   ",
+            created_at=now,
+            updated_at=now,
+        )
+    with pytest.raises(ValueError):
+        SessionSummary(
+            session_id="s1",
+            needs_attention="yes",  # type: ignore[arg-type]
             created_at=now,
             updated_at=now,
         )

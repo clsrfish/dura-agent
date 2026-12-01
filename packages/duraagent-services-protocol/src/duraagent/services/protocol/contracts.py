@@ -75,6 +75,15 @@ class SubmitEventInput(SessionInput):
     event: dict[str, Json]
 
 
+class SubmitExternalEventInput(SessionInput):
+    source: str
+    name: str
+    value: Json
+    event_id: NotRequired[str | None]
+    causation_id: NotRequired[str | None]
+    correlation_id: NotRequired[str | None]
+
+
 class SubmitToolResultInput(SessionInput):
     call_id: str
     result: Json
@@ -137,6 +146,8 @@ class SessionSummary(TypedDict):
     execution_state: SessionExecutionState
     waiting_call_count: int
     pending_input_count: int
+    last_wake_source: str | None
+    needs_attention: bool
     created_at: str
     updated_at: str
 

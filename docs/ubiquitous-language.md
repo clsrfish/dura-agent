@@ -1143,10 +1143,11 @@ deterministically to equivalent `Session` state (`SES-004`).
 Runtime provides client-agnostic `SessionSummary` inspection (`summarize_session`,
 `list_session_summaries`) across persisted Sessions from consistent storage
 snapshots (`RUN-009`), without requiring N+1 per-Session store round-trips,
-execution ownership, or execution binding compatibility checks. Each
-`SessionSummary` reports Session identity, configured model selector, current
+execution ownership, or execution binding compatibility checks. Each `SessionSummary` reports Session identity, configured model selector, current
 metadata, derived execution state (`running`, `waiting`, `idle`), local
-activation state, waiting call count, pending input count, history version, and
+activation state, waiting call count, pending input count, latest wake-up source
+(`user`, `external:<source>/<name>`, `subagent`, or `None`), whether the Session
+needs external attention (`needs_attention`), history version, and
 creation/update timestamps.
 
 Runtime provides best-effort, process-local live observation (`subscribe_runtime`)

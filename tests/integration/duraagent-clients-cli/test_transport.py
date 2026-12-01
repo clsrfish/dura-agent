@@ -149,6 +149,8 @@ _VALID_SUMMARY = {
     "execution_state": "idle",
     "waiting_call_count": 0,
     "pending_input_count": 0,
+    "last_wake_source": None,
+    "needs_attention": False,
     "created_at": "2026-01-01T00:00:00+00:00",
     "updated_at": "2026-01-01T00:00:00+00:00",
 }
@@ -224,6 +226,43 @@ async def test_update_metadata_round_trips_patch_and_validates_summary():
                 "PATCH",
                 "/v1/runtimes/main/sessions/session/metadata",
                 {"metadata": {"tag": "v2", "old": None}, "event_id": "evt-1"},
+            )
+        ]
+
+
+async def test_submit_external_event_round_trips_and_validates_receipt():
+    received = []
+
+    async def post_external(request):
+        received.append((request.method, request.raw_path, await request.json()))
+        return web.json_response({"session_id": "session", "event_id": "ext-1", "created": True})
+
+    app = web.Application()
+    app.router.add_post("/v1/runtimes/main/sessions/session/events/external", post_external)
+    async with TestServer(app) as server:
+        connection = HttpConnection(str(server.make_url("/")), runtime="main", token="test-token")
+        result = await connection.submit_external_event(
+            session_id="session",
+            source="email",
+            name="received",
+            value={"subject": "hi"},
+            event_id="ext-1",
+            causation_id="cause-1",
+            correlation_id="corr-1",
+        )
+        assert result == {"session_id": "session", "event_id": "ext-1", "created": True}
+        assert received == [
+            (
+                "POST",
+                "/v1/runtimes/main/sessions/session/events/external",
+                {
+                    "source": "email",
+                    "name": "received",
+                    "value": {"subject": "hi"},
+                    "event_id": "ext-1",
+                    "causation_id": "cause-1",
+                    "correlation_id": "corr-1",
+                },
             )
         ]
 

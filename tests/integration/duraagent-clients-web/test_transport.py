@@ -730,6 +730,8 @@ async def test_runtime_events_proxy_encodes_identity_forwards_frames_and_rejects
                 "execution_state": "idle",
                 "waiting_call_count": 0,
                 "pending_input_count": 0,
+                "last_wake_source": None,
+                "needs_attention": False,
                 "created_at": "2026-01-01T00:00:00+00:00",
                 "updated_at": "2026-01-01T00:00:00+00:00",
             },
@@ -783,3 +785,43 @@ async def test_runtime_events_proxy_encodes_identity_forwards_frames_and_rejects
             assert error.value.status == 400
         async with http.post(host.make_url("/api/runtime-events?runtime=main")) as response:
             assert response.status == 405
+
+
+async def test_external_event_proxy_validates_and_forwards_to_service():
+    received = []
+
+    async def upstream(request):
+        received.append((request.raw_path, await request.json()))
+        return web.json_response({"session_id": "s1", "event_id": "ext-1", "created": True})
+
+    service = web.Application()
+    service.router.add_post("/v1/runtimes/main/sessions/s1/events/external", upstream)
+    async with (
+        TestServer(service) as target,
+        TestServer(create_app(str(target.make_url("/")))) as host,
+        ClientSession() as http,
+    ):
+        url = host.make_url("/api/external-event?runtime=main&session=s1")
+        payload = {
+            "source": "webhook",
+            "name": "pr.opened",
+            "value": {"pr": 43},
+            "event_id": "ext-1",
+        }
+        async with http.post(url, json=payload, headers=HEADERS) as response:
+            assert response.status == 200
+            assert await response.json() == {
+                "session_id": "s1",
+                "event_id": "ext-1",
+                "created": True,
+            }
+        assert received == [("/v1/runtimes/main/sessions/s1/events/external", payload)]
+
+        for bad_body in (
+            {"source": "webhook", "name": "missing_value"},
+            {"source": 123, "name": "bad_source", "value": None},
+            {"source": "webhook", "name": "extra", "value": 1, "unknown": True},
+        ):
+            async with http.post(url, json=bad_body, headers=HEADERS) as response:
+                assert response.status == 400
+                assert (await response.json())["error"]["code"] == "invalid_request"

@@ -960,6 +960,8 @@ async def test_session_metadata_create_and_patch_round_trip_over_http(make_runti
         "execution_state",
         "waiting_call_count",
         "pending_input_count",
+        "last_wake_source",
+        "needs_attention",
         "created_at",
         "updated_at",
     }

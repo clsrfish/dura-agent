@@ -44,6 +44,8 @@ SESSION_SUMMARY_SCHEMA = object_schema(
         "execution_state": {"enum": ["running", "waiting", "idle"]},
         "waiting_call_count": {"type": "integer", "minimum": 0},
         "pending_input_count": {"type": "integer", "minimum": 0},
+        "last_wake_source": {"type": ["string", "null"], "pattern": r"\S"},
+        "needs_attention": {"type": "boolean"},
         "created_at": {"type": "string", "minLength": 1},
         "updated_at": {"type": "string", "minLength": 1},
     }

@@ -74,6 +74,17 @@ _REQUEST_SCHEMAS = {
     "send": _object({"content": _TEXT, "input_id": _NULLABLE_TEXT}, ["content"]),
     "resume": _object({"input_id": _NULLABLE_TEXT}, []),
     "submit_event": _object({"event": {"type": "object"}}),
+    "submit_external_event": _object(
+        {
+            "source": _TEXT,
+            "name": _TEXT,
+            "value": {},
+            "event_id": _NULLABLE_TEXT,
+            "causation_id": _NULLABLE_TEXT,
+            "correlation_id": _NULLABLE_TEXT,
+        },
+        ["source", "name", "value"],
+    ),
     "submit_tool_result": _object(
         {"outcome": {"enum": ["succeeded", "failed"]}, "result": {}}, ["result"]
     ),
@@ -105,6 +116,11 @@ class Endpoints:
             web.post(PREFIX + "/{session_id}/messages", self.operate, name="send"),
             web.post(PREFIX + "/{session_id}/continuations", self.operate, name="resume"),
             web.post(PREFIX + "/{session_id}/events", self.operate, name="submit_event"),
+            web.post(
+                PREFIX + "/{session_id}/events/external",
+                self.operate,
+                name="submit_external_event",
+            ),
             web.post(
                 PREFIX + "/{session_id}/calls/{call_id}/receipts",
                 self.operate,

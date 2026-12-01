@@ -27,6 +27,7 @@ from .contracts import (
     SessionResource,
     SessionSummary,
     SubmitEventInput,
+    SubmitExternalEventInput,
     SubmitToolResultInput,
     UpdateSessionMetadataInput,
 )
@@ -58,6 +59,7 @@ __all__ = [
     "SessionResource",
     "SessionSummary",
     "SubmitEventInput",
+    "SubmitExternalEventInput",
     "SubmitToolResultInput",
     "UpdateSessionMetadataInput",
 ]

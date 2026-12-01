@@ -746,7 +746,14 @@ class SqliteStore:
                 (session_id, item.event_id),
             ).fetchone()
             if existing is not None:
-                return Admission(created=False, item=decode_event(existing["data"]))
+                accepted = decode_event(existing["data"])
+                if (
+                    isinstance(item, ExternalInputEvent) or isinstance(accepted, ExternalInputEvent)
+                ) and (type(accepted) is not type(item) or not json_equal(accepted, item)):
+                    raise InputRejectedError(
+                        "Event identity is already occupied by a different input"
+                    )
+                return Admission(created=False, item=accepted)
             session = self._session(connection, session_id)
             try:
                 session.accept(item)

@@ -9,7 +9,9 @@ from datetime import timedelta
 import pytest
 
 from duraagent.harness.domain import (
+    ExternalInputEvent,
     ModelToolCall,
+    SessionChoices,
     SessionMetadataUpdatedEvent,
 )
 from duraagent.harness.extensions.api import (
@@ -278,3 +280,98 @@ async def test_session_summaries_and_live_runtime_notifications(
 
     snapshot = await store.read_snapshot(session_id="b-session")
     assert all(type(entry.event).__name__ != "RuntimeNotification" for entry in snapshot.history)
+
+
+@pytest.mark.requirement("RUN-015")
+async def test_session_summary_wake_source_and_attention_attribution(make_runtime, external_tool):
+    """Given user, external, subagent, and waiting states, summary attributes wake and attention."""
+    provider = MockModelProvider(
+        [
+            _response("from user"),
+            _response(
+                "",
+                tool_calls=(ModelToolCall(tool_call_id="ext-1", name="external", arguments={}),),
+            ),
+            _response("from external"),
+            _response("from subagent"),
+            _response(
+                "",
+                tool_calls=(ModelToolCall(tool_call_id="ext-2", name="external", arguments={}),),
+            ),
+        ]
+    )
+    runtime, _store = await make_runtime(provider, extensions=(external_tool,))
+    await runtime.create_session(session_id="s1")
+
+    initial = await runtime.summarize_session(session_id="s1")
+    assert initial.last_wake_source is None
+    assert initial.needs_attention is False
+
+    await runtime.start(idle_retention=60)
+    try:
+        # 1. User wake-up
+        await runtime.submit_message(session_id="s1", content="hello")
+        after_user = await _eventually(
+            lambda: runtime.summarize_session(session_id="s1"),
+            lambda s: s.execution_state == "idle" and s.last_wake_source == "user",
+        )
+        assert after_user.needs_attention is False
+
+        # 2. External event wake-up pausing on external tool -> needs_attention=True
+        await runtime.submit_event(
+            ExternalInputEvent(
+                session_id="s1",
+                source="email",
+                name="received",
+                value={"id": 1},
+            )
+        )
+        waiting = await _eventually(
+            lambda: runtime.summarize_session(session_id="s1"),
+            lambda s: s.execution_state == "waiting" and s.waiting_call_count == 1,
+        )
+        assert waiting.last_wake_source == "external:email/received"
+        assert waiting.needs_attention is True
+
+        # Submitting receipt clears needs_attention and settles to idle
+        session = await runtime.inspect(session_id="s1")
+        ext_call_id = next(cid for cid, call in session.calls.items() if not call.finished)
+        await runtime.submit_tool_result(session_id="s1", call_id=ext_call_id, result={"ok": True})
+        after_ext = await _eventually(
+            lambda: runtime.summarize_session(session_id="s1"),
+            lambda s: s.execution_state == "idle" and s.waiting_call_count == 0,
+        )
+        assert after_ext.last_wake_source == "external:email/received"
+        assert after_ext.needs_attention is False
+
+        # 3. Subagent event wake-up -> last_wake_source == "subagent"
+        await runtime.submit_event(
+            ExternalInputEvent(
+                session_id="s1",
+                source="builtin.subagents",
+                name="subagent.completed",
+                value={"child_session_id": "child-1", "status": "completed"},
+            )
+        )
+        after_subagent = await _eventually(
+            lambda: runtime.summarize_session(session_id="s1"),
+            lambda s: s.execution_state == "idle" and s.last_wake_source == "subagent",
+        )
+        assert after_subagent.needs_attention is False
+
+        # 4. Turn limit pause -> needs_attention=True even after metadata update
+        await runtime.create_session(
+            session_id="s-limit",
+            config=SessionChoices(model=MOCK_MODEL, max_operations_per_run=1),
+        )
+        await runtime.submit_message(session_id="s-limit", content="hit limit")
+        paused = await _eventually(
+            lambda: runtime.summarize_session(session_id="s-limit"),
+            lambda s: s.execution_state == "waiting" and s.needs_attention,
+        )
+        assert paused.last_wake_source == "user"
+        await runtime.update_session_metadata("s-limit", {"note": "still paused"})
+        still_paused = await runtime.summarize_session(session_id="s-limit")
+        assert still_paused.needs_attention is True
+    finally:
+        await runtime.close()

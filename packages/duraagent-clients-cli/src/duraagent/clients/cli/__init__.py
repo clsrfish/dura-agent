@@ -112,6 +112,17 @@ def parser() -> argparse.ArgumentParser:
         "result", type=_json_value, help='Tool result as JSON; inquiry uses {"answer": ...}'
     )
     receipt.add_argument("--outcome", default="succeeded", choices=("succeeded", "failed"))
+    external_event = commands.add_parser(
+        "external-event",
+        help="Durably admit a named external event into a Session's Agent Inbox",
+    )
+    external_event.add_argument("session")
+    external_event.add_argument("source", help="External event source identifier")
+    external_event.add_argument("name", help="External event name")
+    external_event.add_argument("value", type=_json_value, help="External event payload as JSON")
+    external_event.add_argument("--event-id", help="Stable identity for idempotent delivery")
+    external_event.add_argument("--causation-id", help="Optional causing Event identity")
+    external_event.add_argument("--correlation-id", help="Optional correlation identity")
     watch = commands.add_parser(
         "watch", help="Stream live ephemeral progress and committed Events for a Session"
     )
@@ -316,6 +327,16 @@ async def execute(args: argparse.Namespace, connection: Connection) -> int:
             call_id=args.call_id,
             outcome=args.outcome,
             result=args.result,
+        )
+    elif args.command == "external-event":
+        report = await connection.submit_external_event(
+            session_id=args.session,
+            source=args.source,
+            name=args.name,
+            value=args.value,
+            event_id=args.event_id,
+            causation_id=args.causation_id,
+            correlation_id=args.correlation_id,
         )
     else:
         raise RequestError(
