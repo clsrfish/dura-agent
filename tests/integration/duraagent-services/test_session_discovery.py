@@ -58,15 +58,26 @@ async def test_http_directory_uses_the_selected_store_not_runtime_residency(
     for session_id in ("z", "a/b", "A", "a", "\u4f1a\u8bdd"):
         await client(url).create(session_id=session_id, model="mock/vendor/model")
     await client(url, "other").create(session_id="other-only", model="mock/vendor/model")
-    expected = [{"session_id": value} for value in ("A", "a", "a/b", "z", "\u4f1a\u8bdd")]
-    assert await client(url).sessions() == expected
-    assert await client(url, "alias").sessions() == expected
-    assert await client(url, "other").sessions() == [{"session_id": "other-only"}]
+    expected_ids = ["A", "a", "a/b", "z", "\u4f1a\u8bdd"]
+    main_sessions = await client(url).sessions()
+    alias_sessions = await client(url, "alias").sessions()
+    other_sessions = await client(url, "other").sessions()
+    assert [item["session_id"] for item in main_sessions] == expected_ids
+    assert alias_sessions == main_sessions
+    assert [item["session_id"] for item in other_sessions] == ["other-only"]
+    assert all(
+        item["model"] == "mock/vendor/model"
+        and item["metadata"] == {}
+        and item["execution_state"] == "idle"
+        and item["waiting_call_count"] == 0
+        and item["pending_input_count"] == 0
+        for item in main_sessions
+    )
     async with (
         ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as http,
         http.get(url + "/v1/runtimes/main/sessions") as result,
     ):
-        assert result.status == 200 and await result.json() == expected
+        assert result.status == 200 and await result.json() == main_sessions
     assert (await alias.inspect_activation(session_id="z")).state == "absent"
 
 
@@ -120,7 +131,13 @@ async def test_reopened_directory_includes_idle_settled_and_external_waiting_wit
                 operation = AsyncMock(side_effect=AssertionError(f"Discovery must not call {name}"))
                 patch.setattr(target, name, operation)
                 forbidden.append(operation)
-        assert await client(url).sessions() == [{"session_id": identity} for identity in identities]
+        summaries = await client(url).sessions()
+        assert [item["session_id"] for item in summaries] == list(identities)
+        by_id = {item["session_id"]: item for item in summaries}
+        assert by_id["idle"]["execution_state"] == "idle"
+        assert by_id["settled"]["execution_state"] == "idle"
+        assert by_id["waiting"]["execution_state"] == "waiting"
+        assert by_id["waiting"]["waiting_call_count"] == 1
         for operation in forbidden:
             operation.assert_not_awaited()
     for identity in identities:
@@ -161,7 +178,7 @@ async def test_directory_authentication_precedes_runtime_lookup_and_storage(
     runtime, store = await make_runtime(MockModelProvider([]))
     url = await serve({"main": runtime})
     listing = AsyncMock(side_effect=AssertionError("Rejected requests must not read the store"))
-    monkeypatch.setattr(store, "list_sessions", listing)
+    monkeypatch.setattr(store, "read_snapshots", listing)
     for runtime_name in ("main", "missing"):
         with pytest.raises(RequestError) as denied:
             await client(url, runtime_name, token="wrong").sessions()
@@ -186,7 +203,7 @@ async def test_directory_storage_failures_are_logged_not_empty_results(
     runtime, store = await make_runtime(MockModelProvider([]))
     url = await serve({"main": runtime})
     monkeypatch.setattr(
-        store, "list_sessions", AsyncMock(side_effect=OSError("private storage diagnostic"))
+        store, "read_snapshots", AsyncMock(side_effect=OSError("private storage diagnostic"))
     )
     with pytest.raises(ServiceError, match="HTTP 500: Internal service failure"):
         await client(url).sessions()
@@ -218,7 +235,7 @@ async def test_standalone_cli_lists_selected_runtime_or_exits_with_an_error(
     url = await serve({"main": main, "selected": selected})
     if case == "failure":
         monkeypatch.setattr(
-            store, "list_sessions", AsyncMock(side_effect=OSError("private storage diagnostic"))
+            store, "read_snapshots", AsyncMock(side_effect=OSError("private storage diagnostic"))
         )
     process = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -242,9 +259,8 @@ async def test_standalone_cli_lists_selected_runtime_or_exits_with_an_error(
             await process.wait()
     if case in {"empty", "populated"}:
         assert process.returncode == 0 and error == b""
-        assert json.loads(output) == (
-            [] if case == "empty" else [{"session_id": "a"}, {"session_id": "z"}]
-        )
+        payload = json.loads(output)
+        assert [item["session_id"] for item in payload] == ([] if case == "empty" else ["a", "z"])
     else:
         assert process.returncode == 1 and output == b""
         expected = {

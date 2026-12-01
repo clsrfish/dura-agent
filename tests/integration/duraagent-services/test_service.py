@@ -931,3 +931,101 @@ async def test_real_cli_process_uses_service_without_loading_harness(make_runtim
             await process.wait()
     assert process.returncode == 0, error.decode()
     assert json.loads(output)["config"]["model"]["name"] == "mock/vendor/model"
+
+
+@pytest.mark.requirement("SVC-001", "SVC-002", "SVC-006")
+@pytest.mark.diagram("services/protocol/session-interaction.sequence:rest")
+async def test_session_metadata_create_and_patch_round_trip_over_http(make_runtime, serve):
+    """Given initial metadata and PATCH updates, merge durably with idempotency and error codes."""
+    runtime, store = await make_runtime(MockModelProvider([]))
+    url = await serve({"main": runtime})
+    connection = client(url)
+
+    created = await connection.create(
+        session_id="meta/session",
+        model="mock/vendor/model",
+        metadata={"parent_id": "root", "keep": 1, "drop": "old"},
+    )
+    assert created["metadata"] == {"parent_id": "root", "keep": 1, "drop": "old"}
+
+    updated = await connection.update_metadata(
+        session_id="meta/session",
+        metadata={"drop": None, "tag": "v2"},
+        event_id="patch-1",
+    )
+    assert set(updated) == {
+        "session_id",
+        "model",
+        "metadata",
+        "execution_state",
+        "waiting_call_count",
+        "pending_input_count",
+        "created_at",
+        "updated_at",
+    }
+    assert updated["session_id"] == "meta/session"
+    assert updated["model"] == "mock/vendor/model"
+    assert updated["metadata"] == {"parent_id": "root", "keep": 1, "tag": "v2"}
+    assert updated["execution_state"] == "idle"
+    assert updated["waiting_call_count"] == 0
+    assert updated["pending_input_count"] == 0
+
+    history_len = len(await store.read_history(session_id="meta/session"))
+    assert history_len == 2
+
+    # Idempotent retry with the same event_id does not append another event
+    replayed = await connection.update_metadata(
+        session_id="meta/session",
+        metadata={"drop": None, "tag": "v2"},
+        event_id="patch-1",
+    )
+    assert replayed == updated
+    assert len(await store.read_history(session_id="meta/session")) == history_len
+
+    # Reusing the same event_id with a different metadata payload returns 400 invalid_request
+    with pytest.raises(RequestError) as conflicting:
+        await connection.update_metadata(
+            session_id="meta/session",
+            metadata={"drop": None, "tag": "different"},
+            event_id="patch-1",
+        )
+    assert conflicting.value.code == "invalid_request"
+    assert len(await store.read_history(session_id="meta/session")) == history_len
+
+    # Listed summary reflects updated metadata
+    summaries = await connection.sessions()
+    assert summaries == [updated]
+
+    # Unknown session returns 404 session_not_found
+    with pytest.raises(RequestError) as missing:
+        await connection.update_metadata(session_id="missing", metadata={"a": 1})
+    assert missing.value.code == "session_not_found"
+
+    # Invalid HTTP PATCH payloads return 400 invalid_request
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    patch_url = f"{url}/v1/runtimes/main/sessions/meta%2Fsession/metadata"
+    async with ClientSession(headers=headers) as http:
+        for body, content_type in (
+            ("{not-json", "application/json"),
+            (json.dumps({"metadata": ["not-an-object"]}), "application/json"),
+            (json.dumps({"metadata": {"a": 1}, "extra": True}), "application/json"),
+            (json.dumps({}), "application/json"),
+            (json.dumps({"metadata": {"a": 1}}), "text/plain"),
+        ):
+            async with http.patch(
+                patch_url,
+                data=body,
+                headers={"Content-Type": content_type},
+            ) as response:
+                assert response.status == 400
+                payload = await response.json()
+                assert payload["error"]["code"] == "invalid_request"
+
+        # Invalid initial metadata on POST create returns 400 invalid_request
+        async with http.post(
+            f"{url}/v1/runtimes/main/sessions",
+            json={"session_id": "bad-meta", "model": "mock/vendor/model", "metadata": [1, 2]},
+        ) as response:
+            assert response.status == 400
+            payload = await response.json()
+            assert payload["error"]["code"] == "invalid_request"

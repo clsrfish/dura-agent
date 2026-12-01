@@ -18,12 +18,15 @@ from .contracts import (
     ResumeSessionInput,
     SendMessageInput,
     SessionConfiguration,
+    SessionExecutionState,
     SessionIdentity,
     SessionInput,
     SessionOverrides,
     SessionResource,
+    SessionSummary,
     SubmitEventInput,
     SubmitToolResultInput,
+    UpdateSessionMetadataInput,
 )
 
 __all__ = [
@@ -44,10 +47,13 @@ __all__ = [
     "ResumeSessionInput",
     "SendMessageInput",
     "SessionConfiguration",
+    "SessionExecutionState",
     "SessionIdentity",
     "SessionInput",
     "SessionOverrides",
     "SessionResource",
+    "SessionSummary",
     "SubmitEventInput",
     "SubmitToolResultInput",
+    "UpdateSessionMetadataInput",
 ]

@@ -142,6 +142,18 @@ async def test_model_catalog_requires_complete_identity_resources(payload):
             await connection.models()
 
 
+_VALID_SUMMARY = {
+    "session_id": "session",
+    "model": "mock/vendor/model",
+    "metadata": {},
+    "execution_state": "idle",
+    "waiting_call_count": 0,
+    "pending_input_count": 0,
+    "created_at": "2026-01-01T00:00:00+00:00",
+    "updated_at": "2026-01-01T00:00:00+00:00",
+}
+
+
 @pytest.mark.parametrize(
     "payload",
     [
@@ -149,15 +161,19 @@ async def test_model_catalog_requires_complete_identity_resources(payload):
         {"sessions": []},
         ["session"],
         [{}],
-        [{"session_id": None}],
-        [{"session_id": 1}],
-        [{"session_id": ""}],
-        [{"session_id": " \n\t"}],
-        [{"session_id": "session", "state": "idle"}],
-        [{"session_id": "session"}, {"session_id": "session"}],
+        [{"session_id": "session"}],
+        [{**_VALID_SUMMARY, "session_id": None}],
+        [{**_VALID_SUMMARY, "session_id": 1}],
+        [{**_VALID_SUMMARY, "session_id": ""}],
+        [{**_VALID_SUMMARY, "session_id": " \n\t"}],
+        [{**_VALID_SUMMARY, "execution_state": "failed"}],
+        [{**_VALID_SUMMARY, "waiting_call_count": -1}],
+        [{**_VALID_SUMMARY, "pending_input_count": -1}],
+        [{**_VALID_SUMMARY, "state": "idle"}],
+        [_VALID_SUMMARY, _VALID_SUMMARY],
     ],
 )
-async def test_session_directory_requires_unique_identity_resources(payload):
+async def test_session_directory_requires_unique_summary_resources(payload):
     with pytest.raises(ValidationError):
         Draft202012Validator(SESSIONS_SCHEMA).validate(payload)
 
@@ -170,6 +186,46 @@ async def test_session_directory_requires_unique_identity_resources(payload):
         connection = HttpConnection(str(server.make_url("/")), runtime="main", token="test-token")
         with pytest.raises(ValidationError):
             await connection.sessions()
+
+
+async def test_session_directory_rejects_duplicate_session_ids_with_distinct_fields():
+    payload = [_VALID_SUMMARY, {**_VALID_SUMMARY, "waiting_call_count": 1}]
+
+    async def sessions(request):
+        return web.json_response(payload)
+
+    app = web.Application()
+    app.router.add_get("/v1/runtimes/main/sessions", sessions)
+    async with TestServer(app) as server:
+        connection = HttpConnection(str(server.make_url("/")), runtime="main", token="test-token")
+        with pytest.raises(ValidationError, match="duplicate session_id"):
+            await connection.sessions()
+
+
+async def test_update_metadata_round_trips_patch_and_validates_summary():
+    received = []
+
+    async def patch_metadata(request):
+        received.append((request.method, request.raw_path, await request.json()))
+        return web.json_response({**_VALID_SUMMARY, "metadata": {"tag": "v2"}})
+
+    app = web.Application()
+    app.router.add_patch("/v1/runtimes/main/sessions/session/metadata", patch_metadata)
+    async with TestServer(app) as server:
+        connection = HttpConnection(str(server.make_url("/")), runtime="main", token="test-token")
+        result = await connection.update_metadata(
+            session_id="session",
+            metadata={"tag": "v2", "old": None},
+            event_id="evt-1",
+        )
+        assert result["metadata"] == {"tag": "v2"}
+        assert received == [
+            (
+                "PATCH",
+                "/v1/runtimes/main/sessions/session/metadata",
+                {"metadata": {"tag": "v2", "old": None}, "event_id": "evt-1"},
+            )
+        ]
 
 
 async def test_live_subscription_handles_ephemeral_frames_without_advancing_cursor():

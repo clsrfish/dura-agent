@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import replace
 from functools import wraps
 from types import CoroutineType
@@ -17,7 +18,7 @@ from duraagent.harness.domain import (
     ToolResponse,
     UserInputEvent,
 )
-from duraagent.harness.domain._validation import nonblank
+from duraagent.harness.domain._validation import finite_json, nonblank
 from duraagent.harness.domain.events import Event, new_id
 from duraagent.harness.runtime import (
     EphemeralUpdate,
@@ -29,6 +30,7 @@ from duraagent.harness.runtime import (
     SessionConfigurationError,
     SessionNotFoundError,
 )
+from duraagent.harness.runtime import SessionSummary as HarnessSessionSummary
 from duraagent.services.protocol.contracts import (
     EphemeralUpdateItem,
     HistoryItem,
@@ -37,9 +39,9 @@ from duraagent.services.protocol.contracts import (
     ModelResource,
     Outcome,
     RequestError,
-    SessionIdentity,
     SessionOverrides,
     SessionResource,
+    SessionSummary,
 )
 
 
@@ -79,6 +81,19 @@ def _event(event: Event) -> dict[str, Json]:
     return value
 
 
+def _summary(summary: HarnessSessionSummary) -> SessionSummary:
+    return {
+        "session_id": summary.session_id,
+        "model": summary.model,
+        "metadata": deepcopy(summary.metadata),
+        "execution_state": summary.execution_state,
+        "waiting_call_count": summary.waiting_call_count,
+        "pending_input_count": summary.pending_input_count,
+        "created_at": summary.created_at.isoformat(),
+        "updated_at": summary.updated_at.isoformat(),
+    }
+
+
 class RuntimeEndpoint:
     """Expose a host-owned Runtime without exposing its objects to clients."""
 
@@ -86,10 +101,8 @@ class RuntimeEndpoint:
         self._runtime = runtime
 
     @_operation
-    async def sessions(self) -> list[SessionIdentity]:
-        return [
-            {"session_id": session_id} for session_id in await self._runtime.store.list_sessions()
-        ]
+    async def sessions(self) -> list[SessionSummary]:
+        return [_summary(summary) for summary in await self._runtime.list_session_summaries()]
 
     @_operation
     async def models(self) -> list[ModelResource]:
@@ -120,6 +133,10 @@ class RuntimeEndpoint:
                 overrides["extension_config"], dict
             ):
                 raise ValueError("Extension configuration must be a JSON object")
+            if "metadata" in overrides:
+                if not isinstance(overrides["metadata"], dict):
+                    raise ValueError("Session metadata must be a JSON object")
+                finite_json(overrides["metadata"])
             defaults = self._runtime.defaults
             choices = replace(
                 defaults,
@@ -140,11 +157,34 @@ class RuntimeEndpoint:
             )
         await self._runtime.create_session(
             session_id=session_id,
+            metadata=overrides.get("metadata"),
             config=choices,
             extension_config=overrides.get("extension_config"),
             exist_ok=False,
         )
         return await self._snapshot(session_id)
+
+    @_operation
+    async def update_metadata(
+        self,
+        *,
+        session_id: str,
+        metadata: dict[str, Json],
+        event_id: str | None = None,
+    ) -> SessionSummary:
+        with _request_values():
+            nonblank(session_id, "session_id")
+            if not isinstance(metadata, dict):
+                raise ValueError("Session metadata must be a JSON object")
+            finite_json(metadata)
+            if event_id is not None:
+                nonblank(event_id, "event_id")
+            await self._runtime.update_session_metadata(
+                session_id,
+                metadata,
+                event_id=event_id,
+            )
+        return _summary(await self._runtime.summarize_session(session_id=session_id))
 
     @_operation
     async def send(

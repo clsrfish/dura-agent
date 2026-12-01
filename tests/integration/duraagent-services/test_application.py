@@ -50,6 +50,7 @@ async def core(tmp_path, provider):
         ("resume", {}),
         ("status", {}),
         ("history", {}),
+        ("update_metadata", {"metadata": {"k": "v"}}),
         ("submit_tool_result", {"call_id": "call", "result": {}}),
     ],
 )
@@ -73,6 +74,11 @@ async def test_missing_session_has_one_protocol_code_on_every_operation(core, me
     [
         ("create", {"model": ""}),
         ("create", {"model": "mock/vendor/model", "system_prompt": 7}),
+        ("create", {"model": "mock/vendor/model", "metadata": ["not-an-object"]}),
+        ("create", {"model": "mock/vendor/model", "metadata": {"bad": float("nan")}}),
+        ("update_metadata", {"metadata": ["not-an-object"]}),
+        ("update_metadata", {"metadata": {"bad": float("inf")}}),
+        ("update_metadata", {"metadata": {"ok": 1}, "event_id": "   "}),
         ("send", {"content": 7}),
         ("send", {"content": "work", "input_id": ""}),
         ("resume", {"input_id": ""}),
@@ -100,11 +106,12 @@ async def test_invalid_request_values_are_rejected_before_storage(
     read.assert_not_called()
 
 
-@pytest.mark.parametrize("method", ["resume", "status", "history"])
+@pytest.mark.parametrize("method", ["resume", "status", "history", "update_metadata"])
 async def test_inspection_and_resume_validate_the_session_identifier(core, method):
     endpoint, _, _ = core
+    extra = {"metadata": {"k": "v"}} if method == "update_metadata" else {}
     with pytest.raises(RequestError) as caught:
-        await getattr(endpoint, method)(session_id=" ")
+        await getattr(endpoint, method)(session_id=" ", **extra)
     assert caught.value.code == "invalid_request"
 
 
@@ -356,3 +363,43 @@ async def test_runtime_endpoint_returns_detached_json_data(tmp_path):
     assert (await connection.history(session_id="session"))[0]["event"]
     assert len(provider.requests) == 1
     await runtime.close()
+
+
+async def test_create_with_metadata_and_update_metadata_are_durable_and_idempotent(core):
+    endpoint, _, store = core
+    created = await endpoint.create(
+        session_id="meta",
+        model="mock/vendor/model",
+        metadata={"keep": 1, "drop": "old", "nested": {"a": True}},
+    )
+    assert created["metadata"] == {"keep": 1, "drop": "old", "nested": {"a": True}}
+
+    updated = await endpoint.update_metadata(
+        session_id="meta",
+        metadata={"drop": None, "added": "new"},
+        event_id="meta-evt-1",
+    )
+    assert updated["session_id"] == "meta"
+    assert updated["model"] == "mock/vendor/model"
+    assert updated["metadata"] == {"keep": 1, "nested": {"a": True}, "added": "new"}
+    assert updated["execution_state"] == "idle"
+    assert updated["waiting_call_count"] == 0
+    assert updated["pending_input_count"] == 0
+    assert updated["created_at"] <= updated["updated_at"]
+    history_after_first = await store.read_history(session_id="meta")
+    assert len(history_after_first) == 2
+
+    # Idempotent replay with the same event_id does not append another event
+    replayed = await endpoint.update_metadata(
+        session_id="meta",
+        metadata={"drop": None, "added": "new"},
+        event_id="meta-evt-1",
+    )
+    assert replayed == updated
+    assert await store.read_history(session_id="meta") == history_after_first
+
+    # Returned summary metadata is detached from internal state
+    replayed["metadata"]["nested"] = "mutated"
+    listed = await endpoint.sessions()
+    assert len(listed) == 1
+    assert listed[0]["metadata"] == {"keep": 1, "nested": {"a": True}, "added": "new"}

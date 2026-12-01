@@ -117,7 +117,7 @@ async def test_browser_reports_auth_storage_failures_and_unavailable_service(
         await expect(page.locator("#token")).to_have_value("")
         await connect(page, address)
         await expect(page.get_by_role("status")).to_contain_text("Connected")
-        monkeypatch.setattr(store, "list_sessions", AsyncMock(side_effect=OSError("test failure")))
+        monkeypatch.setattr(store, "read_snapshots", AsyncMock(side_effect=OSError("test failure")))
         await page.get_by_label("Runtime", exact=True).select_option(label="main")
         await expect(page.get_by_role("status")).to_have_attribute("data-state", "unavailable")
         await expect(page.get_by_role("status")).to_contain_text("Internal service failure")
@@ -314,7 +314,7 @@ async def test_runtime_directory_races_and_old_failures_cannot_clear_a_new_conne
         completed.set()
         raise OSError("old directory failed")
 
-    monkeypatch.setattr(store, "list_sessions", delayed_directory)
+    monkeypatch.setattr(store, "read_snapshots", delayed_directory)
     url = await serve({"main": main, "other": other})
     page = browser_page
     async with running_web(url) as address:

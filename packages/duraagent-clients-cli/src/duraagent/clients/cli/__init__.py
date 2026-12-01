@@ -76,6 +76,22 @@ def parser() -> argparse.ArgumentParser:
         type=_json_value,
         help='Session overrides as JSON, e.g. {"builtin":{"require_approval":[]}}',
     )
+    create.add_argument(
+        "--metadata",
+        default=argparse.SUPPRESS,
+        type=_json_value,
+        help='Initial Session metadata as JSON object, e.g. {"tag":"demo"}',
+    )
+    metadata = commands.add_parser(
+        "metadata", help="Durably merge metadata into an existing Session"
+    )
+    metadata.add_argument("session")
+    metadata.add_argument(
+        "metadata",
+        type=_json_value,
+        help='Metadata patch as JSON object; null removes a key, e.g. {"tag":"v2","old":null}',
+    )
+    metadata.add_argument("--event-id", help="Stable identity for idempotent metadata update")
     send = commands.add_parser("send", help="Durably admit a message without waiting for execution")
     send.add_argument("session")
     send.add_argument("message")
@@ -277,9 +293,16 @@ async def execute(args: argparse.Namespace, connection: Connection) -> int:
                     "max_operations_per_run",
                     "tools",
                     "extension_config",
+                    "metadata",
                 )
                 if hasattr(args, key)
             },
+        )
+    elif args.command == "metadata":
+        report = await connection.update_metadata(
+            session_id=args.session,
+            metadata=args.metadata,
+            event_id=args.event_id,
         )
     elif args.command == "send":
         report = await connection.send(
