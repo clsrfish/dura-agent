@@ -29,19 +29,17 @@ from duraagent.harness.runtime import (
 
 from ._common import (
     canonical_json,
+    provider_public_config,
+    raise_stream_error,
     resolve_api_key,
     send_json_request,
     send_sse_or_json_request,
     strict_json_object,
-    validate_base_url,
-    validate_headers,
     validate_model_input,
-    validate_models_catalog,
-    validate_timeout,
+    validate_provider_config,
     validate_tool_name,
     wire_id,
 )
-from ._errors import ProviderHTTPError
 
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 
@@ -59,43 +57,12 @@ _OPENAI_STREAM_ERROR_STATUS = {
 }
 
 
-def _raise_stream_error(
-    error: object,
-    *,
-    provider_name: str,
-    provider_id: str,
-    body: str,
-) -> None:
-    if isinstance(error, dict):
-        raw_type = error.get("type")
-        raw_code = error.get("code")
-        err_type = (
-            raw_type.strip()
-            if isinstance(raw_type, str) and raw_type.strip()
-            else str(raw_code).strip()
-            if isinstance(raw_code, str) and raw_code.strip()
-            else "stream_error"
-        )
-        raw_message = error.get("message")
-        err_message = (
-            raw_message.strip()
-            if isinstance(raw_message, str) and raw_message.strip()
-            else json.dumps(error, ensure_ascii=False)
-        )
-        if type(raw_code) is int and 400 <= raw_code <= 599:
-            status_code = raw_code
-        else:
-            status_code = _OPENAI_STREAM_ERROR_STATUS.get(err_type, 500)
-    else:
-        err_type = "stream_error"
-        err_message = str(error)
-        status_code = 500
-    raise ProviderHTTPError(
-        status_code=status_code,
-        message=f"{provider_name} stream error ({err_type}): {err_message}",
-        body=body,
-        provider_id=provider_id,
-    )
+@dataclass
+class _StreamToolCall:
+    id: str = ""
+    type: str = "function"
+    name: str = ""
+    arguments: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -111,34 +78,12 @@ class OpenAIConfig:
     timeout: float = 60.0
 
     def __post_init__(self) -> None:
-        nonblank(self.provider_id, "provider_id")
-        nonblank(self.vendor, "vendor")
-        base_url = validate_base_url(self.base_url, field_name="base_url")
-        if self.api_key is not None and not isinstance(self.api_key, str):
-            raise ValueError("api_key must be a string or None")
-        if self.api_key_env is not None:
-            nonblank(self.api_key_env, "api_key_env")
+        validate_provider_config(self, provider_name="OpenAI")
         if self.organization is not None:
             nonblank(self.organization, "organization")
-        models = validate_models_catalog(self.models, provider_name="OpenAI")
-        headers = validate_headers(self.headers)
-        timeout = validate_timeout(self.timeout, provider_name="OpenAI")
-        object.__setattr__(self, "base_url", base_url)
-        object.__setattr__(self, "models", models)
-        object.__setattr__(self, "headers", headers)
-        object.__setattr__(self, "timeout", timeout)
 
     def public_config(self) -> dict[str, Json]:
-        config: dict[str, Json] = {
-            "provider_id": self.provider_id,
-            "vendor": self.vendor,
-            "base_url": self.base_url,
-            "api_key_env": self.api_key_env,
-            "organization": self.organization,
-            "models": list(self.models) if self.models is not None else None,
-            "timeout": self.timeout,
-        }
-        return config
+        return provider_public_config(self, organization=self.organization)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -153,31 +98,10 @@ class OpenAICompatibleConfig:
     timeout: float = 60.0
 
     def __post_init__(self) -> None:
-        nonblank(self.provider_id, "provider_id")
-        nonblank(self.vendor, "vendor")
-        base_url = validate_base_url(self.base_url, field_name="base_url")
-        if self.api_key is not None and not isinstance(self.api_key, str):
-            raise ValueError("api_key must be a string or None")
-        if self.api_key_env is not None:
-            nonblank(self.api_key_env, "api_key_env")
-        models = validate_models_catalog(self.models, provider_name="OpenAI-compatible")
-        headers = validate_headers(self.headers)
-        timeout = validate_timeout(self.timeout, provider_name="OpenAI-compatible")
-        object.__setattr__(self, "base_url", base_url)
-        object.__setattr__(self, "models", models)
-        object.__setattr__(self, "headers", headers)
-        object.__setattr__(self, "timeout", timeout)
+        validate_provider_config(self, provider_name="OpenAI-compatible")
 
     def public_config(self) -> dict[str, Json]:
-        config: dict[str, Json] = {
-            "provider_id": self.provider_id,
-            "vendor": self.vendor,
-            "base_url": self.base_url,
-            "api_key_env": self.api_key_env,
-            "models": list(self.models) if self.models is not None else None,
-            "timeout": self.timeout,
-        }
-        return config
+        return provider_public_config(self)
 
 
 def _build_messages(value: ModelInput, *, provider_name: str) -> list[Json]:
@@ -527,7 +451,7 @@ class OpenAIProvider:
         finish_reason: str | None = None
         content_parts: list[str] = []
         refusal_parts: list[str] = []
-        tool_calls_by_index: dict[int, dict[str, object]] = {}
+        tool_calls_by_index: dict[int, _StreamToolCall] = {}
 
         def on_event(_event_name: str | None, data: str) -> None:
             nonlocal response_id, response_model, usage, finish_reason
@@ -538,11 +462,12 @@ class OpenAIProvider:
             if not isinstance(chunk, dict):
                 raise ValueError(f"{self._provider_name} stream chunk must be a JSON object")
             if chunk.get("error") is not None:
-                _raise_stream_error(
+                raise_stream_error(
                     chunk["error"],
                     provider_name=self._provider_name,
                     provider_id=self.provider_id,
                     body=stripped,
+                    status_by_type=_OPENAI_STREAM_ERROR_STATUS,
                 )
             if isinstance(chunk.get("id"), str) and chunk["id"].strip():
                 response_id = chunk["id"]
@@ -583,22 +508,17 @@ class OpenAIProvider:
                     idx = item.get("index", 0)
                     if type(idx) is not int or idx < 0:
                         continue
-                    entry = tool_calls_by_index.setdefault(
-                        idx,
-                        {"id": "", "type": "function", "name": "", "arguments": []},
-                    )
+                    entry = tool_calls_by_index.setdefault(idx, _StreamToolCall())
                     if isinstance(item.get("id"), str) and item["id"]:
-                        entry["id"] = item["id"]
+                        entry.id = item["id"]
                     if isinstance(item.get("type"), str) and item["type"]:
-                        entry["type"] = item["type"]
+                        entry.type = item["type"]
                     fn = item.get("function")
                     if isinstance(fn, dict):
                         if isinstance(fn.get("name"), str) and fn["name"]:
-                            entry["name"] = str(entry["name"]) + fn["name"]
+                            entry.name += fn["name"]
                         if isinstance(fn.get("arguments"), str) and fn["arguments"]:
-                            args_list = entry["arguments"]
-                            if isinstance(args_list, list):
-                                args_list.append(fn["arguments"])
+                            entry.arguments.append(fn["arguments"])
 
         fallback = await send_sse_or_json_request(
             url=url,
@@ -620,23 +540,17 @@ class OpenAIProvider:
         if refusal_parts:
             message["refusal"] = "".join(refusal_parts)
         if tool_calls_by_index:
-            assembled_calls: list[Json] = []
-            for idx in sorted(tool_calls_by_index):
-                entry = tool_calls_by_index[idx]
-                args_parts = entry["arguments"]
-                assembled_calls.append(
-                    {
-                        "id": str(entry["id"]),
-                        "type": str(entry["type"]),
-                        "function": {
-                            "name": str(entry["name"]),
-                            "arguments": "".join(args_parts)
-                            if isinstance(args_parts, list)
-                            else "",
-                        },
-                    }
-                )
-            message["tool_calls"] = assembled_calls
+            message["tool_calls"] = [
+                {
+                    "id": entry.id,
+                    "type": entry.type,
+                    "function": {
+                        "name": entry.name,
+                        "arguments": "".join(entry.arguments),
+                    },
+                }
+                for entry in (tool_calls_by_index[idx] for idx in sorted(tool_calls_by_index))
+            ]
         assembled: dict[str, Json] = {
             "choices": [{"finish_reason": finish_reason, "message": message}],
         }

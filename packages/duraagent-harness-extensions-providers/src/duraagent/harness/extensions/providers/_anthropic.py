@@ -30,19 +30,17 @@ from duraagent.harness.runtime import (
 
 from ._common import (
     canonical_json,
+    provider_public_config,
+    raise_stream_error,
     resolve_api_key,
     send_json_request,
     send_sse_or_json_request,
     strict_json_object,
-    validate_base_url,
-    validate_headers,
     validate_model_input,
-    validate_models_catalog,
-    validate_timeout,
+    validate_provider_config,
     validate_tool_name,
     wire_id,
 )
-from ._errors import ProviderHTTPError
 
 DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 DEFAULT_ANTHROPIC_VERSION = "2023-06-01"
@@ -59,34 +57,17 @@ _ANTHROPIC_STREAM_ERROR_STATUS = {
 }
 
 
-def _raise_anthropic_stream_error(
-    error: object,
-    *,
-    provider_id: str,
-    body: str,
-) -> None:
-    if isinstance(error, dict):
-        raw_type = error.get("type")
-        err_type = (
-            raw_type.strip() if isinstance(raw_type, str) and raw_type.strip() else "stream_error"
-        )
-        raw_message = error.get("message")
-        err_message = (
-            raw_message.strip()
-            if isinstance(raw_message, str) and raw_message.strip()
-            else json.dumps(error, ensure_ascii=False)
-        )
-        status_code = _ANTHROPIC_STREAM_ERROR_STATUS.get(err_type, 500)
-    else:
-        err_type = "stream_error"
-        err_message = str(error) if error is not None else "Unknown stream error"
-        status_code = 500
-    raise ProviderHTTPError(
-        status_code=status_code,
-        message=f"Anthropic stream error ({err_type}): {err_message}",
-        body=body,
-        provider_id=provider_id,
-    )
+@dataclass
+class _StreamTextBlock:
+    parts: list[str] = field(default_factory=list)
+
+
+@dataclass
+class _StreamToolUseBlock:
+    id: str = ""
+    name: str = ""
+    input: dict[str, Json] | None = None
+    json_parts: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -103,36 +84,17 @@ class AnthropicConfig:
     timeout: float = 60.0
 
     def __post_init__(self) -> None:
-        nonblank(self.provider_id, "provider_id")
-        nonblank(self.vendor, "vendor")
+        validate_provider_config(self, provider_name="Anthropic")
         nonblank(self.anthropic_version, "anthropic_version")
-        base_url = validate_base_url(self.base_url, field_name="base_url")
-        if self.api_key is not None and not isinstance(self.api_key, str):
-            raise ValueError("api_key must be a string or None")
-        if self.api_key_env is not None:
-            nonblank(self.api_key_env, "api_key_env")
         if type(self.max_tokens) is not int or self.max_tokens <= 0:
             raise ValueError("Anthropic max_tokens must be a positive integer")
-        models = validate_models_catalog(self.models, provider_name="Anthropic")
-        headers = validate_headers(self.headers)
-        timeout = validate_timeout(self.timeout, provider_name="Anthropic")
-        object.__setattr__(self, "base_url", base_url)
-        object.__setattr__(self, "models", models)
-        object.__setattr__(self, "headers", headers)
-        object.__setattr__(self, "timeout", timeout)
 
     def public_config(self) -> dict[str, Json]:
-        config: dict[str, Json] = {
-            "provider_id": self.provider_id,
-            "vendor": self.vendor,
-            "base_url": self.base_url,
-            "api_key_env": self.api_key_env,
-            "anthropic_version": self.anthropic_version,
-            "max_tokens": self.max_tokens,
-            "models": list(self.models) if self.models is not None else None,
-            "timeout": self.timeout,
-        }
-        return config
+        return provider_public_config(
+            self,
+            anthropic_version=self.anthropic_version,
+            max_tokens=self.max_tokens,
+        )
 
 
 def _append_user_block(messages: list[dict[str, Json]], block: dict[str, Json]) -> None:
@@ -243,6 +205,14 @@ def _build_messages(value: ModelInput) -> list[Json]:
     return list(messages)
 
 
+def _optional_nonneg_int(value: Json, *, message: str) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int or value < 0:
+        raise ValueError(message)
+    return value
+
+
 def _parse_metadata(raw: dict[str, Json]) -> ModelResponseMetadata:
     usage = raw.get("usage")
     if usage is not None and not isinstance(usage, dict):
@@ -254,24 +224,26 @@ def _parse_metadata(raw: dict[str, Json]) -> ModelResponseMetadata:
         raise ValueError("Anthropic response id must be nonblank text")
     if model is not None and (not isinstance(model, str) or not model.strip()):
         raise ValueError("Anthropic response model must be nonblank text")
-    raw_input = usage_map.get("input_tokens")
-    raw_cache_read = usage_map.get("cache_read_input_tokens")
-    raw_cache_creation = usage_map.get("cache_creation_input_tokens")
-    for token_count in (raw_input, raw_cache_read, raw_cache_creation):
-        if token_count is not None and (type(token_count) is not int or token_count < 0):
-            raise ValueError("Anthropic input usage counts must be nonnegative integers")
-    input_tokens: int | None = None
-    if isinstance(raw_input, int) and not isinstance(raw_input, bool):
-        input_tokens = raw_input
-        if isinstance(raw_cache_read, int) and not isinstance(raw_cache_read, bool):
-            input_tokens += raw_cache_read
-        if isinstance(raw_cache_creation, int) and not isinstance(raw_cache_creation, bool):
-            input_tokens += raw_cache_creation
-    raw_output = usage_map.get("output_tokens")
-    if raw_output is not None and (type(raw_output) is not int or raw_output < 0):
-        raise ValueError("Anthropic output_tokens must be a nonnegative integer")
-    output_tokens = (
-        raw_output if isinstance(raw_output, int) and not isinstance(raw_output, bool) else None
+    raw_input = _optional_nonneg_int(
+        usage_map.get("input_tokens"),
+        message="Anthropic input usage counts must be nonnegative integers",
+    )
+    raw_cache_read = _optional_nonneg_int(
+        usage_map.get("cache_read_input_tokens"),
+        message="Anthropic input usage counts must be nonnegative integers",
+    )
+    raw_cache_creation = _optional_nonneg_int(
+        usage_map.get("cache_creation_input_tokens"),
+        message="Anthropic input usage counts must be nonnegative integers",
+    )
+    input_tokens = (
+        raw_input + (raw_cache_read or 0) + (raw_cache_creation or 0)
+        if raw_input is not None
+        else None
+    )
+    output_tokens = _optional_nonneg_int(
+        usage_map.get("output_tokens"),
+        message="Anthropic output_tokens must be a nonnegative integer",
     )
     return ModelResponseMetadata(
         response_id=response_id,
@@ -521,7 +493,7 @@ class AnthropicProvider:
         role: str = "assistant"
         stop_reason: str | None = None
         usage: dict[str, Json] = {}
-        blocks_by_index: dict[int, dict[str, object]] = {}
+        blocks_by_index: dict[int, _StreamTextBlock | _StreamToolUseBlock] = {}
 
         def on_event(event_name: str | None, data: str) -> None:
             nonlocal response_id, response_model, role, stop_reason
@@ -562,27 +534,24 @@ class AnthropicProvider:
                                     text=parts[0],
                                 )
                             )
-                        blocks_by_index[idx] = {"type": "text", "parts": parts}
+                        blocks_by_index[idx] = _StreamTextBlock(parts=parts)
                     elif btype == "tool_use":
-                        blocks_by_index[idx] = {
-                            "type": "tool_use",
-                            "id": block.get("id", ""),
-                            "name": block.get("name", ""),
-                            "input": block.get("input"),
-                            "json_parts": [],
-                        }
+                        raw_input = block.get("input")
+                        blocks_by_index[idx] = _StreamToolUseBlock(
+                            id=str(block.get("id", "")),
+                            name=str(block.get("name", "")),
+                            input=raw_input if isinstance(raw_input, dict) else None,
+                        )
             elif event_type == "content_block_delta":
                 idx = payload.get("index")
                 delta = payload.get("delta")
                 if type(idx) is int and idx in blocks_by_index and isinstance(delta, dict):
                     entry = blocks_by_index[idx]
                     dtype = delta.get("type")
-                    if dtype == "text_delta" and entry.get("type") == "text":
+                    if dtype == "text_delta" and isinstance(entry, _StreamTextBlock):
                         delta_text = delta.get("text")
                         if isinstance(delta_text, str) and delta_text:
-                            parts = entry["parts"]
-                            if isinstance(parts, list):
-                                parts.append(delta_text)
+                            entry.parts.append(delta_text)
                             emit_ephemeral(
                                 EphemeralUpdate(
                                     session_id=session_id,
@@ -591,12 +560,10 @@ class AnthropicProvider:
                                     text=delta_text,
                                 )
                             )
-                    elif dtype == "input_json_delta" and entry.get("type") == "tool_use":
+                    elif dtype == "input_json_delta" and isinstance(entry, _StreamToolUseBlock):
                         partial = delta.get("partial_json")
                         if isinstance(partial, str) and partial:
-                            json_parts = entry["json_parts"]
-                            if isinstance(json_parts, list):
-                                json_parts.append(partial)
+                            entry.json_parts.append(partial)
             elif event_type == "message_delta":
                 delta = payload.get("delta")
                 if isinstance(delta, dict) and isinstance(delta.get("stop_reason"), str):
@@ -604,10 +571,12 @@ class AnthropicProvider:
                 if isinstance(payload.get("usage"), dict):
                     usage.update(payload["usage"])
             elif event_type == "error":
-                _raise_anthropic_stream_error(
+                raise_stream_error(
                     payload.get("error"),
+                    provider_name="Anthropic",
                     provider_id=self.provider_id,
                     body=stripped,
+                    status_by_type=_ANTHROPIC_STREAM_ERROR_STATUS,
                 )
 
         fallback = await send_sse_or_json_request(
@@ -626,25 +595,21 @@ class AnthropicProvider:
         content: list[Json] = []
         for idx in sorted(blocks_by_index):
             entry = blocks_by_index[idx]
-            if entry["type"] == "text":
-                parts = entry["parts"]
-                content.append(
-                    {"type": "text", "text": "".join(parts) if isinstance(parts, list) else ""}
-                )
-            elif entry["type"] == "tool_use":
-                json_parts = entry["json_parts"]
-                raw_json = "".join(json_parts) if isinstance(json_parts, list) else ""
+            if isinstance(entry, _StreamTextBlock):
+                content.append({"type": "text", "text": "".join(entry.parts)})
+            else:
+                raw_json = "".join(entry.json_parts)
                 if raw_json:
                     parsed_input: Json = json.loads(raw_json, object_pairs_hook=strict_json_object)
-                elif isinstance(entry.get("input"), dict):
-                    parsed_input = entry["input"]  # type: ignore[assignment]
+                elif entry.input is not None:
+                    parsed_input = entry.input
                 else:
                     parsed_input = {}
                 content.append(
                     {
                         "type": "tool_use",
-                        "id": str(entry["id"]),
-                        "name": str(entry["name"]),
+                        "id": entry.id,
+                        "name": entry.name,
                         "input": parsed_input,
                     }
                 )

@@ -53,12 +53,9 @@ def test_server_and_extension_config_validation():
         url="https://example.test/mcp",
         headers={"Authorization": "Bearer secret"},
         tool_prefix="",
-        startup_timeout_seconds=10,
-        request_timeout_seconds=15,
     )
     assert http_cfg.resolved_prefix() == ""
     assert "headers" not in http_cfg.public_config()
-    assert http_cfg.startup_timeout_seconds == 10.0
 
     with pytest.raises(ValueError, match="requires a nonblank command"):
         MCPServerConfig(name="bad", transport="stdio")

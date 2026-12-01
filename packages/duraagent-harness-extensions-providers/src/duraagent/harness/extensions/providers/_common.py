@@ -7,7 +7,8 @@ import json
 import math
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from typing import NoReturn, Protocol
 from urllib.parse import urlsplit
 
 import httpx
@@ -15,7 +16,7 @@ import httpx
 from duraagent.harness.domain._validation import Json, finite_json, nonblank, revalidated
 from duraagent.harness.runtime import ModelInput, parse_model_selector
 
-from ._errors import raise_for_http_status
+from ._errors import ProviderHTTPError, raise_for_http_status
 
 TOOL_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
@@ -89,6 +90,92 @@ def validate_models_catalog(models: list[str] | None, *, provider_name: str) -> 
     if len(set(models)) != len(models):
         raise ValueError(f"{provider_name} models must not contain duplicates")
     return list(models)
+
+
+class _ProviderConfigLike(Protocol):
+    @property
+    def provider_id(self) -> str: ...
+    @property
+    def vendor(self) -> str: ...
+    @property
+    def base_url(self) -> str: ...
+    @property
+    def api_key(self) -> str | None: ...
+    @property
+    def api_key_env(self) -> str | None: ...
+    @property
+    def models(self) -> list[str] | None: ...
+    @property
+    def headers(self) -> dict[str, str]: ...
+    @property
+    def timeout(self) -> float: ...
+
+
+def validate_provider_config(config: _ProviderConfigLike, *, provider_name: str) -> None:
+    nonblank(config.provider_id, "provider_id")
+    nonblank(config.vendor, "vendor")
+    base_url = validate_base_url(config.base_url, field_name="base_url")
+    if config.api_key_env is not None:
+        nonblank(config.api_key_env, "api_key_env")
+    models = validate_models_catalog(config.models, provider_name=provider_name)
+    headers = validate_headers(config.headers)
+    timeout = validate_timeout(config.timeout, provider_name=provider_name)
+    object.__setattr__(config, "base_url", base_url)
+    object.__setattr__(config, "models", models)
+    object.__setattr__(config, "headers", headers)
+    object.__setattr__(config, "timeout", timeout)
+
+
+def provider_public_config(config: _ProviderConfigLike, **extra: Json) -> dict[str, Json]:
+    return {
+        "provider_id": config.provider_id,
+        "vendor": config.vendor,
+        "base_url": config.base_url,
+        "api_key_env": config.api_key_env,
+        **extra,
+        "models": list(config.models) if config.models is not None else None,
+        "timeout": config.timeout,
+    }
+
+
+def raise_stream_error(
+    error: object,
+    *,
+    provider_name: str,
+    provider_id: str,
+    body: str,
+    status_by_type: Mapping[str, int],
+) -> NoReturn:
+    if isinstance(error, dict):
+        raw_type = error.get("type")
+        raw_code = error.get("code")
+        err_type = (
+            raw_type.strip()
+            if isinstance(raw_type, str) and raw_type.strip()
+            else raw_code.strip()
+            if isinstance(raw_code, str) and raw_code.strip()
+            else "stream_error"
+        )
+        raw_message = error.get("message")
+        err_message = (
+            raw_message.strip()
+            if isinstance(raw_message, str) and raw_message.strip()
+            else json.dumps(error, ensure_ascii=False)
+        )
+        if type(raw_code) is int and 400 <= raw_code <= 599:
+            status_code = raw_code
+        else:
+            status_code = status_by_type.get(err_type, 500)
+    else:
+        err_type = "stream_error"
+        err_message = str(error) if error is not None else "Unknown stream error"
+        status_code = 500
+    raise ProviderHTTPError(
+        status_code=status_code,
+        message=f"{provider_name} stream error ({err_type}): {err_message}",
+        body=body,
+        provider_id=provider_id,
+    )
 
 
 def resolve_api_key(

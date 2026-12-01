@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -111,8 +112,8 @@ type ConversationEvent = (
 )
 
 
-def _canonicalize_conversation_events(
-    events: list[ConversationEvent],
+def canonicalize_conversation_events(
+    events: Sequence[ConversationEvent],
 ) -> tuple[ConversationEvent, ...]:
     """Order each settled model tool batch deterministically by ModelResultEvent.tool_calls."""
     ordered: list[ConversationEvent] = []
@@ -200,7 +201,7 @@ def prepare_model_input(
         else session.config.model
     )
     base = ModelInput(
-        events=_canonicalize_conversation_events(events),
+        events=canonicalize_conversation_events(events),
         prompt=request.prompt if is_local else None,
         system_prompt=session.config.system_prompt,
         model=effective_model,
