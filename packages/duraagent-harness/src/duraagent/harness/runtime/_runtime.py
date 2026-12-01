@@ -281,7 +281,7 @@ class Runtime:
             for call in resolved.calls.values()
         )
         needs_attention = (
-            activation.state != "active"
+            execution_state == "waiting"
             and pending_count == 0
             and (has_awaiting_receipt or _paused_at_turn_limit(resolved.history))
         )

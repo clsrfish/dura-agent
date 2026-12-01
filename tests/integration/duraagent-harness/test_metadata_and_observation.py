@@ -298,6 +298,7 @@ async def test_session_summary_wake_source_and_attention_attribution(make_runtim
                 "",
                 tool_calls=(ModelToolCall(tool_call_id="ext-2", name="external", arguments={}),),
             ),
+            _response("done within single operation"),
         ]
     )
     runtime, _store = await make_runtime(provider, extensions=(external_tool,))
@@ -373,5 +374,17 @@ async def test_session_summary_wake_source_and_attention_attribution(make_runtim
         await runtime.update_session_metadata("s-limit", {"note": "still paused"})
         still_paused = await runtime.summarize_session(session_id="s-limit")
         assert still_paused.needs_attention is True
+
+        # 5. Finishing cleanly at max_operations_per_run=1 stays idle (needs_attention=False)
+        await runtime.create_session(
+            session_id="s-exact-limit",
+            config=SessionChoices(model=MOCK_MODEL, max_operations_per_run=1),
+        )
+        await runtime.submit_message(session_id="s-exact-limit", content="finish in one op")
+        exact_done = await _eventually(
+            lambda: runtime.summarize_session(session_id="s-exact-limit"),
+            lambda s: s.execution_state == "idle" and s.last_wake_source == "user",
+        )
+        assert exact_done.needs_attention is False
     finally:
         await runtime.close()
