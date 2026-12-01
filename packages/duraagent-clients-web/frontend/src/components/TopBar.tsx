@@ -1,11 +1,25 @@
-import { PanelLeft, PanelRight, RefreshCw } from "lucide-react";
-import { type FormEvent, useState } from "react";
+import {
+  Bell,
+  MessageSquare,
+  Network,
+  PanelLeft,
+  PanelRight,
+  RefreshCw,
+  X,
+} from "lucide-react";
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import type { StatusState } from "../api/types";
+import { getSessionTitle, getSubagentMeta, isBackgroundSession } from "../state/sessionTree";
 import type { WebClientStore, WebClientViewState } from "../state/WebClientStore";
+
+export type WorkspaceView = "conversation" | "agents";
 
 interface TopBarProps {
   state: WebClientViewState;
   store: WebClientStore;
+  activeView: WorkspaceView;
+  onChangeView: (view: WorkspaceView) => void;
+  onJumpToSession: (sessionId: string) => void;
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
   inspectorOpen: boolean;
@@ -26,12 +40,44 @@ const STATUS_DOT: Record<StatusState, string> = {
 export function TopBar({
   state,
   store,
+  activeView,
+  onChangeView,
+  onJumpToSession,
   sidebarOpen,
   onToggleSidebar,
   inspectorOpen,
   onToggleInspector,
 }: TopBarProps) {
   const [tokenDraft, setTokenDraft] = useState("");
+  const [attentionOpen, setAttentionOpen] = useState(false);
+  const attentionRef = useRef<HTMLDivElement | null>(null);
+
+  const attentionSessions = useMemo(
+    () => state.sessions.filter((item) => item.needs_attention === true),
+    [state.sessions],
+  );
+
+  useEffect(() => {
+    if (!attentionOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setAttentionOpen(false);
+    };
+    const onPointerDown = (event: MouseEvent) => {
+      if (attentionRef.current && !attentionRef.current.contains(event.target as Node)) {
+        setAttentionOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("mousedown", onPointerDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("mousedown", onPointerDown);
+    };
+  }, [attentionOpen]);
+
+  useEffect(() => {
+    if (!state.connected) setAttentionOpen(false);
+  }, [state.connected]);
 
   const runtimeIdx = state.runtimeId === null ? -1 : state.runtimes.indexOf(state.runtimeId);
   const sessionIdx =
@@ -112,6 +158,148 @@ export function TopBar({
               Disconnect
             </button>
           </form>
+
+          <div
+            role="group"
+            aria-label="Workspace view"
+            className="inline-flex h-8 items-center rounded-md border border-neutral-200 bg-neutral-100/80 p-0.5"
+          >
+            <button
+              id="view-conversation"
+              type="button"
+              aria-pressed={activeView === "conversation"}
+              onClick={() => onChangeView("conversation")}
+              className={`inline-flex h-7 items-center gap-1 rounded px-2 text-xs font-medium transition-colors ${
+                activeView === "conversation"
+                  ? "bg-white text-neutral-900 shadow-2xs"
+                  : "text-neutral-600 hover:text-neutral-900"
+              }`}
+            >
+              <MessageSquare className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Conversation</span>
+            </button>
+            <button
+              id="view-agents"
+              type="button"
+              aria-pressed={activeView === "agents"}
+              onClick={() => onChangeView("agents")}
+              className={`inline-flex h-7 items-center gap-1 rounded px-2 text-xs font-medium transition-colors ${
+                activeView === "agents"
+                  ? "bg-white text-neutral-900 shadow-2xs"
+                  : "text-neutral-600 hover:text-neutral-900"
+              }`}
+            >
+              <Network className="h-3.5 w-3.5" />
+              <span>Agent View</span>
+            </button>
+          </div>
+
+          <div ref={attentionRef} className="relative">
+            <button
+              id="attention-button"
+              type="button"
+              disabled={!state.connected}
+              aria-label="Needs Attention queue"
+              aria-expanded={attentionOpen}
+              onClick={() => setAttentionOpen((prev) => !prev)}
+              className={`inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                attentionSessions.length > 0
+                  ? "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100/80"
+                  : "border-neutral-200 bg-white text-neutral-700 hover:bg-neutral-50"
+              }`}
+            >
+              <Bell className="h-3.5 w-3.5 shrink-0" />
+              <span className="hidden md:inline">Needs Attention</span>
+              <span
+                id="attention-count"
+                className={`inline-flex min-w-[1.25rem] items-center justify-center rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+                  attentionSessions.length > 0
+                    ? "bg-amber-600 text-white"
+                    : "bg-neutral-200 text-neutral-600"
+                }`}
+              >
+                {attentionSessions.length}
+              </span>
+            </button>
+
+            {attentionOpen && (
+              <section
+                id="attention-popover"
+                aria-label="Needs Attention queue"
+                className="fixed right-3 top-14 z-50 w-[min(22rem,calc(100vw-1.5rem))] rounded-xl border border-neutral-200 bg-white p-3 shadow-lg sm:absolute sm:right-0 sm:top-full sm:mt-1.5"
+              >
+                <div className="mb-2 flex items-center justify-between gap-2 border-b border-neutral-100 pb-2">
+                  <h2 className="text-xs font-semibold text-neutral-900">
+                    Needs Attention ({attentionSessions.length})
+                  </h2>
+                  <button
+                    type="button"
+                    aria-label="Close Needs Attention queue"
+                    onClick={() => setAttentionOpen(false)}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded text-neutral-400 hover:bg-neutral-100 hover:text-neutral-800"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                {attentionSessions.length === 0 ? (
+                  <p className="py-3 text-center text-xs text-neutral-500">
+                    All clear — no sessions currently need attention.
+                  </p>
+                ) : (
+                  <ul className="max-h-72 space-y-1.5 overflow-y-auto">
+                    {attentionSessions.map((item) => {
+                      const title = getSessionTitle(item.metadata);
+                      const subagent = getSubagentMeta(item.metadata);
+                      const isBg = isBackgroundSession(item);
+                      const waitingCount = item.waiting_call_count ?? 0;
+                      return (
+                        <li key={item.session_id}>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAttentionOpen(false);
+                              onJumpToSession(item.session_id);
+                            }}
+                            className="flex w-full flex-col gap-1 rounded-lg border border-amber-200/80 bg-amber-50/40 px-2.5 py-2 text-left transition-colors hover:bg-amber-50"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="truncate text-xs font-semibold text-neutral-900">
+                                {title ?? item.session_id}
+                              </span>
+                              <span className="shrink-0 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-900">
+                                {waitingCount > 0 ? `${waitingCount} waiting` : "attention"}
+                              </span>
+                            </div>
+                            {title && (
+                              <span className="font-mono-code truncate text-[10px] text-neutral-500">
+                                {item.session_id}
+                              </span>
+                            )}
+                            <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-neutral-600">
+                              <span className="rounded bg-white px-1.5 py-0.5 border border-neutral-200">
+                                {isBg ? "background" : "foreground"}
+                              </span>
+                              {subagent && (
+                                <span className="rounded bg-sky-50 px-1.5 py-0.5 border border-sky-200 text-sky-800">
+                                  {subagent.name ? `child: ${subagent.name}` : "child"}
+                                </span>
+                              )}
+                              {item.last_wake_source && (
+                                <span className="font-mono-code truncate text-neutral-500">
+                                  {`wake: ${item.last_wake_source}`}
+                                </span>
+                              )}
+                            </div>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </section>
+            )}
+          </div>
 
           <button
             type="button"

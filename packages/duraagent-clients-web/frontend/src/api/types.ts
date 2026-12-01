@@ -163,6 +163,7 @@ export interface WriteAttempt {
 export interface CreationDraftState {
   session_id: string;
   title: string;
+  mode: "foreground" | "background";
   model: string | null;
   system_prompt: string | null;
   reasoning_effort: string | null;

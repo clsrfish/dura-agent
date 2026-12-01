@@ -1,15 +1,23 @@
 import { useEffect, useState } from "react";
+import { AgentView } from "./components/AgentView";
 import { Sidebar } from "./components/Sidebar";
-import { TopBar } from "./components/TopBar";
+import { TopBar, type WorkspaceView } from "./components/TopBar";
 import { Workspace } from "./components/Workspace";
 import { useWebClient } from "./state/useWebClient";
 
 export function App() {
   const { state, store } = useWebClient();
+  const [activeView, setActiveView] = useState<WorkspaceView>("conversation");
   const [sidebarOpen, setSidebarOpen] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth > 900 : true,
   );
   const [inspectorOpen, setInspectorOpen] = useState(false);
+
+  useEffect(() => {
+    if (!state.connected) {
+      setActiveView("conversation");
+    }
+  }, [state.connected]);
 
   useEffect(() => {
     const mq = window.matchMedia("(max-width: 900px)");
@@ -41,11 +49,19 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [inspectorOpen, sidebarOpen]);
 
+  const handleOpenSession = (sessionId: string) => {
+    store.selectSession(sessionId);
+    setActiveView("conversation");
+  };
+
   return (
     <div className="flex h-dvh w-full max-w-full flex-col overflow-hidden bg-[#fafaf9] text-neutral-900">
       <TopBar
         state={state}
         store={store}
+        activeView={activeView}
+        onChangeView={setActiveView}
+        onJumpToSession={handleOpenSession}
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
         inspectorOpen={inspectorOpen}
@@ -56,17 +72,26 @@ export function App() {
           state={state}
           store={store}
           open={sidebarOpen}
+          onSelectSession={handleOpenSession}
           onCloseMobile={() => {
             if (window.innerWidth <= 900) setSidebarOpen(false);
           }}
         />
-        <Workspace
-          state={state}
-          store={store}
-          inspectorOpen={inspectorOpen}
-          onOpenInspector={() => setInspectorOpen(true)}
-          onCloseInspector={() => setInspectorOpen(false)}
-        />
+        {activeView === "agents" ? (
+          <AgentView
+            state={state}
+            store={store}
+            onOpenSession={handleOpenSession}
+          />
+        ) : (
+          <Workspace
+            state={state}
+            store={store}
+            inspectorOpen={inspectorOpen}
+            onOpenInspector={() => setInspectorOpen(true)}
+            onCloseInspector={() => setInspectorOpen(false)}
+          />
+        )}
       </main>
     </div>
   );

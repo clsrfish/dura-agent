@@ -1,0 +1,347 @@
+"""Agent View (Session Tree), Foreground/Background workflows & Needs Attention queue."""
+
+from dataclasses import dataclass
+
+import pytest
+from playwright.async_api import expect
+
+from duraagent.harness.domain import ModelToolCall
+from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
+from duraagent.harness.extensions.builtin import builtin
+from duraagent.harness.runtime import ModelDescriptor, ModelResponse
+from duraagent.harness.testing import MockModelProvider
+from tests._support.browser import browser_page as browser_page
+from tests._support.browser import (
+    choose_runtime,
+    running_web,
+    wait_for_event,
+)
+
+pytestmark = pytest.mark.contract
+
+MODEL = ModelDescriptor(
+    provider_id="local", provider_type="mock", vendor="vendor", model_id="agent-1"
+)
+
+
+@dataclass(frozen=True)
+class EchoArgs:
+    text: str
+
+
+@pytest.mark.requirement("WEB-001", "WEB-006")
+async def test_agent_view_tree_live_runtime_updates_and_cycle_safety(
+    make_runtime, serve, browser_page
+):
+    """Given parent/child/grandchild sessions and a cycle, Agent View renders live topology."""
+    provider = MockModelProvider(
+        [
+            ModelResponse(session_id="template", call_id="template", content="Grandchild reply"),
+        ],
+    )
+    runtime, _ = await make_runtime(provider)
+    await runtime.create_session(
+        session_id="root-1",
+        metadata={"title": "Coordinator", "mode": "foreground"},
+    )
+    await runtime.create_session(
+        session_id="child-1",
+        metadata={
+            "title": "Researcher",
+            "mode": "background",
+            "duraagent.subagent": {
+                "parent_session_id": "root-1",
+                "spawn_call_id": "call-spawn-1",
+                "depth": 1,
+                "name": "researcher",
+            },
+        },
+    )
+    # Deliberate cycle to verify cycle-safe tree construction never drops nodes or loops.
+    await runtime.create_session(
+        session_id="cycle-a",
+        metadata={
+            "duraagent.subagent": {
+                "parent_session_id": "cycle-b",
+                "spawn_call_id": "call-cyc-a",
+                "depth": 1,
+            }
+        },
+    )
+    await runtime.create_session(
+        session_id="cycle-b",
+        metadata={
+            "duraagent.subagent": {
+                "parent_session_id": "cycle-a",
+                "spawn_call_id": "call-cyc-b",
+                "depth": 1,
+            }
+        },
+    )
+
+    url = await serve({"main": runtime})
+    page = browser_page
+    async with running_web(url) as address:
+        await choose_runtime(page, address)
+        await page.locator("#view-agents").click()
+        await expect(page.locator("#agent-view")).to_be_visible()
+        await expect(page.locator("#runtime-stream-badge")).to_have_attribute("data-state", "live")
+
+        # Parent -> child nesting and cycle nodes are all rendered.
+        root_node = page.locator('[data-agent-node="root-1"]')
+        child_node = page.locator('[data-agent-node="child-1"]')
+        await expect(root_node).to_contain_text("Coordinator")
+        await expect(root_node).to_contain_text("foreground")
+        await expect(child_node).to_contain_text("Researcher")
+        await expect(child_node).to_contain_text("researcher")
+        await expect(child_node).to_contain_text("background")
+        await expect(page.locator('[data-agent-node="cycle-a"]')).to_be_visible()
+        await expect(page.locator('[data-agent-node="cycle-b"]')).to_be_visible()
+
+        # Live runtime observation: spawn a grandchild session after page load without Refresh.
+        await runtime.create_session(
+            session_id="grandchild-1",
+            metadata={
+                "title": "Verifier",
+                "duraagent.subagent": {
+                    "parent_session_id": "child-1",
+                    "spawn_call_id": "call-spawn-2",
+                    "depth": 2,
+                    "name": "verifier",
+                },
+            },
+        )
+        await runtime.submit_message(session_id="grandchild-1", content="Check build")
+        await runtime.run(session_id="grandchild-1")
+
+        grandchild_node = page.locator('[data-agent-node="grandchild-1"]')
+        await expect(grandchild_node).to_be_visible()
+        await expect(grandchild_node).to_contain_text("Verifier")
+        await expect(grandchild_node).to_contain_text("wake: user")
+
+        # Clicking the grandchild node opens its live Conversation view.
+        await grandchild_node.get_by_role("button", name="Verifier").click()
+        await expect(page.locator("#selected")).to_have_text("grandchild-1")
+        await expect(page.locator("#conversation")).to_contain_text("Grandchild reply")
+
+
+@pytest.mark.requirement("WEB-004", "WEB-006")
+async def test_foreground_background_creation_grouping_and_mode_switching(
+    make_runtime, serve, browser_page
+):
+    """Given foreground and background workflows, mode persists via metadata and updates sidebar."""
+    provider = MockModelProvider(
+        [],
+        models=(MODEL,),
+        provider_id=MODEL.provider_id,
+        provider_type=MODEL.provider_type,
+    )
+    runtime, _ = await make_runtime(provider)
+    await runtime.create_session(
+        session_id="fg-root",
+        metadata={"title": "Main Task", "mode": "foreground"},
+    )
+    await runtime.create_session(
+        session_id="fg-child",
+        metadata={
+            "title": "Helper Child",
+            "duraagent.subagent": {
+                "parent_session_id": "fg-root",
+                "spawn_call_id": "call-child-1",
+                "depth": 1,
+                "name": "helper",
+            },
+        },
+    )
+
+    url = await serve({"main": runtime})
+    page = browser_page
+    async with running_web(url) as address:
+        await choose_runtime(page, address)
+
+        fg_group = page.locator('[data-session-group="foreground"]')
+        await expect(fg_group).to_contain_text("Main Task")
+        await expect(fg_group).to_contain_text("Helper Child")
+
+        # Create a session directly in Background mode via New Session options popover.
+        await page.get_by_role("button", name="New Session options", exact=True).click()
+        await page.get_by_label("New Session ID", exact=True).fill("bg-worker")
+        await page.get_by_label("Model", exact=True).select_option(label=MODEL.name)
+        await page.get_by_label("Title (optional)", exact=True).fill("Nightly Worker")
+        await page.get_by_label("Mode", exact=True).select_option("background")
+        await page.get_by_role("button", name="Create Session", exact=True).click()
+
+        await expect(page.locator("#selected")).to_have_text("bg-worker")
+        bg_group = page.locator('[data-session-group="background"]')
+        await expect(bg_group).to_contain_text("Nightly Worker")
+        saved_bg = await runtime.restore(session_id="bg-worker")
+        assert saved_bg.metadata.get("mode") == "background"
+
+        # Promote the background session to Foreground via Workspace header button.
+        await page.locator("#session-mode-toggle").click()
+        await expect(page.locator("#session-mode-badge")).to_have_text("foreground")
+        await expect(fg_group).to_contain_text("Nightly Worker")
+        promoted = await runtime.restore(session_id="bg-worker")
+        assert promoted.metadata.get("mode") == "foreground"
+
+        # Move an active foreground session to Background.
+        await page.locator("#session-mode-toggle").click()
+        await expect(page.locator("#session-mode-badge")).to_have_text("background")
+        await expect(bg_group).to_contain_text("Nightly Worker")
+        demoted = await runtime.restore(session_id="bg-worker")
+        assert demoted.metadata.get("mode") == "background"
+
+
+@pytest.mark.requirement("WEB-006", "WEB-007", "WEB-008")
+async def test_global_needs_attention_queue_and_one_click_approval(
+    make_runtime, serve, browser_page
+):
+    """Given a background session waiting for approval, Needs Attention updates live and jumps."""
+    executed: list[str] = []
+
+    async def echo_handler(args: EchoArgs, _context):
+        executed.append(args.text)
+        return {"echoed": args.text}
+
+    extensions = (
+        Extension(
+            id="echo",
+            version="1",
+            tools=(
+                BoundTool(
+                    definition=ToolDefinition(name="echo_tool"),
+                    arguments_type=EchoArgs,
+                    handler=echo_handler,
+                ),
+            ),
+        ),
+        builtin(require_approval=("echo_tool",)),
+    )
+    provider = MockModelProvider(
+        [
+            ModelResponse(
+                session_id="template",
+                call_id="template",
+                content="Running deploy tool.",
+                tool_calls=(
+                    ModelToolCall(
+                        tool_call_id="call-bg-echo-1",
+                        name="echo_tool",
+                        arguments={"text": "bg-approval"},
+                    ),
+                ),
+            ),
+            ModelResponse(
+                session_id="template",
+                call_id="template",
+                content="Background tool approved and finished.",
+            ),
+        ],
+    )
+    runtime, _ = await make_runtime(provider, extensions=extensions)
+    await runtime.create_session(
+        session_id="active-fg",
+        metadata={"title": "Active Chat", "mode": "foreground"},
+    )
+    await runtime.create_session(
+        session_id="bg-approval-session",
+        metadata={"title": "Deploy Job", "mode": "background"},
+    )
+
+    url = await serve({"main": runtime})
+    page = browser_page
+    async with running_web(url) as address:
+        await choose_runtime(page, address)
+        # Select the foreground session while the background session triggers an approval.
+        await page.get_by_label("Saved Session", exact=True).select_option(label="active-fg")
+        await expect(page.locator("#selected")).to_have_text("active-fg")
+        await expect(page.locator("#attention-count")).to_have_text("0")
+
+        await runtime.submit_message(session_id="bg-approval-session", content="Run deploy")
+        await runtime.run(session_id="bg-approval-session")
+
+        # Global Needs Attention badge and sidebar group update live without refresh.
+        await expect(page.locator("#attention-count")).to_have_text("1")
+        await expect(page.locator('[data-session-group="attention"]')).to_contain_text("Deploy Job")
+
+        # Open Needs Attention popover and jump straight to the background session.
+        await page.locator("#attention-button").click()
+        popover = page.locator("#attention-popover")
+        await expect(popover).to_be_visible()
+        await expect(popover).to_contain_text("Deploy Job")
+        await expect(popover).to_contain_text("2 waiting")
+        await expect(popover).to_contain_text("wake: user")
+
+        await popover.get_by_role("button", name="Deploy Job").click()
+        await expect(popover).to_be_hidden()
+        await expect(page.locator("#selected")).to_have_text("bg-approval-session")
+
+        # Approve inline and verify execution completes and attention queue clears live.
+        approval_card = page.locator(".inquiry").first
+        await approval_card.get_by_role("button", name="Approve", exact=True).click()
+        await wait_for_event(runtime, "bg-approval-session", "ModelResultEvent")
+        await expect(page.locator("#conversation")).to_contain_text(
+            "Background tool approved and finished."
+        )
+        await expect(page.locator("#attention-count")).to_have_text("0")
+        assert executed == ["bg-approval"]
+
+
+@pytest.mark.requirement("WEB-001", "WEB-002")
+async def test_agent_view_and_attention_queue_zero_overflow_desktop_and_mobile(
+    make_runtime, serve, browser_page
+):
+    """Given desktop and mobile viewports, Agent View and popovers have zero horizontal overflow."""
+    provider = MockModelProvider(
+        [],
+        models=(MODEL,),
+        provider_id=MODEL.provider_id,
+        provider_type=MODEL.provider_type,
+    )
+    runtime, _ = await make_runtime(provider)
+    await runtime.create_session(
+        session_id="root-session-with-a-very-long-identifier-for-overflow-check",
+        metadata={"title": "Long Root Session Title", "mode": "foreground"},
+    )
+    await runtime.create_session(
+        session_id="child-session-with-a-very-long-identifier-for-overflow-check",
+        metadata={
+            "title": "Long Child Session Title",
+            "mode": "background",
+            "duraagent.subagent": {
+                "parent_session_id": "root-session-with-a-very-long-identifier-for-overflow-check",
+                "spawn_call_id": "call-overflow-1",
+                "depth": 1,
+                "name": "worker",
+            },
+        },
+    )
+
+    url = await serve({"main": runtime})
+    page = browser_page
+    async with running_web(url) as address:
+        for width, height in ((1280, 800), (390, 844)):
+            await page.set_viewport_size({"width": width, "height": height})
+            if width == 1280:
+                await choose_runtime(page, address)
+            await page.locator("#view-agents").click()
+            await expect(page.locator("#agent-view")).to_be_visible()
+            overflow = await page.evaluate(
+                "document.documentElement.scrollWidth > window.innerWidth"
+            )
+            assert overflow is False, f"Horizontal overflow detected at {width}x{height}"
+
+            await page.locator("#attention-button").click()
+            await expect(page.locator("#attention-popover")).to_be_visible()
+            popover_overflow = await page.evaluate(
+                "document.documentElement.scrollWidth > window.innerWidth"
+            )
+            assert popover_overflow is False, (
+                f"Popover horizontal overflow detected at {width}x{height}"
+            )
+            await page.keyboard.press("Escape")
+            await expect(page.locator("#attention-popover")).to_be_hidden()
+
+            # Verify zero inline style attributes (strict CSP compliance).
+            inline_styles = await page.locator("[style]").count()
+            assert inline_styles == 0

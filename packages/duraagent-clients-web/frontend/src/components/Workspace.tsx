@@ -1,9 +1,19 @@
-import { AlertTriangle, ArrowUp, Bell, Play, Sparkles, Wrench } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowDownToLine,
+  ArrowUp,
+  ArrowUpFromLine,
+  Bell,
+  Play,
+  Sparkles,
+  Wrench,
+} from "lucide-react";
 import { type FormEvent, type KeyboardEvent, useEffect, useMemo, useRef } from "react";
 import { formatRequestDescriptor } from "../api/client";
 import type { EphemeralDisplayEntry, HistoryItem } from "../api/types";
 import { isObject, isString } from "../api/validators";
 import { buildConversationItems } from "../state/conversation";
+import { getNextSessionMode, isBackgroundSession } from "../state/sessionTree";
 import type { WebClientStore, WebClientViewState } from "../state/WebClientStore";
 import { InquiryPanel } from "./InquiryPanel";
 import { InspectorDrawer } from "./InspectorDrawer";
@@ -66,6 +76,24 @@ export function Workspace({
       ? state.snapshot.metadata.title.trim()
       : null;
 
+  const activeSummary = useMemo(() => {
+    if (state.sessionId === null) return null;
+    const found = state.sessions.find((item) => item.session_id === state.sessionId);
+    if (found) {
+      return state.snapshot?.metadata ? { ...found, metadata: state.snapshot.metadata } : found;
+    }
+    return state.snapshot
+      ? { session_id: state.snapshot.session_id, metadata: state.snapshot.metadata }
+      : null;
+  }, [state.sessionId, state.sessions, state.snapshot]);
+
+  const activeIsBg = activeSummary ? isBackgroundSession(activeSummary) : false;
+  const activeNextMode = activeSummary ? getNextSessionMode(activeSummary) : "background";
+  const activeModeUpdating =
+    state.sessionId !== null && state.modeUpdatingIds.includes(state.sessionId);
+  const canMutateMode =
+    state.connected && state.runtimeId !== null && state.sessionId !== null && !activeModeUpdating;
+
   // Gently follow live streaming / new messages when already near the bottom.
   useEffect(() => {
     const el = scrollRef.current;
@@ -107,9 +135,9 @@ export function Workspace({
     >
       {/* Session Header */}
       <div className="shrink-0 border-b border-neutral-200/80 bg-white/80 px-4 py-2.5 backdrop-blur-xs">
-        <div className="mx-auto flex max-w-3xl items-center justify-between gap-3">
+        <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
-            <div className="flex items-baseline gap-2">
+            <div className="flex flex-wrap items-baseline gap-2">
               <h2
                 id="selected"
                 className="truncate text-sm font-semibold tracking-tight text-neutral-900"
@@ -121,6 +149,18 @@ export function Workspace({
                   {sessionTitle}
                 </span>
               )}
+              {state.hasResource && activeSummary && (
+                <span
+                  id="session-mode-badge"
+                  className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                    activeIsBg
+                      ? "border-neutral-200 bg-neutral-100 text-neutral-600"
+                      : "border-neutral-200 bg-white text-neutral-700"
+                  }`}
+                >
+                  {activeIsBg ? "background" : "foreground"}
+                </span>
+              )}
             </div>
             {state.snapshot && (
               <p className="truncate text-[11px] text-neutral-500">
@@ -129,15 +169,50 @@ export function Workspace({
             )}
           </div>
           {state.hasResource && (
-            <button
-              type="button"
-              onClick={onOpenInspector}
-              className="shrink-0 rounded-md border border-neutral-200 bg-white px-2.5 py-1 text-xs font-medium text-neutral-600 hover:bg-neutral-50 hover:text-neutral-900"
-            >
-              Inspect resource
-            </button>
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              {state.sessionId !== null && (
+                <button
+                  id="session-mode-toggle"
+                  type="button"
+                  disabled={!canMutateMode}
+                  onClick={() => {
+                    if (state.sessionId !== null) {
+                      void store.updateSessionMode(state.sessionId, activeNextMode);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md border border-neutral-200 bg-white px-2.5 py-1 text-xs font-medium text-neutral-700 hover:bg-neutral-50 hover:text-neutral-900 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  {activeNextMode === "background" ? (
+                    <>
+                      <ArrowDownToLine className="h-3 w-3" />
+                      <span>Move to Background</span>
+                    </>
+                  ) : (
+                    <>
+                      <ArrowUpFromLine className="h-3 w-3" />
+                      <span>Bring to Foreground</span>
+                    </>
+                  )}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onOpenInspector}
+                className="shrink-0 rounded-md border border-neutral-200 bg-white px-2.5 py-1 text-xs font-medium text-neutral-600 hover:bg-neutral-50 hover:text-neutral-900"
+              >
+                Inspect resource
+              </button>
+            </div>
           )}
         </div>
+        {state.modeUpdateError && (
+          <p
+            role="alert"
+            className="mx-auto mt-1.5 max-w-3xl text-xs text-red-700"
+          >
+            {state.modeUpdateError}
+          </p>
+        )}
       </div>
 
       {/* Scrollable Main Area */}
