@@ -126,10 +126,10 @@ async def test_agent_view_tree_live_runtime_updates_and_cycle_safety(
 
 
 @pytest.mark.requirement("WEB-004", "WEB-006")
-async def test_foreground_background_creation_grouping_and_mode_switching(
+async def test_foreground_background_creation_grouping_immutable_mode_and_readonly_inspection(
     make_runtime, serve, browser_page
 ):
-    """Given foreground and background workflows, mode persists via metadata and updates sidebar."""
+    """Given foreground and background sessions, mode is immutable and background is read-only."""
     provider = MockModelProvider(
         [],
         models=(MODEL,),
@@ -145,6 +145,7 @@ async def test_foreground_background_creation_grouping_and_mode_switching(
         session_id="fg-child",
         metadata={
             "title": "Helper Child",
+            "mode": "background",
             "duraagent.subagent": {
                 "parent_session_id": "fg-root",
                 "spawn_call_id": "call-child-1",
@@ -159,11 +160,41 @@ async def test_foreground_background_creation_grouping_and_mode_switching(
     async with running_web(url) as address:
         await choose_runtime(page, address)
 
+        # Nested background subagent stays grouped under its owning foreground parent in sidebar.
         fg_group = page.locator('[data-session-group="foreground"]')
         await expect(fg_group).to_contain_text("Main Task")
         await expect(fg_group).to_contain_text("Helper Child")
+        await expect(page.locator('[data-session-group="background"]')).to_have_count(0)
 
-        # Create a session directly in Background mode via New Session options popover.
+        # Foreground session shows read-only foreground badge, composer, and no mode-switch buttons.
+        await fg_group.locator('[data-session-item="fg-root"]').click()
+        await expect(page.locator("#selected")).to_have_text("fg-root")
+        await expect(page.locator("#session-mode-badge")).to_have_text("foreground")
+        await expect(page.locator("#input-panel")).to_be_visible()
+        await expect(page.locator("#resume")).to_be_visible()
+        await expect(page.locator('[data-background-readonly="true"]')).to_have_count(0)
+        await expect(page.get_by_role("button", name="Move to Background")).to_have_count(0)
+        await expect(page.get_by_role("button", name="Bring to Foreground")).to_have_count(0)
+
+        # Selecting the nested background subagent opens read-only inspection with jump-to-owner.
+        await fg_group.locator('[data-session-item="fg-child"]').click()
+        await expect(page.locator("#selected")).to_have_text("fg-child")
+        await expect(page.locator("#session-mode-badge")).to_have_text("background")
+        readonly_banner = page.locator('[data-background-readonly="true"]')
+        await expect(readonly_banner).to_be_visible()
+        await expect(page.locator("#input-panel")).to_have_count(0)
+        await expect(page.locator("#resume")).to_have_count(0)
+        await expect(page.get_by_role("button", name="Resume session")).to_have_count(0)
+        await expect(page.get_by_role("button", name="Move to Background")).to_have_count(0)
+        await expect(page.get_by_role("button", name="Bring to Foreground")).to_have_count(0)
+
+        # Jump button returns directly to the owning foreground session.
+        await readonly_banner.get_by_role("button", name="Open owning session (Main Task)").click()
+        await expect(page.locator("#selected")).to_have_text("fg-root")
+        await expect(page.locator("#input-panel")).to_be_visible()
+        await expect(page.locator('[data-background-readonly="true"]')).to_have_count(0)
+
+        # Create an orphan background session via New Session options popover.
         await page.get_by_role("button", name="New Session options", exact=True).click()
         await page.get_by_label("New Session ID", exact=True).fill("bg-worker")
         await page.get_by_label("Model", exact=True).select_option(label=MODEL.name)
@@ -174,9 +205,146 @@ async def test_foreground_background_creation_grouping_and_mode_switching(
         await expect(page.locator("#selected")).to_have_text("bg-worker")
         bg_group = page.locator('[data-session-group="background"]')
         await expect(bg_group).to_contain_text("Nightly Worker")
+        await expect(bg_group).not_to_contain_text("Helper Child")
         saved_bg = await runtime.restore(session_id="bg-worker")
         assert saved_bg.metadata.get("mode") == "background"
         await expect(page.locator("#session-mode-badge")).to_have_text("background")
+        await expect(page.locator('[data-background-readonly="true"]')).to_be_visible()
+        await expect(page.locator("#input-panel")).to_have_count(0)
+        await expect(page.locator("#resume")).to_have_count(0)
+
+        # Agent View also shows read-only mode badges and zero mode-switching buttons.
+        await page.locator("#view-agents").click()
+        await expect(page.locator("#agent-view")).to_be_visible()
+        await expect(page.locator('[data-agent-node="fg-root"]')).to_contain_text("foreground")
+        await expect(page.locator('[data-agent-node="fg-child"]')).to_contain_text("background")
+        await expect(page.locator('[data-agent-node="bg-worker"]')).to_contain_text("background")
+        await expect(page.get_by_role("button", name="Move to Background")).to_have_count(0)
+        await expect(page.get_by_role("button", name="Bring to Foreground")).to_have_count(0)
+
+
+@pytest.mark.requirement("WEB-006", "WEB-007", "WEB-008")
+async def test_background_subagent_approval_bubbles_up_to_owning_foreground_session(
+    make_runtime, serve, browser_page
+):
+    """Given a waiting background subagent, approval bubbles up and resolves in foreground."""
+    executed: list[str] = []
+
+    async def echo_handler(args: EchoArgs, _context):
+        executed.append(args.text)
+        return {"echoed": args.text}
+
+    extensions = (
+        Extension(
+            id="echo",
+            version="1",
+            tools=(
+                BoundTool(
+                    definition=ToolDefinition(name="echo_tool"),
+                    arguments_type=EchoArgs,
+                    handler=echo_handler,
+                ),
+            ),
+        ),
+        builtin(require_approval=("echo_tool",)),
+    )
+    provider = MockModelProvider(
+        [
+            ModelResponse(
+                session_id="template",
+                call_id="template",
+                content="Requesting subagent deploy approval.",
+                tool_calls=(
+                    ModelToolCall(
+                        tool_call_id="call-subagent-echo-1",
+                        name="echo_tool",
+                        arguments={"text": "bubbled-approval"},
+                    ),
+                ),
+            ),
+            ModelResponse(
+                session_id="template",
+                call_id="template",
+                content="Subagent deploy completed after foreground approval.",
+            ),
+        ],
+    )
+    runtime, _ = await make_runtime(provider, extensions=extensions)
+    await runtime.create_session(
+        session_id="owner-fg",
+        metadata={"title": "Owner Chat", "mode": "foreground"},
+    )
+    await runtime.create_session(
+        session_id="other-fg",
+        metadata={"title": "Other Chat", "mode": "foreground"},
+    )
+    await runtime.create_session(
+        session_id="worker-bg",
+        metadata={
+            "title": "Deploy Worker",
+            "mode": "background",
+            "duraagent.subagent": {
+                "parent_session_id": "owner-fg",
+                "spawn_call_id": "call-spawn-worker",
+                "depth": 1,
+                "name": "deployer",
+            },
+        },
+    )
+
+    url = await serve({"main": runtime})
+    page = browser_page
+    async with running_web(url) as address:
+        await choose_runtime(page, address)
+
+        # Open the owning foreground session before the subagent triggers an approval.
+        await page.locator('[data-session-item="owner-fg"]').click()
+        await expect(page.locator("#selected")).to_have_text("owner-fg")
+        await expect(page.locator("#attention-count")).to_have_text("0")
+
+        # Trigger the background subagent to wait on approval; bubble-up must arrive live over WS.
+        await runtime.submit_message(session_id="worker-bg", content="Run deploy")
+        await runtime.run(session_id="worker-bg")
+
+        await expect(page.locator("#attention-count")).to_have_text("1")
+        bubbled_card = page.locator('[data-bubbled-inquiry-session="worker-bg"]')
+        await expect(bubbled_card).to_be_visible()
+        await expect(bubbled_card).to_contain_text("Background subagent")
+        await expect(bubbled_card).to_contain_text("deployer")
+        await expect(bubbled_card).to_contain_text("Deploy Worker")
+        await expect(bubbled_card).to_contain_text("worker-bg")
+
+        # Navigate away to another view/session and click Needs Attention for the background child.
+        await page.locator('[data-session-item="other-fg"]').click()
+        await expect(page.locator("#selected")).to_have_text("other-fg")
+        await page.locator("#view-agents").click()
+        await expect(page.locator("#agent-view")).to_be_visible()
+
+        await page.locator("#attention-button").click()
+        popover = page.locator("#attention-popover")
+        await expect(popover).to_be_visible()
+        await popover.get_by_role("button", name="Deploy Worker").click()
+        await expect(popover).to_be_hidden()
+
+        # Needs Attention jumps straight to the owning foreground session in Conversation View.
+        await expect(page.locator("#selected")).to_have_text("owner-fg")
+        await expect(page.locator("#conversation")).to_be_visible()
+        await expect(bubbled_card).to_be_visible()
+
+        # Approve directly from the bubbled-up card inside the owning foreground session.
+        await bubbled_card.get_by_role("button", name="Approve", exact=True).click()
+        await wait_for_event(runtime, "worker-bg", "ModelResultEvent", 2)
+        await expect(bubbled_card).to_have_count(0)
+        await expect(page.locator("#attention-count")).to_have_text("0")
+        assert executed == ["bubbled-approval"]
+
+        # Inspecting the background subagent confirms its run finished in read-only mode.
+        await page.locator('[data-session-item="worker-bg"]').click()
+        await expect(page.locator("#selected")).to_have_text("worker-bg")
+        await expect(page.locator('[data-background-readonly="true"]')).to_be_visible()
+        await expect(page.locator("#conversation")).to_contain_text(
+            "Subagent deploy completed after foreground approval."
+        )
 
 
 @pytest.mark.requirement("WEB-006", "WEB-007", "WEB-008")
