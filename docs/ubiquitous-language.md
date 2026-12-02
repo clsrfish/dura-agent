@@ -2623,14 +2623,9 @@ and distribution builds on Python 3.12 and 3.13. Behavior changes require an exp
 specification decision and aligned UML/scenarios; refactoring does not justify
 weakening requirements. New concepts need definitions, ownership, lifecycle and evidence.
 
-Self-contained UML sources render locally through `tools/plantuml.py`, without
-remote includes or public rendering servers. Component/class/state views use
-Graphviz; activity/sequence views use PlantUML layout. Check syntax and render:
-
-```bash
-tools/plantuml.py cli --check-syntax 'docs/specs/**/*.puml'
-tools/plantuml.py render --format svg -o rendered 'docs/specs/**/*.puml'
-```
+Self-contained UML sources render locally without remote includes or public
+rendering servers. Component/class/state views use Graphviz; activity/sequence
+views use PlantUML layout.
 
 Rendered files are previews, not specification sources. Layout links do not declare
 dependencies; reduce crossings without removing transitions or associations.
