@@ -1,5 +1,6 @@
 import asyncio
 import os
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -69,7 +70,11 @@ def cors_middleware(origin: str = "*"):
     return middleware
 
 
-def create_static_app(dist: Path = WEB_DIST) -> web.Application:
+def create_static_app(
+    dist: Path = WEB_DIST,
+    *,
+    csp: str | Callable[[], str] | None = None,
+) -> web.Application:
     """Create a minimal test-only static server for the built Web frontend."""
     index = dist / "index.html"
     if not index.is_file():
@@ -84,6 +89,9 @@ def create_static_app(dist: Path = WEB_DIST) -> web.Application:
         response.headers.setdefault("Cache-Control", "no-store")
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
+        if csp is not None:
+            policy = csp() if callable(csp) else csp
+            response.headers.setdefault("Content-Security-Policy", policy)
         return response
 
     async def serve_index(_request: web.Request) -> web.StreamResponse:
@@ -98,9 +106,9 @@ def create_static_app(dist: Path = WEB_DIST) -> web.Application:
 
 
 @asynccontextmanager
-async def running_web(*, port: int = 0):
+async def running_web(*, port: int = 0, csp: str | Callable[[], str] | None = None):
     """Serve the built frontend on loopback and yield its origin."""
-    runner = web.AppRunner(create_static_app(), handler_cancellation=False, access_log=None)
+    runner = web.AppRunner(create_static_app(csp=csp), handler_cancellation=False, access_log=None)
     await runner.setup()
     try:
         await web.TCPSite(runner, "127.0.0.1", port).start()
