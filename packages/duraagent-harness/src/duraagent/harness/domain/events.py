@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import ClassVar
 from uuid import uuid4
 
-from ._validation import Json, aware_time, finite_json, nonblank
+from ._validation import Json, aware_time, finite_json, nonblank, valid_session_mode
 from .value_objects import (
     CallOrigin,
     ModelResponse,
@@ -66,6 +66,8 @@ class SessionCreatedEvent(Event):
         if not isinstance(self.metadata, dict):
             raise ValueError("Session metadata must be a JSON object")
         finite_json(self.metadata)
+        if "mode" in self.metadata:
+            valid_session_mode(self.metadata["mode"])
         object.__setattr__(self, "metadata", deepcopy(self.metadata))
 
 
@@ -78,6 +80,8 @@ class SessionMetadataUpdatedEvent(Event):
         if not isinstance(self.metadata, dict):
             raise ValueError("Session metadata update must be a JSON object")
         finite_json(self.metadata)
+        if "mode" in self.metadata:
+            valid_session_mode(self.metadata["mode"])
         object.__setattr__(self, "metadata", deepcopy(self.metadata))
 
 

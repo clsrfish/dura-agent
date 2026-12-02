@@ -11,6 +11,15 @@ from referencing.exceptions import Unresolvable
 
 type Json = bool | int | float | str | list[Json] | dict[str, Json] | None
 
+VALID_SESSION_MODES = ("foreground", "background")
+DEFAULT_SESSION_MODE = "foreground"
+
+
+def valid_session_mode(value: object) -> str:
+    if not isinstance(value, str) or value not in VALID_SESSION_MODES:
+        raise ValueError("Session mode must be 'foreground' or 'background'")
+    return value
+
 
 def nonblank(value: object, name: str) -> None:
     if not isinstance(value, str) or not value.strip():

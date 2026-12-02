@@ -358,6 +358,7 @@ class _SubagentManager:
             child_metadata: dict[str, Json] = (
                 dict(arguments.metadata) if arguments.metadata is not None else {}
             )
+            child_metadata["mode"] = "background"
             child_metadata[SUBAGENT_METADATA_KEY] = link.to_metadata()
 
             await handle.create_session(

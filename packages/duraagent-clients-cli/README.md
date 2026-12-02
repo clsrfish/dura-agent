@@ -33,8 +33,8 @@ dura-agent --url http://127.0.0.1:8765 --runtime main session status <session-id
 - `runtime watch [--json]` — stream live Session and sub-agent observations
 - `model list [--json]` — list models from the selected Runtime's provider
 - `session list [--tree] [--mode foreground|background] [--attention] [--json]` — browse Sessions, agent hierarchy, and attention state
-- `session create [session] [--session-id ID] --model MODEL [--title STR] [--mode foreground|background] [--metadata JSON]` — create a Session (auto-generates UUID v4 if ID is omitted)
-- `session update <session> [--title STR] [--mode foreground|background] [--metadata JSON] [--event-id ID]` — durably merge Session metadata
+- `session create [session] [--session-id ID] --model MODEL [--title STR] [--mode foreground|background] [--metadata JSON]` — create a Session (auto-generates UUID v4 if ID is omitted; mode is fixed at creation)
+- `session update <session> [--title STR] [--metadata JSON] [--event-id ID]` — durably merge Session metadata
 - `session status <session>` — inspect configuration, Calls, and pending inputs
 - `session history <session>` — read accepted Event history
 - `session send <session> <message> [--event-id ID]` — durably admit a message

@@ -89,8 +89,6 @@ def _summary(
                 "session",
                 "--title",
                 "Renamed",
-                "--mode",
-                "foreground",
                 "--metadata",
                 '{"tag":"v2","old":null}',
                 "--event-id",
@@ -99,7 +97,7 @@ def _summary(
             "update_metadata",
             {
                 "session_id": "session",
-                "metadata": {"tag": "v2", "old": None, "title": "Renamed", "mode": "foreground"},
+                "metadata": {"tag": "v2", "old": None, "title": "Renamed"},
                 "event_id": "evt-1",
             },
         ),
@@ -217,6 +215,12 @@ async def test_session_update_requires_at_least_one_metadata_field():
         await cli.execute(args, connection)
     assert caught.value.code == "invalid_request"
     assert connection.mock_calls == []
+
+
+def test_session_update_rejects_mode_flag():
+    with pytest.raises(SystemExit) as caught:
+        cli.parser().parse_args(["session", "update", "s1", "--mode", "background"])
+    assert caught.value.code == 2
 
 
 async def test_runtime_list_outputs_plain_text_by_default(capsys):

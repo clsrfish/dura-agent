@@ -176,20 +176,7 @@ async def test_foreground_background_creation_grouping_and_mode_switching(
         await expect(bg_group).to_contain_text("Nightly Worker")
         saved_bg = await runtime.restore(session_id="bg-worker")
         assert saved_bg.metadata.get("mode") == "background"
-
-        # Promote the background session to Foreground via Workspace header button.
-        await page.locator("#session-mode-toggle").click()
-        await expect(page.locator("#session-mode-badge")).to_have_text("foreground")
-        await expect(fg_group).to_contain_text("Nightly Worker")
-        promoted = await runtime.restore(session_id="bg-worker")
-        assert promoted.metadata.get("mode") == "foreground"
-
-        # Move an active foreground session to Background.
-        await page.locator("#session-mode-toggle").click()
         await expect(page.locator("#session-mode-badge")).to_have_text("background")
-        await expect(bg_group).to_contain_text("Nightly Worker")
-        demoted = await runtime.restore(session_id="bg-worker")
-        assert demoted.metadata.get("mode") == "background"
 
 
 @pytest.mark.requirement("WEB-006", "WEB-007", "WEB-008")
