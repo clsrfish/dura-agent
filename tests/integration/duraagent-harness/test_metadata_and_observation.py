@@ -115,6 +115,44 @@ async def test_update_session_metadata_is_durable_idempotent_and_does_not_wake_e
     assert sum(isinstance(e, SessionMetadataUpdatedEvent) for e in observed_events) == 2
 
 
+@pytest.mark.requirement("SES-007")
+async def test_session_mode_is_validated_at_creation_and_immutable_afterward(make_runtime):
+    """Given a Session, mode is validated at creation and cannot change via metadata updates."""
+    runtime, _ = await make_runtime(MockModelProvider([]))
+
+    for bad_mode in (None, "", "headless", 123, True):
+        with pytest.raises(ValueError, match="Session mode"):
+            await runtime.create_session(session_id="bad-create", metadata={"mode": bad_mode})
+
+    # Implicit default mode is "foreground".
+    await runtime.create_session(session_id="implicit-fg", metadata={"title": "Default"})
+    assert (
+        await runtime.update_session_metadata("implicit-fg", {"title": "Renamed"})
+    ).metadata == {"title": "Renamed"}
+    assert (
+        await runtime.update_session_metadata("implicit-fg", {"mode": "foreground"})
+    ).metadata == {"title": "Renamed", "mode": "foreground"}
+    with pytest.raises(ValueError, match="immutable"):
+        await runtime.update_session_metadata("implicit-fg", {"mode": "background"})
+
+    # Explicit "background" mode is immutable and cannot be cleared or flipped.
+    await runtime.create_session(session_id="explicit-bg", metadata={"mode": "background"})
+    assert (
+        await runtime.update_session_metadata(
+            "explicit-bg", {"mode": "background", "title": "Worker"}
+        )
+    ).metadata == {"mode": "background", "title": "Worker"}
+    with pytest.raises(ValueError, match="immutable"):
+        await runtime.update_session_metadata("explicit-bg", {"mode": "foreground"})
+    for bad_mode in (None, "", "other", 42, False):
+        with pytest.raises(ValueError, match="Session mode"):
+            await runtime.update_session_metadata("explicit-bg", {"mode": bad_mode})
+    assert (await runtime.inspect(session_id="explicit-bg")).metadata == {
+        "mode": "background",
+        "title": "Worker",
+    }
+
+
 @pytest.mark.requirement("SES-007", "RUN-015")
 async def test_concurrent_metadata_update_and_tool_runtime_handle_during_active_run(make_runtime):
     """Given an active tool execution, when metadata is updated concurrently, then both succeed."""

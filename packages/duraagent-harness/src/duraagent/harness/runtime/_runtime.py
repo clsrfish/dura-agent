@@ -27,7 +27,12 @@ from duraagent.harness.domain import (
     TurnLimitReachedEvent,
     UserInputEvent,
 )
-from duraagent.harness.domain._validation import Json, finite_json, revalidated
+from duraagent.harness.domain._validation import (
+    DEFAULT_SESSION_MODE,
+    Json,
+    finite_json,
+    revalidated,
+)
 from duraagent.harness.domain.events import Event, new_id
 from duraagent.harness.extensions.api import (
     Extension,
@@ -609,14 +614,14 @@ class Runtime:
             choices = self._validated_config(
                 self.defaults if config is None else config, composition
             )
+            event = SessionCreatedEvent(
+                session_id=session_id,
+                config=choices,
+                binding=composition.binding,
+                metadata={} if metadata is None else metadata,
+            )
         except ValueError as error:
             raise SessionConfigurationError(str(error)) from error
-        event = SessionCreatedEvent(
-            session_id=session_id,
-            config=choices,
-            binding=composition.binding,
-            metadata={} if metadata is None else metadata,
-        )
         created = await self.store.create_session(event=event)
         if type(created) is not bool:
             raise TypeError("Session creation must report whether it created the Session")
@@ -649,6 +654,14 @@ class Runtime:
             metadata=metadata,
             event_id=new_id() if event_id is None else event_id,
         )
+        if "mode" in event.metadata:
+            existing = await self.inspect(session_id=session_id)
+            current_mode = existing.metadata.get("mode", DEFAULT_SESSION_MODE)
+            if event.metadata["mode"] != current_mode:
+                raise ValueError(
+                    f"Session mode is immutable after creation "
+                    f"(cannot change from {current_mode!r} to {event.metadata['mode']!r})"
+                )
         created = await self.store.update_metadata(session_id=session_id, event=event)
         if type(created) is not bool:
             raise TypeError("Metadata update must report whether it recorded a new Event")

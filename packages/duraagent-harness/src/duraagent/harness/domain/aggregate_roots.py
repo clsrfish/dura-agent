@@ -6,7 +6,7 @@ from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import fields, replace
 
-from ._validation import Json, json_equal, nonblank, revalidated
+from ._validation import DEFAULT_SESSION_MODE, Json, json_equal, nonblank, revalidated
 from .entities import ModelCall, ToolCall
 from .events import (
     CallAttemptFailedEvent,
@@ -291,7 +291,15 @@ class Session:
                 raise ValueError("Foreign Session or duplicate Event identity")
             if any(not self._complete(identity) for identity in event.dependencies):
                 raise ValueError("Causal prerequisites must already be complete")
-            if isinstance(event, CallRequestEvent):
+            if isinstance(event, SessionMetadataUpdatedEvent):
+                if "mode" in event.metadata:
+                    current_mode = self._metadata.get("mode", DEFAULT_SESSION_MODE)
+                    if event.metadata["mode"] != current_mode:
+                        raise ValueError(
+                            f"Session mode is immutable after creation "
+                            f"(cannot change from {current_mode!r} to {event.metadata['mode']!r})"
+                        )
+            elif isinstance(event, CallRequestEvent):
                 self._check_request(event)
             elif isinstance(event, ModelReportedEvent | ToolReportedEvent):
                 self.validate_report(event.report)

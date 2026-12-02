@@ -215,12 +215,6 @@ def parser() -> argparse.ArgumentParser:
         help="Set metadata.title",
     )
     session_update.add_argument(
-        "--mode",
-        default=argparse.SUPPRESS,
-        choices=("foreground", "background"),
-        help="Set metadata.mode",
-    )
-    session_update.add_argument(
         "--metadata",
         default=argparse.SUPPRESS,
         type=_json_object,
@@ -426,7 +420,7 @@ async def execute(args: argparse.Namespace, connection: Connection) -> int:
             if metadata is None:
                 raise RequestError(
                     code="invalid_request",
-                    message="Specify at least one of --title, --mode, or --metadata",
+                    message="Specify at least one of --title or --metadata",
                 )
             report = await connection.update_metadata(
                 session_id=args.session,

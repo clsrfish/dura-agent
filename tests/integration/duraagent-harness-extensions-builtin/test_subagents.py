@@ -141,6 +141,10 @@ async def test_parent_spawns_child_receives_durable_external_input_and_resumes(m
         assert externals[0].value["status"] == "completed"
         assert externals[0].value["output"] == "4"
         assert externals[0].value["name"] == "math-worker"
+        child_session_id = externals[0].value["child_session_id"]
+        assert isinstance(child_session_id, str)
+        child = await runtime.inspect(session_id=child_session_id)
+        assert child.metadata["mode"] == "background"
 
 
 async def test_child_failure_delivers_failure_external_input_to_parent(make_runtime):

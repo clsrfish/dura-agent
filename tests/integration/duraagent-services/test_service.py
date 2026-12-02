@@ -1033,3 +1033,59 @@ async def test_session_metadata_create_and_patch_round_trip_over_http(make_runti
             assert response.status == 400
             payload = await response.json()
             assert payload["error"]["code"] == "invalid_request"
+
+
+@pytest.mark.requirement("SVC-001", "SVC-002", "SES-007")
+async def test_session_mode_immutability_and_validation_over_http(make_runtime, serve):
+    """Given HTTP create and PATCH /metadata, reject invalid or mutating mode with HTTP 400."""
+    runtime, _ = await make_runtime(MockModelProvider([]))
+    url = await serve({"main": runtime})
+    connection = client(url)
+
+    async with ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as http:
+        async with http.post(
+            url + "/v1/runtimes/main/sessions",
+            json={
+                "session_id": "bad-mode",
+                "model": "mock/vendor/model",
+                "metadata": {"mode": "invalid"},
+            },
+        ) as reply:
+            assert reply.status == 400
+            assert (await reply.json())["error"]["code"] == "invalid_request"
+
+        await connection.create(
+            session_id="fg-http",
+            model="mock/vendor/model",
+            metadata={"title": "FG"},
+        )
+        await connection.create(
+            session_id="bg-http",
+            model="mock/vendor/model",
+            metadata={"title": "BG", "mode": "background"},
+        )
+
+        # Idempotent same-mode and non-mode updates succeed.
+        fg_ok = await connection.update_metadata(
+            session_id="fg-http", metadata={"title": "FG Renamed", "mode": "foreground"}
+        )
+        assert fg_ok["metadata"] == {"title": "FG Renamed", "mode": "foreground"}
+        bg_ok = await connection.update_metadata(
+            session_id="bg-http", metadata={"title": "BG Renamed", "mode": "background"}
+        )
+        assert bg_ok["metadata"] == {"title": "BG Renamed", "mode": "background"}
+
+        # Mode transitions and invalid/null mode values return HTTP 400 invalid_request.
+        for session_id, bad_patch in (
+            ("fg-http", {"mode": "background"}),
+            ("bg-http", {"mode": "foreground"}),
+            ("bg-http", {"mode": None}),
+            ("fg-http", {"mode": "unknown"}),
+            ("fg-http", {"mode": 123}),
+        ):
+            async with http.patch(
+                connection.session_url(session_id) + "/metadata",
+                json={"metadata": bad_patch},
+            ) as reply:
+                assert reply.status == 400
+                assert (await reply.json())["error"]["code"] == "invalid_request"

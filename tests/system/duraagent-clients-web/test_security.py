@@ -176,15 +176,12 @@ async def test_bearer_token_stays_in_memory_only_across_http_websockets_and_relo
         await expect(page.locator("#runtime-stream-badge")).to_have_attribute("data-state", "live")
         await _assert_no_persisted_secrets(page)
 
-        # Open session (Session WS /api/events), perform HTTP send and mode PATCH.
+        # Open session (Session WS /api/events) and perform HTTP send.
         await page.locator('[data-agent-node="token-session"] button').first.click()
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
         await page.locator("#message").fill("Check token handling")
         await page.get_by_role("button", name="Send message", exact=True).click()
         await expect(page.locator("#conversation")).to_contain_text("Ack")
-
-        await page.locator("#session-mode-toggle").click()
-        await expect(page.locator("#session-mode-badge")).to_have_text("background")
         await _assert_no_persisted_secrets(page)
 
         # Ensure token never leaks into rendered DOM text.
