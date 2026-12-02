@@ -5,10 +5,17 @@ import {
   readResource,
   sendWriteRequest,
 } from "../api/client";
+import {
+  getDescendantBackgroundSessionIds,
+  getSessionTitle,
+  getSubagentMeta,
+  isBackgroundSession,
+} from "./sessionTree";
 import type {
   CreationDraftState,
   EphemeralDisplayEntry,
   HistoryItem,
+  InquiryEntry,
   InquiryGroupState,
   InputDraftState,
   JsonObject,
@@ -68,6 +75,15 @@ interface ReadRequest {
   manualSnapshot: boolean;
 }
 
+export interface BubbledInquiryItem {
+  sessionId: string;
+  sessionTitle: string | null;
+  subagentName: string | null;
+  callId: string;
+  entry: InquiryEntry;
+  available: boolean;
+}
+
 export interface WebClientViewState {
   version: number;
   connected: boolean;
@@ -97,8 +113,7 @@ export interface WebClientViewState {
   inquiryGroup: InquiryGroupState | null;
   inquiryActive: boolean;
   inquiryRefreshing: boolean;
-  modeUpdatingIds: string[];
-  modeUpdateError: string;
+  bubbledInquiries: BubbledInquiryItem[];
 }
 
 export class WebClientStore {
@@ -121,8 +136,10 @@ export class WebClientStore {
   private runtimeReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private runtimeStreamState: StreamState = "stopped";
   private observation: ObservationState | null = null;
-  private modeUpdatingIds = new Set<string>();
-  private modeUpdateError = "";
+  private bubbledGeneration = 0;
+  private bubbledControllers = new Map<string, AbortController>();
+  private bubbledSessions = new Set<string>();
+  private bubbledSignatures = new Map<string, string>();
 
   private runtimes: string[] = [];
   private runtimesPlaceholder = "Select a Runtime";
@@ -206,8 +223,7 @@ export class WebClientStore {
       inquiryGroup: group,
       inquiryActive: Boolean(group && this.activeInquiryGroup === group),
       inquiryRefreshing: Boolean(group && this.refreshingInquiryGroup === group),
-      modeUpdatingIds: Array.from(this.modeUpdatingIds),
-      modeUpdateError: this.modeUpdateError,
+      bubbledInquiries: this.collectBubbledInquiries(),
     };
     return this.cachedSnapshot;
   };
@@ -243,15 +259,173 @@ export class WebClientStore {
     return state;
   }
 
-  private currentInquiryGroup(): InquiryGroupState | null {
-    if (!this.token || this.runtimeId === null || this.sessionId === null) return null;
-    const key = JSON.stringify([this.runtimeId, this.sessionId]);
+  private inquiryGroupFor(sessionId?: string | null): InquiryGroupState | null {
+    const targetSession = sessionId ?? this.sessionId;
+    if (!this.token || this.runtimeId === null || targetSession === null) return null;
+    const key = JSON.stringify([this.runtimeId, targetSession]);
     let group = this.inquiries.get(key);
     if (!group) {
       group = { entries: new Map(), closed: new Set(), version: -1, notice: "" };
       this.inquiries.set(key, group);
     }
     return group;
+  }
+
+  private currentInquiryGroup(): InquiryGroupState | null {
+    return this.inquiryGroupFor(this.sessionId);
+  }
+
+  private collectBubbledInquiries(): BubbledInquiryItem[] {
+    if (!this.token || this.runtimeId === null || this.bubbledSessions.size === 0) return [];
+    const items: BubbledInquiryItem[] = [];
+    for (const summary of this.sessions) {
+      const sid = summary.session_id;
+      if (!this.bubbledSessions.has(sid)) continue;
+      const group = this.inquiries.get(JSON.stringify([this.runtimeId, sid]));
+      if (!group) continue;
+      const sessionTitle = getSessionTitle(summary.metadata);
+      const subagentName = getSubagentMeta(summary.metadata)?.name ?? null;
+      for (const entry of group.entries.values()) {
+        const available = entry.available && !group.closed.has(entry.parameters.call);
+        if (!available && (!entry.attempt || entry.attempt.state === "accepted")) continue;
+        items.push({
+          sessionId: sid,
+          sessionTitle,
+          subagentName,
+          callId: entry.parameters.call,
+          entry,
+          available,
+        });
+      }
+    }
+    return items;
+  }
+
+  private clearBubbledInquiries(): void {
+    this.bubbledGeneration += 1;
+    for (const controller of this.bubbledControllers.values()) {
+      controller.abort();
+    }
+    this.bubbledControllers.clear();
+    this.bubbledSessions.clear();
+    this.bubbledSignatures.clear();
+  }
+
+  private syncBubbledInquiries(): void {
+    if (!this.token || this.runtimeId === null || this.sessionId === null) {
+      if (this.bubbledSessions.size > 0 || this.bubbledControllers.size > 0) {
+        this.clearBubbledInquiries();
+      }
+      return;
+    }
+    const activeSummary = this.sessions.find((item) => item.session_id === this.sessionId);
+    const effectiveMeta =
+      this.snapshot?.session_id === this.sessionId ? this.snapshot.metadata : activeSummary?.metadata;
+    if (
+      activeSummary &&
+      isBackgroundSession({ ...activeSummary, metadata: effectiveMeta ?? activeSummary.metadata })
+    ) {
+      if (this.bubbledSessions.size > 0 || this.bubbledControllers.size > 0) {
+        this.clearBubbledInquiries();
+      }
+      return;
+    }
+
+    const descendantIds = getDescendantBackgroundSessionIds(this.sessionId, this.sessions);
+    const waitingIds = new Set<string>();
+    const signatures = new Map<string, string>();
+    for (const sid of descendantIds) {
+      const summary = this.sessions.find((item) => item.session_id === sid);
+      if (!summary) continue;
+      if (summary.needs_attention === true || (summary.waiting_call_count ?? 0) > 0) {
+        waitingIds.add(sid);
+        signatures.set(
+          sid,
+          `${summary.execution_state ?? ""}|${summary.waiting_call_count ?? 0}|${Boolean(summary.needs_attention)}|${summary.updated_at ?? ""}`,
+        );
+      }
+    }
+
+    for (const [sid, controller] of this.bubbledControllers.entries()) {
+      if (!waitingIds.has(sid)) {
+        controller.abort();
+        this.bubbledControllers.delete(sid);
+      }
+    }
+    for (const sid of Array.from(this.bubbledSessions)) {
+      if (!waitingIds.has(sid)) {
+        const group = this.inquiries.get(JSON.stringify([this.runtimeId, sid]));
+        if (group) {
+          for (const entry of group.entries.values()) {
+            entry.available = false;
+          }
+        }
+        const hasPendingRetry = group
+          ? Array.from(group.entries.values()).some(
+              (entry) => entry.attempt !== null && entry.attempt.state !== "accepted",
+            )
+          : false;
+        if (!hasPendingRetry) {
+          this.bubbledSessions.delete(sid);
+        }
+        this.bubbledSignatures.delete(sid);
+      }
+    }
+
+    for (const sid of waitingIds) {
+      this.bubbledSessions.add(sid);
+      const sig = signatures.get(sid) ?? "";
+      if (this.bubbledSignatures.get(sid) !== sig) {
+        this.bubbledSignatures.set(sid, sig);
+        void this.fetchBubbledSession(sid);
+      }
+    }
+  }
+
+  private async fetchBubbledSession(sessionId: string): Promise<void> {
+    if (!this.token || this.runtimeId === null) return;
+    const gen = this.bubbledGeneration;
+    const runtime = this.runtimeId;
+    const token = this.token;
+    this.bubbledControllers.get(sessionId)?.abort();
+    const controller = new AbortController();
+    this.bubbledControllers.set(sessionId, controller);
+    try {
+      const snapshot = await readResource(
+        "session",
+        { runtime, session: sessionId },
+        token,
+        validateSessionResource,
+        controller.signal,
+      );
+      if (
+        gen !== this.bubbledGeneration ||
+        this.token !== token ||
+        this.runtimeId !== runtime ||
+        this.bubbledControllers.get(sessionId) !== controller
+      ) {
+        return;
+      }
+      this.bubbledControllers.delete(sessionId);
+      if (snapshot.session_id !== sessionId) return;
+      this.syncInquiryGroupFromSnapshot(runtime, sessionId, snapshot);
+      this.emit();
+    } catch (error) {
+      if (this.bubbledControllers.get(sessionId) === controller) {
+        this.bubbledControllers.delete(sessionId);
+      }
+      if (
+        gen !== this.bubbledGeneration ||
+        this.token !== token ||
+        this.runtimeId !== runtime ||
+        (error instanceof DOMException && error.name === "AbortError")
+      ) {
+        return;
+      }
+      if (error instanceof ReadError && error.state === "unauthorized") {
+        this.disconnect(error.message, "unauthorized");
+      }
+    }
   }
 
   private observationState(): ObservationState {
@@ -392,6 +566,7 @@ export class WebClientStore {
             this.snapshot = { ...this.snapshot, metadata: summary.metadata };
             this.snapshotText = JSON.stringify(this.snapshot, null, 2);
           }
+          this.syncBubbledInquiries();
           this.emit();
           return;
         }
@@ -509,8 +684,7 @@ export class WebClientStore {
     this.runtimesPlaceholder = "Select a Runtime";
     this.sessions = [];
     this.sessionsPlaceholder = "Select a Session";
-    this.modeUpdatingIds.clear();
-    this.modeUpdateError = "";
+    this.clearBubbledInquiries();
     this.clearContent("Connect to browse saved work.");
     this.setStatus(state, message);
   }
@@ -518,13 +692,12 @@ export class WebClientStore {
   selectRuntime(nextRuntime: string): void {
     this.selectionVersion += 1;
     this.invalidateModels();
+    this.clearBubbledInquiries();
     this.runtimeId = nextRuntime;
     this.sessionId = null;
     this.observation = null;
     this.sessions = [];
     this.sessionsPlaceholder = "Select a Session";
-    this.modeUpdatingIds.clear();
-    this.modeUpdateError = "";
     this.emit();
     this.startRuntimeStream(nextRuntime);
     void this.run((req) => this.loadRuntime(req));
@@ -534,8 +707,10 @@ export class WebClientStore {
     this.selectionVersion += 1;
     if (this.sessionId !== nextSession) {
       this.observation = null;
+      this.clearBubbledInquiries();
     }
     this.sessionId = nextSession;
+    this.syncBubbledInquiries();
     this.emit();
     void this.run((req) => {
       this.loadDetails(req);
@@ -546,6 +721,7 @@ export class WebClientStore {
   refresh(): void {
     if (this.observation) this.observation.stopped = false;
     this.invalidateModels();
+    this.clearBubbledInquiries();
     this.runtimes = [];
     this.runtimesPlaceholder = "Refreshing Runtimes";
     this.sessions = [];
@@ -623,72 +799,6 @@ export class WebClientStore {
     state.mode = mode;
     this.createValidationErrors.delete(this.runtimeId);
     this.emit();
-  }
-
-  async updateSessionMode(
-    sessionId: string,
-    mode: "foreground" | "background",
-  ): Promise<void> {
-    if (!this.token || this.runtimeId === null || this.modeUpdatingIds.has(sessionId)) return;
-    const runtime = this.runtimeId;
-    const token = this.token;
-    this.modeUpdatingIds.add(sessionId);
-    this.modeUpdateError = "";
-    this.emit();
-
-    const controller = new AbortController();
-    const deadline = setTimeout(() => controller.abort(), 15000);
-    try {
-      const descriptor = makeWriteDescriptor(
-        "metadata",
-        { runtime, session: sessionId },
-        JSON.stringify({ metadata: { mode }, event_id: crypto.randomUUID() }),
-      );
-      const response = await sendWriteRequest(descriptor, token, controller.signal);
-      const value: unknown = await response.json();
-      if (this.token !== token || this.runtimeId !== runtime) return;
-      if (!response.ok) {
-        const errObj = isObject(value) && isObject(value.error) ? value.error : null;
-        const msg =
-          errObj && isString(errObj.message) ? errObj.message : `HTTP ${response.status}`;
-        if (response.status === 401) {
-          this.disconnect(`Unauthorized: ${msg}`, "unauthorized");
-          return;
-        }
-        this.modeUpdateError = `Failed to update session mode: ${msg}`;
-        return;
-      }
-      if (!isObject(value) || value.session_id !== sessionId) {
-        this.modeUpdateError = "Invalid response: session metadata update mismatch.";
-        return;
-      }
-      const updated = value as unknown as SessionSummary;
-      const idx = this.sessions.findIndex((item) => item.session_id === sessionId);
-      if (idx >= 0) {
-        const next = [...this.sessions];
-        next[idx] = updated;
-        this.sessions = next;
-      }
-      if (this.snapshot && this.snapshot.session_id === sessionId && updated.metadata) {
-        this.snapshot = { ...this.snapshot, metadata: updated.metadata };
-        this.snapshotText = JSON.stringify(this.snapshot, null, 2);
-      }
-    } catch (error) {
-      if (this.token !== token || this.runtimeId !== runtime) return;
-      const reason =
-        error instanceof DOMException && error.name === "AbortError"
-          ? "Request timed out."
-          : error instanceof Error
-            ? error.message
-            : String(error);
-      this.modeUpdateError = `Failed to update session mode: ${reason}`;
-    } finally {
-      clearTimeout(deadline);
-      if (this.token === token && this.runtimeId === runtime) {
-        this.modeUpdatingIds.delete(sessionId);
-        this.emit();
-      }
-    }
   }
 
   submitCreation(): void {
@@ -809,24 +919,24 @@ export class WebClientStore {
 
   // --- Inquiry mutations ---
 
-  setInquiryDraft(callId: string, draft: string): void {
-    const entry = this.currentInquiryGroup()?.entries.get(callId);
+  setInquiryDraft(callId: string, draft: string, targetSessionId?: string): void {
+    const entry = this.inquiryGroupFor(targetSessionId)?.entries.get(callId);
     if (!entry) return;
     entry.draft = draft;
     entry.error = "";
     this.emit();
   }
 
-  setInquiryMode(callId: string, mode: "text" | "json"): void {
-    const entry = this.currentInquiryGroup()?.entries.get(callId);
+  setInquiryMode(callId: string, mode: "text" | "json", targetSessionId?: string): void {
+    const entry = this.inquiryGroupFor(targetSessionId)?.entries.get(callId);
     if (!entry) return;
     entry.mode = mode;
     entry.error = "";
     this.emit();
   }
 
-  setInquiryBoolean(callId: string, value: boolean): void {
-    const entry = this.currentInquiryGroup()?.entries.get(callId);
+  setInquiryBoolean(callId: string, value: boolean, targetSessionId?: string): void {
+    const entry = this.inquiryGroupFor(targetSessionId)?.entries.get(callId);
     if (!entry) return;
     entry.mode = "json";
     entry.draft = String(value);
@@ -834,18 +944,20 @@ export class WebClientStore {
     this.emit();
   }
 
-  submitInquiryBoolean(callId: string, value: boolean): void {
-    this.setInquiryBoolean(callId, value);
-    this.submitInquiryAnswer(callId);
+  submitInquiryBoolean(callId: string, value: boolean, targetSessionId?: string): void {
+    this.setInquiryBoolean(callId, value, targetSessionId);
+    this.submitInquiryAnswer(callId, targetSessionId);
   }
 
-  submitInquiryAnswer(callId: string): void {
-    const group = this.currentInquiryGroup();
+  submitInquiryAnswer(callId: string, targetSessionId?: string): void {
+    const isBubbled = targetSessionId !== undefined && targetSessionId !== this.sessionId;
+    const group = this.inquiryGroupFor(targetSessionId);
     const entry = group?.entries.get(callId);
     if (
       !group ||
       !entry ||
-      this.activeInquiryGroup !== group ||
+      (!isBubbled && this.activeInquiryGroup !== group) ||
+      (isBubbled && !this.bubbledSessions.has(targetSessionId)) ||
       !entry.available ||
       group.closed.has(callId) ||
       entry.attempt
@@ -868,8 +980,8 @@ export class WebClientStore {
     }
   }
 
-  retryInquiryAnswer(callId: string): void {
-    const entry = this.currentInquiryGroup()?.entries.get(callId);
+  retryInquiryAnswer(callId: string, targetSessionId?: string): void {
+    const entry = this.inquiryGroupFor(targetSessionId)?.entries.get(callId);
     if (
       this.token &&
       entry?.attempt &&
@@ -879,8 +991,8 @@ export class WebClientStore {
     }
   }
 
-  editInquiryAnswer(callId: string): void {
-    const group = this.currentInquiryGroup();
+  editInquiryAnswer(callId: string, targetSessionId?: string): void {
+    const group = this.inquiryGroupFor(targetSessionId);
     const entry = group?.entries.get(callId);
     if (
       !group ||
@@ -1000,9 +1112,17 @@ export class WebClientStore {
       pending.state !== "accepted" ||
       selectedAtStart !== this.selectionVersion ||
       !this.token ||
-      this.runtimeId !== parameters.runtime ||
-      (operation !== "create" && this.sessionId !== parameters.session)
+      this.runtimeId !== parameters.runtime
     ) {
+      return;
+    }
+    if (operation === "answer" && parameters.session && parameters.session !== this.sessionId) {
+      if (this.bubbledSessions.has(parameters.session)) {
+        void this.fetchBubbledSession(parameters.session);
+      }
+      return;
+    }
+    if (operation !== "create" && this.sessionId !== parameters.session) {
       return;
     }
     if (operation === "create") {
@@ -1143,6 +1263,7 @@ export class WebClientStore {
     }
     this.sessions = values;
     this.sessionsPlaceholder = "Select a Session";
+    this.syncBubbledInquiries();
     this.emit();
     if (this.sessionId !== null) {
       this.loadDetails(request);
@@ -1180,14 +1301,15 @@ export class WebClientStore {
     this.emit();
   }
 
-  private updateInquiries(snapshot: SessionResource): void {
-    const group = this.currentInquiryGroup();
-    if (!group || snapshot.session_id !== this.sessionId || this.runtimeId === null) return;
-    this.activeInquiryGroup = group;
-    this.refreshingInquiryGroup = null;
+  private syncInquiryGroupFromSnapshot(
+    runtime: string,
+    sessionId: string,
+    snapshot: SessionResource,
+  ): InquiryGroupState | null {
+    const group = this.inquiryGroupFor(sessionId);
+    if (!group || snapshot.session_id !== sessionId) return null;
     if (snapshot.version < group.version) {
-      this.emit();
-      return;
+      return group;
     }
     group.version = snapshot.version;
     for (const entry of group.entries.values()) entry.available = false;
@@ -1202,7 +1324,7 @@ export class WebClientStore {
     for (const value of snapshot.calls) {
       let fact = null;
       try {
-        fact = duplicates.has(value.call_id) ? null : extractInquiryFact(value, this.sessionId);
+        fact = duplicates.has(value.call_id) ? null : extractInquiryFact(value, sessionId);
         if (fact?.origin) {
           const parent = callsById.get(fact.origin.call_id);
           const source = parent
@@ -1215,7 +1337,7 @@ export class WebClientStore {
             !parent ||
             duplicates.has(parent.call_id) ||
             (parent.kind !== "model" && parent.kind !== "tool") ||
-            source?.session_id !== this.sessionId ||
+            source?.session_id !== sessionId ||
             source.call_id !== parent.call_id
           ) {
             fact = null;
@@ -1234,8 +1356,8 @@ export class WebClientStore {
       if (!entry) {
         entry = {
           parameters: Object.freeze({
-            runtime: this.runtimeId,
-            session: this.sessionId,
+            runtime,
+            session: sessionId,
             call: value.call_id,
           }),
           fact,
@@ -1258,6 +1380,15 @@ export class WebClientStore {
     group.notice = unsupported
       ? `${unsupported} inquiry fact(s) are completed, unsupported or inconsistent; no new answer form is inferred. Inspect the original Session resource and history.`
       : "Only recognized, started inquiry Calls can receive a new answer.";
+    return group;
+  }
+
+  private updateInquiries(snapshot: SessionResource): void {
+    if (snapshot.session_id !== this.sessionId || this.runtimeId === null) return;
+    const group = this.syncInquiryGroupFromSnapshot(this.runtimeId, this.sessionId, snapshot);
+    if (!group) return;
+    this.activeInquiryGroup = group;
+    this.refreshingInquiryGroup = null;
     this.emit();
   }
 
@@ -1267,6 +1398,7 @@ export class WebClientStore {
     this.snapshot = snapshot;
     this.snapshotText = JSON.stringify(snapshot, null, 2);
     this.hasResource = true;
+    this.syncBubbledInquiries();
     this.updateInquiries(snapshot);
     this.updateHistoryAndSideEffects(events);
   }

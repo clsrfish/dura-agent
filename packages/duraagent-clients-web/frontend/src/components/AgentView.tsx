@@ -1,25 +1,16 @@
-import {
-  AlertCircle,
-  ArrowDownToLine,
-  ArrowUpFromLine,
-  GitBranch,
-  Network,
-  Radio,
-} from "lucide-react";
+import { AlertCircle, GitBranch, Network, Radio } from "lucide-react";
 import { useMemo } from "react";
 import type { SessionExecutionState } from "../api/types";
 import {
   buildSessionTree,
-  getNextSessionMode,
   getSessionTitle,
   isBackgroundSession,
   type SessionTreeNode,
 } from "../state/sessionTree";
-import type { WebClientStore, WebClientViewState } from "../state/WebClientStore";
+import type { WebClientViewState } from "../state/WebClientStore";
 
 interface AgentViewProps {
   state: WebClientViewState;
-  store: WebClientStore;
   onOpenSession: (sessionId: string) => void;
 }
 
@@ -41,12 +32,10 @@ const EXEC_BADGE: Record<SessionExecutionState, { container: string; dot: string
 function AgentTreeBranch({
   node,
   state,
-  store,
   onOpenSession,
 }: {
   node: SessionTreeNode;
   state: WebClientViewState;
-  store: WebClientStore;
   onOpenSession: (sessionId: string) => void;
 }) {
   const { session, subagent, children } = node;
@@ -54,11 +43,8 @@ function AgentTreeBranch({
   const execState: SessionExecutionState = session.execution_state ?? "idle";
   const badge = EXEC_BADGE[execState];
   const isBg = isBackgroundSession(session);
-  const nextMode = getNextSessionMode(session);
-  const isUpdating = state.modeUpdatingIds.includes(session.session_id);
   const isSelected = state.sessionId === session.session_id;
   const waitingCount = session.waiting_call_count ?? 0;
-  const canMutateMode = state.connected && state.runtimeId !== null && !isUpdating;
 
   return (
     <li className="space-y-2">
@@ -110,24 +96,6 @@ function AgentTreeBranch({
               <span className={`h-1.5 w-1.5 rounded-full ${badge.dot}`} aria-hidden="true" />
               {execState}
             </span>
-            <button
-              type="button"
-              disabled={!canMutateMode}
-              onClick={() => void store.updateSessionMode(session.session_id, nextMode)}
-              className="inline-flex h-7 items-center gap-1 rounded-md border border-neutral-200 bg-white px-2 text-[11px] font-medium text-neutral-700 hover:bg-neutral-50 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              {nextMode === "background" ? (
-                <>
-                  <ArrowDownToLine className="h-3 w-3" />
-                  <span>Move to Background</span>
-                </>
-              ) : (
-                <>
-                  <ArrowUpFromLine className="h-3 w-3" />
-                  <span>Bring to Foreground</span>
-                </>
-              )}
-            </button>
           </div>
         </div>
 
@@ -172,7 +140,6 @@ function AgentTreeBranch({
               key={child.session.session_id}
               node={child}
               state={state}
-              store={store}
               onOpenSession={onOpenSession}
             />
           ))}
@@ -182,7 +149,7 @@ function AgentTreeBranch({
   );
 }
 
-export function AgentView({ state, store, onOpenSession }: AgentViewProps) {
+export function AgentView({ state, onOpenSession }: AgentViewProps) {
   const tree = useMemo(() => buildSessionTree(state.sessions), [state.sessions]);
 
   const counts = useMemo(() => {
@@ -245,15 +212,6 @@ export function AgentView({ state, store, onOpenSession }: AgentViewProps) {
 
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5">
         <div className="mx-auto max-w-4xl space-y-4">
-          {state.modeUpdateError && (
-            <p
-              role="alert"
-              className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800"
-            >
-              {state.modeUpdateError}
-            </p>
-          )}
-
           {!state.connected ? (
             <div className="rounded-xl border border-dashed border-neutral-200 bg-white/70 px-4 py-8 text-center text-xs text-neutral-500">
               Connect with a Service token to view the Agent session tree.
@@ -273,7 +231,6 @@ export function AgentView({ state, store, onOpenSession }: AgentViewProps) {
                   key={node.session.session_id}
                   node={node}
                   state={state}
-                  store={store}
                   onOpenSession={onOpenSession}
                 />
               ))}

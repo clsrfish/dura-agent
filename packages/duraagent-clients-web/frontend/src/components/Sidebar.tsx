@@ -24,6 +24,7 @@ interface SidebarProps {
   store: WebClientStore;
   open: boolean;
   onSelectSession: (sessionId: string) => void;
+  onSelectAttentionSession: (sessionId: string) => void;
   onCloseMobile: () => void;
 }
 
@@ -155,6 +156,7 @@ export function Sidebar({
   store,
   open,
   onSelectSession,
+  onSelectAttentionSession,
   onCloseMobile,
 }: SidebarProps) {
   const [popoverOpen, setPopoverOpen] = useState(false);
@@ -546,7 +548,7 @@ export function Sidebar({
                             selected={item.session_id === state.sessionId}
                             isChild={getSubagentMeta(item.metadata) !== null}
                             onSelect={(sid) => {
-                              onSelectSession(sid);
+                              onSelectAttentionSession(sid);
                               onCloseMobile();
                             }}
                           />

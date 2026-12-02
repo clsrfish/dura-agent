@@ -1,18 +1,32 @@
-import { Check, MessageSquareMore, ShieldAlert, X } from "lucide-react";
+import { Check, GitBranch, MessageSquareMore, ShieldAlert, X } from "lucide-react";
 import type { FormEvent } from "react";
 import { formatRequestDescriptor } from "../api/client";
 import type { InquiryEntry } from "../api/types";
-import type { WebClientStore, WebClientViewState } from "../state/WebClientStore";
+import type {
+  BubbledInquiryItem,
+  WebClientStore,
+  WebClientViewState,
+} from "../state/WebClientStore";
 
 interface InquiryCardProps {
   entry: InquiryEntry;
   available: boolean;
   active: boolean;
   store: WebClientStore;
+  bubbled?: Pick<BubbledInquiryItem, "sessionId" | "sessionTitle" | "subagentName">;
+  onInspectSession?: (sessionId: string) => void;
 }
 
-function InquiryCard({ entry, available, active, store }: InquiryCardProps) {
+function InquiryCard({
+  entry,
+  available,
+  active,
+  store,
+  bubbled,
+  onInspectSession,
+}: InquiryCardProps) {
   const callId = entry.parameters.call;
+  const targetSessionId = bubbled?.sessionId;
   const attempt = entry.attempt;
   const attemptState = attempt?.uncertain ? "unknown" : attempt?.state ?? "";
   const showRetry = Boolean(attempt && (attempt.state === "unknown" || attempt.state === "rejected"));
@@ -29,7 +43,7 @@ function InquiryCard({ entry, available, active, store }: InquiryCardProps) {
 
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
-    store.submitInquiryAnswer(callId);
+    store.submitInquiryAnswer(callId, targetSessionId);
   };
 
   return (
@@ -39,7 +53,37 @@ function InquiryCard({ entry, available, active, store }: InquiryCardProps) {
       }`}
       data-call-id={callId}
       data-kind={isApproval ? "approval" : "inquiry"}
+      data-bubbled-inquiry-session={bubbled?.sessionId}
     >
+      {bubbled && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-200/80 bg-sky-50/70 px-2.5 py-1.5 text-xs">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <GitBranch className="h-3.5 w-3.5 shrink-0 text-sky-700" aria-hidden="true" />
+            <span className="font-medium text-sky-900">Background subagent</span>
+            {bubbled.subagentName && (
+              <span className="rounded border border-sky-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-sky-800">
+                {bubbled.subagentName}
+              </span>
+            )}
+            {bubbled.sessionTitle && (
+              <span className="truncate font-medium text-neutral-800">{bubbled.sessionTitle}</span>
+            )}
+            <span className="font-mono-code truncate text-[10px] text-neutral-500">
+              {bubbled.sessionId}
+            </span>
+          </div>
+          {onInspectSession && (
+            <button
+              type="button"
+              onClick={() => onInspectSession(bubbled.sessionId)}
+              className="shrink-0 rounded-md border border-sky-200 bg-white px-2 py-0.5 text-[11px] font-medium text-sky-800 hover:bg-sky-50"
+            >
+              Inspect subagent
+            </button>
+          )}
+        </div>
+      )}
+
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
           {isApproval ? (
@@ -78,7 +122,7 @@ function InquiryCard({ entry, available, active, store }: InquiryCardProps) {
           <button
             type="button"
             disabled={!active}
-            onClick={() => store.submitInquiryBoolean(callId, true)}
+            onClick={() => store.submitInquiryBoolean(callId, true, targetSessionId)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <Check className="h-3.5 w-3.5" />
@@ -87,7 +131,7 @@ function InquiryCard({ entry, available, active, store }: InquiryCardProps) {
           <button
             type="button"
             disabled={!active}
-            onClick={() => store.submitInquiryBoolean(callId, false)}
+            onClick={() => store.submitInquiryBoolean(callId, false, targetSessionId)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <X className="h-3.5 w-3.5" />
@@ -107,7 +151,9 @@ function InquiryCard({ entry, available, active, store }: InquiryCardProps) {
             <select
               aria-label="Answer mode"
               value={entry.mode}
-              onChange={(e) => store.setInquiryMode(callId, e.target.value as "text" | "json")}
+              onChange={(e) =>
+                store.setInquiryMode(callId, e.target.value as "text" | "json", targetSessionId)
+              }
               className="h-7 rounded-md border border-neutral-200 bg-neutral-50 px-2 text-xs text-neutral-900 focus:border-neutral-400 focus:bg-white focus:outline-none"
             >
               <option value="text">Text (string)</option>
@@ -117,14 +163,14 @@ function InquiryCard({ entry, available, active, store }: InquiryCardProps) {
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              onClick={() => store.setInquiryBoolean(callId, true)}
+              onClick={() => store.setInquiryBoolean(callId, true, targetSessionId)}
               className="rounded-md border border-neutral-200 bg-white px-2 py-1 text-[11px] font-medium text-neutral-700 hover:bg-neutral-50"
             >
               Use boolean true
             </button>
             <button
               type="button"
-              onClick={() => store.setInquiryBoolean(callId, false)}
+              onClick={() => store.setInquiryBoolean(callId, false, targetSessionId)}
               className="rounded-md border border-neutral-200 bg-white px-2 py-1 text-[11px] font-medium text-neutral-700 hover:bg-neutral-50"
             >
               Use boolean false
@@ -138,7 +184,7 @@ function InquiryCard({ entry, available, active, store }: InquiryCardProps) {
             aria-label="Answer"
             rows={2}
             value={entry.draft}
-            onChange={(e) => store.setInquiryDraft(callId, e.target.value)}
+            onChange={(e) => store.setInquiryDraft(callId, e.target.value, targetSessionId)}
             placeholder="Type an answer…"
             className="w-full rounded-lg border border-neutral-200 bg-neutral-50 px-2.5 py-1.5 text-xs text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-400 focus:bg-white focus:outline-none"
           />
@@ -177,7 +223,7 @@ function InquiryCard({ entry, available, active, store }: InquiryCardProps) {
         <button
           type="button"
           hidden={!showRetry}
-          onClick={() => store.retryInquiryAnswer(callId)}
+          onClick={() => store.retryInquiryAnswer(callId, targetSessionId)}
           className="rounded-md bg-neutral-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-neutral-800"
         >
           Retry original answer
@@ -185,7 +231,7 @@ function InquiryCard({ entry, available, active, store }: InquiryCardProps) {
         <button
           type="button"
           hidden={!showEdit}
-          onClick={() => store.editInquiryAnswer(callId)}
+          onClick={() => store.editInquiryAnswer(callId, targetSessionId)}
           className="rounded-md border border-neutral-200 bg-white px-2.5 py-1 text-xs font-medium text-neutral-700 hover:bg-neutral-50"
         >
           Edit rejected answer
@@ -207,16 +253,19 @@ function InquiryCard({ entry, available, active, store }: InquiryCardProps) {
 interface InquiryPanelProps {
   state: WebClientViewState;
   store: WebClientStore;
+  onInspectSession?: (sessionId: string) => void;
 }
 
-export function InquiryPanel({ state, store }: InquiryPanelProps) {
+export function InquiryPanel({ state, store, onInspectSession }: InquiryPanelProps) {
   const group = state.inquiryGroup;
   const entries = group ? Array.from(group.entries.values()) : [];
+  const bubbled = state.bubbledInquiries;
+  const hasAny = entries.length > 0 || bubbled.length > 0;
 
   return (
     <section
       id="inquiry-panel"
-      hidden={!group || entries.length === 0}
+      hidden={!hasAny}
       aria-label="Inquiry answers"
       className="space-y-3"
     >
@@ -229,6 +278,21 @@ export function InquiryPanel({ state, store }: InquiryPanelProps) {
         </p>
       </div>
       <div id="inquiries" className="space-y-2.5">
+        {bubbled.map((item) => (
+          <InquiryCard
+            key={`bubbled:${item.sessionId}:${item.callId}`}
+            entry={item.entry}
+            available={item.available}
+            active={state.connected}
+            store={store}
+            bubbled={{
+              sessionId: item.sessionId,
+              sessionTitle: item.sessionTitle,
+              subagentName: item.subagentName,
+            }}
+            onInspectSession={onInspectSession}
+          />
+        ))}
         {entries.map((entry) => {
           const callId = entry.parameters.call;
           const available =

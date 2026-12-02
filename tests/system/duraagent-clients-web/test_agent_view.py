@@ -465,10 +465,9 @@ async def test_agent_view_live_external_event_lifecycle_and_disconnect_disables_
         await expect(child_node).to_have_attribute("data-execution-state", "idle")
         await expect(page.locator("#attention-count")).to_have_text("0")
 
-        # Mode mutation control is live on Agent View before disconnecting.
-        mode_button = child_node.get_by_role("button", name="Bring to Foreground")
-        await expect(mode_button).to_be_visible()
-        await expect(mode_button).to_be_enabled()
+        # Mode is immutable: no mode-switching buttons exist on Agent View.
+        await expect(child_node.get_by_role("button", name="Bring to Foreground")).to_have_count(0)
+        await expect(child_node.get_by_role("button", name="Move to Background")).to_have_count(0)
         await expect(page.locator("#attention-button")).to_be_enabled()
 
         # Disconnect clears authority and removes/disables session controls.

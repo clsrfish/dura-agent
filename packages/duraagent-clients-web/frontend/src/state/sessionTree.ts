@@ -56,22 +56,76 @@ export function getSubagentMeta(metadata?: JsonObject): SubagentMeta | null {
   };
 }
 
-/**
- * Determine the target mode for the Foreground/Background toggle action.
- * - Background sessions promote to "foreground".
- * - Child sessions without explicit "foreground" mode promote to "foreground".
- * - Foreground sessions move to "background".
- */
-export function getNextSessionMode(session: SessionSummary): SessionMode {
-  const mode = getSessionMode(session.metadata);
-  if (mode === "background") return "foreground";
-  if (mode === "foreground") return "background";
-  if (getSubagentMeta(session.metadata) !== null) return "foreground";
-  return "background";
-}
-
 export function isBackgroundSession(session: SessionSummary): boolean {
   return getSessionMode(session.metadata) === "background";
+}
+
+/**
+ * Find the nearest owning foreground ancestor of `sessionId`, cycle-safely.
+ * Returns `null` when no foreground ancestor exists in `sessions`.
+ */
+export function findOwningForegroundSessionId(
+  sessionId: string,
+  sessions: readonly SessionSummary[],
+): string | null {
+  const byId = new Map<string, SessionSummary>();
+  for (const item of sessions) {
+    byId.set(item.session_id, item);
+  }
+  const visited = new Set<string>([sessionId]);
+  let current = byId.get(sessionId);
+  while (current) {
+    const parentId = getSubagentMeta(current.metadata)?.parentSessionId ?? null;
+    if (parentId === null || visited.has(parentId)) return null;
+    visited.add(parentId);
+    const parent = byId.get(parentId);
+    if (!parent) return null;
+    if (!isBackgroundSession(parent)) return parent.session_id;
+    current = parent;
+  }
+  return null;
+}
+
+/**
+ * Find all descendant background sessions owned by `foregroundSessionId`, cycle-safely.
+ * Traversal stops at any nested foreground session because that session owns its own descendants.
+ */
+export function getDescendantBackgroundSessionIds(
+  foregroundSessionId: string,
+  sessions: readonly SessionSummary[],
+): string[] {
+  const byId = new Map<string, SessionSummary>();
+  const childrenOf = new Map<string, string[]>();
+  for (const item of sessions) {
+    byId.set(item.session_id, item);
+    childrenOf.set(item.session_id, []);
+  }
+  for (const item of sessions) {
+    const parentId = getSubagentMeta(item.metadata)?.parentSessionId ?? null;
+    if (parentId !== null && parentId !== item.session_id && byId.has(parentId)) {
+      childrenOf.get(parentId)!.push(item.session_id);
+    }
+  }
+
+  const root = byId.get(foregroundSessionId);
+  if (!root || isBackgroundSession(root)) return [];
+
+  const result: string[] = [];
+  const visited = new Set<string>([foregroundSessionId]);
+  const stack: string[] = [...(childrenOf.get(foregroundSessionId) ?? [])].reverse();
+  while (stack.length > 0) {
+    const sid = stack.pop()!;
+    if (visited.has(sid)) continue;
+    visited.add(sid);
+    const child = byId.get(sid);
+    if (!child || !isBackgroundSession(child)) continue;
+    result.push(sid);
+    const grandChildren = childrenOf.get(sid) ?? [];
+    for (let i = grandChildren.length - 1; i >= 0; i -= 1) {
+      stack.push(grandChildren[i]!);
+    }
+  }
+  return result;
 }
 
 /**
@@ -148,8 +202,9 @@ export interface SidebarSessionGroups {
 /**
  * Partition sessions for the sidebar:
  * - `attention`: flat list of all sessions with `needs_attention === true`
- * - `foreground` & `background`: cycle-safe trees partitioned by effective mode;
- *   children with an explicit mode opposite their parent are lifted to that group.
+ * - `foreground`: foreground roots with all nested subagents (including background workers) kept
+ *   under their owning foreground parent
+ * - `background`: only orphan background trees with no foreground ancestor
  */
 export function groupSidebarSessions(sessions: readonly SessionSummary[]): SidebarSessionGroups {
   const attention = sessions.filter((item) => item.needs_attention === true);
@@ -158,23 +213,19 @@ export function groupSidebarSessions(sessions: readonly SessionSummary[]): Sideb
   const foreground: SessionTreeNode[] = [];
   const background: SessionTreeNode[] = [];
 
-  const splitSubtree = (
-    node: SessionTreeNode,
-    groupMode: SessionMode,
-    depth: number,
-  ): SessionTreeNode => {
+  const reindexDepth = (node: SessionTreeNode, depth: number): SessionTreeNode => ({
+    ...node,
+    depth,
+    children: node.children.map((child) => reindexDepth(child, depth + 1)),
+  });
+
+  const collectBackgroundRoot = (node: SessionTreeNode, depth: number): SessionTreeNode => {
     const keptChildren: SessionTreeNode[] = [];
     for (const child of node.children) {
-      const explicitChildMode = getSessionMode(child.session.metadata);
-      if (explicitChildMode !== null && explicitChildMode !== groupMode) {
-        const lifted = splitSubtree(child, explicitChildMode, 0);
-        if (explicitChildMode === "background") {
-          background.push(lifted);
-        } else {
-          foreground.push(lifted);
-        }
+      if (!isBackgroundSession(child.session)) {
+        foreground.push(reindexDepth(child, 0));
       } else {
-        keptChildren.push(splitSubtree(child, groupMode, depth + 1));
+        keptChildren.push(collectBackgroundRoot(child, depth + 1));
       }
     }
     return {
@@ -185,12 +236,10 @@ export function groupSidebarSessions(sessions: readonly SessionSummary[]): Sideb
   };
 
   for (const root of fullTree) {
-    const rootMode: SessionMode = isBackgroundSession(root.session) ? "background" : "foreground";
-    const built = splitSubtree(root, rootMode, 0);
-    if (rootMode === "background") {
-      background.push(built);
+    if (isBackgroundSession(root.session)) {
+      background.push(collectBackgroundRoot(root, 0));
     } else {
-      foreground.push(built);
+      foreground.push(reindexDepth(root, 0));
     }
   }
 
