@@ -118,9 +118,15 @@ def make_runtime(make_store):
 async def serve():
     async with AsyncExitStack() as stack:
 
-        async def open_service(runtimes):
+        async def open_service(runtimes, *, allowed_origins=()):
             server = await stack.enter_async_context(
-                TestServer(create_app(runtimes, token="test-only-service-token-not-a-credential"))
+                TestServer(
+                    create_app(
+                        runtimes,
+                        token="test-only-service-token-not-a-credential",
+                        allowed_origins=allowed_origins,
+                    )
+                )
             )
             return str(server.make_url("/")).rstrip("/")
 

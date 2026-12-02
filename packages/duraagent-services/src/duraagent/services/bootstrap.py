@@ -7,12 +7,13 @@ import json
 import logging
 import os
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
 from aiohttp import web
+from yarl import URL
 
 from duraagent.harness.domain import ModelSettings, SessionChoices
 from duraagent.harness.domain._validation import Json, finite_json
@@ -40,14 +41,68 @@ _ERROR_STATUS: dict[RequestErrorCode, int] = {
     "binding_mismatch": 409,
     "execution_conflict": 409,
 }
+_CORS_ALLOW_METHODS = "GET, POST, PATCH, OPTIONS"
+_CORS_ALLOW_HEADERS = "Authorization, Content-Type"
+_CORS_MAX_AGE = "600"
 
 
-def create_app(runtimes: Mapping[str, Runtime], *, token: str) -> web.Application:
+def _normalize_origin(origin: str) -> str:
+    if (
+        not isinstance(origin, str)
+        or not origin
+        or "://" not in origin
+        or any(ch.isspace() for ch in origin)
+        or any(ch in origin for ch in ("*", "?", "#", "\\"))
+    ):
+        raise ValueError(f"Invalid allowed origin: {origin!r}")
+    parsed = URL(origin)
+    authority = origin.split("://", 1)[1]
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.host
+        or parsed.raw_user is not None
+        or parsed.raw_password is not None
+        or "@" in authority
+        or "/" in authority
+        or parsed.raw_path != "/"
+        or parsed.raw_query_string
+        or parsed.raw_fragment
+        or (parsed.port is not None and parsed.port <= 0)
+    ):
+        raise ValueError(f"Invalid allowed origin: {origin!r}")
+    return str(parsed.origin())
+
+
+def _normalize_allowed_origins(origins: Sequence[str]) -> frozenset[str]:
+    if isinstance(origins, str):
+        raise ValueError("allowed_origins must be a sequence of origin strings")
+    return frozenset(_normalize_origin(origin) for origin in origins)
+
+
+def _apply_cors_headers(response: web.StreamResponse, origin: str | None) -> web.StreamResponse:
+    if origin is None or response.prepared:
+        return response
+    response.headers["Access-Control-Allow-Origin"] = origin
+    existing_vary = response.headers.get("Vary")
+    if not existing_vary:
+        response.headers["Vary"] = "Origin"
+    elif "origin" not in {part.strip().lower() for part in existing_vary.split(",")}:
+        response.headers["Vary"] = f"{existing_vary}, Origin"
+    return response
+
+
+def create_app(
+    runtimes: Mapping[str, Runtime],
+    *,
+    token: str,
+    allowed_origins: Sequence[str] = (),
+) -> web.Application:
     """Compose the HTTP host and manage the lifetime of initialized Runtime instances."""
     if not runtimes or any(not name.strip() for name in runtimes):
         raise ValueError("Service requires nonblank, explicitly named Runtime instances")
     if not isinstance(token, str) or len(token) < 32:
         raise ValueError("Service token must contain at least 32 characters")
+    permitted_origins = _normalize_allowed_origins(allowed_origins)
     targets = {name: RuntimeEndpoint(runtime) for name, runtime in runtimes.items()}
     sockets: set[web.WebSocketResponse] = set()
 
@@ -56,32 +111,64 @@ def create_app(runtimes: Mapping[str, Runtime], *, token: str) -> web.Applicatio
 
     @web.middleware
     async def boundary(request, handler):
+        cors_origin: str | None = None
         try:
             origin = request.headers.get("Origin")
             if origin is not None and origin != f"{request.scheme}://{request.host}":
-                raise RequestError(code="unauthorized", message="Cross-origin access is disabled")
+                try:
+                    normalized_origin = _normalize_origin(origin)
+                except ValueError:
+                    normalized_origin = None
+                if normalized_origin is None or normalized_origin not in permitted_origins:
+                    raise RequestError(
+                        code="unauthorized", message="Cross-origin access is disabled"
+                    )
+                cors_origin = normalized_origin
+                if request.method == "OPTIONS":
+                    return web.Response(
+                        status=204,
+                        headers={
+                            "Access-Control-Allow-Origin": cors_origin,
+                            "Access-Control-Allow-Methods": _CORS_ALLOW_METHODS,
+                            "Access-Control-Allow-Headers": _CORS_ALLOW_HEADERS,
+                            "Access-Control-Max-Age": _CORS_MAX_AGE,
+                            "Vary": "Origin",
+                        },
+                    )
             if request.match_info.route.name not in {"events", "runtime_events"}:
                 supplied = request.headers.get("Authorization", "")
                 if not supplied.startswith("Bearer ") or not authorized(supplied[7:]):
                     raise RequestError(
                         code="unauthorized", message="A valid bearer token is required"
                     )
-            return await handler(request)
+            return _apply_cors_headers(await handler(request), cors_origin)
         except RequestError as error:
-            return web.json_response(
-                {"error": error.as_dict()},
-                status=_ERROR_STATUS[error.code],
-                headers={"WWW-Authenticate": "Bearer"} if error.code == "unauthorized" else None,
+            return _apply_cors_headers(
+                web.json_response(
+                    {"error": error.as_dict()},
+                    status=_ERROR_STATUS[error.code],
+                    headers={"WWW-Authenticate": "Bearer"}
+                    if error.code == "unauthorized"
+                    else None,
+                ),
+                cors_origin,
             )
         except web.HTTPException as error:
-            return web.json_response(
-                {"error": {"code": "invalid_request", "message": error.reason}}, status=error.status
+            return _apply_cors_headers(
+                web.json_response(
+                    {"error": {"code": "invalid_request", "message": error.reason}},
+                    status=error.status,
+                ),
+                cors_origin,
             )
         except Exception:
             logger.exception("Service operation failed")
-            return web.json_response(
-                {"error": {"code": "internal_error", "message": "Internal service failure"}},
-                status=500,
+            return _apply_cors_headers(
+                web.json_response(
+                    {"error": {"code": "internal_error", "message": "Internal service failure"}},
+                    status=500,
+                ),
+                cors_origin,
             )
 
     async def shutdown(app: web.Application) -> None:
@@ -207,6 +294,13 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="Explicit global JSON configuration file; omitted means schema defaults",
     )
+    parser.add_argument(
+        "--allow-origin",
+        action="append",
+        default=[],
+        metavar="ORIGIN",
+        help="Explicitly allow a cross-origin browser origin (repeatable)",
+    )
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("command", choices=("serve",))
     args = parser.parse_args(argv)
@@ -222,6 +316,7 @@ def main(argv: list[str] | None = None) -> int:
             locations[name] = Path(path).expanduser()
         if not locations:
             locations["main"] = Path.home() / ".local" / "share" / "dura-agent"
+        allowed_origins = tuple(_normalize_origin(origin) for origin in args.allow_origin)
         defaults, extension_config = _configuration(args.config)
         registry, declarations = _extensions(args.extension, extension_config)
 
@@ -234,6 +329,7 @@ def main(argv: list[str] | None = None) -> int:
                     default_session_config=defaults,
                 ),
                 token=token,
+                allowed_origins=allowed_origins,
             )
 
         web.run_app(
