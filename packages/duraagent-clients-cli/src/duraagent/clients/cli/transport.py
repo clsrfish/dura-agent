@@ -227,7 +227,7 @@ class HttpConnection:
             if initial.get("type") != "checkpoint" or type(position) is not int or position < -1:
                 raise ServiceError("WebSocket subscription requires an initial checkpoint")
 
-            async def read_events() -> AsyncGenerator[HistoryItem, None]:
+            async def read_events() -> AsyncGenerator[HistoryItem]:
                 cursor = position
                 async for message in ws:
                     frame = _frame(message)
@@ -270,7 +270,7 @@ class HttpConnection:
             if initial != {"type": "ready"}:
                 raise ServiceError("WebSocket runtime subscription requires an initial ready frame")
 
-            async def read_observations() -> AsyncGenerator[RuntimeObservationItem, None]:
+            async def read_observations() -> AsyncGenerator[RuntimeObservationItem]:
                 async for message in ws:
                     frame = _frame(message)
                     if frame.get("type") == "observation":

@@ -56,9 +56,7 @@ def parse_inquiry_answer(raw: str) -> Json:
         return raw
 
 
-async def _terminal_lines(
-    prompt_fn: Callable[[], str], *, err: TextIO
-) -> AsyncGenerator[str, None]:
+async def _terminal_lines(prompt_fn: Callable[[], str], *, err: TextIO) -> AsyncGenerator[str]:
     reader = asyncio.StreamReader()
     descriptor = sys.stdin.fileno()
     blocking = os.get_blocking(descriptor)

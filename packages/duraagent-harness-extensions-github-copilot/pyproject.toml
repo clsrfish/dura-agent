@@ -2,7 +2,7 @@
 name = "duraagent-harness-extensions-github-copilot"
 version = "0.1.0"
 description = "GitHub Copilot provider extension for the DuraAgent Harness"
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 dependencies = [
     "duraagent-harness>=0.1.0,<0.2",
     "httpx[socks]>=0.28.1",

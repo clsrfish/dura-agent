@@ -76,7 +76,7 @@ def _retry_delay(header: str | None) -> float:
     except ValueError:
         try:
             delay = (parsedate_to_datetime(header) - datetime.now(UTC)).total_seconds()
-        except (ValueError, TypeError, OverflowError):
+        except ValueError, TypeError, OverflowError:
             logger.warning("GitHub Copilot returned an invalid Retry-After header")
             return 1.0
     if not math.isfinite(delay):

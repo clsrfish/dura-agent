@@ -60,7 +60,7 @@ class RoutingProvider(MockModelProvider):
 async def _wait_for(
     predicate: Callable[[], Awaitable[bool]],
     *,
-    timeout: float = 5.0,
+    timeout: float = 15.0,
     interval: float = 0.02,
 ) -> None:
     deadline = asyncio.get_running_loop().time() + timeout

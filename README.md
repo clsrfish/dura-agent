@@ -6,7 +6,7 @@ to CLI and Web clients.
 
 ## Set up locally
 
-Use Python 3.12+ and [uv](https://docs.astral.sh/uv/). From this checkout:
+Use Python 3.14+ and [uv](https://docs.astral.sh/uv/). From this checkout:
 
 ```bash
 uv sync --locked

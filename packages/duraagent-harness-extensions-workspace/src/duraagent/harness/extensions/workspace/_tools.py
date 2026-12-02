@@ -98,11 +98,11 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
             idx += 1
             continue
         segment = fnmatch.translate(part)
-        # fnmatch.translate wraps with (?s:...) and \Z; extract the inner pattern.
-        if segment.startswith("(?s:") and segment.endswith(r")\Z"):
-            segment = segment[4:-3]
-        elif segment.endswith(r"\Z"):
+        # fnmatch.translate wraps with (?s:...) and \z/\Z; extract the inner pattern.
+        if segment.endswith((r"\z", r"\Z")):
             segment = segment[:-2]
+        if segment.startswith("(?s:") and segment.endswith(")"):
+            segment = segment[4:-1]
         if idx < len(parts) - 1:
             regex_parts.append(segment + "/")
         else:
@@ -306,7 +306,7 @@ def build_workspace_tools(config: WorkspaceConfig) -> tuple[BoundTool, ...]:
                     continue
             try:
                 text = _read_utf8_text(file_path, config.max_file_bytes)
-            except (OSError, ValueError):
+            except OSError, ValueError:
                 continue
             rel_display = relative_display(root, file_path)
             for lineno, line in enumerate(text.splitlines(), start=1):
@@ -382,7 +382,7 @@ def build_workspace_tools(config: WorkspaceConfig) -> tuple[BoundTool, ...]:
                     stdout_bytes, stderr_bytes = await asyncio.wait_for(
                         communicate_task, timeout=_KILL_GRACE_SECONDS
                     )
-                except (TimeoutError, asyncio.CancelledError):
+                except TimeoutError, asyncio.CancelledError:
                     communicate_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await communicate_task

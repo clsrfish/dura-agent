@@ -36,7 +36,7 @@ def parse_retry_after(value: object, *, now: datetime) -> float | None:
         except ValueError:
             try:
                 parsed = parsedate_to_datetime(text)
-            except (TypeError, ValueError, OverflowError):
+            except TypeError, ValueError, OverflowError:
                 return None
             target = parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
             return max(0.0, (target - now).total_seconds())

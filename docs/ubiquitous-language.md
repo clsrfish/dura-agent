@@ -2608,7 +2608,7 @@ admission, staging, effects and commits, then reopen SQLite using a deterministi
 lease clock; they do not prove power-loss durability or external exactly-once effects.
 
 The `Core validation` workflow runs locked installation, static checks, every project
-and distribution builds on Python 3.12 and 3.13. Behavior changes require an explicit
+and distribution builds on Python 3.14. Behavior changes require an explicit
 specification decision and aligned UML/scenarios; refactoring does not justify
 weakening requirements. New concepts need definitions, ownership, lifecycle and evidence.
 

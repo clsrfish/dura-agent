@@ -19,7 +19,7 @@ from .transport import Connection, ServiceError
 logger = logging.getLogger(__name__)
 
 
-async def terminal_commands() -> AsyncGenerator[str, None]:
+async def terminal_commands() -> AsyncGenerator[str]:
     reader = asyncio.StreamReader()
     descriptor = sys.stdin.fileno()
     blocking = os.get_blocking(descriptor)

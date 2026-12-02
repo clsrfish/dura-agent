@@ -1757,7 +1757,7 @@ class SessionExecution:
                 consume_result=consume_result,
                 consume_inputs=consume_inputs,
             )
-        except (RunLeaseLostError, ReceiptPendingError, SessionVersionConflictError):
+        except RunLeaseLostError, ReceiptPendingError, SessionVersionConflictError:
             raise
         except Exception:
             snapshot = await self.store.read_snapshot(session_id=session.session_id)

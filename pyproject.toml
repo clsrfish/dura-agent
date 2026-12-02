@@ -2,7 +2,7 @@
 name = "duraagent-workspace"
 version = "0.1.0"
 description = "Development workspace for the DuraAgent Harness, service and clients"
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 dependencies = []
 
 [tool.uv]
@@ -46,7 +46,7 @@ dev = [
 testpaths = ["tests"]
 
 [tool.ruff]
-target-version = "py312"
+target-version = "py314"
 line-length = 100
 
 [tool.ruff.lint]
@@ -57,7 +57,7 @@ known-first-party = ["duraagent"]
 
 [tool.pyright]
 include = ["packages", "examples", "tools/test_projects.py"]
-pythonVersion = "3.12"
+pythonVersion = "3.14"
 typeCheckingMode = "standard"
 venvPath = "."
 venv = ".venv"
