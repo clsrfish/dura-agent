@@ -25,9 +25,18 @@ Runtime.
 - **Agent View**: live parent/child Session tree updated over
   `WS /api/runtime-events`, showing execution states (`running`, `waiting`,
   `idle`) and direct drill-down into any Session.
-- **Foreground / Background & Needs Attention**: organize Sessions into
-  foreground and background workflows, switch modes in place, and jump directly
-  to waiting inquiries or approvals from the global **Needs Attention** queue.
+- **Foreground Sessions & Headless Background Subagents**: each Session's mode
+  (`foreground` or `background`) is fixed at creation time. Foreground Sessions
+  provide the interactive chat UI, while background subagents run as headless
+  workers nested under their owning foreground Session in the sidebar and open
+  in a read-only inspection view with a direct jump back to their owning
+  foreground Session.
+- **Foreground Inquiry Bubble-Up & Needs Attention**: pending inquiries and tool
+  approvals from descendant background subagents bubble up directly into their
+  owning foreground Session's Conversation View with subagent attribution.
+  Selecting a waiting background subagent in the top-bar **Needs Attention**
+  queue jumps straight to its owning foreground Session (or directly to the
+  Session when it has no foreground ancestor).
 - **Security model**: fixed-upstream loopback transport, strict CSP with zero
   inline styles, sanitized Markdown and inert tool/metadata rendering, and
   in-memory-only Bearer tokens (never written to `localStorage`,
