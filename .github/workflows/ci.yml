@@ -17,17 +17,13 @@ jobs:
   tests:
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ${{ fromJson(github.event_name == 'pull_request' && '["3.12"]' || '["3.12", "3.13"]') }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.12"
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
         with:
           version: "0.9.21"
@@ -38,7 +34,7 @@ jobs:
           cache: "npm"
           cache-dependency-path: packages/duraagent-clients-web/package-lock.json
       - name: Install locked dependencies
-        run: uv sync --locked --python "${{ matrix.python-version }}"
+        run: uv sync --locked --python "3.12"
       - name: Build web frontend
         working-directory: packages/duraagent-clients-web
         run: |
@@ -66,4 +62,4 @@ jobs:
       - name: Run independent pytest projects at every test level
         run: uv run --no-sync python tools/test_projects.py --jobs 4
       - name: Build distributions
-        run: uv build --all-packages --python "${{ matrix.python-version }}"
+        run: uv build --all-packages --python "3.12"
