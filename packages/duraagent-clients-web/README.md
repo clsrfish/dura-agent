@@ -27,9 +27,9 @@ npm ci
 npm run dev
 ```
 
-Open **http://127.0.0.1:5173**, confirm the **Service URL** (defaults to
-`http://127.0.0.1:8765`, overridable via `VITE_SERVICE_URL`), enter the Service
-token, connect, and select a Runtime.
+Open **http://localhost:5173** (or **http://127.0.0.1:5173**), confirm the
+**Service URL** (defaults to `http://127.0.0.1:8765`, overridable via
+`VITE_SERVICE_URL`), enter the Service token, connect, and select a Runtime.
 
 ## Production build
 
