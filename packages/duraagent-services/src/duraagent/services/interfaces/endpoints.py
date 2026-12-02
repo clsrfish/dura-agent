@@ -193,7 +193,7 @@ class Endpoints:
             if message.type in _CLOSED_MESSAGES:
                 return None
             credentials = _load_json(message.data) if message.type == WSMsgType.TEXT else None
-        except (TimeoutError, ValueError):
+        except TimeoutError, ValueError:
             credentials = None
         if (
             not isinstance(credentials, dict)
@@ -229,7 +229,7 @@ class Endpoints:
         except RequestError as error:
             await ws.send_json({"type": "error", "error": error.as_dict()})
             await ws.close(code=1008)
-        except (ConnectionResetError, BrokenPipeError):
+        except ConnectionResetError, BrokenPipeError:
             logger.info("WebSocket peer disconnected")
         except Exception:
             logger.exception(failure_log)

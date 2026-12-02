@@ -2,7 +2,7 @@
 name = "duraagent-harness-extensions-builtin"
 version = "0.1.0"
 description = "Inquiry, tool approval, Agent Skills and optional OpenTelemetry for DuraAgent"
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 dependencies = [
     "duraagent-harness>=0.1.0,<0.2",
     "opentelemetry-api>=1.45.2,<1.46",

@@ -218,7 +218,7 @@ async def ready(process, url, *, token=None):
                 async with http.get(url) as response:
                     assert response.status == 200, await response.text()
                     return await response.text()
-            except (ClientConnectionError, TimeoutError):
+            except ClientConnectionError, TimeoutError:
                 await asyncio.sleep(0.05)
 
 

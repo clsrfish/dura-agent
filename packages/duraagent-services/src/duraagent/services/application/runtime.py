@@ -358,7 +358,7 @@ class RuntimeEndpoint:
         unsubscribe = self.subscribe_runtime(callback=enqueue)
         try:
 
-            async def read_observations() -> AsyncGenerator[RuntimeObservationItem, None]:
+            async def read_observations() -> AsyncGenerator[RuntimeObservationItem]:
                 while True:
                     while buffer:
                         yield buffer.popleft()

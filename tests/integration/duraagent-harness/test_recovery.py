@@ -1698,7 +1698,7 @@ async def test_terminal_boundary_failure_is_not_an_executor_failure(
         visits.append(call_id)
         try:
             return await call_next()
-        except (OSError, RunLeaseLostError):
+        except OSError, RunLeaseLostError:
             if not swallow:
                 raise
             return (
