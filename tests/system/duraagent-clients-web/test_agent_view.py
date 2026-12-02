@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import pytest
 from playwright.async_api import expect
 
-from duraagent.harness.domain import ModelToolCall
+from duraagent.harness.domain import ExternalInputEvent, ModelToolCall
 from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import ModelDescriptor, ModelResponse
@@ -345,3 +345,148 @@ async def test_agent_view_and_attention_queue_zero_overflow_desktop_and_mobile(
             # Verify zero inline style attributes (strict CSP compliance).
             inline_styles = await page.locator("[style]").count()
             assert inline_styles == 0
+
+
+@pytest.mark.requirement("WEB-001", "WEB-006", "WEB-007", "WEB-008")
+async def test_agent_view_live_external_event_lifecycle_and_disconnect_disables_mutations(
+    make_runtime, serve, browser_page
+):
+    """Given an external event waking a child, Agent View tracks idle->running->waiting->idle."""
+    import asyncio
+
+    gate_entered = asyncio.Event()
+    release_gate = asyncio.Event()
+    executed: list[str] = []
+
+    async def gated_handler(args: EchoArgs, _context):
+        executed.append(args.text)
+        return {"ran": args.text}
+
+    class GatedModelProvider(MockModelProvider):
+        async def complete(self, model_input, *, session_id, call_id):
+            if len(self.requests) == 0:
+                gate_entered.set()
+                await release_gate.wait()
+            return await super().complete(model_input, session_id=session_id, call_id=call_id)
+
+    extensions = (
+        Extension(
+            id="gated",
+            version="1",
+            tools=(
+                BoundTool(
+                    definition=ToolDefinition(name="gated_tool"),
+                    arguments_type=EchoArgs,
+                    handler=gated_handler,
+                ),
+            ),
+        ),
+        builtin(require_approval=("gated_tool",)),
+    )
+    provider = GatedModelProvider(
+        [
+            ModelResponse(
+                session_id="template",
+                call_id="template",
+                content="Requesting gated action.",
+                tool_calls=(
+                    ModelToolCall(
+                        tool_call_id="call-gated-1",
+                        name="gated_tool",
+                        arguments={"text": "from-external-event"},
+                    ),
+                ),
+            ),
+            ModelResponse(
+                session_id="template",
+                call_id="template",
+                content="External event workflow completed.",
+            ),
+        ]
+    )
+    runtime, _ = await make_runtime(provider, extensions=extensions)
+    await runtime.create_session(
+        session_id="parent-live",
+        metadata={"title": "Parent Coordinator", "mode": "foreground"},
+    )
+    await runtime.create_session(
+        session_id="child-live",
+        metadata={
+            "title": "Background Sync",
+            "mode": "background",
+            "duraagent.subagent": {
+                "parent_session_id": "parent-live",
+                "spawn_call_id": "call-spawn-live",
+                "depth": 1,
+                "name": "syncer",
+            },
+        },
+    )
+
+    url = await serve({"main": runtime})
+    page = browser_page
+    async with running_web(url) as address:
+        await choose_runtime(page, address)
+        await page.locator("#view-agents").click()
+        await expect(page.locator("#runtime-stream-badge")).to_have_attribute("data-state", "live")
+
+        child_node = page.locator('[data-agent-node="child-live"]')
+        await expect(child_node).to_have_attribute("data-execution-state", "idle")
+        await expect(page.locator("#attention-count")).to_have_text("0")
+
+        # Wake the background child via ExternalInputEvent and run in background task.
+        await runtime.submit_event(
+            ExternalInputEvent(
+                session_id="child-live",
+                source="scheduler",
+                name="sync_tick",
+                value={"batch": 1},
+            )
+        )
+        run_task = asyncio.create_task(runtime.run(session_id="child-live"))
+        try:
+            await asyncio.wait_for(gate_entered.wait(), timeout=5)
+            # Live Runtime WS reflects running state while model call is in flight.
+            await expect(child_node).to_have_attribute("data-execution-state", "running")
+
+            # Release model response -> approval-gated tool transitions session to waiting.
+            release_gate.set()
+            await asyncio.wait_for(run_task, timeout=5)
+        finally:
+            release_gate.set()
+            if not run_task.done():
+                await run_task
+
+        await expect(child_node).to_have_attribute("data-execution-state", "waiting")
+        await expect(child_node).to_contain_text("wake: external")
+        await expect(page.locator("#attention-count")).to_have_text("1")
+
+        # Drill into child session from Agent View and approve the pending tool.
+        await child_node.get_by_role("button", name="Background Sync").click()
+        await expect(page.locator("#selected")).to_have_text("child-live")
+        await (
+            page.locator(".inquiry").first.get_by_role("button", name="Approve", exact=True).click()
+        )
+        await wait_for_event(runtime, "child-live", "ModelResultEvent", 2)
+        await expect(page.locator("#conversation")).to_contain_text(
+            "External event workflow completed."
+        )
+        assert executed == ["from-external-event"]
+
+        # Return to Agent View -> child is idle and Needs Attention count is 0.
+        await page.locator("#view-agents").click()
+        await expect(child_node).to_have_attribute("data-execution-state", "idle")
+        await expect(page.locator("#attention-count")).to_have_text("0")
+
+        # Mode mutation control is live on Agent View before disconnecting.
+        mode_button = child_node.get_by_role("button", name="Bring to Foreground")
+        await expect(mode_button).to_be_visible()
+        await expect(mode_button).to_be_enabled()
+        await expect(page.locator("#attention-button")).to_be_enabled()
+
+        # Disconnect clears authority and removes/disables session controls.
+        await page.get_by_role("button", name="Disconnect", exact=True).click()
+        await expect(page.locator("#status")).to_have_attribute("data-state", "disconnected")
+        await expect(page.locator("[data-agent-node]")).to_have_count(0)
+        await expect(page.locator("#session-mode-toggle")).to_have_count(0)
+        await expect(page.locator("#attention-button")).to_be_disabled()

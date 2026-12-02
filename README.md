@@ -25,8 +25,8 @@ To learn direct embedding without HTTP, start with the [examples](examples/READM
 | Harness | [Domain, execution and extension APIs](packages/duraagent-harness/README.md) |
 | Service | [Host startup and configuration](packages/duraagent-services/README.md) |
 | Service contracts | [Shared input/output types](packages/duraagent-services-protocol/README.md) |
-| CLI | [Commands and Python client](packages/duraagent-clients-cli/README.md) |
-| Web | [Browser client and local tests](packages/duraagent-clients-web/README.md) |
+| CLI | [Commands, live watch and Python client](packages/duraagent-clients-cli/README.md) |
+| Web | [Browser UI (Conversation View, Agent View) and local tests](packages/duraagent-clients-web/README.md) |
 | Builtin extension | [Inquiry, approval, Skills, compaction, retry, sub-agent orchestration and telemetry](packages/duraagent-harness-extensions-builtin/README.md) |
 | Workspace extension | [Local file, search and shell tools](packages/duraagent-harness-extensions-workspace/README.md) |
 | Providers extension | [OpenAI, OpenAI-compatible and Anthropic providers](packages/duraagent-harness-extensions-providers/README.md) |
