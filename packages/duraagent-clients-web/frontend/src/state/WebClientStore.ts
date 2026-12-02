@@ -242,7 +242,6 @@ export class WebClientStore {
         models: [],
         modelMessage: "Select a Runtime to discover models.",
         attempt: null,
-        warning: false,
       };
       this.creations.set(runtime, state);
     }
@@ -752,8 +751,6 @@ export class WebClientStore {
     void this.run((req) => this.loadRuntimes(req));
   }
 
-  // --- Creation form mutations ---
-
   setCreationField(
     field: "session_id" | "title" | "system_prompt" | "reasoning_effort" | "configuration",
     value: string,
@@ -857,8 +854,6 @@ export class WebClientStore {
     void this.submit(state, state.attempt);
   }
 
-  // --- Input form mutations ---
-
   setInputDraft(value: string): void {
     if (this.runtimeId === null || this.sessionId === null) return;
     this.inputState(this.runtimeId, this.sessionId).draft = value;
@@ -880,30 +875,22 @@ export class WebClientStore {
     void this.submit(state, state.attempt);
   }
 
+  private draftForWritePrefix(prefix: "create" | "input"): CreationDraftState | InputDraftState | null {
+    if (this.runtimeId === null) return null;
+    if (prefix === "create") return this.creationState(this.runtimeId);
+    return this.sessionId !== null ? this.inputState(this.runtimeId, this.sessionId) : null;
+  }
+
   retryWrite(prefix: "create" | "input"): void {
     if (!this.token) return;
-    const state =
-      prefix === "create"
-        ? this.runtimeId !== null
-          ? this.creationState(this.runtimeId)
-          : null
-        : this.runtimeId !== null && this.sessionId !== null
-          ? this.inputState(this.runtimeId, this.sessionId)
-          : null;
+    const state = this.draftForWritePrefix(prefix);
     if (state?.attempt && (state.attempt.state === "unknown" || state.attempt.state === "rejected")) {
       void this.submit(state, state.attempt);
     }
   }
 
   editWrite(prefix: "create" | "input"): void {
-    const state =
-      prefix === "create"
-        ? this.runtimeId !== null
-          ? this.creationState(this.runtimeId)
-          : null
-        : this.runtimeId !== null && this.sessionId !== null
-          ? this.inputState(this.runtimeId, this.sessionId)
-          : null;
+    const state = this.draftForWritePrefix(prefix);
     if (!state?.attempt || (state.attempt.state !== "unknown" && state.attempt.state !== "rejected")) {
       return;
     }
@@ -915,12 +902,12 @@ export class WebClientStore {
     ) {
       return;
     }
-    state.warning = state.attempt.uncertain;
+    if ("warning" in state) {
+      state.warning = state.attempt.uncertain;
+    }
     state.attempt = null;
     this.emit();
   }
-
-  // --- Inquiry mutations ---
 
   setInquiryDraft(callId: string, draft: string, targetSessionId?: string): void {
     const entry = this.inquiryGroupFor(targetSessionId)?.entries.get(callId);
@@ -1010,8 +997,6 @@ export class WebClientStore {
     entry.attempt = null;
     this.emit();
   }
-
-  // --- Internal async flows ---
 
   private createAttempt(
     operation: WriteOperation,
@@ -1743,12 +1728,12 @@ export class WebClientStore {
                   timestamp: ephemeralItem.timestamp,
                 });
               } else {
-                this.ephemeral.set(frame.item.call_id, {
-                  call_id: frame.item.call_id,
+                this.ephemeral.set(ephemeralItem.call_id, {
+                  call_id: ephemeralItem.call_id,
                   kind: "tool_progress",
-                  text: frame.item.text ?? "",
-                  data: frame.item.data,
-                  timestamp: frame.item.timestamp,
+                  text: ephemeralItem.text ?? "",
+                  data: ephemeralItem.data,
+                  timestamp: ephemeralItem.timestamp,
                 });
               }
               this.emit();

@@ -201,6 +201,19 @@ class HttpConnection:
             return payload
 
     @asynccontextmanager
+    async def _ws_connect(self, url: str):
+        trace = TraceConfig()
+        trace.on_request_redirect.append(_deny_redirect)
+        async with (
+            ClientSession(
+                timeout=ClientTimeout(total=None, sock_connect=30), trace_configs=[trace]
+            ) as client,
+            client.ws_connect(URL(url, encoded=True)) as ws,
+        ):
+            await ws.send_json({"type": "authenticate", "token": self._token})
+            yield ws
+
+    @asynccontextmanager
     async def events(
         self,
         *,
@@ -208,15 +221,7 @@ class HttpConnection:
         on_ephemeral: Callable[[EphemeralUpdateItem], None] | None = None,
     ) -> AsyncIterator[AsyncIterator[HistoryItem]]:
         """Establish a live subscription before yielding; callers own history catch-up and state."""
-        trace = TraceConfig()
-        trace.on_request_redirect.append(_deny_redirect)
-        async with (
-            ClientSession(
-                timeout=ClientTimeout(total=None, sock_connect=30), trace_configs=[trace]
-            ) as client,
-            client.ws_connect(URL(self.session_url(session_id) + "/events", encoded=True)) as ws,
-        ):
-            await ws.send_json({"type": "authenticate", "token": self._token})
+        async with self._ws_connect(self.session_url(session_id) + "/events") as ws:
             initial = _frame(await ws.receive())
             position = initial.get("cursor")
             if initial.get("type") != "checkpoint" or type(position) is not int or position < -1:
@@ -260,15 +265,7 @@ class HttpConnection:
     @asynccontextmanager
     async def runtime_events(self) -> AsyncIterator[AsyncIterator[RuntimeObservationItem]]:
         """Establish a live Runtime observation subscription before yielding."""
-        trace = TraceConfig()
-        trace.on_request_redirect.append(_deny_redirect)
-        async with (
-            ClientSession(
-                timeout=ClientTimeout(total=None, sock_connect=30), trace_configs=[trace]
-            ) as client,
-            client.ws_connect(URL(self._runtime_url + "/events", encoded=True)) as ws,
-        ):
-            await ws.send_json({"type": "authenticate", "token": self._token})
+        async with self._ws_connect(self._runtime_url + "/events") as ws:
             initial = _frame(await ws.receive())
             if initial != {"type": "ready"}:
                 raise ServiceError("WebSocket runtime subscription requires an initial ready frame")

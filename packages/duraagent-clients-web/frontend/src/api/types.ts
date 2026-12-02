@@ -8,7 +8,6 @@ export type JsonValue =
 
 export type JsonObject = { [key: string]: JsonValue };
 
-export type Outcome = "succeeded" | "failed";
 export type EphemeralKind = "model_delta" | "tool_progress";
 export type SessionExecutionState = "running" | "waiting" | "idle";
 export type RuntimeObservationKind =
@@ -130,20 +129,7 @@ export interface RuntimeObservationItem {
   timestamp: string;
 }
 
-export interface InputReceipt {
-  session_id: string;
-  created: boolean;
-  event_id: string;
-}
-
-export interface ServiceErrorPayload {
-  error: {
-    code: string;
-    message: string;
-  };
-}
-
-export type WriteOperation = "create" | "send" | "resume" | "answer" | "external-event" | "metadata";
+export type WriteOperation = "create" | "send" | "resume" | "answer";
 
 export interface WriteRequestDescriptor {
   readonly operation: WriteOperation;
@@ -171,7 +157,6 @@ export interface CreationDraftState {
   models: string[];
   modelMessage: string;
   attempt: WriteAttempt | null;
-  warning: boolean;
 }
 
 export interface InputDraftState {

@@ -72,9 +72,8 @@ export async function sendWriteRequest(
   token: string,
   signal: AbortSignal,
 ): Promise<Response> {
-  const method = descriptor.operation === "metadata" ? "PATCH" : "POST";
   return fetch(`/api/${descriptor.operation}?${new URLSearchParams(descriptor.parameters)}`, {
-    method,
+    method: "POST",
     headers: {
       Authorization: `Bearer ${token}`,
       "Content-Type": "application/json",
