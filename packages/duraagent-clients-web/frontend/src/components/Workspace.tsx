@@ -1,9 +1,9 @@
 import {
   AlertTriangle,
-  ArrowDownToLine,
+  ArrowLeft,
   ArrowUp,
-  ArrowUpFromLine,
   Bell,
+  Eye,
   Play,
   Sparkles,
   Wrench,
@@ -13,7 +13,11 @@ import { formatRequestDescriptor } from "../api/client";
 import type { EphemeralDisplayEntry, HistoryItem } from "../api/types";
 import { isObject, isString } from "../api/validators";
 import { buildConversationItems } from "../state/conversation";
-import { getNextSessionMode, isBackgroundSession } from "../state/sessionTree";
+import {
+  findOwningForegroundSessionId,
+  getSessionTitle,
+  isBackgroundSession,
+} from "../state/sessionTree";
 import type { WebClientStore, WebClientViewState } from "../state/WebClientStore";
 import { InquiryPanel } from "./InquiryPanel";
 import { InspectorDrawer } from "./InspectorDrawer";
@@ -26,6 +30,7 @@ interface WorkspaceProps {
   inspectorOpen: boolean;
   onOpenInspector: () => void;
   onCloseInspector: () => void;
+  onSelectSession: (sessionId: string) => void;
 }
 
 function summarizeHistoryItem(item: HistoryItem): { type: string; eventId: string } {
@@ -44,6 +49,7 @@ export function Workspace({
   inspectorOpen,
   onOpenInspector,
   onCloseInspector,
+  onSelectSession,
 }: WorkspaceProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const input = state.input;
@@ -88,11 +94,15 @@ export function Workspace({
   }, [state.sessionId, state.sessions, state.snapshot]);
 
   const activeIsBg = activeSummary ? isBackgroundSession(activeSummary) : false;
-  const activeNextMode = activeSummary ? getNextSessionMode(activeSummary) : "background";
-  const activeModeUpdating =
-    state.sessionId !== null && state.modeUpdatingIds.includes(state.sessionId);
-  const canMutateMode =
-    state.connected && state.runtimeId !== null && state.sessionId !== null && !activeModeUpdating;
+  const owningForegroundId = useMemo(() => {
+    if (!activeIsBg || state.sessionId === null) return null;
+    return findOwningForegroundSessionId(state.sessionId, state.sessions);
+  }, [activeIsBg, state.sessionId, state.sessions]);
+  const owningForegroundTitle = useMemo(() => {
+    if (!owningForegroundId) return null;
+    const owner = state.sessions.find((item) => item.session_id === owningForegroundId);
+    return owner ? getSessionTitle(owner.metadata) : null;
+  }, [owningForegroundId, state.sessions]);
 
   // Gently follow live streaming / new messages when already near the bottom.
   useEffect(() => {
@@ -170,31 +180,6 @@ export function Workspace({
           </div>
           {state.hasResource && (
             <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-              {state.sessionId !== null && (
-                <button
-                  id="session-mode-toggle"
-                  type="button"
-                  disabled={!canMutateMode}
-                  onClick={() => {
-                    if (state.sessionId !== null) {
-                      void store.updateSessionMode(state.sessionId, activeNextMode);
-                    }
-                  }}
-                  className="inline-flex items-center gap-1 rounded-md border border-neutral-200 bg-white px-2.5 py-1 text-xs font-medium text-neutral-700 hover:bg-neutral-50 hover:text-neutral-900 disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  {activeNextMode === "background" ? (
-                    <>
-                      <ArrowDownToLine className="h-3 w-3" />
-                      <span>Move to Background</span>
-                    </>
-                  ) : (
-                    <>
-                      <ArrowUpFromLine className="h-3 w-3" />
-                      <span>Bring to Foreground</span>
-                    </>
-                  )}
-                </button>
-              )}
               <button
                 type="button"
                 onClick={onOpenInspector}
@@ -205,14 +190,6 @@ export function Workspace({
             </div>
           )}
         </div>
-        {state.modeUpdateError && (
-          <p
-            role="alert"
-            className="mx-auto mt-1.5 max-w-3xl text-xs text-red-700"
-          >
-            {state.modeUpdateError}
-          </p>
-        )}
       </div>
 
       {/* Scrollable Main Area */}
@@ -221,6 +198,35 @@ export function Workspace({
           <p id="empty" className="text-sm text-neutral-500 empty:hidden">
             {state.emptyMessage}
           </p>
+
+          {state.hasResource && activeIsBg && (
+            <div
+              data-background-readonly="true"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-neutral-200 bg-neutral-100/80 px-3.5 py-2.5 text-xs text-neutral-700"
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <Eye className="h-3.5 w-3.5 shrink-0 text-neutral-500" aria-hidden="true" />
+                <span className="break-words">
+                  Read-only inspection view — headless background worker sessions do not accept
+                  interactive chat input.
+                </span>
+              </div>
+              {owningForegroundId && (
+                <button
+                  type="button"
+                  onClick={() => onSelectSession(owningForegroundId)}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-neutral-300 bg-white px-2.5 py-1 text-[11px] font-medium text-neutral-800 hover:bg-neutral-50"
+                >
+                  <ArrowLeft className="h-3 w-3" />
+                  <span>
+                    {owningForegroundTitle
+                      ? `Open owning session (${owningForegroundTitle})`
+                      : `Open owning session (${owningForegroundId})`}
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
 
           <div id="resource" hidden={!state.hasResource} className="space-y-6">
             {/* Personal Agent Conversation Stream */}
@@ -231,7 +237,9 @@ export function Workspace({
             >
               {conversationItems.length === 0 && state.ephemeral.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-neutral-200 bg-white/60 px-4 py-6 text-center text-xs text-neutral-500">
-                  No messages yet. Send a prompt below to start the conversation.
+                  {activeIsBg
+                    ? "No activity recorded yet for this background worker session."
+                    : "No messages yet. Send a prompt below to start the conversation."}
                 </div>
               ) : (
                 conversationItems.map((item) => {
@@ -296,15 +304,17 @@ export function Workspace({
                               : "Turn limit reached. Click Resume or send a new message to continue."}
                           </span>
                         </div>
-                        <button
-                          type="button"
-                          disabled={inputLocked}
-                          onClick={() => store.submitNewInput("resume")}
-                          className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-50 disabled:opacity-40"
-                        >
-                          <Play className="h-3 w-3" />
-                          Resume session
-                        </button>
+                        {!activeIsBg && (
+                          <button
+                            type="button"
+                            disabled={inputLocked}
+                            onClick={() => store.submitNewInput("resume")}
+                            className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-50 disabled:opacity-40"
+                          >
+                            <Play className="h-3 w-3" />
+                            Resume session
+                          </button>
+                        )}
                       </div>
                     );
                   }
@@ -392,7 +402,7 @@ export function Workspace({
           </div>
 
           {/* Inline Inquiry & Tool-Approval Cards (mounted outside #resource to retain focus on refresh) */}
-          <InquiryPanel state={state} store={store} />
+          <InquiryPanel state={state} store={store} onInspectSession={onSelectSession} />
 
           {/* Protocol Durable Event Log */}
           <section
@@ -444,13 +454,14 @@ export function Workspace({
         onClose={onCloseInspector}
       />
 
-      {/* Docked Codex-style Rounded Composer */}
-      <section
-        id="input-panel"
-        hidden={!state.connected || state.sessionId === null}
-        aria-label="Session input"
-        className="shrink-0 border-t border-neutral-200/80 bg-[#fafaf9] px-4 py-3"
-      >
+      {/* Docked Codex-style Rounded Composer (foreground sessions only) */}
+      {!activeIsBg && (
+        <section
+          id="input-panel"
+          hidden={!state.connected || state.sessionId === null}
+          aria-label="Session input"
+          className="shrink-0 border-t border-neutral-200/80 bg-[#fafaf9] px-4 py-3"
+        >
         <div className="mx-auto max-w-3xl space-y-2">
           <form
             id="message-form"
@@ -555,6 +566,7 @@ export function Workspace({
           </p>
         </div>
       </section>
+      )}
     </section>
   );
 }

@@ -3,6 +3,7 @@ import { AgentView } from "./components/AgentView";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar, type WorkspaceView } from "./components/TopBar";
 import { Workspace } from "./components/Workspace";
+import { findOwningForegroundSessionId, isBackgroundSession } from "./state/sessionTree";
 import { useWebClient } from "./state/useWebClient";
 
 export function App() {
@@ -54,6 +55,16 @@ export function App() {
     setActiveView("conversation");
   };
 
+  const handleOpenAttentionSession = (sessionId: string) => {
+    const target = state.sessions.find((item) => item.session_id === sessionId);
+    const owningForeground =
+      target && isBackgroundSession(target)
+        ? findOwningForegroundSessionId(sessionId, state.sessions)
+        : null;
+    store.selectSession(owningForeground ?? sessionId);
+    setActiveView("conversation");
+  };
+
   return (
     <div className="flex h-dvh w-full max-w-full flex-col overflow-hidden bg-[#fafaf9] text-neutral-900">
       <TopBar
@@ -61,7 +72,7 @@ export function App() {
         store={store}
         activeView={activeView}
         onChangeView={setActiveView}
-        onJumpToSession={handleOpenSession}
+        onJumpToSession={handleOpenAttentionSession}
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
         inspectorOpen={inspectorOpen}
@@ -73,6 +84,7 @@ export function App() {
           store={store}
           open={sidebarOpen}
           onSelectSession={handleOpenSession}
+          onSelectAttentionSession={handleOpenAttentionSession}
           onCloseMobile={() => {
             if (window.innerWidth <= 900) setSidebarOpen(false);
           }}
@@ -80,7 +92,6 @@ export function App() {
         {activeView === "agents" ? (
           <AgentView
             state={state}
-            store={store}
             onOpenSession={handleOpenSession}
           />
         ) : (
@@ -90,6 +101,7 @@ export function App() {
             inspectorOpen={inspectorOpen}
             onOpenInspector={() => setInspectorOpen(true)}
             onCloseInspector={() => setInspectorOpen(false)}
+            onSelectSession={handleOpenSession}
           />
         )}
       </main>
