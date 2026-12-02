@@ -59,12 +59,12 @@ async def test_desktop_collapsible_sidebar_workspace_and_inspector_drawer(
     await runtime.submit_message(session_id="desktop-session", content="Hello desktop")
     await runtime.run(session_id="desktop-session")
 
-    url = await serve({"main": runtime})
     page = browser_page
     await page.set_viewport_size({"width": 1280, "height": 800})
 
-    async with running_web(url) as address:
-        await choose_runtime(page, address)
+    async with running_web() as address:
+        url = await serve({"main": runtime}, allowed_origins=(address,))
+        await choose_runtime(page, address, url)
         sidebar = page.get_by_role("complementary", name="Resource selection")
         toggle_sidebar = page.get_by_role("button", name="Toggle sidebar", exact=True)
 
@@ -128,12 +128,12 @@ async def test_mobile_drawer_navigation_pinned_composer_and_zero_overflow(
         metadata={"title": "Mobile Session Beta", "mode": "background"},
     )
 
-    url = await serve({"main": runtime})
     page = browser_page
     await page.set_viewport_size({"width": 390, "height": 844})
 
-    async with running_web(url) as address:
-        await connect(page, address)
+    async with running_web() as address:
+        url = await serve({"main": runtime}, allowed_origins=(address,))
+        await connect(page, address, url)
         await expect(page.get_by_role("status")).to_contain_text("Connected")
         await page.get_by_label("Runtime", exact=True).select_option(label="main")
 

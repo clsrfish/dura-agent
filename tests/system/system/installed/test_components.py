@@ -35,10 +35,9 @@ async def test_installed_stock_entries_validate_configuration_without_model_cred
     _, interpreters = installed_product
     host = command(interpreters["host"], "dura-agent-service")
     cli = command(interpreters["client"], "dura-agent")
-    web = command(interpreters["client"], "dura-agent-web")
     provider = command(interpreters["host"], "dura-agent-github-copilot")
     env = process_environment(tmp_path)
-    for entry in (host, cli, web, provider):
+    for entry in (host, cli, provider):
         assert "usage:" in (await invoke([entry, "--help"], tmp_path, env)).stdout
     cases = (
         ([host, "serve"], env, "at least 32 characters"),
@@ -53,7 +52,6 @@ async def test_installed_stock_entries_validate_configuration_without_model_cred
             "MODULE:REGISTER",
         ),
         ([cli, "session", "list"], env, "token"),
-        ([web, "--service-url", "http://127.0.0.1/path"], env, "origin"),
     )
     for arguments, environment, message in cases:
         result = await invoke(arguments, tmp_path, environment, expected=1)
@@ -89,8 +87,6 @@ async def test_installed_stock_entries_validate_configuration_without_model_cred
             {**env, "DURA_AGENT_TOKEN": TOKEN},
         )
         assert json.loads(result.stdout) == []
-        result = await invoke([web, "--port", str(port)], tmp_path, env, expected=1)
-        assert "address already in use" in result.stderr.lower()
         service.check()
 
 

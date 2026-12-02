@@ -1,20 +1,47 @@
 # DuraAgent Web client
 
-`duraagent-clients-web` provides a local browser UI for DuraAgent Sessions,
-messages, inquiries, approvals, and live agent trees. The wheel bundles its
-compiled static assets; end users need no Node.js toolchain.
+`duraagent-clients-web` is a standalone Vite + React + TypeScript browser UI for
+DuraAgent Sessions, messages, inquiries, approvals, and live agent trees. It
+connects directly to `duraagent-services` over HTTP and WebSocket.
 
-## Start and browse
+## Local development
 
-After [workspace setup](../../README.md#set-up-locally) and
-[Service startup](../duraagent-services/README.md#start-the-service):
+Start the [Service](../duraagent-services/README.md#start-the-service) with
+`--allow-origin` matching the Vite dev server origin:
 
 ```bash
-dura-agent-web --service-url http://127.0.0.1:8765 --port 8766
+dura-agent-service \
+  --runtime "main=$HOME/.local/share/dura-agent/main" \
+  --allow-origin http://127.0.0.1:5173 \
+  --allow-origin http://localhost:5173 \
+  --extension duraagent.harness.extensions.github_copilot:register \
+  --extension duraagent.harness.extensions.builtin:register \
+  serve
 ```
 
-Open **http://127.0.0.1:8766**, enter the Service token, connect, and select a
-Runtime.
+Then install dependencies and launch Vite in `packages/duraagent-clients-web`:
+
+```bash
+cd packages/duraagent-clients-web
+npm ci
+npm run dev
+```
+
+Open **http://127.0.0.1:5173**, confirm the **Service URL** (defaults to
+`http://127.0.0.1:8765`, overridable via `VITE_SERVICE_URL`), enter the Service
+token, connect, and select a Runtime.
+
+## Production build
+
+```bash
+cd packages/duraagent-clients-web
+npm ci
+npm run typecheck
+npm run build
+```
+
+Static assets are emitted to `dist/` and can be served by any static HTTP server
+(or `npm run preview`) whose origin is passed to `dura-agent-service --allow-origin`.
 
 ## Key capabilities
 
@@ -22,9 +49,9 @@ Runtime.
   streaming deltas, collapsible Tool Call rows, inline inquiry and approval
   cards, a slide-over Protocol Inspector, and an IME-safe composer (`Enter` to
   send, `Shift+Enter` for newline, **Resume** after a turn limit).
-- **Agent View**: live parent/child Session tree updated over
-  `WS /api/runtime-events`, showing execution states (`running`, `waiting`,
-  `idle`) and direct drill-down into any Session.
+- **Agent View**: live parent/child Session tree updated directly over
+  `WS /v1/runtimes/{runtime}/events`, showing execution states (`running`,
+  `waiting`, `idle`) and direct drill-down into any Session.
 - **Foreground Sessions & Headless Background Subagents**: each Session's mode
   (`foreground` or `background`) is fixed at creation time. Foreground Sessions
   provide the interactive chat UI, while background subagents run as headless
@@ -37,27 +64,15 @@ Runtime.
   Selecting a waiting background subagent in the top-bar **Needs Attention**
   queue jumps straight to its owning foreground Session (or directly to the
   Session when it has no foreground ancestor).
-- **Security model**: fixed-upstream loopback transport, strict CSP with zero
-  inline styles, sanitized Markdown and inert tool/metadata rendering, and
-  in-memory-only Bearer tokens (never written to `localStorage`,
-  `sessionStorage`, or cookies; cleared on reload or disconnect).
+- **Security model**: direct Service requests with explicit `--allow-origin`
+  CORS, `credentials: 'omit'` and `redirect: 'error'`, sanitized Markdown and
+  inert tool/metadata rendering, and in-memory-only Bearer tokens (never written
+  to `localStorage`, `sessionStorage`, or cookies; cleared on reload or
+  disconnect).
 
-## Frontend development
+## Browser system tests
 
-The browser SPA lives under [`frontend/`](frontend/) (Vite + React + TypeScript
-+ Tailwind CSS) and builds static assets into
-`src/duraagent/clients/web/static/`.
-
-```bash
-cd packages/duraagent-clients-web/frontend
-npm install
-npm run typecheck
-npm run build
-```
-
-## Local host and tests
-
-Run from the repository root:
+Build `dist/` first, then run from the repository root:
 
 ```bash
 uv run --no-sync playwright install chromium
@@ -72,8 +87,7 @@ against deterministic providers without live model requests.
 
 ## Further reading
 
-- [Frontend SPA source](frontend/)
-- [Browser and local host source](src/duraagent/clients/web/)
+- [SPA source](src/)
 - [Web behavior specification](../../docs/ubiquitous-language.md#local-web-client)
 - [Installed-product acceptance](../../tests/acceptance/system/test_recovery.py)
 - [Test projects and commands](../../tests/README.md)

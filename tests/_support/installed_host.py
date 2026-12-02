@@ -289,7 +289,7 @@ def register_combined_provider(registry: ExtensionRegistry):
     return ExtensionSpec(id="combined-provider", version="1")
 
 
-async def application(location, effects):
+async def application(location, effects, *, allowed_origins=()):
     async def record(arguments, context):
         record_invocation(effects, session_id=context.session_id, call_id=context.call_id)
         return "effect recorded"
@@ -327,7 +327,11 @@ async def application(location, effects):
         ),
     )
     await runtime.initialize()
-    return create_app({"main": runtime}, token=os.environ["DURA_AGENT_TOKEN"])
+    return create_app(
+        {"main": runtime},
+        token=os.environ["DURA_AGENT_TOKEN"],
+        allowed_origins=allowed_origins,
+    )
 
 
 if __name__ == "__main__":
@@ -335,9 +339,10 @@ if __name__ == "__main__":
     parser.add_argument("--store", required=True, type=Path)
     parser.add_argument("--effects", required=True, type=Path)
     parser.add_argument("--port", required=True, type=int)
+    parser.add_argument("--allow-origin", action="append", default=[])
     args = parser.parse_args()
     web.run_app(
-        application(args.store, args.effects),
+        application(args.store, args.effects, allowed_origins=args.allow_origin),
         host="127.0.0.1",
         port=args.port,
         access_log=None,

@@ -5,33 +5,30 @@ title Web browsing and explicit inputs - page-owned selection and authority
 ' @role Client connection
 actor User
 participant "Browser page\nClient" as Browser
-participant "Loopback Web host\nClient transport" as Web
+participant "Static asset server\nSPA bundle" as Assets
 participant "Service\npublic resources" as Service
 
 ' @contract read WEB-001 ARC-003
-User -> Web : open installed client entry
-Web --> Browser : bundled HTML / CSS / JavaScript
-User -> Browser : connect and choose Runtime / saved Session
-Browser -> Web : GET read resource + Authorization
-Web -> Service : fixed public GET resource + per-request Authorization
-Service --> Web : Runtime names / identities / Session resource / history
-Web --> Browser : public JSON, no client model in Service contracts
+User -> Assets : open built SPA (or Vite dev server)
+Assets --> Browser : HTML / CSS / JavaScript bundle
+User -> Browser : configure Service URL, connect and choose Runtime / saved Session
+Browser -> Service : direct public GET resource + Authorization (CORS --allow-origin)
+Service --> Browser : public JSON (Runtime names / identities / Session resource / history)
 Browser --> User : resource and ordered expandable event JSON\nseparate read snapshots, unknown facts retained
 ' @contract-end
 
 ' @contract observe WEB-006
-Browser -> Web : WebSocket fixed selected Session route
-Browser -> Web : first authenticate frame (page token)
-Web -> Service : fixed upstream handshake (no redirects), then authenticate
+Browser -> Service : direct WebSocket to selected Session /events (Origin checked)
+Browser -> Service : first authenticate frame (page token)
 Service --> Browser : initial checkpoint N
-Browser -> Service : GET full history and Session resource via Web
+Browser -> Service : direct GET full history and Session resource
 Service --> Browser : live facts buffered during catch-up reads
 Browser -> Browser : require snapshot covers N; merge contiguous indices\nvalidate identical overlap; retain unknown JSON
 Browser --> User : live history and separately read resource
 loop new committed batch
   Service --> Browser : contiguous facts and exact batch checkpoint
   Browser --> User : updated history (clears committed call ephemeral state)
-  Browser -> Service : coalesced public Session-resource GET via Web
+  Browser -> Service : coalesced public Session-resource GET
 end
 opt live ephemeral progress
   Service --> Browser : ephemeral model_delta / tool_progress frame (no cursor)
@@ -40,13 +37,12 @@ end
 alt transient disconnect
   Browser --> User : reconnecting; old displayed facts may be stale
   Browser -> Browser : bounded read-only backoff; at most five retries
-  Browser -> Service : resubscribe then full-history catch-up via Web
+  Browser -> Service : resubscribe then full-history catch-up
 else invalid stream / unauthorized
   Browser --> User : explicit error; no automatic retry
 end
 User -> Browser : stop observation / switch / refresh / leave page
-Browser -> Web : close old socket; abort reads and timers
-Web -> Service : close paired socket; retire relay tasks
+Browser -> Service : close old socket; abort reads and timers
 note right of Browser
   Connection state is not Call execution state.
   No history polling or input replay on reconnect.
@@ -59,16 +55,16 @@ end note
 ' @contract-end
 
 ' @contract isolation WEB-002 WEB-003
-alt invalid method / target / origin
-  Web --> Browser : reject without upstream request
+alt disallowed origin / invalid target
+  Service --> Browser : reject cross-origin or malformed request
 else redirect / unavailable / invalid response
-  Web --> Browser : explicit failure, never an empty success
-  Browser --> User : error; unauthorized clears authority
+  Browser --> User : explicit failure, never an empty success; unauthorized clears authority
 end
 User -> Browser : switch selection / refresh / disconnect
 Browser -> Browser : invalidate outstanding reads and clear old resource
 note right of Browser
-  Token only in page memory; no storage or cookies.
+  Token only in page memory; credentials: omit, redirect: error.
+  No storage or cookies.
   Stale success and failure cannot change newer selection.
   Disconnect/reload discards authority.
   External content is text, never executable HTML.
@@ -77,17 +73,14 @@ end note
 
 ' @contract write WEB-004
 User -> Browser : select Runtime and discover models
-Browser -> Web : GET models + per-request Authorization
-Web -> Service : fixed public GET models
+Browser -> Service : direct GET /v1/runtimes/{runtime}/models + Authorization
 Service --> Browser : ModelResource[] with authoritative names
 User -> Browser : create with selected name / send message / Resume
 Browser -> Browser : capture immutable target and payload\nnew input_id for each logical message / Resume
-Browser -> Web : allowlisted POST + JSON + Authorization
-Web -> Web : bound and validate body / exact operation and method
-Web -> Service : fixed public creation / messages / continuations
+Browser -> Service : direct POST creation / messages / continuations + JSON + Authorization
 Service --> Browser : SessionResource / InputReceipt
 Browser --> User : created / admitted, not execution completed
-Browser -> Web : refresh discovery and selected resource/history if still current
+Browser -> Service : refresh discovery and selected resource/history if still current
 note right of Browser
   No polling or automatic Resume.
   A read failure cannot change an accepted input into failure.
@@ -124,8 +117,7 @@ Browser -> Browser : validate version and Session/Call identity\nretain original
 Browser --> User : text question + Call and structured parent/origin
 User -> Browser : text string / explicit JSON answer (including boolean)
 Browser -> Browser : preserve per-Call draft/focus across live reads\ncapture immutable Runtime/Session/Call/outcome/result
-Browser -> Web : POST answer with exact identity query and JSON\nno input_id
-Web -> Service : POST selected inquiry Call /receipts\nnever guarded parent or generic event
+Browser -> Service : direct POST selected inquiry Call /receipts + JSON\nno input_id; never guarded parent or generic event
 Service --> Browser : InputReceipt with Service-generated event_id
 Browser --> User : admission only, not permission or execution completion
 note right of Service
@@ -137,7 +129,7 @@ end note
 alt lost reply / malformed / 5xx, then even a later 4xx
   Browser --> User : original admission remains unknown
   User -> Browser : Retry original answer
-  Browser -> Service : same Call/outcome/result via Web
+  Browser -> Service : same Call/outcome/result
 else another client completes / Call retires
   Browser --> User : no new-answer controls; unsent draft is not success
 end
@@ -153,19 +145,19 @@ end note
 ' @contract-end
 
 ' @contract installed-recovery WEB-009 RUN-003 ARC-004 WEB-001 WEB-002 WEB-004 WEB-006 WEB-007
-User -> Web : start installed client process; open bundled assets
-Browser -> Service : discover models; create and send via Web
+User -> Assets : serve built SPA assets; open in browser
+Browser -> Service : discover models; create and send directly
 Service --> Browser : committed effect and pending approval inquiry
 User -> Service : stop process; restart same store and capability binding
-Browser -> Service : automatic resubscribe or explicit reconnect via Web
+Browser -> Service : automatic resubscribe or explicit reconnect
 Service --> Browser : catch up durable facts; same pending inquiry
 User -> Browser : answer inquiry with boolean true
-Browser -> Service : ordinary receipt via Web
+Browser -> Service : ordinary receipt
 Service --> Browser : guarded effect and completion; no repeated completed effect
 User -> Service : CLI reads same Session directory and full history
-User -> Web : restart Web process and reload browser page
+User -> Assets : restart static server and reload browser page
 Browser --> User : disconnected; no token, unsent draft or retry identity
 User -> Browser : enter token again; select saved Session
-Browser -> Service : read durable history via Web
+Browser -> Service : read durable history directly
 ' @contract-end
 @enduml

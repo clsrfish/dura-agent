@@ -79,10 +79,10 @@ async def test_agent_view_tree_live_runtime_updates_and_cycle_safety(
         },
     )
 
-    url = await serve({"main": runtime})
     page = browser_page
-    async with running_web(url) as address:
-        await choose_runtime(page, address)
+    async with running_web() as address:
+        url = await serve({"main": runtime}, allowed_origins=(address,))
+        await choose_runtime(page, address, url)
         await page.locator("#view-agents").click()
         await expect(page.locator("#agent-view")).to_be_visible()
         await expect(page.locator("#runtime-stream-badge")).to_have_attribute("data-state", "live")
@@ -155,10 +155,10 @@ async def test_foreground_background_creation_grouping_immutable_mode_and_readon
         },
     )
 
-    url = await serve({"main": runtime})
     page = browser_page
-    async with running_web(url) as address:
-        await choose_runtime(page, address)
+    async with running_web() as address:
+        url = await serve({"main": runtime}, allowed_origins=(address,))
+        await choose_runtime(page, address, url)
 
         # Nested background subagent stays grouped under its owning foreground parent in sidebar.
         fg_group = page.locator('[data-session-group="foreground"]')
@@ -292,10 +292,10 @@ async def test_background_subagent_approval_bubbles_up_to_owning_foreground_sess
         },
     )
 
-    url = await serve({"main": runtime})
     page = browser_page
-    async with running_web(url) as address:
-        await choose_runtime(page, address)
+    async with running_web() as address:
+        url = await serve({"main": runtime}, allowed_origins=(address,))
+        await choose_runtime(page, address, url)
 
         # Open the owning foreground session before the subagent triggers an approval.
         await page.locator('[data-session-item="owner-fg"]').click()
@@ -403,10 +403,10 @@ async def test_global_needs_attention_queue_and_one_click_approval(
         metadata={"title": "Deploy Job", "mode": "background"},
     )
 
-    url = await serve({"main": runtime})
     page = browser_page
-    async with running_web(url) as address:
-        await choose_runtime(page, address)
+    async with running_web() as address:
+        url = await serve({"main": runtime}, allowed_origins=(address,))
+        await choose_runtime(page, address, url)
         # Select the foreground session while the background session triggers an approval.
         await page.get_by_label("Saved Session", exact=True).select_option(label="active-fg")
         await expect(page.locator("#selected")).to_have_text("active-fg")
@@ -472,13 +472,13 @@ async def test_agent_view_and_attention_queue_zero_overflow_desktop_and_mobile(
         },
     )
 
-    url = await serve({"main": runtime})
     page = browser_page
-    async with running_web(url) as address:
+    async with running_web() as address:
+        url = await serve({"main": runtime}, allowed_origins=(address,))
         for width, height in ((1280, 800), (390, 844)):
             await page.set_viewport_size({"width": width, "height": height})
             if width == 1280:
-                await choose_runtime(page, address)
+                await choose_runtime(page, address, url)
             await page.locator("#view-agents").click()
             await expect(page.locator("#agent-view")).to_be_visible()
             overflow = await page.evaluate(
@@ -578,10 +578,10 @@ async def test_agent_view_live_external_event_lifecycle_and_disconnect_disables_
         },
     )
 
-    url = await serve({"main": runtime})
     page = browser_page
-    async with running_web(url) as address:
-        await choose_runtime(page, address)
+    async with running_web() as address:
+        url = await serve({"main": runtime}, allowed_origins=(address,))
+        await choose_runtime(page, address, url)
         await page.locator("#view-agents").click()
         await expect(page.locator("#runtime-stream-badge")).to_have_attribute("data-state", "live")
 

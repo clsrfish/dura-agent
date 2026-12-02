@@ -46,7 +46,7 @@ def installed_product(wheels, tmp_path_factory):
                 "duraagent-harness-extensions-github-copilot",
             ),
         ),
-        ("client", ("duraagent-clients-cli", "duraagent-clients-web")),
+        ("client", ("duraagent-clients-cli",)),
     ):
         venv = directory / role
         run("uv", "venv", "--python", sys.executable, str(venv), cwd=directory)
@@ -70,7 +70,6 @@ def installed_product(wheels, tmp_path_factory):
             ),
             "client": (
                 "duraagent.clients.cli",
-                "duraagent.clients.web.host",
                 "duraagent.services.protocol",
             ),
         }[role]

@@ -32,8 +32,8 @@ class EchoArgs:
     text: str
 
 
-async def _select(page, address, identity="saved", runtime="main"):
-    await choose_runtime(page, address, runtime)
+async def _select(page, address, service_url, identity="saved", runtime="main"):
+    await choose_runtime(page, address, service_url, runtime)
     await page.get_by_label("Saved Session", exact=True).select_option(label=identity)
     await expect(page.locator("#selected")).to_have_text(identity)
 
@@ -71,10 +71,10 @@ async def test_markdown_rendering_syntax_highlight_copy_and_xss_safety(
     await runtime.create_session(session_id="saved")
     await runtime.submit_message(session_id="saved", content="Show summary")
     await runtime.run(session_id="saved")
-    url = await serve({"main": runtime})
     page = browser_page
-    async with running_web(url) as address:
-        await _select(page, address)
+    async with running_web() as address:
+        url = await serve({"main": runtime}, allowed_origins=(address,))
+        await _select(page, address, url)
         conv = page.locator("#conversation")
         await expect(conv.get_by_role("heading", name="Deployment Summary")).to_be_visible()
         await expect(conv.locator("table")).to_contain_text("ready")
@@ -111,10 +111,10 @@ async def test_composer_enter_shift_enter_and_ime_composition_safety(
     )
     runtime, _ = await make_runtime(provider)
     await runtime.create_session(session_id="saved")
-    url = await serve({"main": runtime})
     page = browser_page
-    async with running_web(url) as address:
-        await _select(page, address)
+    async with running_web() as address:
+        url = await serve({"main": runtime}, allowed_origins=(address,))
+        await _select(page, address, url)
         box = page.locator("#message")
         await box.focus()
         await box.type("line one")
@@ -153,10 +153,10 @@ async def test_one_click_new_session_and_custom_title_options(make_runtime, serv
         [], models=(MODEL,), provider_id=MODEL.provider_id, provider_type=MODEL.provider_type
     )
     runtime, _ = await make_runtime(provider)
-    url = await serve({"main": runtime})
     page = browser_page
-    async with running_web(url) as address:
-        await choose_runtime(page, address)
+    async with running_web() as address:
+        url = await serve({"main": runtime}, allowed_origins=(address,))
+        await choose_runtime(page, address, url)
         await page.locator("#quick-new-session").click()
         await expect(page.locator("#create-status")).to_have_text("Session created.")
         await expect(page.locator("#selected")).to_have_text(UUID_V4_RE)
@@ -235,10 +235,10 @@ async def test_collapsible_tool_timeline_and_inline_approval_card(
         if getattr(call.request, "name", "") == "echo_tool"
     )
 
-    url = await serve({"main": runtime})
     page = browser_page
-    async with running_web(url) as address:
-        await _select(page, address)
+    async with running_web() as address:
+        url = await serve({"main": runtime}, allowed_origins=(address,))
+        await _select(page, address, url)
         # Compact tool row appears in conversation stream and expands on click.
         tool_row = page.locator(f'[data-tool-call-id="{echo_call_id}"]')
         await expect(tool_row).to_be_visible()

@@ -1856,7 +1856,6 @@ not production contracts. Concrete store selection belongs to
 | duraagent.services.protocol.EphemeralUpdateItem | Transport-independent best-effort ephemeral progress update without a history index | services/protocol/session-interaction.sequence:stream |
 | duraagent.clients.cli.transport.HttpConnection | Client implementation of REST operations and live Event subscriptions | services/protocol/session-interaction.sequence:rest |
 | duraagent.clients.cli.transport.ServiceError | Explicit transport failure, never a successful agent result | services/protocol/session-interaction.sequence:failure |
-| duraagent.clients.web.create_app | Compose the independent local Web host and explicitly mapped upstream transport | clients/web/browse.sequence:read |
 
 ### Record and transition surface
 
@@ -2226,14 +2225,14 @@ stderr and exit 1 without success output. The CLI needs no Harness or local stor
 
 ## Local Web client
 
-### WEB-001 — Independently installed browsing entry
+### WEB-001 — Independently built browsing entry
 
-`duraagent-clients-web` MUST install and run independently of the Harness,
-Service implementation and CLI, including all browser assets in its wheel.
-`dura-agent-web` and `python -m duraagent.clients.web` start the same local client
-host, using aiohttp and bundled HTML/CSS/JavaScript without a Node build or CDN.
-Defaults are `127.0.0.1:8766` and upstream `http://127.0.0.1:8765`.
-The Service MUST NOT import, mount or install this client.
+`duraagent-clients-web` is a standalone frontend SPA (Vite + React + TypeScript)
+built and served independently of the Harness, Service implementation and CLI.
+`npm run dev` starts the local Vite dev server and `npm run build` outputs static
+assets into `dist/`. The browser connects directly to a configurable HTTP(S)
+Service URL (default `http://127.0.0.1:8765`, overridable via `VITE_SERVICE_URL`
+or the connection bar). The Service MUST NOT import, mount or install this client.
 
 The browser MUST let a user connect with an existing Service token, discover and
 select a Runtime, discover its saved Sessions, and inspect a selected
@@ -2246,45 +2245,40 @@ collapse history to a latest answer. Resource and history are separate reads and
 MUST NOT be presented as one atomic snapshot. Labels, keyboard-operable controls,
 announced loading/error state and a narrow-screen layout MUST support basic access.
 
-### WEB-002 — Fixed operation transport and transient authority
+### WEB-002 — Direct Service transport and transient authority
 
-The Web-owned host MUST bind only to loopback, selecting a single HTTP(S) upstream
-origin at startup through `--service-url`. Upstream credentials, paths, query and
-fragments are not configuration inputs. Client-owned local GET resources
-`/api/runtimes`, `/api/models?runtime=...`, `/api/sessions?runtime=...`,
-`/api/session?runtime=...&session=...` and
-`/api/history?runtime=...&session=...` forward only their corresponding public
-Service GET resources. Local POST operations `/api/create?runtime=...`,
-`/api/send?runtime=...&session=...`, `/api/resume?runtime=...&session=...` and
-`/api/answer?runtime=...&session=...&call=...` forward only to public Session
-creation, messages, continuations and the selected Call's `/receipts`, respectively.
-The host MUST distinguish GET discovery from POST creation on the same upstream
-Sessions path. Runtime, Session and Call identities MUST be individually path encoded,
-preserving slash, Unicode, percent and dot-only identities.
-Extra/duplicate parameters, arbitrary URLs, non-allowlisted methods/operations,
-generic event submissions MUST NOT be forwarded. Call receipts accept exactly
+The browser connects directly to the user-configured HTTP(S) Service origin
+(credentials, paths, query and fragments are rejected from the base URL) using
+the Service's public REST and WebSocket endpoints: GET `/v1/runtimes`,
+`/v1/runtimes/{runtime}/models`, `/v1/runtimes/{runtime}/sessions`,
+`/v1/runtimes/{runtime}/sessions/{session}` and
+`/v1/runtimes/{runtime}/sessions/{session}/history`; POST
+`/v1/runtimes/{runtime}/sessions` (create),
+`/v1/runtimes/{runtime}/sessions/{session}/messages` (send),
+`/v1/runtimes/{runtime}/sessions/{session}/continuations` (resume) and
+`/v1/runtimes/{runtime}/sessions/{session}/calls/{call}/receipts` (answer);
+and WebSocket `/v1/runtimes/{runtime}/events` and
+`/v1/runtimes/{runtime}/sessions/{session}/events` (`ws://` for `http://`,
+`wss://` for `https://`). Runtime, Session and Call identities MUST be
+individually percent-encoded per path component (preserving slash, Unicode,
+percent and embedded dot characters; note that browser WHATWG URL parsing
+normalizes bare `.` and `..` path segments). Call receipts accept exactly
 `outcome` (`succeeded` or `failed`) and `result` (finite JSON), never `input_id`.
-The sole live route is
-GET WebSocket `/api/events?runtime=...&session=...`, mapped to the selected
-Session's public `/events` subscription, with no arbitrary target or query.
-Writes MUST use uncompressed `application/json` objects within the 1 MiB request
-bound, with the public operation's allowed/required fields and primitive types;
-duplicate keys, malformed JSON and extra fields MUST fail before forwarding.
-The Service remains authoritative for semantic validation.
+Writes MUST send `application/json` objects with the public operation's
+allowed/required fields and primitive types; duplicate keys, malformed JSON and
+extra fields MUST fail before sending. The Service remains authoritative for
+semantic validation and explicit `--allow-origin` CORS enforcement.
 
-The Service token MUST exist only in page memory, per-request Authorization
-headers and the first WebSocket authentication frame: no browser storage, cookies, URL, file persistence, server-rendered token
-or access logging. Connect clears the input field; disconnect/reload discards the
-token. Shared transport connections MUST NOT store default authority or cookies
-that leak between browser clients. Redirects MUST be rejected without sending
-the token to their destination. Cross-origin browser requests and non-loopback
-Host headers MUST be rejected, without adding broad Service CORS.
+The Service token MUST exist only in page memory, per-request `Authorization`
+headers (`credentials: 'omit'`, `redirect: 'error'`) and the first WebSocket
+authentication frame: no browser storage, cookies, URL or file persistence.
+Connect clears the input field; disconnect/reload discards the token. Redirects
+MUST be rejected without sending the token to their destination.
 All external content MUST render as text, never executable HTML.
 
 This is a trusted local single-authority client, not remote hosting or multi-user
-authorization. The Web process sees forwarded credentials, and the token still
-grants full Service authority. Operators MUST trust that process and upstream;
-remote upstreams require HTTPS to protect tokens in transit.
+authorization. Operators MUST trust the configured Service origin; remote
+Services require HTTPS (`wss://`) to protect tokens in transit.
 
 ### WEB-003 — Explicit failure and obsolete-read isolation
 
@@ -2411,19 +2405,12 @@ a one-shot snapshot, but MUST NOT silently reopen a subscription. Only explicit
 Reconnect/Refresh or a new selection enables observation again.
 Last displayed facts after stream failure MUST be identified as potentially stale.
 
-The loopback host MUST enforce existing Host/Origin checks and exact identity
-query/method rules. Authentication is one exact first JSON frame within five
-seconds, bounded to 64 KiB; no token in URL/subprotocol/cookie/log.
-Additional application messages MUST NOT be forwarded. Redirects MUST be blocked
-before a second handshake or token forwarding. Host subscription concurrency is
-bounded to eight with a separate HTTP pool; upstream handshakes and forwarding
-writes are bounded to five seconds, frames to 1 MiB. Healthy streams MUST NOT
-inherit the HTTP total deadline. Either peer's closure, cancellation or host
-shutdown MUST close the paired connection and retire relay tasks.
-The browser bounds initial/batch checkpoint waits to ten seconds and both
-catch-up buffers and uncheckpointed batches to 4,096 facts / 8 MiB, failing
-explicitly on overflow. Automatic reconnect permits at most five retries,
-delayed 0.5/1/2/4/8 seconds, per explicit observation cycle.
+The Service enforces explicit Origin allowlisting and WebSocket authentication
+(one exact first JSON frame within five seconds, bounded to 64 KiB; no token in
+URL/subprotocol/cookie/log). The browser bounds initial/batch checkpoint waits
+to ten seconds and both catch-up buffers and uncheckpointed batches to 4,096
+facts / 8 MiB, failing explicitly on overflow. Automatic reconnect permits at
+most five retries, delayed 0.5/1/2/4/8 seconds, per explicit observation cycle.
 
 ### WEB-007 — Public-fact inquiry answers and builtin approval boundary
 
@@ -2479,14 +2466,16 @@ user-stopped observation and the existing observed-history prefix invariant.
 ### WEB-009 — Installed local delivery and process recovery
 
 The local product MUST be usable from built wheels outside the checkout, with
-Service and builtin installed separately from the CLI/Web client environment.
-Client environments MUST NOT require Harness or Service implementation packages.
+Service and builtin installed separately from the CLI client environment, and
+built Web frontend assets served independently against the Service's explicit
+`--allow-origin` allowlist. Client environments MUST NOT require Harness or
+Service implementation packages.
 The repository entry guide MUST describe source development, clean local-wheel
 installation, separate host startup, model discovery and shutdown/recovery without
 assuming a published package, bundled example module or test-only production mode.
 API authority and model-provider login MUST be distinguished.
 
-Acceptance MUST drive installed Web assets in a real browser and an independently
+Acceptance MUST drive built Web assets in a real browser and an independently
 invoked CLI against a Service subprocess. Deterministic test-only Provider/tool
 composition through public host APIs controls external conditions; it MUST NOT
 stand in for live model-provider authentication or access verification.
