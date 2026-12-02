@@ -85,7 +85,14 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(
     assert (
         await cli.execute(
             cli.parser().parse_args(
-                ["session", "create", "shared", "--model", "mock/vendor/cli-model"]
+                [
+                    "session",
+                    "create",
+                    "--session-id",
+                    "shared",
+                    "--model",
+                    "mock/vendor/cli-model",
+                ]
             ),
             connection,
         )
@@ -173,6 +180,7 @@ async def test_clients_can_choose_session_models_without_mutating_shared_default
             [
                 "session",
                 "create",
+                "--session-id",
                 "cli",
                 "--model",
                 "mock/vendor/cli-model",
@@ -265,6 +273,7 @@ async def test_cli_and_python_clients_target_multiple_runtimes_with_the_same_ses
                     [
                         "session",
                         "create",
+                        "--session-id",
                         "same-session",
                         "--model",
                         f"mock/vendor/{name}",

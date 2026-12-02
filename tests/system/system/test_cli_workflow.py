@@ -125,6 +125,7 @@ def test_create_send_and_idempotent_resume_use_fixed_choices(invoke, store, prov
     code, report, error = invoke(
         "session",
         "create",
+        "--session-id",
         "demo",
         "--model",
         MODEL,
@@ -134,7 +135,9 @@ def test_create_send_and_idempotent_resume_use_fixed_choices(invoke, store, prov
         "low",
     )
     assert code == 0 and not error and report["calls"] == [] and report["version"] == 1
-    code, _, error = invoke("session", "create", "demo", "--model", "github-copilot/openai/another")
+    code, _, error = invoke(
+        "session", "create", "--session-id", "demo", "--model", "github-copilot/openai/another"
+    )
     assert code == 1 and "already exists" in error
     responses.append({"content": "5"})
     code, report, error = invoke("session", "send", "demo", "2 + 3?", "--event-id", "message-1")
@@ -173,7 +176,7 @@ def test_missing_session_is_not_created_by_a_non_creation_request(invoke, store,
 
 
 def test_missing_session_is_not_implicitly_created(invoke, store, provider):
-    assert invoke("session", "create", "another", "--model", MODEL)[0] == 0
+    assert invoke("session", "create", "--session-id", "another", "--model", MODEL)[0] == 0
     assert invoke("session", "send", "demo", "message")[0] == 1
     assert asyncio.run(store.read_history(session_id="demo")) == ()
     assert not provider[0]
@@ -181,7 +184,7 @@ def test_missing_session_is_not_implicitly_created(invoke, store, provider):
 
 def test_lease_competition_reports_pending_admission(invoke, store, provider):
     requests, responses = provider
-    invoke("session", "create", "demo", "--model", MODEL)
+    invoke("session", "create", "--session-id", "demo", "--model", MODEL)
     assert asyncio.run(store.acquire_run(session_id="demo", owner="other", lease_seconds=60))
     code, report, _ = invoke("session", "send", "demo", "queued", "--event-id", "queued")
     assert code == 0 and report == {"session_id": "demo", "event_id": "queued", "created": True}
@@ -242,7 +245,7 @@ def test_inquiry_receipts_preserve_protocol_and_resume(
             model_call=CallContributions(interceptors=(Approval(),)),
         )
     )
-    invoke(*flags, "session", "create", "demo", "--model", MODEL)
+    invoke(*flags, "session", "create", "--session-id", "demo", "--model", MODEL)
     code, report, _ = invoke(*flags, "session", "send", "demo", "work")
     assert code == 0 and report["created"] and not requests
     report = invoke(*flags, "session", "status", "demo")[1]
@@ -294,7 +297,7 @@ def test_inspection_does_not_load_capabilities_but_execution_requires_binding(
             model_call=CallContributions(interceptors=(Approval(),)),
         )
     )
-    invoke(*flags, "session", "create", "demo", "--model", MODEL)
+    invoke(*flags, "session", "create", "--session-id", "demo", "--model", MODEL)
     invoke(*flags, "session", "send", "demo", "work")
     before = restored(store).history
     for command in ("status", "history"):
@@ -307,7 +310,7 @@ def test_inspection_does_not_load_capabilities_but_execution_requires_binding(
 
 def test_incomplete_model_report_fails_without_exposing_partial_output(invoke, store, provider):
     requests, responses = provider
-    invoke("session", "create", "demo", "--model", MODEL)
+    invoke("session", "create", "--session-id", "demo", "--model", MODEL)
     responses.append({"content": "partial", "stop_reason": "length"})
     code, report, _ = invoke("session", "send", "demo", "work")
     assert code == 0 and report["created"]
@@ -339,7 +342,7 @@ def test_after_policy_recovery_reuses_known_staged_result(
             id="after", version="1", model_call=CallContributions(interceptors=(BrokenAfter(),))
         )
     )
-    invoke(*flags, "session", "create", "demo", "--model", MODEL)
+    invoke(*flags, "session", "create", "--session-id", "demo", "--model", MODEL)
     provider[1].append({"content": "authoritative"})
     code, _, error = invoke(*flags, "session", "send", "demo", "work")
     assert code == 0
@@ -456,7 +459,7 @@ def test_lost_tool_reply_retries_the_same_execution_without_repeating_the_effect
             tool_call=CallContributions(wrappers=(record_execution,)),
         )
     )
-    invoke(*flags, "session", "create", "demo", "--model", MODEL)
+    invoke(*flags, "session", "create", "--session-id", "demo", "--model", MODEL)
     provider[1].extend([tool_response(), {"content": "5"}])
     code, _, _ = invoke(*flags, "session", "send", "demo", "add")
     assert code == 0
@@ -476,7 +479,7 @@ def test_invalid_json_fails_before_creating_a_store(invoke, store, value):
 @pytest.mark.parametrize("value", ["", " "])
 def test_create_requires_a_nonblank_provider_independent_model(invoke, store, value):
     with pytest.raises(SystemExit) as error:
-        invoke("session", "create", "demo", "--model", value)
+        invoke("session", "create", "--session-id", "demo", "--model", value)
     assert error.value.code == 2 and not store.path.exists()
 
 
@@ -488,13 +491,20 @@ def test_invalid_extension_fails_before_store_creation(
 ):
     install_extension(object())
     code, _, error = invoke(
-        "--extension", specification, "session", "create", "demo", "--model", MODEL
+        "--extension",
+        specification,
+        "session",
+        "create",
+        "--session-id",
+        "demo",
+        "--model",
+        MODEL,
     )
     assert code == 1 and error and not store.path.exists()
 
 
 def test_provider_failure_is_durable_and_new_input_can_continue(invoke, store, provider):
-    invoke("session", "create", "demo", "--model", MODEL)
+    invoke("session", "create", "--session-id", "demo", "--model", MODEL)
     provider[1].append(ValueError("Protocol error"))
     code, _, _ = invoke("session", "send", "demo", "fail", "--event-id", "failed-message")
     assert code == 0
@@ -513,7 +523,7 @@ def test_create_inspect_and_idle_resume_do_not_authenticate_or_invoke_models(
         raise AssertionError("Idle operations must not authenticate with GitHub Copilot")
 
     monkeypatch.setattr(Authenticator, "get_access_token", unexpected_login)
-    assert invoke("session", "create", "demo", "--model", MODEL)[0] == 0
+    assert invoke("session", "create", "--session-id", "demo", "--model", MODEL)[0] == 0
     assert invoke("session", "status", "demo")[0] == 0
     assert invoke("session", "history", "demo")[0] == 0
     assert invoke("session", "resume", "demo")[0] == 0
@@ -554,7 +564,7 @@ def test_login_is_synchronous_and_requires_saved_credentials(
 
 
 def test_module_entrypoint_restores_completed_history_in_a_new_process(invoke, store, provider):
-    invoke("session", "create", "demo", "--model", MODEL)
+    invoke("session", "create", "--session-id", "demo", "--model", MODEL)
     provider[1].append({"content": "persisted"})
     invoke("session", "send", "demo", "message")
     before = restored(store).history

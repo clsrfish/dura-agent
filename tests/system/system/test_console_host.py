@@ -155,8 +155,8 @@ def test_host_console_entrypoint_keeps_distinct_stores_and_restores_after_restar
         return reports
 
     reports = invoke(
-        "left session create same --model github-copilot/openai/left\n"
-        "right session create same --model github-copilot/openai/right\n"
+        "left session create --session-id same --model github-copilot/openai/left\n"
+        "right session create --session-id same --model github-copilot/openai/right\n"
         "left session status same\nright session status same\nquit\n"
     )
     assert len(reports) == 4
@@ -252,8 +252,8 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
     await console.run(
         connections,
         commands(
-            "left session create same --model github-copilot/openai/model",
-            "right session create same --model github-copilot/openai/model",
+            "left session create --session-id same --model github-copilot/openai/model",
+            "right session create --session-id same --model github-copilot/openai/model",
             'left session send same "Add 2 and 3" --event-id same-input',
             "quit",
         ),
@@ -327,7 +327,7 @@ async def test_provider_failure_over_http_keeps_console_and_host_available(
     await console.run(
         connections,
         commands(
-            "left session create same --model github-copilot/openai/model",
+            "left session create --session-id same --model github-copilot/openai/model",
             "left session send same message --event-id first",
             "quit",
         ),

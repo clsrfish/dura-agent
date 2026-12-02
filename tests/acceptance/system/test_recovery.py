@@ -305,7 +305,7 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
         await ready(service, url + "/v1/runtimes", token=TOKEN)
         web = start(web_arguments, process_environment(tmp_path), "installed-combined-web-1")
         await ready(web, address)
-        catalog = await cli("model", "list")
+        catalog = await cli("model", "list", "--json")
         assert {item["name"] for item in catalog} == {selectors["inherited"], selectors["scoped"]}
         assert {item["provider_type"] for item in catalog} == {"installed-combination"}
         assert all(
@@ -317,7 +317,7 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
         )
         original = {
             "inherited": await cli(
-                "session", "create", "inherited", "--model", selectors["inherited"]
+                "session", "create", "--session-id", "inherited", "--model", selectors["inherited"]
             )
         }
         await choose_runtime(page, address)
@@ -474,7 +474,9 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
         await screenshot(page, "installed-combined-recovered.png")
 
         for identity in ("fresh", "failed-export"):
-            created = await cli("session", "create", identity, "--model", selectors["fresh"])
+            created = await cli(
+                "session", "create", "--session-id", identity, "--model", selectors["fresh"]
+            )
             extensions = created["config"]["extension_config"]
             assert extensions["combined-provider"]["instances"] == [
                 {"provider_id": providers["fresh"], "skill": names["fresh"]}
@@ -762,7 +764,7 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
             assert await cli("session", "history", identity) == histories[identity]
             assert not (await cli("session", "status", identity))["pending_inputs"]
         assert invocations.read_bytes() == stable[0]
-        await cli("session", "create", "still-valid", "--model", selectors["fresh"])
+        await cli("session", "create", "--session-id", "still-valid", "--model", selectors["fresh"])
         await cli(
             "session",
             "send",
@@ -856,7 +858,7 @@ async def test_installed_browser_and_cli_recover_durable_approval_across_process
         web = start(web_arguments, env, f"installed-{recovery}-web-1")
         assert "Dura" in await ready(web, address)
         assert await cli("session", "list", "--json") == []
-        models = await cli("model", "list")
+        models = await cli("model", "list", "--json")
         assert len(models) == 1
         model = models[0]["name"]
         await choose_runtime(page, address)

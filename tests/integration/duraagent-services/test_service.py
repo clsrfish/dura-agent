@@ -214,6 +214,7 @@ async def test_real_cli_queries_models_without_session_or_harness_import(make_ru
         url,
         "model",
         "list",
+        "--json",
         env={**os.environ, "DURA_AGENT_TOKEN": TOKEN},
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
