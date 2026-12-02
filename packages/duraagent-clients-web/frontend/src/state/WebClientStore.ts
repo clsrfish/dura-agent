@@ -411,10 +411,12 @@ export class WebClientStore {
       this.syncInquiryGroupFromSnapshot(runtime, sessionId, snapshot);
       this.emit();
     } catch (error) {
-      if (this.bubbledControllers.get(sessionId) === controller) {
+      const isCurrent = this.bubbledControllers.get(sessionId) === controller;
+      if (isCurrent) {
         this.bubbledControllers.delete(sessionId);
       }
       if (
+        !isCurrent ||
         gen !== this.bubbledGeneration ||
         this.token !== token ||
         this.runtimeId !== runtime ||
@@ -422,6 +424,7 @@ export class WebClientStore {
       ) {
         return;
       }
+      this.bubbledSignatures.delete(sessionId);
       if (error instanceof ReadError && error.state === "unauthorized") {
         this.disconnect(error.message, "unauthorized");
       }
