@@ -2,7 +2,9 @@ name: Core validation
 
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -18,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.12", "3.13"]
+        python-version: ${{ fromJson(github.event_name == 'pull_request' && '["3.12"]' || '["3.12", "3.13"]') }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -32,8 +34,18 @@ jobs:
           enable-cache: true
       - name: Install locked dependencies
         run: uv sync --locked --python "${{ matrix.python-version }}"
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('uv.lock') }}
       - name: Install Chromium and browser system dependencies
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: uv run --no-sync playwright install --with-deps chromium
+      - name: Install browser system dependencies (cached Chromium)
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: uv run --no-sync playwright install-deps chromium
       - name: Check formatting and lint
         run: |
           uv run --no-sync ruff format --check packages tests examples tools/test_projects.py
@@ -41,6 +53,6 @@ jobs:
       - name: Check types
         run: uv run --no-sync pyright
       - name: Run independent pytest projects at every test level
-        run: uv run --no-sync python tools/test_projects.py
+        run: uv run --no-sync python tools/test_projects.py --jobs 4
       - name: Build distributions
         run: uv build --all-packages --python "${{ matrix.python-version }}"

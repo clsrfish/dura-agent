@@ -98,6 +98,33 @@ def test_unknown_or_empty_selection_is_an_error(tmp_path):
 
 
 @pytest.mark.requirement("GOV-001")
+def test_parallel_jobs_preserve_isolation_order_and_failure_propagation(
+    tmp_path, monkeypatch, capsys
+):
+    """Given --jobs > 1, when running projects, then keep isolation, result order, and failures."""
+    first = project(tmp_path, "unittests", "first", fails=True)
+    second = project(tmp_path, "integration", "second")
+    monkeypatch.setattr(test_projects, "ROOT", tmp_path)
+    assert test_projects.main(["--jobs", "2", "--basetemp", str(tmp_path / "temporary")]) == 1
+    pids = {int((directory / "pid").read_text()) for directory in (first, second)}
+    assert len(pids) == 2 and os.getpid() not in pids
+    output = capsys.readouterr().out
+    assert output.index("=== unittests/first ===") < output.index("=== integration/second ===")
+    assert "FAIL unittests/first (exit 1)" in output
+    assert "PASS integration/second (exit 0)" in output
+
+
+@pytest.mark.requirement("GOV-001")
+def test_invalid_jobs_value_is_rejected(tmp_path, monkeypatch):
+    """Given --jobs < 1, when parsing arguments, then exit with usage error."""
+    project(tmp_path, "unittests", "first")
+    monkeypatch.setattr(test_projects, "ROOT", tmp_path)
+    with pytest.raises(SystemExit) as caught:
+        test_projects.main(["--jobs", "0"])
+    assert caught.value.code == 2
+
+
+@pytest.mark.requirement("GOV-001")
 def test_recursive_repository_collection_is_rejected():
     """Given root recursive pytest, when invoked, then require independent project execution."""
     result = subprocess.run(
