@@ -676,6 +676,7 @@ dependencies = [
     { name = "duraagent-harness" },
     { name = "duraagent-services-protocol" },
     { name = "jsonschema" },
+    { name = "yarl" },
 ]
 
 [package.metadata]
@@ -684,6 +685,7 @@ requires-dist = [
     { name = "duraagent-harness", editable = "packages/duraagent-harness" },
     { name = "duraagent-services-protocol", editable = "packages/duraagent-services-protocol" },
     { name = "jsonschema", specifier = ">=4.23" },
+    { name = "yarl", specifier = ">=1.17,<2" },
 ]
 
 [[package]]

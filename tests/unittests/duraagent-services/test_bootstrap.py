@@ -142,3 +142,136 @@ async def test_runtime_lifetime_closes_all_started_runtimes_best_effort():
         "close:first",
     ]
     assert [type(error) for error in group.value.exceptions] == [ValueError, RuntimeError]
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+        "https://app.example.com",
+        "https://app.example.com:443",
+        "http://app.example.com:80",
+        "HTTP://LocalHost:5173",
+        "http://[::1]:5173",
+    ],
+)
+def test_create_app_accepts_valid_allowed_origins(origin):
+    app = bootstrap.create_app(
+        {"main": Mock()},  # type: ignore[dict-item]
+        token=TOKEN,
+        allowed_origins=(origin,),
+    )
+    assert app is not None
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "*",
+        "http://*",
+        "http://*.example.com",
+        "http://127.0.0.1:5173/",
+        "http://127.0.0.1:5173/api",
+        "http://127.0.0.1:5173?a=1",
+        "http://127.0.0.1:5173?",
+        "http://127.0.0.1:5173#frag",
+        "http://user:pass@127.0.0.1:5173",
+        "http://user@127.0.0.1:5173",
+        "http://@127.0.0.1:5173",
+        "",
+        "   ",
+        " http://127.0.0.1:5173",
+        "http://127.0.0.1:5173 ",
+        "ftp://example.com",
+        "ws://localhost:5173",
+        "null",
+        "http://:5173",
+        "http://example.com:99999",
+        "http://example.com:0",
+        "http://127.0.0.1:5173\\foo",
+    ],
+)
+def test_create_app_rejects_invalid_allowed_origins(origin):
+    with pytest.raises(ValueError):
+        bootstrap.create_app(
+            {"main": Mock()},  # type: ignore[dict-item]
+            token=TOKEN,
+            allowed_origins=(origin,),
+        )
+
+
+def test_create_app_rejects_bare_string_allowed_origins():
+    with pytest.raises(ValueError):
+        bootstrap.create_app(
+            {"main": Mock()},  # type: ignore[dict-item]
+            token=TOKEN,
+            allowed_origins="http://127.0.0.1:5173",
+        )
+
+
+async def test_cli_parses_repeatable_allow_origin(tmp_path, monkeypatch):
+    monkeypatch.setenv("DURA_AGENT_TOKEN", TOKEN)
+    captured: dict[str, object] = {}
+
+    async def fake_create_runtimes(locations, **kwargs):
+        return {"main": Mock()}
+
+    def fake_create_app(runtimes, *, token, allowed_origins=()):
+        captured["token"] = token
+        captured["allowed_origins"] = allowed_origins
+        return Mock()
+
+    def fake_run_app(app_coro, **kwargs):
+        captured["app_coro"] = app_coro
+
+    monkeypatch.setattr(bootstrap, "create_runtimes", fake_create_runtimes)
+    monkeypatch.setattr(bootstrap, "create_app", fake_create_app)
+    monkeypatch.setattr(bootstrap.web, "run_app", fake_run_app)
+
+    assert (
+        bootstrap.main(
+            [
+                "--runtime",
+                f"main={tmp_path / 'store'}",
+                "--allow-origin",
+                "http://127.0.0.1:5173",
+                "--allow-origin",
+                "https://app.example.com:443",
+                "serve",
+            ]
+        )
+        == 0
+    )
+    app_coro = captured["app_coro"]
+    assert app_coro is not None
+    await app_coro  # type: ignore[misc]
+    assert captured["token"] == TOKEN
+    assert captured["allowed_origins"] == ("http://127.0.0.1:5173", "https://app.example.com")
+
+
+def test_cli_rejects_invalid_allow_origin_before_starting_server(
+    tmp_path, monkeypatch, capsys, caplog
+):
+    monkeypatch.setenv("DURA_AGENT_TOKEN", TOKEN)
+    run_app = Mock()
+    monkeypatch.setattr(bootstrap.web, "run_app", run_app)
+
+    assert (
+        bootstrap.main(
+            [
+                "--runtime",
+                f"main={tmp_path / 'store'}",
+                "--allow-origin",
+                "*",
+                "serve",
+            ]
+        )
+        == 1
+    )
+    assert not (tmp_path / "store").exists()
+    run_app.assert_not_called()
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.ERROR
+    assert caplog.records[0].getMessage().startswith("error: ")
+    assert capsys.readouterr() == ("", "")

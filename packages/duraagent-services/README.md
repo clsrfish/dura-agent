@@ -23,6 +23,18 @@ The Service listens on `127.0.0.1:8765`. Connect with the
 Use the same API token in the client environment. Keep it private and at least
 32 characters long; it is separate from provider credentials.
 
+Cross-origin browser requests are rejected by default. Pass repeatable
+`--allow-origin ORIGIN` flags before `serve` to allow decoupled browser clients
+(each origin must be an explicit `http` or `https` scheme, host, and optional
+port with no wildcard, path, query, fragment, or credentials):
+
+```bash
+dura-agent-service \
+  --allow-origin http://127.0.0.1:5173 \
+  --allow-origin http://localhost:5173 \
+  serve
+```
+
 ## Configuration
 
 Pass `--config /absolute/path/config.json` before `serve` to supply global Session
