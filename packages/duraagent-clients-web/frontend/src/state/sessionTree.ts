@@ -1,20 +1,17 @@
 import type { JsonObject, SessionSummary } from "../api/types";
 import { isObject, isString } from "../api/validators";
 
-export const SUBAGENT_METADATA_KEY = "duraagent.subagent";
+const SUBAGENT_METADATA_KEY = "duraagent.subagent";
 
 export type SessionMode = "foreground" | "background";
 
 export interface SubagentMeta {
   parentSessionId: string;
-  spawnCallId: string | null;
-  depth: number | null;
   name: string | null;
 }
 
 export interface SessionTreeNode {
   session: SessionSummary;
-  parentSessionId: string | null;
   subagent: SubagentMeta | null;
   children: SessionTreeNode[];
   depth: number;
@@ -26,7 +23,7 @@ export function getSessionTitle(metadata?: JsonObject): string | null {
   return isString(raw) && raw.trim().length > 0 ? raw.trim() : null;
 }
 
-export function getSessionMode(metadata?: JsonObject): SessionMode | null {
+function getSessionMode(metadata?: JsonObject): SessionMode | null {
   if (!metadata) return null;
   if (metadata.mode === "foreground") return "foreground";
   if (metadata.mode === "background") return "background";
@@ -39,19 +36,9 @@ export function getSubagentMeta(metadata?: JsonObject): SubagentMeta | null {
   if (!isObject(raw)) return null;
   const parent = raw.parent_session_id;
   if (!isString(parent) || parent.trim().length === 0) return null;
-  const spawnCallId =
-    isString(raw.spawn_call_id) && raw.spawn_call_id.trim().length > 0
-      ? raw.spawn_call_id.trim()
-      : null;
-  const depth =
-    typeof raw.depth === "number" && Number.isSafeInteger(raw.depth) && raw.depth >= 1
-      ? raw.depth
-      : null;
   const name = isString(raw.name) && raw.name.trim().length > 0 ? raw.name.trim() : null;
   return {
     parentSessionId: parent.trim(),
-    spawnCallId,
-    depth,
     name,
   };
 }
@@ -169,7 +156,6 @@ export function buildSessionTree(sessions: readonly SessionSummary[]): SessionTr
     const subagent = getSubagentMeta(session.metadata);
     return {
       session,
-      parentSessionId: subagent?.parentSessionId ?? null,
       subagent,
       children: childNodes,
       depth,

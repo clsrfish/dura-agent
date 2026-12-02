@@ -319,7 +319,6 @@ export function TopBar({
         </section>
       </div>
 
-      {/* Resource navigation bar: always reachable on desktop and mobile */}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-neutral-100 bg-neutral-50/70 px-3 py-1.5 text-xs">
         <div className="flex min-w-0 items-center gap-1.5">
           <label htmlFor="runtime" className="shrink-0 font-medium text-neutral-600">

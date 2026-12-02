@@ -77,7 +77,7 @@ function SidebarSessionRow({
           <div className="flex items-center gap-1.5">
             {isChild && (
               <GitBranch
-                className={`h-3 w-3 shrink-0 ${selected ? "text-neutral-400" : "text-neutral-400"}`}
+                className="h-3 w-3 shrink-0 text-neutral-400"
                 aria-hidden="true"
               />
             )}
@@ -212,7 +212,6 @@ export function Sidebar({
 
   return (
     <>
-      {/* Mobile backdrop */}
       {open && (
         <div
           onClick={onCloseMobile}
@@ -243,7 +242,6 @@ export function Sidebar({
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-3">
-          {/* Primary one-click New Session + restrained Options popover */}
           {state.connected && state.runtimeId !== null && (
             <div className="space-y-2">
               <div className="flex items-center gap-1.5">
@@ -292,7 +290,6 @@ export function Sidebar({
                 {state.createValidationError || createAttempt?.message || ""}
               </p>
 
-              {/* Restrained New Session Options Popover */}
               {effectivePopoverOpen && (
                 <section
                   id="create-panel"
@@ -511,7 +508,6 @@ export function Sidebar({
             </div>
           )}
 
-          {/* Sessions list grouped into Needs Attention, Foreground, and Background */}
           <section aria-label="Sessions" className="space-y-3">
             <div className="flex items-center justify-between">
               <h2 className="text-[11px] font-semibold uppercase tracking-wider text-neutral-500">
@@ -603,7 +599,6 @@ export function Sidebar({
             )}
           </section>
 
-          {/* Observation stream controls */}
           <section
             aria-label="Live observation"
             className="space-y-2 rounded-lg border border-neutral-200 bg-white p-2.5"

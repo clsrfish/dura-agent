@@ -5,9 +5,9 @@ import json
 import logging
 import threading
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
-from typing import Any
+from typing import Any, TypeVar
 
 from aiohttp import WSMsgType, web
 from jsonschema import Draft202012Validator, ValidationError
@@ -22,6 +22,29 @@ _CLOSED_MESSAGES = {WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED, WSMsgT
 _EPHEMERAL_QUEUE_MAX = 256
 _RUNTIME_OBSERVATION_QUEUE_MAX = 256
 _HISTORY_POLL_INTERVAL = 0.1
+_T = TypeVar("_T")
+
+
+def _make_ws_buffer(
+    maxlen: int,
+) -> tuple[deque[_T], asyncio.Event, Callable[[_T], None]]:
+    buffer: deque[_T] = deque(maxlen=maxlen)
+    ready = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+
+    def enqueue_now(item: _T) -> None:
+        buffer.append(item)
+        ready.set()
+
+    def enqueue(item: _T) -> None:
+        if threading.get_ident() == loop_thread:
+            enqueue_now(item)
+        else:
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(enqueue_now, item)
+
+    return buffer, ready, enqueue
 
 
 def _load_json(text: str) -> Any:
@@ -188,7 +211,13 @@ class Endpoints:
             )
         return target
 
-    async def runtime_events(self, request: web.Request) -> web.WebSocketResponse:
+    async def _run_ws(
+        self,
+        request: web.Request,
+        handler: Callable[[web.WebSocketResponse, RuntimeEndpoint], Awaitable[None]],
+        *,
+        failure_log: str,
+    ) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(heartbeat=30, max_msg_size=65536)
         await ws.prepare(request)
         self._sockets.add(ws)
@@ -196,25 +225,32 @@ class Endpoints:
             target = await self._authenticate_ws(ws, request)
             if target is None:
                 return ws
+            await handler(ws, target)
+        except RequestError as error:
+            await ws.send_json({"type": "error", "error": error.as_dict()})
+            await ws.close(code=1008)
+        except (ConnectionResetError, BrokenPipeError):
+            logger.info("WebSocket peer disconnected")
+        except Exception:
+            logger.exception(failure_log)
+            if not ws.closed:
+                await ws.send_json(
+                    {
+                        "type": "error",
+                        "error": {"code": "internal_error", "message": "Internal service failure"},
+                    }
+                )
+                await ws.close(code=1011)
+        finally:
+            self._sockets.discard(ws)
+        return ws
 
-            observation_buffer: deque[RuntimeObservationItem] = deque(
-                maxlen=_RUNTIME_OBSERVATION_QUEUE_MAX
+    async def runtime_events(self, request: web.Request) -> web.WebSocketResponse:
+        async def handle(ws: web.WebSocketResponse, target: RuntimeEndpoint) -> None:
+            observation_buffer: deque[RuntimeObservationItem]
+            observation_buffer, observation_ready, enqueue_observation = _make_ws_buffer(
+                _RUNTIME_OBSERVATION_QUEUE_MAX
             )
-            observation_ready = asyncio.Event()
-            loop = asyncio.get_running_loop()
-            loop_thread = threading.get_ident()
-
-            def enqueue_now(item: RuntimeObservationItem) -> None:
-                observation_buffer.append(item)
-                observation_ready.set()
-
-            def enqueue_observation(item: RuntimeObservationItem) -> None:
-                if threading.get_ident() == loop_thread:
-                    enqueue_now(item)
-                else:
-                    with suppress(RuntimeError):
-                        loop.call_soon_threadsafe(enqueue_now, item)
-
             unsubscribe = target.subscribe_runtime(callback=enqueue_observation)
             receive_task: asyncio.Task[Any] | None = None
             ready_wait_task: asyncio.Task[bool] | None = None
@@ -258,34 +294,13 @@ class Endpoints:
                         pending.cancel()
                         with suppress(asyncio.CancelledError, Exception):
                             await pending
-        except RequestError as error:
-            await ws.send_json({"type": "error", "error": error.as_dict()})
-            await ws.close(code=1008)
-        except (ConnectionResetError, BrokenPipeError):
-            logger.info("WebSocket peer disconnected")
-        except Exception:
-            logger.exception("Runtime observation subscription failed")
-            if not ws.closed:
-                await ws.send_json(
-                    {
-                        "type": "error",
-                        "error": {"code": "internal_error", "message": "Internal service failure"},
-                    }
-                )
-                await ws.close(code=1011)
-        finally:
-            self._sockets.discard(ws)
-        return ws
+
+        return await self._run_ws(
+            request, handle, failure_log="Runtime observation subscription failed"
+        )
 
     async def events(self, request: web.Request) -> web.WebSocketResponse:
-        ws = web.WebSocketResponse(heartbeat=30, max_msg_size=65536)
-        await ws.prepare(request)
-        self._sockets.add(ws)
-        try:
-            target = await self._authenticate_ws(ws, request)
-            if target is None:
-                return ws
-
+        async def handle(ws: web.WebSocketResponse, target: RuntimeEndpoint) -> None:
             session_id = request.match_info["session_id"]
 
             async def read_history():
@@ -301,22 +316,11 @@ class Endpoints:
             cursor = len(history) - 1
             await ws.send_json({"type": "checkpoint", "cursor": cursor})
 
-            ephemeral_buffer: deque[EphemeralUpdateItem] = deque(maxlen=_EPHEMERAL_QUEUE_MAX)
-            ephemeral_ready = asyncio.Event()
+            ephemeral_buffer: deque[EphemeralUpdateItem]
+            ephemeral_buffer, ephemeral_ready, enqueue_ephemeral = _make_ws_buffer(
+                _EPHEMERAL_QUEUE_MAX
+            )
             loop = asyncio.get_running_loop()
-            loop_thread = threading.get_ident()
-
-            def enqueue_now(item: EphemeralUpdateItem) -> None:
-                ephemeral_buffer.append(item)
-                ephemeral_ready.set()
-
-            def enqueue_ephemeral(item: EphemeralUpdateItem) -> None:
-                if threading.get_ident() == loop_thread:
-                    enqueue_now(item)
-                else:
-                    with suppress(RuntimeError):
-                        loop.call_soon_threadsafe(enqueue_now, item)
-
             unsubscribe_ephemeral = target.subscribe_ephemeral(
                 session_id=session_id,
                 callback=enqueue_ephemeral,
@@ -376,21 +380,5 @@ class Endpoints:
                         pending.cancel()
                         with suppress(asyncio.CancelledError, Exception):
                             await pending
-        except RequestError as error:
-            await ws.send_json({"type": "error", "error": error.as_dict()})
-            await ws.close(code=1008)
-        except (ConnectionResetError, BrokenPipeError):
-            logger.info("WebSocket peer disconnected")
-        except Exception:
-            logger.exception("History subscription failed")
-            if not ws.closed:
-                await ws.send_json(
-                    {
-                        "type": "error",
-                        "error": {"code": "internal_error", "message": "Internal service failure"},
-                    }
-                )
-                await ws.close(code=1011)
-        finally:
-            self._sockets.discard(ws)
-        return ws
+
+        return await self._run_ws(request, handle, failure_log="History subscription failed")

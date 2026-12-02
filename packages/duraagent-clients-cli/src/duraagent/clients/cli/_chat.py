@@ -9,7 +9,7 @@ import stat
 import sys
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterable, Callable
-from contextlib import aclosing, suppress
+from contextlib import aclosing, nullcontext, suppress
 from typing import TextIO
 
 from duraagent.services.protocol import HistoryItem, Json, SessionResource
@@ -46,12 +46,6 @@ def _inquiries_from_status(
         if call["waiting"] and call["start"] is not None:
             pending[call["call_id"]] = prompt
     return pending, known
-
-
-def pending_inquiries_from_status(resource: SessionResource) -> dict[str, str]:
-    """Return waiting inquire calls (call_id -> prompt) from a SessionResource snapshot."""
-    pending, _ = _inquiries_from_status(resource)
-    return pending
 
 
 def parse_inquiry_answer(raw: str) -> Json:
@@ -164,7 +158,7 @@ async def run_chat(
             input_ctx = (
                 aclosing(_terminal_lines(current_prompt, err=stderr))
                 if lines is None
-                else _noop_async_context(lines)
+                else nullcontext(lines)
             )
             async with input_ctx as active:
                 async for raw_line in active:
@@ -228,14 +222,3 @@ async def run_chat(
                 with suppress(asyncio.CancelledError):
                     stream_task.result()
     return 0
-
-
-class _noop_async_context:
-    def __init__(self, value: AsyncIterable[str]) -> None:
-        self._value = value
-
-    async def __aenter__(self) -> AsyncIterable[str]:
-        return self._value
-
-    async def __aexit__(self, exc_type, exc, tb) -> None:
-        return None

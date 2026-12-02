@@ -62,7 +62,7 @@ export type ConversationItem =
       recordedAt: string;
     };
 
-function extractEvent(item: HistoryItem): { type: string; fields: JsonObject } | null {
+export function extractEvent(item: HistoryItem): { type: string; fields: JsonObject } | null {
   if (item.event.version !== 1 || !isObject(item.event.record)) return null;
   const record = item.event.record;
   if (!isString(record.type) || !isObject(record.fields)) return null;

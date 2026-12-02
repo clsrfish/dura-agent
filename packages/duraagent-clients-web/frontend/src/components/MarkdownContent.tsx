@@ -6,7 +6,7 @@ import remarkGfm from "remark-gfm";
 
 const SAFE_SCHEMES = new Set(["http:", "https:", "mailto:"]);
 
-export function sanitizeHref(raw: string | undefined): string | null {
+function sanitizeHref(raw: string | undefined): string | null {
   if (!raw) return null;
   // Strip ASCII control characters and surrounding whitespace before scheme inspection.
   const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, "").trim();

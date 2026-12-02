@@ -11,8 +11,8 @@ import {
 import { type FormEvent, type KeyboardEvent, useEffect, useMemo, useRef } from "react";
 import { formatRequestDescriptor } from "../api/client";
 import type { EphemeralDisplayEntry, HistoryItem } from "../api/types";
-import { isObject, isString } from "../api/validators";
-import { buildConversationItems } from "../state/conversation";
+import { isString } from "../api/validators";
+import { buildConversationItems, extractEvent } from "../state/conversation";
 import {
   findOwningForegroundSessionId,
   getSessionTitle,
@@ -34,12 +34,10 @@ interface WorkspaceProps {
 }
 
 function summarizeHistoryItem(item: HistoryItem): { type: string; eventId: string } {
-  const record =
-    item.event.version === 1 && isObject(item.event.record) ? item.event.record : null;
-  const fields = record && isObject(record.fields) ? record.fields : null;
+  const ev = extractEvent(item);
   return {
-    type: record && isString(record.type) ? record.type : "Unrecognized event",
-    eventId: fields && isString(fields.event_id) ? fields.event_id : "No event identity",
+    type: ev?.type ?? "Unrecognized event",
+    eventId: ev && isString(ev.fields.event_id) ? ev.fields.event_id : "No event identity",
   };
 }
 
@@ -75,12 +73,7 @@ export function Workspace({
     return map;
   }, [state.ephemeral]);
 
-  const sessionTitle =
-    state.snapshot?.metadata &&
-    isString(state.snapshot.metadata.title) &&
-    state.snapshot.metadata.title.trim()
-      ? state.snapshot.metadata.title.trim()
-      : null;
+  const sessionTitle = getSessionTitle(state.snapshot?.metadata);
 
   const activeSummary = useMemo(() => {
     if (state.sessionId === null) return null;
@@ -143,7 +136,6 @@ export function Workspace({
       aria-busy={state.statusState === "loading"}
       className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[#fafaf9]"
     >
-      {/* Session Header */}
       <div className="shrink-0 border-b border-neutral-200/80 bg-white/80 px-4 py-2.5 backdrop-blur-xs">
         <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
@@ -192,7 +184,6 @@ export function Workspace({
         </div>
       </div>
 
-      {/* Scrollable Main Area */}
       <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-5">
         <div className="mx-auto max-w-3xl space-y-5">
           <p id="empty" className="text-sm text-neutral-500 empty:hidden">
@@ -229,7 +220,6 @@ export function Workspace({
           )}
 
           <div id="resource" hidden={!state.hasResource} className="space-y-6">
-            {/* Personal Agent Conversation Stream */}
             <section
               id="conversation"
               aria-label="Conversation"
@@ -347,7 +337,6 @@ export function Workspace({
               )}
             </section>
 
-            {/* Inline Live Streaming (ephemeral model_delta & tool_progress) */}
             <section
               id="ephemeral-panel"
               hidden={state.ephemeral.length === 0}
@@ -404,7 +393,6 @@ export function Workspace({
           {/* Inline Inquiry & Tool-Approval Cards (mounted outside #resource to retain focus on refresh) */}
           <InquiryPanel state={state} store={store} onInspectSession={onSelectSession} />
 
-          {/* Protocol Durable Event Log */}
           <section
             aria-label="History"
             hidden={!state.hasResource}
@@ -447,14 +435,12 @@ export function Workspace({
         </div>
       </div>
 
-      {/* Protocol Inspector slide-over drawer (mounts #snapshot) */}
       <InspectorDrawer
         state={state}
         open={inspectorOpen}
         onClose={onCloseInspector}
       />
 
-      {/* Docked Codex-style Rounded Composer (foreground sessions only) */}
       {!activeIsBg && (
         <section
           id="input-panel"
@@ -462,7 +448,7 @@ export function Workspace({
           aria-label="Session input"
           className="shrink-0 border-t border-neutral-200/80 bg-[#fafaf9] px-4 py-3"
         >
-        <div className="mx-auto max-w-3xl space-y-2">
+          <div className="mx-auto max-w-3xl space-y-2">
           <form
             id="message-form"
             onSubmit={handleMessageSubmit}
