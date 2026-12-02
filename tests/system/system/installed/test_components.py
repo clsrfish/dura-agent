@@ -84,7 +84,7 @@ async def test_installed_stock_entries_validate_configuration_without_model_cred
         )
         assert json.loads(result.stdout) == []
         result = await invoke(
-            [cli, "--url", url, "model", "list"],
+            [cli, "--url", url, "model", "list", "--json"],
             tmp_path,
             {**env, "DURA_AGENT_TOKEN": TOKEN},
         )
@@ -148,6 +148,7 @@ async def test_installed_copilot_registration_and_saved_configuration_restore_wi
         original = await client(
             "session",
             "create",
+            "--session-id",
             "saved",
             "--model",
             "work/vendor/offline",
@@ -195,7 +196,9 @@ async def test_installed_copilot_registration_and_saved_configuration_restore_wi
         ]
         restored = await client("session", "status", "saved")
         assert restored["config"] == original["config"]
-        fresh = await client("session", "create", "new", "--model", "today/vendor/offline")
+        fresh = await client(
+            "session", "create", "--session-id", "new", "--model", "today/vendor/offline"
+        )
         assert fresh["config"]["extension_config"]["github-copilot"] == {
             "instances": [
                 {"provider_id": "today", "timeout": 5.0},
@@ -275,16 +278,25 @@ async def test_installed_stock_telemetry_registration_exports_and_restores_scope
         original = await client(
             "session",
             "create",
+            "--session-id",
             "scoped",
             "--model",
             "installed-test/test/delivery",
             "--extension-config",
             '{"builtin.telemetry":{"service_name":"session","capture_content":"SPAN_ONLY"}}',
         )
-        await client("session", "create", "inherited", "--model", "installed-test/test/delivery")
         await client(
             "session",
             "create",
+            "--session-id",
+            "inherited",
+            "--model",
+            "installed-test/test/delivery",
+        )
+        await client(
+            "session",
+            "create",
+            "--session-id",
             "disabled",
             "--model",
             "installed-test/test/delivery",
@@ -422,10 +434,18 @@ async def test_installed_stock_skills_registration_calls_tools_and_restores_acce
     async with processes(tmp_path) as start:
         service = start(arguments, env, "installed-skills-1")
         await ready(service, url + "/v1/runtimes", token=TOKEN)
-        await client("session", "create", "inherited", "--model", "installed-test/test/delivery")
         await client(
             "session",
             "create",
+            "--session-id",
+            "inherited",
+            "--model",
+            "installed-test/test/delivery",
+        )
+        await client(
+            "session",
+            "create",
+            "--session-id",
             "scoped",
             "--model",
             "installed-test/test/delivery",

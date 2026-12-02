@@ -50,10 +50,17 @@ def _summary(
     ("arguments", "method", "parameters"),
     [
         (["runtime", "list", "--json"], "runtimes", {}),
-        (["model", "list"], "models", {}),
+        (["model", "list", "--json"], "models", {}),
         (["session", "list", "--json"], "sessions", {}),
         (
-            ["session", "create", "session", "--model", "github-copilot/openai/model"],
+            [
+                "session",
+                "create",
+                "--session-id",
+                "session",
+                "--model",
+                "github-copilot/openai/model",
+            ],
             "create",
             {
                 "session_id": "session",
@@ -188,15 +195,10 @@ async def test_session_create_generates_uuid4_when_id_omitted(snapshot, capsys):
     assert json.loads(capsys.readouterr().out) == snapshot
 
 
-async def test_session_create_rejects_conflicting_positional_and_flag_ids():
-    connection = Mock(spec_set=Connection)
-    args = cli.parser().parse_args(
-        ["session", "create", "pos-id", "--session-id", "flag-id", "--model", "m/v/x"]
-    )
-    with pytest.raises(RequestError) as caught:
-        await cli.execute(args, connection)
-    assert caught.value.code == "invalid_request"
-    assert connection.mock_calls == []
+def test_session_create_rejects_positional_session_id():
+    with pytest.raises(SystemExit) as caught:
+        cli.parser().parse_args(["session", "create", "pos-id", "--model", "m/v/x"])
+    assert caught.value.code == 2
 
 
 async def test_session_send_generates_uuid4_event_id_when_omitted(capsys):
@@ -228,6 +230,35 @@ async def test_runtime_list_outputs_plain_text_by_default(capsys):
     connection.runtimes.return_value = ["alpha", "main"]
     assert await cli.execute(cli.parser().parse_args(["runtime", "list"]), connection) == 0
     assert capsys.readouterr().out == "alpha\nmain\n"
+
+
+async def test_model_list_outputs_plain_text_by_default_and_json_when_requested(capsys):
+    models = [
+        {
+            "name": "work/openai/gpt-4.1",
+            "provider_id": "work",
+            "provider_type": "openai",
+            "vendor": "openai",
+            "model_id": "gpt-4.1",
+        },
+        {
+            "name": "personal/anthropic/claude-sonnet",
+            "provider_id": "personal",
+            "provider_type": "anthropic",
+            "vendor": "anthropic",
+            "model_id": "claude-sonnet",
+        },
+    ]
+    connection = Mock(spec_set=Connection)
+    connection.models.return_value = models
+
+    assert await cli.execute(cli.parser().parse_args(["model", "list"]), connection) == 0
+    plain = capsys.readouterr().out
+    assert "\x1b[" not in plain
+    assert plain == "work/openai/gpt-4.1\npersonal/anthropic/claude-sonnet\n"
+
+    assert await cli.execute(cli.parser().parse_args(["model", "list", "--json"]), connection) == 0
+    assert json.loads(capsys.readouterr().out) == models
 
 
 async def test_session_list_filters_and_renders_plain_text_and_tree(capsys):

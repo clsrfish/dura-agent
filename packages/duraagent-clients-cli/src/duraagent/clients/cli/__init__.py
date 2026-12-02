@@ -107,7 +107,7 @@ def parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         dest="json_output",
-        help="Emit JSON array (default output format for model list)",
+        help="Emit JSON array instead of plain text lines",
     )
 
     session_parser = resources.add_parser(
@@ -145,18 +145,10 @@ def parser() -> argparse.ArgumentParser:
         "create", help="Create a Session with fixed model choices"
     )
     session_create.add_argument(
-        "session",
-        nargs="?",
+        "--session-id",
         default=None,
         type=_nonblank("Session ID"),
         help="Optional Session ID (defaults to a client-generated UUID v4)",
-    )
-    session_create.add_argument(
-        "--session-id",
-        dest="session_id_flag",
-        default=None,
-        type=_nonblank("Session ID"),
-        help="Explicit Session ID for idempotent creation",
     )
     session_create.add_argument("--model", required=True, type=_nonblank("Model name"))
     session_create.add_argument(
@@ -319,21 +311,6 @@ def _merge_metadata(args: argparse.Namespace) -> dict[str, Json] | None:
     return merged
 
 
-def _resolve_create_session_id(args: argparse.Namespace) -> str:
-    positional = getattr(args, "session", None)
-    flag = getattr(args, "session_id_flag", None)
-    if positional is not None and flag is not None and positional != flag:
-        raise RequestError(
-            code="invalid_request",
-            message="Specify session_id either positionally or with --session-id, not both",
-        )
-    if flag is not None:
-        return flag
-    if positional is not None:
-        return positional
-    return str(uuid.uuid4())
-
-
 async def execute(args: argparse.Namespace, connection: Connection) -> int:
     """Run one command through the supplied connection."""
     resource = getattr(args, "resource", None)
@@ -368,7 +345,12 @@ async def execute(args: argparse.Namespace, connection: Connection) -> int:
             return 0
 
     if resource == "model" and action == "list":
-        _print(await connection.models())
+        models = await connection.models()
+        if getattr(args, "json_output", False):
+            _print(models)
+        else:
+            for model in models:
+                print(model["name"])
         return 0
 
     if resource == "session":
@@ -391,7 +373,7 @@ async def execute(args: argparse.Namespace, connection: Connection) -> int:
             return 0
 
         if action == "create":
-            session_id = _resolve_create_session_id(args)
+            session_id = args.session_id if args.session_id is not None else str(uuid.uuid4())
             overrides: dict[str, object] = {
                 key: getattr(args, key)
                 for key in (

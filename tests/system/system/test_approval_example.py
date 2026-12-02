@@ -72,6 +72,7 @@ def create(command):
     return command(
         "session",
         "create",
+        "--session-id",
         "approval",
         "--model",
         "github-copilot/openai/gpt-4.1",
