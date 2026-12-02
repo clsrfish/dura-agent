@@ -10,7 +10,6 @@ resolution-markers = [
 [manifest]
 members = [
     "duraagent-clients-cli",
-    "duraagent-clients-web",
     "duraagent-harness",
     "duraagent-harness-extensions-builtin",
     "duraagent-harness-extensions-github-copilot",
@@ -561,17 +560,6 @@ requires-dist = [
 ]
 
 [[package]]
-name = "duraagent-clients-web"
-version = "0.1.0"
-source = { editable = "packages/duraagent-clients-web" }
-dependencies = [
-    { name = "aiohttp" },
-]
-
-[package.metadata]
-requires-dist = [{ name = "aiohttp", specifier = ">=3.11" }]
-
-[[package]]
 name = "duraagent-harness"
 version = "0.1.0"
 source = { editable = "packages/duraagent-harness" }
@@ -701,7 +689,6 @@ source = { virtual = "." }
 [package.dev-dependencies]
 dev = [
     { name = "duraagent-clients-cli" },
-    { name = "duraagent-clients-web" },
     { name = "duraagent-harness" },
     { name = "duraagent-harness-extensions-builtin" },
     { name = "duraagent-harness-extensions-github-copilot" },
@@ -723,7 +710,6 @@ dev = [
 [package.metadata.requires-dev]
 dev = [
     { name = "duraagent-clients-cli", editable = "packages/duraagent-clients-cli" },
-    { name = "duraagent-clients-web", editable = "packages/duraagent-clients-web" },
     { name = "duraagent-harness", editable = "packages/duraagent-harness" },
     { name = "duraagent-harness-extensions-builtin", editable = "packages/duraagent-harness-extensions-builtin" },
     { name = "duraagent-harness-extensions-github-copilot", editable = "packages/duraagent-harness-extensions-github-copilot" },

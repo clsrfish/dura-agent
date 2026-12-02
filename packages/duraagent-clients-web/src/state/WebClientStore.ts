@@ -1,6 +1,8 @@
 import {
   buildWebSocketUrl,
+  DEFAULT_SERVICE_URL,
   makeWriteDescriptor,
+  normalizeServiceUrl,
   ReadError,
   readResource,
   sendWriteRequest,
@@ -87,6 +89,7 @@ export interface BubbledInquiryItem {
 export interface WebClientViewState {
   version: number;
   connected: boolean;
+  serviceUrl: string;
   statusState: StatusState;
   statusMessage: string;
   streamState: StreamState;
@@ -122,6 +125,7 @@ export class WebClientStore {
 
   // In-memory only; never written to localStorage, sessionStorage, or cookies.
   private token = "";
+  private serviceUrl = DEFAULT_SERVICE_URL;
   private generation = 0;
   private controller: AbortController | null = null;
   private modelController: AbortController | null = null;
@@ -196,6 +200,7 @@ export class WebClientStore {
     this.cachedSnapshot = {
       version: this.version,
       connected,
+      serviceUrl: this.serviceUrl,
       statusState: this.statusState,
       statusMessage: this.statusMessage,
       streamState: this.streamState,
@@ -218,7 +223,9 @@ export class WebClientStore {
       ephemeral: Array.from(this.ephemeral.values()),
       creation: creation ? { ...creation, models: [...creation.models] } : null,
       createValidationError:
-        this.runtimeId !== null ? (this.createValidationErrors.get(this.runtimeId) ?? "") : "",
+        this.runtimeId !== null
+          ? (this.createValidationErrors.get(this.runtimeKey(this.runtimeId)) ?? "")
+          : "",
       input: input ? { ...input } : null,
       inquiryGroup: group,
       inquiryActive: Boolean(group && this.activeInquiryGroup === group),
@@ -228,8 +235,17 @@ export class WebClientStore {
     return this.cachedSnapshot;
   };
 
+  private runtimeKey(runtime: string): string {
+    return JSON.stringify([this.serviceUrl, runtime]);
+  }
+
+  private sessionKey(runtime: string, session: string): string {
+    return JSON.stringify([this.serviceUrl, runtime, session]);
+  }
+
   private creationState(runtime: string): CreationDraftState {
-    let state = this.creations.get(runtime);
+    const key = this.runtimeKey(runtime);
+    let state = this.creations.get(key);
     if (!state) {
       state = {
         session_id: "",
@@ -243,13 +259,13 @@ export class WebClientStore {
         modelMessage: "Select a Runtime to discover models.",
         attempt: null,
       };
-      this.creations.set(runtime, state);
+      this.creations.set(key, state);
     }
     return state;
   }
 
   private inputState(runtime: string, session: string): InputDraftState {
-    const key = JSON.stringify([runtime, session]);
+    const key = this.sessionKey(runtime, session);
     let state = this.inputs.get(key);
     if (!state) {
       state = { draft: "", attempt: null, warning: false };
@@ -261,7 +277,7 @@ export class WebClientStore {
   private inquiryGroupFor(sessionId?: string | null): InquiryGroupState | null {
     const targetSession = sessionId ?? this.sessionId;
     if (!this.token || this.runtimeId === null || targetSession === null) return null;
-    const key = JSON.stringify([this.runtimeId, targetSession]);
+    const key = this.sessionKey(this.runtimeId, targetSession);
     let group = this.inquiries.get(key);
     if (!group) {
       group = { entries: new Map(), closed: new Set(), version: -1, notice: "" };
@@ -280,7 +296,7 @@ export class WebClientStore {
     for (const summary of this.sessions) {
       const sid = summary.session_id;
       if (!this.bubbledSessions.has(sid)) continue;
-      const group = this.inquiries.get(JSON.stringify([this.runtimeId, sid]));
+      const group = this.inquiries.get(this.sessionKey(this.runtimeId, sid));
       if (!group) continue;
       const sessionTitle = getSessionTitle(summary.metadata);
       const subagentName = getSubagentMeta(summary.metadata)?.name ?? null;
@@ -353,7 +369,7 @@ export class WebClientStore {
     }
     for (const sid of Array.from(this.bubbledSessions)) {
       if (!waitingIds.has(sid)) {
-        const group = this.inquiries.get(JSON.stringify([this.runtimeId, sid]));
+        const group = this.inquiries.get(this.sessionKey(this.runtimeId, sid));
         if (group) {
           for (const entry of group.entries.values()) {
             entry.available = false;
@@ -391,6 +407,7 @@ export class WebClientStore {
     this.bubbledControllers.set(sessionId, controller);
     try {
       const snapshot = await readResource(
+        this.serviceUrl,
         "session",
         { runtime, session: sessionId },
         token,
@@ -500,7 +517,7 @@ export class WebClientStore {
     this.stopRuntimeStream();
     if (!this.token || this.runtimeId !== runtime) return;
     const token = this.token;
-    const url = buildWebSocketUrl("/api/runtime-events", { runtime });
+    const url = buildWebSocketUrl(this.serviceUrl, "runtime-events", { runtime });
     const socket = new WebSocket(url);
     this.runtimeSocket = socket;
     let wasReady = false;
@@ -645,8 +662,19 @@ export class WebClientStore {
     return { generation: this.modelGeneration, signal: this.modelController.signal };
   }
 
-  connect(inputToken: string): void {
+  connect(inputToken: string, inputServiceUrl?: string): void {
+    let normalizedUrl: string;
+    try {
+      normalizedUrl = normalizeServiceUrl(inputServiceUrl ?? this.serviceUrl);
+    } catch (error) {
+      this.setStatus(
+        "error",
+        error instanceof Error ? error.message : "Invalid Service URL.",
+      );
+      return;
+    }
     this.stopRuntimeStream();
+    this.serviceUrl = normalizedUrl;
     this.token = inputToken;
     this.emit();
     void this.run((req) => this.loadRuntimes(req));
@@ -758,7 +786,7 @@ export class WebClientStore {
     if (this.runtimeId === null) return;
     const state = this.creationState(this.runtimeId);
     state[field] = value;
-    this.createValidationErrors.delete(this.runtimeId);
+    this.createValidationErrors.delete(this.runtimeKey(this.runtimeId));
     this.emit();
   }
 
@@ -767,7 +795,7 @@ export class WebClientStore {
     const state = this.creationState(this.runtimeId);
     if (state.attempt && state.attempt.state !== "accepted") return;
     state.session_id = crypto.randomUUID();
-    this.createValidationErrors.delete(this.runtimeId);
+    this.createValidationErrors.delete(this.runtimeKey(this.runtimeId));
     this.emit();
   }
 
@@ -780,7 +808,7 @@ export class WebClientStore {
     if (!model) return;
     const sessionId = crypto.randomUUID();
     const body = JSON.stringify({ session_id: sessionId, model });
-    this.createValidationErrors.delete(this.runtimeId);
+    this.createValidationErrors.delete(this.runtimeKey(this.runtimeId));
     state.attempt = this.createAttempt("create", { runtime: this.runtimeId }, body);
     void this.submit(state, state.attempt);
   }
@@ -789,7 +817,7 @@ export class WebClientStore {
     if (this.runtimeId === null) return;
     const state = this.creationState(this.runtimeId);
     state.model = modelName;
-    this.createValidationErrors.delete(this.runtimeId);
+    this.createValidationErrors.delete(this.runtimeKey(this.runtimeId));
     this.emit();
   }
 
@@ -797,7 +825,7 @@ export class WebClientStore {
     if (this.runtimeId === null) return;
     const state = this.creationState(this.runtimeId);
     state.mode = mode;
-    this.createValidationErrors.delete(this.runtimeId);
+    this.createValidationErrors.delete(this.runtimeKey(this.runtimeId));
     this.emit();
   }
 
@@ -808,7 +836,10 @@ export class WebClientStore {
       return;
     }
     if (!state.session_id.trim()) {
-      this.createValidationErrors.set(this.runtimeId, "Session ID must be nonblank.");
+      this.createValidationErrors.set(
+        this.runtimeKey(this.runtimeId),
+        "Session ID must be nonblank.",
+      );
       this.emit();
       return;
     }
@@ -843,13 +874,13 @@ export class WebClientStore {
         : fields;
     } catch (error) {
       this.createValidationErrors.set(
-        this.runtimeId,
+        this.runtimeKey(this.runtimeId),
         error instanceof Error ? error.message : String(error),
       );
       this.emit();
       return;
     }
-    this.createValidationErrors.delete(this.runtimeId);
+    this.createValidationErrors.delete(this.runtimeKey(this.runtimeId));
     state.attempt = this.createAttempt("create", { runtime: this.runtimeId }, body);
     void this.submit(state, state.attempt);
   }
@@ -1004,6 +1035,7 @@ export class WebClientStore {
     body: string,
   ): WriteAttempt {
     return {
+      serviceUrl: this.serviceUrl,
       request: makeWriteDescriptor(operation, parameters, body),
       state: "pending",
       uncertain: false,
@@ -1017,6 +1049,9 @@ export class WebClientStore {
     entry: { attempt: WriteAttempt | null; draft?: string },
     pending: WriteAttempt,
   ): Promise<void> {
+    if (!this.token || pending.serviceUrl !== this.serviceUrl) {
+      return;
+    }
     const serial = ++pending.serial;
     const selectedAtStart = this.selectionVersion;
     const { operation, parameters, body } = pending.request;
@@ -1030,7 +1065,12 @@ export class WebClientStore {
     this.emit();
 
     try {
-      const response = await sendWriteRequest(pending.request, this.token, pending.controller.signal);
+      const response = await sendWriteRequest(
+        pending.serviceUrl,
+        pending.request,
+        this.token,
+        pending.controller.signal,
+      );
       const value: unknown = await response.json();
       if (serial !== pending.serial) return;
       if (!response.ok) {
@@ -1158,7 +1198,14 @@ export class WebClientStore {
   }
 
   private async loadRuntimes(request: ReadRequest): Promise<void> {
-    const value = await readResource("runtimes", {}, this.token, validateRuntimes, request.signal);
+    const value = await readResource(
+      this.serviceUrl,
+      "runtimes",
+      {},
+      this.token,
+      validateRuntimes,
+      request.signal,
+    );
     if (request.generation !== this.generation) return;
     if (this.runtimeId !== null && !value.runtimes.includes(this.runtimeId)) {
       this.runtimeId = null;
@@ -1203,6 +1250,7 @@ export class WebClientStore {
     this.emit();
     try {
       const values = await readResource(
+        this.serviceUrl,
         "models",
         { runtime: currentRuntime },
         this.token,
@@ -1237,6 +1285,7 @@ export class WebClientStore {
   private async loadSessions(request: ReadRequest): Promise<void> {
     if (this.runtimeId === null) return;
     const values = await readResource(
+      this.serviceUrl,
       "sessions",
       { runtime: this.runtimeId },
       this.token,
@@ -1410,8 +1459,22 @@ export class WebClientStore {
     const parameters = { runtime: state.runtime, session: state.session };
     try {
       const [snapshot, events] = await Promise.all([
-        readResource("session", parameters, this.token, validateSessionResource, request.signal),
-        readResource("history", parameters, this.token, validateHistory, request.signal),
+        readResource(
+          this.serviceUrl,
+          "session",
+          parameters,
+          this.token,
+          validateSessionResource,
+          request.signal,
+        ),
+        readResource(
+          this.serviceUrl,
+          "history",
+          parameters,
+          this.token,
+          validateHistory,
+          request.signal,
+        ),
       ]);
       if (request.generation !== this.generation || this.observation !== state) return;
       if (snapshot.session_id !== state.session) {
@@ -1460,7 +1523,7 @@ export class WebClientStore {
       return;
     }
     const parameters = { runtime: this.runtimeId, session: this.sessionId };
-    const url = buildWebSocketUrl("/api/events", parameters);
+    const url = buildWebSocketUrl(this.serviceUrl, "events", parameters);
     const current: ActiveSubscription = {
       socket: new WebSocket(url),
       controller: new AbortController(),
@@ -1545,6 +1608,7 @@ export class WebClientStore {
       current.resourceDirty = false;
       try {
         const snapshot = await readResource(
+          this.serviceUrl,
           "session",
           parameters,
           this.token,
@@ -1575,8 +1639,22 @@ export class WebClientStore {
     const catchUp = async () => {
       try {
         const [snapshot, events] = await Promise.all([
-          readResource("session", parameters, this.token, validateSessionResource, signal),
-          readResource("history", parameters, this.token, validateHistory, signal),
+          readResource(
+            this.serviceUrl,
+            "session",
+            parameters,
+            this.token,
+            validateSessionResource,
+            signal,
+          ),
+          readResource(
+            this.serviceUrl,
+            "history",
+            parameters,
+            this.token,
+            validateHistory,
+            signal,
+          ),
         ]);
         if (!active()) return;
         if (snapshot.session_id !== parameters.session) {

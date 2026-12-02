@@ -40,8 +40,9 @@ explains how to run and organize tests.
 
 ## Build
 
-Each directory under `packages/` is an independently installable distribution.
-The root project is development-only.
+Each Python package under `packages/` is an independently installable
+distribution; `packages/duraagent-clients-web` is a standalone frontend SPA
+built with `npm run build`. The root project is development-only.
 
 ```bash
 uv build --all-packages

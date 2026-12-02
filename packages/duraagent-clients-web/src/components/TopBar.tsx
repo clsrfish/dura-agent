@@ -48,6 +48,7 @@ export function TopBar({
   inspectorOpen,
   onToggleInspector,
 }: TopBarProps) {
+  const [serviceUrlDraft, setServiceUrlDraft] = useState(state.serviceUrl);
   const [tokenDraft, setTokenDraft] = useState("");
   const [attentionOpen, setAttentionOpen] = useState(false);
   const attentionRef = useRef<HTMLDivElement | null>(null);
@@ -89,7 +90,7 @@ export function TopBar({
     event.preventDefault();
     const submitted = tokenDraft;
     setTokenDraft("");
-    store.connect(submitted);
+    store.connect(submitted, serviceUrlDraft);
   };
 
   return (
@@ -122,6 +123,21 @@ export function TopBar({
             onSubmit={handleConnect}
             className="flex min-w-0 flex-wrap items-center gap-1.5"
           >
+            <label htmlFor="service-url" className="text-xs font-medium text-neutral-600">
+              Service URL
+            </label>
+            <input
+              id="service-url"
+              type="url"
+              autoComplete="off"
+              required
+              spellCheck={false}
+              disabled={state.connected}
+              value={serviceUrlDraft}
+              onChange={(e) => setServiceUrlDraft(e.target.value)}
+              placeholder="http://127.0.0.1:8765"
+              className="h-8 w-40 sm:w-52 min-w-0 rounded-md border border-neutral-200 bg-neutral-50 px-2.5 text-xs text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-400 focus:bg-white focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+            />
             <label htmlFor="token" className="text-xs font-medium text-neutral-600">
               Service token
             </label>

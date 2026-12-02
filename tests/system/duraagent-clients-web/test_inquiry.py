@@ -2,7 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import quote, urlsplit
 
 import pytest
 from aiohttp import ClientSession
@@ -19,6 +19,7 @@ from tests._support.browser import (
     TOKEN,
     UNSAFE,
     choose_runtime,
+    cors_headers,
     running_web,
     screenshot,
     wait_for_event,
@@ -60,8 +61,8 @@ async def pending_inquiries(make_runtime, *, identity="saved", prompts=("Which?"
     return runtime, store, provider, calls
 
 
-async def select(page, address, identity="saved", runtime="main"):
-    await choose_runtime(page, address, runtime)
+async def select(page, address, service_url, identity="saved", runtime="main"):
+    await choose_runtime(page, address, service_url, runtime)
     await page.get_by_label("Saved Session", exact=True).select_option(label=identity)
     await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
 
@@ -91,12 +92,12 @@ async def test_inquiry_answers_exact_json_and_continues_conversation(
     runtime, _, provider, calls = await pending_inquiries(
         make_runtime, identity="a/研究%", prompts=(UNSAFE,)
     )
-    url = await serve({"r/研究%": runtime})
     page = browser_page
     writes = []
     page.on("request", lambda request: writes.append(request) if request.method == "POST" else None)
-    async with running_web(url) as address:
-        await select(page, address, "a/研究%", "r/研究%")
+    async with running_web() as address:
+        url = await serve({"r/研究%": runtime}, allowed_origins=(address,))
+        await select(page, address, url, "a/研究%", "r/研究%")
         row = inquiry(page, calls[0])
         await expect(row).to_contain_text(UNSAFE)
         await row.get_by_label("Answer mode", exact=True).select_option(mode)
@@ -114,11 +115,12 @@ async def test_inquiry_answers_exact_json_and_continues_conversation(
         await wait_for_event(runtime, "a/研究%", "ToolResultEvent")
         await expect(page.locator("#history")).to_contain_text("answered")
         assert len(writes) == 1
-        assert parse_qs(urlsplit(writes[0].url).query) == {
-            "runtime": ["r/研究%"],
-            "session": ["a/研究%"],
-            "call": calls,
-        }
+        expected_path = (
+            f"/v1/runtimes/{quote('r/研究%', safe='')}"
+            f"/sessions/{quote('a/研究%', safe='')}"
+            f"/calls/{quote(calls[0], safe='')}/receipts"
+        )
+        assert urlsplit(writes[0].url).path == expected_path
         assert writes[0].post_data_json == {"outcome": "succeeded", "result": {"answer": answer}}
         reports = await wait_for_event(runtime, "a/研究%", "ToolReportedEvent")
         assert len(reports) == 1 and reports[0].report.result == {"answer": answer}
@@ -180,10 +182,12 @@ async def test_approval_answers_only_derived_inquiry_after_runtime_service_resta
     assert effects == [] and parent.waiting and parent.start is None
     page = browser_page
     async with (
-        TestServer(service_app({"main": runtime}, token=TOKEN)) as old_service,
-        running_web(str(old_service.make_url("/"))) as address,
+        running_web() as address,
+        TestServer(
+            service_app({"main": runtime}, token=TOKEN, allowed_origins=(address,))
+        ) as old_service,
     ):
-        await select(page, address)
+        await select(page, address, str(old_service.make_url("/")).rstrip("/"))
         await expect(inquiry(page, child.request.call_id)).to_contain_text(parent.request.call_id)
         await page.get_by_role("button", name="Disconnect", exact=True).click()
     resumed, _ = await make_runtime(
@@ -199,10 +203,12 @@ async def test_approval_answers_only_derived_inquiry_after_runtime_service_resta
         extensions=extensions,
         store=make_store(),
     )
-    url = await serve({"main": resumed})
     writes = []
 
     async def receipt(route):
+        if route.request.method == "OPTIONS":
+            await route.continue_()
+            return
         writes.append((route.request.url, route.request.post_data_json))
         response = await route.fetch()
         if lost and len(writes) == 1:
@@ -210,9 +216,10 @@ async def test_approval_answers_only_derived_inquiry_after_runtime_service_resta
         else:
             await route.fulfill(response=response)
 
-    await page.route("**/api/answer?**", receipt)
-    async with running_web(url) as address:
-        await select(page, address)
+    await page.route("**/v1/runtimes/*/sessions/*/calls/*/receipts", receipt)
+    async with running_web() as address:
+        url = await serve({"main": resumed}, allowed_origins=(address,))
+        await select(page, address, url)
         row = inquiry(page, child.request.call_id)
         await expect(row.get_by_label("Answer", exact=True)).to_be_visible()
         assert effects == []
@@ -237,7 +244,9 @@ async def test_approval_answers_only_derived_inquiry_after_runtime_service_resta
         assert len([item for item in reports if item.report.call_id == child.request.call_id]) == 1
         assert len(writes) == (2 if lost else 1)
         assert all(write == writes[0] for write in writes)
-        assert parse_qs(urlsplit(writes[0][0]).query)["call"] == [child.request.call_id]
+        assert urlsplit(writes[0][0]).path.endswith(
+            f"/calls/{quote(child.request.call_id, safe='')}/receipts"
+        )
 
 
 @pytest.mark.parametrize("rejection", [400, 401, 409])
@@ -248,11 +257,13 @@ async def test_lost_answer_retry_retains_unknown_across_later_rejection_and_disc
 ):
     """Given a lost receipt, when retry is rejected, then retain uncertainty and deduplication."""
     runtime, _, provider, calls = await pending_inquiries(make_runtime)
-    url = await serve({"main": runtime})
     page = browser_page
     writes = []
 
     async def replies(route):
+        if route.request.method == "OPTIONS":
+            await route.continue_()
+            return
         writes.append((route.request.url, route.request.post_data_json))
         if len(writes) == 1:
             await route.fetch()
@@ -260,6 +271,7 @@ async def test_lost_answer_retry_retains_unknown_across_later_rejection_and_disc
         elif len(writes) == 2:
             await route.fulfill(
                 status=rejection,
+                headers=cors_headers(),
                 json={
                     "error": {"code": "invalid_request", "message": "latest attempt refused"},
                 },
@@ -267,9 +279,10 @@ async def test_lost_answer_retry_retains_unknown_across_later_rejection_and_disc
         else:
             await route.fulfill(response=await route.fetch())
 
-    await page.route("**/api/answer?**", replies)
-    async with running_web(url) as address:
-        await select(page, address)
+    await page.route("**/v1/runtimes/*/sessions/*/calls/*/receipts", replies)
+    async with running_web() as address:
+        url = await serve({"main": runtime}, allowed_origins=(address,))
+        await select(page, address, url)
         row = inquiry(page, calls[0])
         await row.get_by_label("Answer", exact=True).fill("original")
         await row.get_by_role("button", name="Submit answer").click()
@@ -306,15 +319,22 @@ async def test_ambiguous_answer_receipt_never_claims_admission(
 ):
     """Given ambiguous replies, when submitting an answer, then retain uncertainty."""
     runtime, _, _, calls = await pending_inquiries(make_runtime)
-    url = await serve({"main": runtime})
     page = browser_page
 
     async def ambiguous(route):
+        if route.request.method == "OPTIONS":
+            await route.continue_()
+            return
         if case == "malformed":
-            await route.fulfill(content_type="application/json", body="{")
+            await route.fulfill(
+                content_type="application/json",
+                headers=cors_headers(),
+                body="{",
+            )
         else:
             await route.fulfill(
                 status=503 if case == "5xx" else 200,
+                headers=cors_headers(),
                 json={
                     "session_id": "foreign" if case == "bad-session" else "saved",
                     "event_id": " " if case == "empty-event" else "service-generated",
@@ -322,9 +342,10 @@ async def test_ambiguous_answer_receipt_never_claims_admission(
                 },
             )
 
-    await page.route("**/api/answer?**", ambiguous)
-    async with running_web(url) as address:
-        await select(page, address)
+    await page.route("**/v1/runtimes/*/sessions/*/calls/*/receipts", ambiguous)
+    async with running_web() as address:
+        url = await serve({"main": runtime}, allowed_origins=(address,))
+        await select(page, address, url)
         row = inquiry(page, calls[0])
         await row.get_by_label("Answer", exact=True).fill("draft")
         await row.get_by_role("button", name="Submit answer").click()
@@ -342,12 +363,12 @@ async def test_json_validation_and_other_client_completion_never_send_local_draf
 ):
     """Given a draft, when another client completes its Call, then hide controls without sending."""
     runtime, _, _, calls = await pending_inquiries(make_runtime)
-    url = await serve({"main": runtime})
     page = browser_page
     writes = []
     page.on("request", lambda request: writes.append(request) if request.method == "POST" else None)
-    async with running_web(url) as address:
-        await select(page, address)
+    async with running_web() as address:
+        url = await serve({"main": runtime}, allowed_origins=(address,))
+        await select(page, address, url)
         row = inquiry(page, calls[0])
         await row.get_by_label("Answer mode", exact=True).select_option("json")
         for draft in ["{", "undefined", '{"nested":[1e999]}', "9007199254740993"]:
@@ -381,21 +402,24 @@ async def test_late_answer_preserves_selection_authority_stop_and_full_catalog(
     """Given a pending answer, when selection or observation changes, then isolate late receipts."""
     runtime, _, _, calls = await pending_inquiries(make_runtime)
     await runtime.create_session(session_id="other")
-    url = await serve({"main": runtime, "alias": runtime})
     page = browser_page
     entered, release = asyncio.Event(), asyncio.Event()
     writes = []
 
     async def delay(route):
+        if route.request.method == "OPTIONS":
+            await route.continue_()
+            return
         writes.append((route.request.url, route.request.post_data_json))
         response = await route.fetch()
         entered.set()
         await release.wait()
         await route.fulfill(response=response)
 
-    await page.route("**/api/answer?**", delay)
-    async with running_web(url) as address:
-        await select(page, address)
+    await page.route("**/v1/runtimes/*/sessions/*/calls/*/receipts", delay)
+    async with running_web() as address:
+        url = await serve({"main": runtime, "alias": runtime}, allowed_origins=(address,))
+        await select(page, address, url)
         row = inquiry(page, calls[0])
         await row.get_by_label("Answer", exact=True).fill("original")
         await row.get_by_role("button", name="Submit answer").click(click_count=2)
@@ -448,7 +472,6 @@ async def test_write_followup_refresh_keeps_inquiry_focus_cursor_and_typing(
     runtime, _, _, calls = await pending_inquiries(
         make_runtime, prompts=("One?", "Two?") if operation == "answer" else ("Only?",)
     )
-    url = await serve({"main": runtime})
     page = browser_page
     receipt_entered, release_receipt = asyncio.Event(), asyncio.Event()
     directory_entered, release_directory = asyncio.Event(), asyncio.Event()
@@ -458,12 +481,15 @@ async def test_write_followup_refresh_keeps_inquiry_focus_cursor_and_typing(
         "request",
         lambda request: (
             writes.append(request)
-            if request.method == "POST" and "/api/answer?" in request.url
+            if request.method == "POST" and "/receipts" in request.url
             else None
         ),
     )
 
     async def hold_receipt(route):
+        if route.request.method == "OPTIONS":
+            await route.continue_()
+            return
         response = await route.fetch()
         receipt_entered.set()
         await release_receipt.wait()
@@ -473,6 +499,9 @@ async def test_write_followup_refresh_keeps_inquiry_focus_cursor_and_typing(
             receipt_done.set()
 
     async def hold_directory(route):
+        if route.request.method == "OPTIONS":
+            await route.continue_()
+            return
         directory_entered.set()
         await release_directory.wait()
         try:
@@ -480,10 +509,16 @@ async def test_write_followup_refresh_keeps_inquiry_focus_cursor_and_typing(
         finally:
             directory_done.set()
 
-    await page.route(f"**/api/{operation}?**", hold_receipt)
-    async with running_web(url) as address:
+    receipt_pattern = (
+        "**/v1/runtimes/*/sessions/*/calls/*/receipts"
+        if operation == "answer"
+        else "**/v1/runtimes/*/sessions/*/messages"
+    )
+    await page.route(receipt_pattern, hold_receipt)
+    async with running_web() as address:
+        url = await serve({"main": runtime}, allowed_origins=(address,))
         try:
-            await select(page, address)
+            await select(page, address, url)
             first, editing = inquiry(page, calls[0]), inquiry(page, calls[-1])
             if operation == "answer":
                 await first.get_by_label("Answer", exact=True).fill("first answer")
@@ -496,7 +531,7 @@ async def test_write_followup_refresh_keeps_inquiry_focus_cursor_and_typing(
             await answer.fill("draft stays")
             await answer.focus()
             await answer.evaluate("el => el.setSelectionRange(3, 3)")
-            await page.route("**/api/runtimes", hold_directory)
+            await page.route("**/v1/runtimes", hold_directory)
             release_receipt.set()
             await asyncio.wait_for(directory_entered.wait(), 5)
             await expect(answer).to_be_focused()
@@ -547,10 +582,10 @@ async def test_multiple_inquiry_drafts_focus_and_target_independence_on_live_upd
     """Given multiple inquiries, when facts and selections change, then preserve each draft."""
     runtime, _, _, calls = await pending_inquiries(make_runtime, prompts=("One?", "Two?"))
     await runtime.create_session(session_id="other")
-    url = await serve({"main": runtime, "alias": runtime})
     page = browser_page
-    async with running_web(url) as address:
-        await select(page, address)
+    async with running_web() as address:
+        url = await serve({"main": runtime, "alias": runtime}, allowed_origins=(address,))
+        await select(page, address, url)
         first, second = [inquiry(page, call) for call in calls]
         await first.get_by_label("Answer", exact=True).fill("draft one")
         await second.get_by_label("Answer", exact=True).fill("draft two")
@@ -598,10 +633,12 @@ async def test_unrecognized_or_inconsistent_inquiry_facts_have_no_answer_form(
 ):
     """Given unsupported inquiry facts, when rendered, then retain JSON without answer controls."""
     runtime, _, _, calls = await pending_inquiries(make_runtime)
-    url = await serve({"main": runtime})
     page = browser_page
 
     async def resource(route):
+        if route.request.method == "OPTIONS":
+            await route.continue_()
+            return
         response = await route.fetch()
         value = await response.json()
         call = next(item for item in value["calls"] if item["call_id"] == calls[0])
@@ -633,11 +670,12 @@ async def test_unrecognized_or_inconsistent_inquiry_facts_have_no_answer_form(
             call["result"] = {"unknown": "completed"}
         else:
             value["calls"].append(call)
-        await route.fulfill(json=value)
+        await route.fulfill(headers=cors_headers(), json=value)
 
-    await page.route("**/api/session?**", resource)
-    async with running_web(url) as address:
-        await select(page, address)
+    await page.route("**/v1/runtimes/main/sessions/saved", resource)
+    async with running_web() as address:
+        url = await serve({"main": runtime}, allowed_origins=(address,))
+        await select(page, address, url)
         await expect(page.locator("#snapshot")).to_contain_text(calls[0])
         await expect(page.locator("#inquiry-notice")).to_contain_text("unsupported or inconsistent")
         await expect(page.get_by_role("button", name="Submit answer")).to_have_count(0)
@@ -652,10 +690,10 @@ async def test_service_rejects_conflicting_foreign_and_stale_answers_without_ove
     """Given stale or foreign targets, when submitting, then reject without overwriting facts."""
     runtime, _, _, calls = await pending_inquiries(make_runtime)
     other, _, _, other_calls = await pending_inquiries(make_runtime, identity="other")
-    url = await serve({"main": runtime})
     page = browser_page
-    async with running_web(url) as address:
-        await select(page, address)
+    async with running_web() as address:
+        url = await serve({"main": runtime}, allowed_origins=(address,))
+        await select(page, address, url)
         row = inquiry(page, calls[0])
         await row.get_by_label("Answer", exact=True).fill("my draft")
         await page.get_by_role("button", name="Stop observation", exact=True).click()
@@ -671,10 +709,13 @@ async def test_service_rejects_conflicting_foreign_and_stale_answers_without_ove
             invalid = other_calls[0] if fault == "foreign" else state.call(calls[0]).start.event_id
 
             async def wrong_call(route):
+                if route.request.method == "OPTIONS":
+                    await route.continue_()
+                    return
                 target = route.request.url.replace(calls[0], invalid)
                 await route.fulfill(response=await route.fetch(url=target))
 
-            await page.route("**/api/answer?**", wrong_call)
+            await page.route("**/v1/runtimes/*/sessions/*/calls/*/receipts", wrong_call)
         await row.get_by_role("button", name="Submit answer").click()
         await expect(row.locator(".answer-status")).to_have_attribute("data-state", "rejected")
         await expect(row.locator(".answer-status")).to_contain_text("invalid_request")

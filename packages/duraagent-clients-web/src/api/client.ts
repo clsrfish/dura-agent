@@ -1,0 +1,214 @@
+import type { StatusState, WriteOperation, WriteRequestDescriptor } from "./types";
+import { isObject, isString } from "./validators";
+
+export type ReadOperation = "runtimes" | "models" | "sessions" | "session" | "history";
+
+export const DEFAULT_SERVICE_URL: string =
+  (import.meta.env.VITE_SERVICE_URL as string | undefined)?.trim() || "http://127.0.0.1:8765";
+
+export function normalizeServiceUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error("Service URL is required.");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("Invalid Service URL: expected an HTTP(S) origin such as http://127.0.0.1:8765.");
+  }
+  const schemeSeparator = trimmed.indexOf("://");
+  const authority = schemeSeparator >= 0 ? trimmed.slice(schemeSeparator + 3) : "";
+  if (
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    !parsed.hostname ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    authority.includes("@") ||
+    (parsed.pathname !== "/" && parsed.pathname !== "") ||
+    parsed.search !== "" ||
+    parsed.hash !== ""
+  ) {
+    throw new Error(
+      "Invalid Service URL: must be an HTTP(S) origin without credentials, path, query, or fragment.",
+    );
+  }
+  return parsed.origin;
+}
+
+export function encodePathComponent(value: string): string {
+  return encodeURIComponent(value).replaceAll(".", "%2E");
+}
+
+function requireParam(parameters: Readonly<Record<string, string>>, key: string): string {
+  const value = parameters[key];
+  if (value === undefined) {
+    throw new Error(`Missing required path parameter: ${key}`);
+  }
+  return encodePathComponent(value);
+}
+
+export function buildReadUrl(
+  serviceUrl: string,
+  operation: ReadOperation,
+  parameters: Readonly<Record<string, string>>,
+): string {
+  const origin = normalizeServiceUrl(serviceUrl);
+  switch (operation) {
+    case "runtimes":
+      return `${origin}/v1/runtimes`;
+    case "models":
+      return `${origin}/v1/runtimes/${requireParam(parameters, "runtime")}/models`;
+    case "sessions":
+      return `${origin}/v1/runtimes/${requireParam(parameters, "runtime")}/sessions`;
+    case "session":
+      return `${origin}/v1/runtimes/${requireParam(parameters, "runtime")}/sessions/${requireParam(parameters, "session")}`;
+    case "history":
+      return `${origin}/v1/runtimes/${requireParam(parameters, "runtime")}/sessions/${requireParam(parameters, "session")}/history`;
+  }
+}
+
+export function buildWriteUrl(
+  serviceUrl: string,
+  operation: WriteOperation,
+  parameters: Readonly<Record<string, string>>,
+): string {
+  const origin = normalizeServiceUrl(serviceUrl);
+  const runtime = requireParam(parameters, "runtime");
+  switch (operation) {
+    case "create":
+      return `${origin}/v1/runtimes/${runtime}/sessions`;
+    case "send":
+      return `${origin}/v1/runtimes/${runtime}/sessions/${requireParam(parameters, "session")}/messages`;
+    case "resume":
+      return `${origin}/v1/runtimes/${runtime}/sessions/${requireParam(parameters, "session")}/continuations`;
+    case "answer":
+      return `${origin}/v1/runtimes/${runtime}/sessions/${requireParam(parameters, "session")}/calls/${requireParam(parameters, "call")}/receipts`;
+  }
+}
+
+export class ReadError extends Error {
+  readonly state: StatusState;
+
+  constructor(state: StatusState, message: string) {
+    super(message);
+    this.name = "ReadError";
+    this.state = state;
+  }
+}
+
+export async function readResource<T>(
+  serviceUrl: string,
+  operation: ReadOperation,
+  parameters: Record<string, string>,
+  token: string,
+  validate: (value: unknown) => value is T,
+  signal: AbortSignal,
+): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(buildReadUrl(serviceUrl, operation, parameters), {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/json",
+      },
+      signal,
+      cache: "no-store",
+      credentials: "omit",
+      redirect: "error",
+    });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") throw error;
+    throw new ReadError(
+      "unavailable",
+      "Service unavailable. Check the Service URL and local process, then refresh.",
+    );
+  }
+  let value: unknown;
+  try {
+    value = await response.json();
+  } catch {
+    throw new ReadError("invalid-response", "Invalid response: expected JSON.");
+  }
+  if (!response.ok) {
+    const errObj = isObject(value) && isObject(value.error) ? value.error : null;
+    const code = errObj && isString(errObj.code) ? errObj.code : null;
+    const message = errObj && isString(errObj.message) ? errObj.message : `HTTP ${response.status}`;
+    const state: StatusState =
+      response.status === 401
+        ? "unauthorized"
+        : code === "invalid_response"
+          ? "invalid-response"
+          : response.status >= 500
+            ? "unavailable"
+            : "error";
+    throw new ReadError(
+      state,
+      `${state === "unauthorized" ? "Unauthorized" : "Request failed"}: ${message}`,
+    );
+  }
+  if (!validate(value)) {
+    throw new ReadError(
+      "invalid-response",
+      "Invalid response: resource shape or history order does not match the Service contract.",
+    );
+  }
+  return value;
+}
+
+export async function sendWriteRequest(
+  serviceUrl: string,
+  descriptor: WriteRequestDescriptor,
+  token: string,
+  signal: AbortSignal,
+): Promise<Response> {
+  return fetch(buildWriteUrl(serviceUrl, descriptor.operation, descriptor.parameters), {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/json",
+      "Content-Type": "application/json",
+    },
+    body: descriptor.body,
+    signal,
+    cache: "no-store",
+    credentials: "omit",
+    redirect: "error",
+  });
+}
+
+export function formatRequestDescriptor({
+  operation,
+  parameters,
+  body,
+}: WriteRequestDescriptor): string {
+  return `{\n  "operation": ${JSON.stringify(operation)},\n  "parameters": ${JSON.stringify(parameters)},\n  "payload": ${body}\n}`;
+}
+
+export function makeWriteDescriptor(
+  operation: WriteOperation,
+  parameters: Record<string, string>,
+  body: string,
+): WriteRequestDescriptor {
+  return Object.freeze({
+    operation,
+    parameters: Object.freeze({ ...parameters }),
+    body,
+  });
+}
+
+export function buildWebSocketUrl(
+  serviceUrl: string,
+  kind: "runtime-events" | "events",
+  parameters: Record<string, string>,
+): string {
+  const origin = normalizeServiceUrl(serviceUrl);
+  const wsOrigin = origin.startsWith("https://")
+    ? `wss://${origin.slice("https://".length)}`
+    : `ws://${origin.slice("http://".length)}`;
+  const runtime = requireParam(parameters, "runtime");
+  if (kind === "runtime-events") {
+    return `${wsOrigin}/v1/runtimes/${runtime}/events`;
+  }
+  return `${wsOrigin}/v1/runtimes/${runtime}/sessions/${requireParam(parameters, "session")}/events`;
+}

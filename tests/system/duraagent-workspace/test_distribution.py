@@ -25,7 +25,6 @@ MEMBERS = {
         {"duraagent-harness", "duraagent-services-protocol"},
     ),
     "duraagent-clients-cli": ("duraagent/clients/cli", {"duraagent-services-protocol"}),
-    "duraagent-clients-web": ("duraagent/clients/web", set()),
     "duraagent-harness-extensions-builtin": (
         "duraagent/harness/extensions/builtin",
         {"duraagent-harness"},
@@ -452,39 +451,6 @@ assert callable(ExtensionRegistry)
 assert find_spec("duraagent.harness.extensions.builtin") is None
 """,
     )
-
-
-@pytest.mark.requirement("ARC-003", "ARC-004", "WEB-001")
-@pytest.mark.architecture("Client")
-@pytest.mark.diagram(
-    "architecture/packages.component:dependencies", "clients/web/browse.sequence:read"
-)
-def test_web_installs_with_assets_and_runs_without_harness_service_or_cli(wheels, environment):
-    """Given the Web wheel, when installed independently, then its entry and local assets work."""
-    install(environment, wheels, "duraagent-clients-web")
-    inspect(
-        environment,
-        """
-import asyncio
-from importlib.metadata import distributions
-from importlib.util import find_spec
-from aiohttp import ClientSession
-from aiohttp.test_utils import TestServer
-from duraagent.clients.web import create_app
-assert {item.metadata["Name"] for item in distributions()
-        if item.metadata["Name"].startswith("duraagent-")} == {"duraagent-clients-web"}
-assert find_spec("duraagent.harness") is None
-assert find_spec("duraagent.services") is None
-assert find_spec("duraagent.clients.cli") is None
-async def check():
-    async with TestServer(create_app()) as host, ClientSession() as http:
-        for path in ("/", "/assets/app.js", "/assets/style.css"):
-            async with http.get(host.make_url(path)) as response:
-                assert response.status == 200 and await response.read()
-asyncio.run(check())
-""",
-    )
-    run(str(environment), "-I", "-m", "duraagent.clients.web", "--help", cwd=environment.parent)
 
 
 @pytest.mark.requirement("ARC-001", "ARC-004", "EXT-001", "EXT-002")

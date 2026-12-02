@@ -7,9 +7,10 @@ import pytest
 from aiohttp import web
 from playwright.async_api import async_playwright, expect
 
-from duraagent.clients.web import create_app
+from tests._support.paths import ROOT
 
 TOKEN = "test-only-service-token-not-a-credential"
+WEB_DIST = ROOT / "packages" / "duraagent-clients-web" / "dist"
 
 UNSAFE = (
     '<img src=x onerror="window.historyExecuted=true"><script>window.historyExecuted=true</script>'
@@ -34,8 +35,9 @@ async def browser_page():
             await browser.close()
 
 
-async def connect(page, address, token=TOKEN):
+async def connect(page, address, service_url, token=TOKEN):
     await page.goto(address)
+    await page.get_by_label("Service URL", exact=True).fill(service_url)
     await page.get_by_label("Service token", exact=True).fill(token)
     await page.get_by_role("button", name="Connect", exact=True).click()
 
@@ -47,20 +49,68 @@ async def screenshot(page, name):
         await page.screenshot(path=str(root / name), full_page=True)
 
 
+def cors_headers(origin: str = "*") -> dict[str, str]:
+    return {
+        "Access-Control-Allow-Origin": origin,
+        "Access-Control-Allow-Methods": "GET, POST, PATCH, OPTIONS",
+        "Access-Control-Allow-Headers": "Authorization, Content-Type",
+    }
+
+
+def cors_middleware(origin: str = "*"):
+    @web.middleware
+    async def middleware(request: web.Request, handler):
+        if request.method == "OPTIONS":
+            return web.Response(status=204, headers=cors_headers(origin))
+        response = await handler(request)
+        response.headers.update(cors_headers(origin))
+        return response
+
+    return middleware
+
+
+def create_static_app(dist: Path = WEB_DIST) -> web.Application:
+    """Create a minimal test-only static server for the built Web frontend."""
+    index = dist / "index.html"
+    if not index.is_file():
+        raise RuntimeError(
+            "Web frontend build output is missing. Run `npm run build` in "
+            "packages/duraagent-clients-web first."
+        )
+
+    @web.middleware
+    async def headers(request: web.Request, handler):
+        response = await handler(request)
+        response.headers.setdefault("Cache-Control", "no-store")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        return response
+
+    async def serve_index(_request: web.Request) -> web.StreamResponse:
+        return web.FileResponse(index)
+
+    app = web.Application(middlewares=[headers])
+    app.router.add_get("/", serve_index)
+    assets = dist / "assets"
+    if assets.is_dir():
+        app.router.add_static("/assets", assets)
+    return app
+
+
 @asynccontextmanager
-async def running_web(upstream):
-    """Use the standalone host's non-cancelling HTTP lifetime for late-response scenarios."""
-    runner = web.AppRunner(create_app(upstream), handler_cancellation=False, access_log=None)
+async def running_web(*, port: int = 0):
+    """Serve the built frontend on loopback and yield its origin."""
+    runner = web.AppRunner(create_static_app(), handler_cancellation=False, access_log=None)
     await runner.setup()
     try:
-        await web.TCPSite(runner, "127.0.0.1", 0).start()
-        yield f"http://127.0.0.1:{runner.addresses[0][1]}/"
+        await web.TCPSite(runner, "127.0.0.1", port).start()
+        yield f"http://127.0.0.1:{runner.addresses[0][1]}"
     finally:
         await runner.cleanup()
 
 
-async def choose_runtime(page, address, name="main"):
-    await connect(page, address)
+async def choose_runtime(page, address, service_url, name="main"):
+    await connect(page, address, service_url)
     await expect(page.get_by_role("status")).to_contain_text("Connected")
     await page.get_by_label("Runtime", exact=True).select_option(label=name)
 

@@ -10,10 +10,10 @@ package = false
 
 [tool.uv.workspace]
 members = ["packages/*"]
+exclude = ["packages/duraagent-clients-web"]
 
 [tool.uv.sources]
 duraagent-clients-cli = { workspace = true }
-duraagent-clients-web = { workspace = true }
 duraagent-harness = { workspace = true }
 duraagent-harness-extensions-builtin = { workspace = true }
 duraagent-harness-extensions-github-copilot = { workspace = true }
@@ -34,7 +34,6 @@ dev = [
     "duraagent-harness-extensions-mcp",
     "duraagent-harness-extensions-providers",
     "duraagent-harness-extensions-workspace",
-    "duraagent-clients-web",
     "hatchling>=1.27",
     "pytest>=8.3",
     "pytest-asyncio>=0.25",

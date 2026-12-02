@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import shutil
+from contextlib import AsyncExitStack
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic
@@ -18,7 +19,7 @@ import pytest
 from aiohttp import ClientSession
 from playwright.async_api import expect
 
-from tests._support.browser import TOKEN, choose_runtime, screenshot
+from tests._support.browser import TOKEN, choose_runtime, running_web, screenshot
 from tests._support.browser import browser_page as browser_page
 from tests._support.distribution import wheels as wheels
 from tests._support.installed_product import (
@@ -152,6 +153,8 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
         f"main={tmp_path / 'combined-store'}",
         "--port",
         str(service_port),
+        "--allow-origin",
+        address,
         "--config",
         str(configuration),
         "--extension",
@@ -163,13 +166,6 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
         "--extension",
         "duraagent.harness.extensions.builtin.telemetry:register",
         "serve",
-    ]
-    web_arguments = [
-        command(interpreters["client"], "dura-agent-web"),
-        "--service-url",
-        url,
-        "--port",
-        str(web_port),
     ]
 
     async def cli(*arguments):
@@ -198,6 +194,7 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
 
     async with (
         processes(tmp_path) as start,
+        AsyncExitStack() as web_stack,
         ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as http,
     ):
 
@@ -267,8 +264,7 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
             async with page.expect_response(
                 lambda response: (
                     response.request.method == "POST"
-                    and "/api/answer?" in response.url
-                    and f"call={call_id}" in response.url
+                    and f"/calls/{quote(call_id, safe='')}/receipts" in response.url
                 )
             ) as sent:
                 await row.get_by_role("button", name="Submit answer", exact=True).click()
@@ -303,8 +299,7 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
 
         service = start(host_arguments, host_env, "installed-combined-service-1")
         await ready(service, url + "/v1/runtimes", token=TOKEN)
-        web = start(web_arguments, process_environment(tmp_path), "installed-combined-web-1")
-        await ready(web, address)
+        await web_stack.enter_async_context(running_web(port=web_port))
         catalog = await cli("model", "list", "--json")
         assert {item["name"] for item in catalog} == {selectors["inherited"], selectors["scoped"]}
         assert {item["provider_type"] for item in catalog} == {"installed-combination"}
@@ -320,7 +315,7 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
                 "session", "create", "--session-id", "inherited", "--model", selectors["inherited"]
             )
         }
-        await choose_runtime(page, address)
+        await choose_runtime(page, address, url)
         await page.get_by_role("button", name="New Session options", exact=True).click()
         await expect(page.locator("#create-panel")).to_be_visible()
         await page.get_by_label("New Session ID", exact=True).fill("scoped")
@@ -383,9 +378,7 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
         await page.get_by_label("User message", exact=True).fill("PRIVATE_PROMPT_scoped")
         async with page.expect_response(
             lambda response: (
-                response.request.method == "POST"
-                and "/api/send?" in response.url
-                and "session=scoped" in response.url
+                response.request.method == "POST" and "/sessions/scoped/messages" in response.url
             )
         ) as sent:
             await page.get_by_role("button", name="Send message", exact=True).click()
@@ -414,7 +407,7 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
         old_pid = service.process.pid
         await service.stop()
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "reconnecting")
-        await web.stop()
+        await web_stack.aclose()
         write_defaults(fresh=True)
         assert all(
             sha256((tmp_path / path).read_bytes()).hexdigest() == digest
@@ -444,15 +437,14 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
             assert repeated == {**receipts[f"load-{identity}"], "created": False}
             assert await cli("session", "history", identity) == before[identity]
         assert invocations.read_bytes() == recorded_before
-        web = start(web_arguments, process_environment(tmp_path), "installed-combined-web-2")
-        await ready(web, address)
+        await web_stack.enter_async_context(running_web(port=web_port))
         await page.reload()
         await expect(page.get_by_role("status")).to_contain_text("Disconnected")
         await expect(page.get_by_label("Service token", exact=True)).to_have_value("")
         await expect(page.locator("#history")).to_be_empty()
         assert await page.evaluate("localStorage.length + sessionStorage.length") == 0
         assert await page.context.cookies() == []
-        await choose_runtime(page, address)
+        await choose_runtime(page, address, url)
         await expect(page.locator("#selected")).to_have_text("No Session selected")
         await page.get_by_label("Saved Session", exact=True).select_option(label="scoped")
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
@@ -786,7 +778,6 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
         assert all(not (tmp_path / f"{identity}-script-executed").exists() for identity in names)
         assert not (tmp_path / "unused-credentials").exists()
         service.check()
-        web.check()
         evidence = {"histories": histories, "receipts": receipts, "pending": pending}
         (tmp_path / "combined-evidence.json").write_text(json.dumps(evidence, indent=2))
         otlp = tmp_path / "combined-otlp"
@@ -810,7 +801,6 @@ async def test_installed_browser_and_cli_recover_durable_approval_across_process
     """Given installed clients and pending approval, when hosts restart, then recover once."""
     directory, interpreters = installed_product
     page = browser_page
-    env = process_environment(tmp_path)
     authorized = process_environment(tmp_path, token=TOKEN)
     service_port, web_port = free_port(), free_port()
     service_url, address = f"http://127.0.0.1:{service_port}", f"http://127.0.0.1:{web_port}"
@@ -825,13 +815,8 @@ async def test_installed_browser_and_cli_recover_durable_approval_across_process
         str(effects),
         "--port",
         str(service_port),
-    ]
-    web_arguments = [
-        command(interpreters["client"], "dura-agent-web"),
-        "--service-url",
-        service_url,
-        "--port",
-        str(web_port),
+        "--allow-origin",
+        address,
     ]
 
     async def cli(*arguments):
@@ -852,16 +837,15 @@ async def test_installed_browser_and_cli_recover_durable_approval_across_process
         assert [item["index"] for item in history] == list(range(len(history)))
         return history
 
-    async with processes(tmp_path) as start:
+    async with processes(tmp_path) as start, AsyncExitStack() as web_stack:
         service = start(host_arguments, authorized, f"installed-{recovery}-service-1")
         await ready(service, service_url + "/v1/runtimes", token=TOKEN)
-        web = start(web_arguments, env, f"installed-{recovery}-web-1")
-        assert "Dura" in await ready(web, address)
+        await web_stack.enter_async_context(running_web(port=web_port))
         assert await cli("session", "list", "--json") == []
         models = await cli("model", "list", "--json")
         assert len(models) == 1
         model = models[0]["name"]
-        await choose_runtime(page, address)
+        await choose_runtime(page, address, service_url)
         await page.get_by_role("button", name="New Session options", exact=True).click()
         await expect(page.locator("#create-panel")).to_be_visible()
         await page.get_by_label("New Session ID", exact=True).fill("delivery")
@@ -956,16 +940,15 @@ async def test_installed_browser_and_cli_recover_durable_approval_across_process
         await screenshot(page, f"installed-{recovery}-recovered.png")
 
         await page.get_by_label("User message", exact=True).fill("Unsent draft")
-        await web.stop()
-        web = start(web_arguments, env, f"installed-{recovery}-web-2")
-        await ready(web, address)
+        await web_stack.aclose()
+        await web_stack.enter_async_context(running_web(port=web_port))
         await page.reload()
         await expect(page.get_by_role("status")).to_contain_text("Disconnected")
         await expect(page.get_by_label("Service token", exact=True)).to_have_value("")
         await expect(page.locator("#history")).to_be_empty()
         assert await page.evaluate("localStorage.length + sessionStorage.length") == 0
         assert await page.context.cookies() == []
-        await choose_runtime(page, address)
+        await choose_runtime(page, address, service_url)
         await page.get_by_label("Saved Session", exact=True).select_option(label="delivery")
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
         await expect(page.get_by_label("User message", exact=True)).to_have_value("")
@@ -973,4 +956,3 @@ async def test_installed_browser_and_cli_recover_durable_approval_across_process
         assert effects.read_text().splitlines() == final_effects
         await screenshot(page, f"installed-{recovery}-reloaded.png")
         service.check()
-        web.check()

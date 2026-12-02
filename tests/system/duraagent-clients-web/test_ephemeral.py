@@ -9,8 +9,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from playwright.async_api import expect
 
-from duraagent.clients.web import create_app
-from tests._support.browser import TOKEN, connect
+from tests._support.browser import TOKEN, connect, cors_middleware, running_web
 from tests._support.browser import browser_page as browser_page
 
 
@@ -169,7 +168,7 @@ async def test_web_renders_ephemeral_deltas_clears_on_commit_and_recovers_on_rec
             pass
         return ws
 
-    upstream = web.Application()
+    upstream = web.Application(middlewares=[cors_middleware()])
     upstream.router.add_get("/v1/runtimes", get_runtimes)
     upstream.router.add_get("/v1/runtimes/main/models", get_models)
     upstream.router.add_get("/v1/runtimes/main/sessions", get_sessions)
@@ -177,12 +176,9 @@ async def test_web_renders_ephemeral_deltas_clears_on_commit_and_recovers_on_rec
     upstream.router.add_get("/v1/runtimes/main/sessions/s1/history", get_history)
     upstream.router.add_get("/v1/runtimes/main/sessions/s1/events", get_events)
 
-    async with (
-        TestServer(upstream) as service,
-        TestServer(create_app(str(service.make_url("/")))) as host,
-    ):
+    async with TestServer(upstream) as service, running_web() as address:
         page = browser_page
-        await connect(page, str(host.make_url("/")))
+        await connect(page, address, str(service.make_url("/")).rstrip("/"))
         await page.get_by_label("Runtime", exact=True).select_option(label="main")
         await page.get_by_label("Saved Session", exact=True).select_option(label="s1")
 

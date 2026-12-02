@@ -104,11 +104,6 @@ async def network_hosts():
             ["serve"],
             "Set DURA_AGENT_TOKEN to a random secret of at least 32 characters",
         ),
-        (
-            "duraagent.clients.web",
-            ["--service-url", "file:///invalid"],
-            "--service-url must be an HTTP(S) origin without credentials or a path",
-        ),
     ],
 )
 def test_command_errors_remain_on_stderr_without_logging_configuration(module, arguments, message):

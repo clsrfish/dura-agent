@@ -84,7 +84,7 @@ For focused `-k`/`-m` selections, prefer the relevant project directly.
 per kind/owner. Pytest clears these directories when used; choose a dedicated
 disposable location. Browser requirements, the installed Chrome override and
 screenshot artifacts are described in the
-[Web README](../packages/duraagent-clients-web/README.md#local-host-and-tests).
+[Web README](../packages/duraagent-clients-web/README.md#browser-system-tests).
 Tests use deterministic providers and loopback collectors, not live models or login.
 
 ## Behavioral contracts and fixtures

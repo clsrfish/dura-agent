@@ -138,6 +138,7 @@ export interface WriteRequestDescriptor {
 }
 
 export interface WriteAttempt {
+  readonly serviceUrl: string;
   readonly request: WriteRequestDescriptor;
   state: AttemptState;
   uncertain: boolean;

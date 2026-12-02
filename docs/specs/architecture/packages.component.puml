@@ -14,7 +14,7 @@ package "Service\nduraagent.services" as Service <<duraagent-services>> {
   component "Infrastructure adapter\nstorage.sqlite" as Adapter
 }
 component "Client\nduraagent.clients.cli" as CLI <<duraagent-clients-cli>>
-component "Client\nduraagent.clients.web" as Web <<duraagent-clients-web>>
+component "Client\nWeb SPA (Vite + React + TypeScript)" as Web <<duraagent-clients-web>>
 package "Concrete extension" {
   component "Builtin extension\ninquiry / tool approval / skills / optional telemetry" as Builtin <<duraagent-harness-extensions-builtin>>
   component "Concrete extension\nGitHub Copilot provider / login" as Copilot <<duraagent-harness-extensions-github-copilot>>
@@ -33,12 +33,12 @@ Builtin --> Harness : ordinary tools, derivation and observation contracts\nowns
 ' @contract-end
 
 note bottom of Web
-  Loopback aiohttp host, bundled HTML/CSS/JavaScript.
-  dura-agent-web selects one fixed upstream Service.
-  Discovery, Session/history reads, creation and explicit inputs.
+  Pure frontend SPA (Vite + React + TypeScript), built into dist/.
+  Connects directly to Service public HTTP and WebSocket endpoints
+  using explicit CORS allowlisting and in-memory Bearer auth.
 end note
 legend bottom
-  Stereotypes identify the seven published distributions; the uv root is development-only.
+  Stereotypes identify the published Python distributions plus the standalone Web SPA; the uv root is development-only.
   Shared namespace parents use PEP 420; distributions own disjoint files.
   Harness and protocol do not install the host, clients or concrete extensions.
   SQLite and GitHub Copilot are current adapter choices, not core architecture requirements.
