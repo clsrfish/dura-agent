@@ -129,8 +129,6 @@ def test_create_send_and_idempotent_resume_use_fixed_choices(invoke, store, prov
         "demo",
         "--model",
         MODEL,
-        "--system-prompt",
-        "Be brief",
         "--reasoning-effort",
         "low",
     )
@@ -156,7 +154,7 @@ def test_create_send_and_idempotent_resume_use_fixed_choices(invoke, store, prov
     assert invoke("session", "resume", "demo", "--event-id", "resume-1")[0] == 0
     assert restored(store).history == original
     assert len(requests) == 1
-    assert requests[0].system_prompt == "Be brief"
+    assert requests[0].system_prompt == ""
     assert requests[0].model == ModelSettings(name=MODEL, reasoning_effort="low")
     code, history, _ = invoke("session", "history", "demo")
     assert code == 0 and len(history) == len(original)

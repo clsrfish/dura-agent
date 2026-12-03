@@ -236,7 +236,6 @@ const ALLOWED_OVERRIDE_FIELDS = [
   "tools",
   "max_operations_per_run",
   "context_window_tokens",
-  "system_prompt",
   "reasoning_effort",
   "metadata",
 ] as const;

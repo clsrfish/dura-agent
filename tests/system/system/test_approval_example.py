@@ -76,8 +76,6 @@ def create(command):
         "approval",
         "--model",
         "github-copilot/openai/gpt-4.1",
-        "--system-prompt",
-        "Use add once, then report its result or denial.",
     )
 
 

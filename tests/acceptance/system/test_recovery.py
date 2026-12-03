@@ -850,7 +850,6 @@ async def test_installed_browser_and_cli_recover_durable_approval_across_process
         await expect(page.locator("#create-panel")).to_be_visible()
         await page.get_by_label("New Session ID", exact=True).fill("delivery")
         await page.get_by_label("Model", exact=True).select_option(label=model)
-        await page.get_by_label("System prompt", exact=True).fill("Use deterministic test tools.")
         await page.get_by_role("button", name="Create Session", exact=True).click()
         await expect(page.locator("#create-status")).to_have_text("Session created.")
         await page.get_by_label("User message", exact=True).fill("Record, then request approval.")

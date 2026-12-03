@@ -44,7 +44,6 @@ class SessionInput(TypedDict):
 
 
 class SessionOverrides(TypedDict, total=False):
-    system_prompt: str
     reasoning_effort: str | None
     context_window_tokens: int | None
     max_operations_per_run: int

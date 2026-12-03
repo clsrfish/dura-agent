@@ -77,8 +77,6 @@ def _summary(
                 "github-copilot/openai/model",
                 "--title",
                 "Research",
-                "--mode",
-                "background",
                 "--metadata",
                 '{"tag":"v1","title":"old"}',
             ],
@@ -86,7 +84,7 @@ def _summary(
             {
                 "session_id": "explicit-id",
                 "model": "github-copilot/openai/model",
-                "metadata": {"tag": "v1", "title": "Research", "mode": "background"},
+                "metadata": {"tag": "v1", "title": "Research"},
             },
         ),
         (
@@ -222,6 +220,19 @@ async def test_session_update_requires_at_least_one_metadata_field():
 def test_session_update_rejects_mode_flag():
     with pytest.raises(SystemExit) as caught:
         cli.parser().parse_args(["session", "update", "s1", "--mode", "background"])
+    assert caught.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--mode", "background"],
+        ["--system-prompt", "override"],
+    ],
+)
+def test_session_create_rejects_mode_and_system_prompt_flags(extra):
+    with pytest.raises(SystemExit) as caught:
+        cli.parser().parse_args(["session", "create", "--model", "m/v/x", *extra])
     assert caught.value.code == 2
 
 

@@ -77,7 +77,6 @@ _REQUEST_SCHEMAS = {
         {
             "session_id": _TEXT,
             "model": _TEXT,
-            "system_prompt": _TEXT,
             "reasoning_effort": _NULLABLE_TEXT,
             "context_window_tokens": {"type": ["integer", "null"], "minimum": 1},
             "max_operations_per_run": {"type": "integer", "minimum": 1},

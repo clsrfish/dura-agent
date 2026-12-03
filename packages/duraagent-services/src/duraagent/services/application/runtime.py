@@ -162,7 +162,7 @@ class RuntimeEndpoint:
                 **{
                     key: value
                     for key, value in overrides.items()
-                    if key in {"system_prompt", "max_operations_per_run", "tools"}
+                    if key in {"max_operations_per_run", "tools"}
                 },
             )
         await self._runtime.create_session(

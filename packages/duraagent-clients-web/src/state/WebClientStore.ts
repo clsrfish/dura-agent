@@ -250,9 +250,7 @@ export class WebClientStore {
       state = {
         session_id: "",
         title: "",
-        mode: "foreground",
         model: null,
-        system_prompt: null,
         reasoning_effort: null,
         configuration: "",
         models: [],
@@ -780,7 +778,7 @@ export class WebClientStore {
   }
 
   setCreationField(
-    field: "session_id" | "title" | "system_prompt" | "reasoning_effort" | "configuration",
+    field: "session_id" | "title" | "reasoning_effort" | "configuration",
     value: string,
   ): void {
     if (this.runtimeId === null) return;
@@ -821,14 +819,6 @@ export class WebClientStore {
     this.emit();
   }
 
-  setCreationMode(mode: "foreground" | "background"): void {
-    if (this.runtimeId === null) return;
-    const state = this.creationState(this.runtimeId);
-    state.mode = mode;
-    this.createValidationErrors.delete(this.runtimeKey(this.runtimeId));
-    this.emit();
-  }
-
   submitCreation(): void {
     if (!this.token || this.runtimeId === null) return;
     const state = this.creationState(this.runtimeId);
@@ -850,22 +840,18 @@ export class WebClientStore {
         session_id: state.session_id,
         model: state.model,
       };
-      if (state.title.trim() || state.mode === "background") {
+      if (state.title.trim()) {
         if (Object.hasOwn(overrides.value, "metadata")) {
-          throw new Error("Set metadata/title/mode in only one input");
+          throw new Error("Set metadata/title in only one input");
         }
-        const meta: Record<string, string> = {};
-        if (state.title.trim()) meta.title = state.title.trim();
-        if (state.mode === "background") meta.mode = "background";
-        payload.metadata = meta;
+        payload.metadata = { title: state.title.trim() };
       }
-      for (const field of ["system_prompt", "reasoning_effort"] as const) {
-        if (state[field] === null) continue;
-        if (Object.hasOwn(overrides.value, field)) {
-          throw new Error(`Set ${field} in only one input`);
+      if (state.reasoning_effort !== null) {
+        if (Object.hasOwn(overrides.value, "reasoning_effort")) {
+          throw new Error("Set reasoning_effort in only one input");
         }
-        payload[field] =
-          field === "reasoning_effort" && state[field] === "null" ? null : state[field];
+        payload.reasoning_effort =
+          state.reasoning_effort === "null" ? null : state.reasoning_effort;
       }
       const fields = JSON.stringify(payload);
       // Preserve validated numeric tokens such as 1.0 instead of serializing JS numbers.

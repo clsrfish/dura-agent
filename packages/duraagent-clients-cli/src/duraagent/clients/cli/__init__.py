@@ -142,7 +142,7 @@ def parser() -> argparse.ArgumentParser:
     )
 
     session_create = session_actions.add_parser(
-        "create", help="Create a Session with fixed model choices"
+        "create", help="Create a Session with fixed model choices", allow_abbrev=False
     )
     session_create.add_argument(
         "--session-id",
@@ -157,13 +157,6 @@ def parser() -> argparse.ArgumentParser:
         type=_nonblank("Title"),
         help="Optional human-readable title stored in metadata.title",
     )
-    session_create.add_argument(
-        "--mode",
-        default=argparse.SUPPRESS,
-        choices=("foreground", "background"),
-        help="Optional mode stored in metadata.mode",
-    )
-    session_create.add_argument("--system-prompt", default=argparse.SUPPRESS)
     session_create.add_argument(
         "--reasoning-effort",
         default=argparse.SUPPRESS,
@@ -300,14 +293,11 @@ def _print(value: object) -> None:
 def _merge_metadata(args: argparse.Namespace) -> dict[str, Json] | None:
     has_metadata = hasattr(args, "metadata")
     has_title = hasattr(args, "title")
-    has_mode = hasattr(args, "mode")
-    if not (has_metadata or has_title or has_mode):
+    if not (has_metadata or has_title):
         return None
     merged: dict[str, Json] = dict(args.metadata) if has_metadata else {}
     if has_title:
         merged["title"] = args.title
-    if has_mode:
-        merged["mode"] = args.mode
     return merged
 
 
@@ -377,7 +367,6 @@ async def execute(args: argparse.Namespace, connection: Connection) -> int:
             overrides: dict[str, object] = {
                 key: getattr(args, key)
                 for key in (
-                    "system_prompt",
                     "reasoning_effort",
                     "context_window_tokens",
                     "max_operations_per_run",

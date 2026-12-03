@@ -57,7 +57,7 @@ async def test_concurrent_client_creation_has_one_winner(
                 endpoint.create(
                     session_id="same",
                     model=f"github-copilot/openai/model-{0 if same_choices else index}",
-                    system_prompt=f"instructions-{0 if same_choices else index}",
+                    reasoning_effort=f"effort-{0 if same_choices else index}",
                 )
                 for index, endpoint in enumerate(endpoints)
             ),
@@ -71,7 +71,7 @@ async def test_concurrent_client_creation_has_one_winner(
     winner = results.index(succeeded[0])
     choice = 0 if same_choices else winner
     assert succeeded[0]["config"]["model"]["name"] == f"github-copilot/openai/model-{choice}"
-    assert succeeded[0]["config"]["system_prompt"] == f"instructions-{choice}"
+    assert succeeded[0]["config"]["model"]["reasoning_effort"] == f"effort-{choice}"
     history = await store.read_history(session_id="same")
     assert len(history) == 1 and isinstance(history[0].event, SessionCreatedEvent)
     restored = await runtimes[winner].restore(session_id="same")

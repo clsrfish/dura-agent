@@ -73,6 +73,7 @@ async def test_missing_session_has_one_protocol_code_on_every_operation(core, me
     ("method", "arguments"),
     [
         ("create", {"model": ""}),
+        ("create", {"model": "mock/vendor/model", "system_prompt": "override"}),
         ("create", {"model": "mock/vendor/model", "system_prompt": 7}),
         ("create", {"model": "mock/vendor/model", "metadata": ["not-an-object"]}),
         ("create", {"model": "mock/vendor/model", "metadata": {"bad": float("nan")}}),

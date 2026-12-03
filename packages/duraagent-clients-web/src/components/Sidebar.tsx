@@ -14,7 +14,6 @@ import {
   getSessionTitle,
   getSubagentMeta,
   groupSidebarSessions,
-  type SessionMode,
   type SessionTreeNode,
 } from "../state/sessionTree";
 import type { WebClientStore, WebClientViewState } from "../state/WebClientStore";
@@ -387,42 +386,6 @@ export function Sidebar({
                         onChange={(e) => store.setCreationField("title", e.target.value)}
                         placeholder="Saved into metadata.title"
                         className="h-7 w-full rounded-md border border-neutral-200 bg-neutral-50 px-2 text-xs text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-400 focus:bg-white focus:outline-none disabled:opacity-50"
-                      />
-                    </div>
-
-                    <div className="space-y-1">
-                      <label
-                        htmlFor="session-mode"
-                        className="block text-[11px] font-medium text-neutral-700"
-                      >
-                        Mode
-                      </label>
-                      <select
-                        id="session-mode"
-                        disabled={createLocked}
-                        value={creation?.mode ?? "foreground"}
-                        onChange={(e) => store.setCreationMode(e.target.value as SessionMode)}
-                        className="h-7 w-full rounded-md border border-neutral-200 bg-neutral-50 px-2 text-xs text-neutral-900 focus:border-neutral-400 focus:bg-white focus:outline-none disabled:opacity-50"
-                      >
-                        <option value="foreground">Foreground</option>
-                        <option value="background">Background</option>
-                      </select>
-                    </div>
-
-                    <div className="space-y-1">
-                      <label
-                        htmlFor="system-prompt"
-                        className="block text-[11px] font-medium text-neutral-700"
-                      >
-                        System prompt
-                      </label>
-                      <textarea
-                        id="system-prompt"
-                        rows={2}
-                        disabled={createLocked}
-                        value={creation?.system_prompt ?? ""}
-                        onChange={(e) => store.setCreationField("system_prompt", e.target.value)}
-                        className="w-full rounded-md border border-neutral-200 bg-neutral-50 px-2 py-1 text-xs text-neutral-900 focus:border-neutral-400 focus:bg-white focus:outline-none disabled:opacity-50"
                       />
                     </div>
 

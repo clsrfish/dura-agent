@@ -367,7 +367,6 @@ async def fill_creation(page, identity="new"):
     await open_creation_options(page)
     await page.get_by_label("New Session ID", exact=True).fill(identity)
     await page.get_by_label("Model", exact=True).select_option(label=MODEL.name)
-    await page.get_by_label("System prompt", exact=True).fill("Be deterministic.")
 
 
 @pytest.mark.requirement("MOD-003", "EXT-001", "EXT-003", "WEB-004", "SVC-001")
@@ -465,6 +464,8 @@ async def test_browser_configuration_inherits_globals_and_rejects_invalid_overri
         url = await serve({"main": runtime}, allowed_origins=(address,))
         await choose_runtime(page, address, url)
         await open_creation_options(page)
+        await expect(page.locator("#system-prompt")).to_have_count(0)
+        await expect(page.locator("#session-mode")).to_have_count(0)
         await page.get_by_label("New Session ID", exact=True).fill("inherited")
         await page.get_by_label("Model", exact=True).select_option(label=MODEL.name)
         overrides = page.get_by_label("Configuration overrides (JSON)", exact=True)
@@ -477,6 +478,7 @@ async def test_browser_configuration_inherits_globals_and_rejects_invalid_overri
                 '{"extension_config":{"builtin":{"require_approval":[],"require_approval":[]}}}',
                 "Duplicate configuration field",
             ),
+            ('{"system_prompt":"override"}', "Unknown configuration"),
             ('{"unknown":true}', "Unknown configuration"),
         ):
             await overrides.fill(raw)
@@ -497,8 +499,6 @@ async def test_browser_configuration_inherits_globals_and_rejects_invalid_overri
 
         await open_creation_options(page)
         await page.get_by_label("New Session ID", exact=True).fill("overridden")
-        await page.get_by_label("System prompt", exact=True).fill("temporary")
-        await page.get_by_label("System prompt", exact=True).fill("")
         await page.get_by_label("Reasoning effort (optional)", exact=True).fill("null")
         await overrides.fill(
             json.dumps(
@@ -513,7 +513,7 @@ async def test_browser_configuration_inherits_globals_and_rejects_invalid_overri
         await page.get_by_role("button", name="Create Session", exact=True).click()
         await expect(page.locator("#selected")).to_have_text("overridden")
         explicit = await runtime.restore(session_id="overridden")
-        assert explicit.config.system_prompt == ""
+        assert explicit.config.system_prompt == "global prompt"
         assert explicit.config.model.reasoning_effort is None
         assert explicit.config.model.context_window_tokens is None
         assert explicit.config.max_operations_per_run == 2 and explicit.config.tools == ()
@@ -681,7 +681,7 @@ async def test_browser_creates_with_advertised_model_and_sends_without_double_ad
         snapshot = await runtime.restore(session_id=identity)
         assert snapshot.config.model.name == MODEL.name
         assert snapshot.config.model.reasoning_effort == "test-effort"
-        assert snapshot.config.system_prompt == "Be deterministic."
+        assert snapshot.config.system_prompt == ""
         assert provider.requests == []
         await page.get_by_label("User message", exact=True).fill(UNSAFE)
         try:
@@ -1228,7 +1228,7 @@ async def test_creation_uses_service_value_validation_and_preserves_rejected_fie
         await page.locator("#create").click()
         await expect(page.locator("#create-status")).to_contain_text("invalid_request")
         await expect(page.locator("#new-session")).to_have_value("new")
-        await expect(page.locator("#system-prompt")).to_have_value("Be deterministic.")
+        await expect(page.locator("#reasoning")).to_have_value("   ")
         await page.get_by_role("button", name="Edit creation", exact=True).click()
         await page.get_by_label("Reasoning effort (optional)", exact=True).fill("null")
         await page.locator("#create").click()
