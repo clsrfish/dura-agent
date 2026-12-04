@@ -63,7 +63,7 @@ async def test_desktop_collapsible_sidebar_workspace_and_inspector_drawer(
     await page.set_viewport_size({"width": 1280, "height": 800})
 
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
         sidebar = page.get_by_role("complementary", name="Resource selection")
         toggle_sidebar = page.get_by_role("button", name="Toggle sidebar", exact=True)
@@ -74,7 +74,7 @@ async def test_desktop_collapsible_sidebar_workspace_and_inspector_drawer(
 
         # Select session from sidebar.
         await sidebar.locator('[data-session-item="desktop-session"]').click()
-        await expect(page.locator("#selected")).to_have_text("desktop-session")
+        await expect(page.locator("#selected")).to_have_text("Desktop Session")
         await expect(page.locator("#conversation")).to_contain_text("Desktop workspace reply")
         await _assert_zero_horizontal_overflow(page, "desktop-default")
 
@@ -93,6 +93,7 @@ async def test_desktop_collapsible_sidebar_workspace_and_inspector_drawer(
         await expect(inspector).to_be_hidden()
         await page.get_by_role("button", name="Toggle protocol inspector", exact=True).click()
         await expect(inspector).to_be_visible()
+        await page.get_by_role("tab", name="Snapshot", exact=True).click()
         await expect(page.locator("#snapshot")).to_contain_text('"session_id": "desktop-session"')
         await _assert_zero_horizontal_overflow(page, "desktop-inspector-open")
 
@@ -132,10 +133,9 @@ async def test_mobile_drawer_navigation_pinned_composer_and_zero_overflow(
     await page.set_viewport_size({"width": 390, "height": 844})
 
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await connect(page, address, url)
-        await expect(page.get_by_role("status")).to_contain_text("Connected")
-        await page.get_by_label("Runtime", exact=True).select_option(label="main")
+        await expect(page.get_by_role("status")).to_have_attribute("data-state", "ready")
 
         toggle_sidebar = page.get_by_role("button", name="Toggle sidebar", exact=True)
         # Mobile drawer starts closed.
@@ -148,7 +148,7 @@ async def test_mobile_drawer_navigation_pinned_composer_and_zero_overflow(
         await _assert_zero_horizontal_overflow(page, "mobile-drawer-open")
 
         await page.locator('[data-session-item="mobile-session-alpha"]').click()
-        await expect(page.locator("#selected")).to_have_text("mobile-session-alpha")
+        await expect(page.locator("#selected")).to_have_text("Mobile Session Alpha")
         await expect(toggle_sidebar).to_have_attribute("aria-expanded", "false")
         await _assert_zero_horizontal_overflow(page, "mobile-session-selected")
 

@@ -76,18 +76,10 @@ def _nonblank(label: str) -> Callable[[str], str]:
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(prog="dura-agent", description=__doc__)
     root.add_argument("--url", default="http://127.0.0.1:8765")
-    root.add_argument("--runtime", default="main")
     resources = root.add_subparsers(dest="resource", required=True)
 
-    runtime_parser = resources.add_parser("runtime", help="Inspect or watch Runtime activity")
+    runtime_parser = resources.add_parser("runtime", help="Watch Runtime activity")
     runtime_actions = runtime_parser.add_subparsers(dest="action", required=True)
-    runtime_list = runtime_actions.add_parser("list", help="List available Runtimes on the Service")
-    runtime_list.add_argument(
-        "--json",
-        action="store_true",
-        dest="json_output",
-        help="Emit JSON array instead of plain text lines",
-    )
     runtime_watch = runtime_actions.add_parser(
         "watch", help="Stream live Runtime-level Session and sub-agent observations"
     )
@@ -101,7 +93,7 @@ def parser() -> argparse.ArgumentParser:
     model_parser = resources.add_parser("model", help="Query available models")
     model_actions = model_parser.add_subparsers(dest="action", required=True)
     model_list = model_actions.add_parser(
-        "list", help="Query models available from the selected Runtime's provider"
+        "list", help="Query models available from the Service Runtime's provider"
     )
     model_list.add_argument(
         "--json",
@@ -116,7 +108,7 @@ def parser() -> argparse.ArgumentParser:
     session_actions = session_parser.add_subparsers(dest="action", required=True)
 
     session_list = session_actions.add_parser(
-        "list", help="List persisted Sessions in the selected Runtime"
+        "list", help="List persisted Sessions in the Service Runtime"
     )
     session_list.add_argument(
         "--tree",
@@ -306,33 +298,22 @@ async def execute(args: argparse.Namespace, connection: Connection) -> int:
     resource = getattr(args, "resource", None)
     action = getattr(args, "action", None)
 
-    if resource == "runtime":
-        if action == "list":
-            runtimes = await connection.runtimes()
-            if getattr(args, "json_output", False):
-                _print(runtimes)
-            else:
-                for name in runtimes:
-                    print(name)
-            return 0
-        if action == "watch":
-            runtime_events_fn = getattr(connection, "runtime_events", None)
-            if not callable(runtime_events_fn):
-                raise RequestError(
-                    code="invalid_request",
-                    message="Configured connection does not support runtime observation streams",
-                )
-            subscribe_runtime = cast(
-                Callable[[], AbstractAsyncContextManager[AsyncIterator[RuntimeObservationItem]]],
-                runtime_events_fn,
+    if resource == "runtime" and action == "watch":
+        runtime_events_fn = getattr(connection, "runtime_events", None)
+        if not callable(runtime_events_fn):
+            raise RequestError(
+                code="invalid_request",
+                message="Configured connection does not support runtime observation streams",
             )
-            renderer = RuntimeObservationRenderer(
-                json_output=bool(getattr(args, "json_output", False))
-            )
-            async with subscribe_runtime() as stream:
-                async for item in stream:
-                    renderer.handle_observation(item)
-            return 0
+        subscribe_runtime = cast(
+            Callable[[], AbstractAsyncContextManager[AsyncIterator[RuntimeObservationItem]]],
+            runtime_events_fn,
+        )
+        renderer = RuntimeObservationRenderer(json_output=bool(getattr(args, "json_output", False)))
+        async with subscribe_runtime() as stream:
+            async for item in stream:
+                renderer.handle_observation(item)
+        return 0
 
     if resource == "model" and action == "list":
         models = await connection.models()
@@ -479,7 +460,6 @@ async def run(args: argparse.Namespace) -> int:
     try:
         connection = HttpConnection(
             args.url,
-            runtime=args.runtime,
             token=os.environ.get("DURA_AGENT_TOKEN", ""),
         )
         return await execute(args, connection)

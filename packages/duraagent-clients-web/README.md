@@ -11,7 +11,7 @@ Start the [Service](../duraagent-services/README.md#start-the-service) with
 
 ```bash
 dura-agent-service \
-  --runtime "main=$HOME/.local/share/dura-agent/main" \
+  --data-dir "$HOME/.local/share/dura-agent" \
   --allow-origin http://127.0.0.1:5173 \
   --allow-origin http://localhost:5173 \
   --extension duraagent.harness.extensions.github_copilot:register \
@@ -29,7 +29,7 @@ npm run dev
 
 Open **http://localhost:5173** (or **http://127.0.0.1:5173**), confirm the
 **Service URL** (defaults to `http://127.0.0.1:8765`, overridable via
-`VITE_SERVICE_URL`), enter the Service token, connect, and select a Runtime.
+`VITE_SERVICE_URL`), enter the Service token if configured, and connect.
 
 ## Production build
 
@@ -49,9 +49,10 @@ Static assets are emitted to `dist/` and can be served by any static HTTP server
   streaming deltas, collapsible Tool Call rows, inline inquiry and approval
   cards, a slide-over Protocol Inspector, and an IME-safe composer (`Enter` to
   send, `Shift+Enter` for newline, **Resume** after a turn limit).
-- **Agent View**: live parent/child Session tree updated directly over
-  `WS /v1/runtimes/{runtime}/events`, showing execution states (`running`,
-  `waiting`, `idle`) and direct drill-down into any Session.
+- **Agent View**: session-scoped live parent/child tree toggled from the active
+  Session header and updated directly over `WS /v1/events`, showing execution
+  states (`running`, `waiting`, `idle`) and direct drill-down into any Session
+  in that tree.
 - **Foreground Sessions & Headless Background Subagents**: each Session's mode
   (`foreground` or `background`) is fixed at creation time. Foreground Sessions
   provide the interactive chat UI, while background subagents run as headless

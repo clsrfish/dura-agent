@@ -1764,13 +1764,11 @@ not production contracts. Concrete store selection belongs to
 | duraagent.harness.domain.UserInputEvent | User-provided conversation Event | harness/domain/records.class:events |
 | duraagent.harness.domain.ResumeRequestedEvent | Input event requesting a new processing turn without adding a prompt | harness/runtime/session-activation.sequence:limit |
 | duraagent.harness.domain.TurnLimitReachedEvent | Persisted user-facing notification of an exhausted turn, never a self-activation input | harness/runtime/session-activation.sequence:limit |
-| duraagent.harness.domain.ModelReportedEvent | Input event carrying a model report, not a Final result | harness/runtime/session-activation.sequence:admission |
-| duraagent.harness.domain.ToolReportedEvent | Input event carrying a Tool response, not a Final result | harness/runtime/session-activation.sequence:admission |
 | duraagent.harness.domain.ExternalInputEvent | Source-named external notification admitted through the owning Session's Agent Inbox | harness/runtime/session-activation.sequence:admission |
 | duraagent.harness.domain.ModelCallRequestEvent | Model variant of Call request | harness/domain/records.class:request |
 | duraagent.harness.domain.ToolCallRequestEvent | Tool variant of Call request, preserving its sole source relationship in origin | harness/domain/records.class:request |
 | duraagent.harness.domain.ModelToolCall | Model-supplied tool call ID, name and arguments, scoped to its response | harness/domain/records.class:proposal |
-| duraagent.harness.domain.ToolResponse | Tool-report payload requiring validation; arrival is a ToolReportedEvent | harness/domain/records.class:start |
+| duraagent.harness.domain.ToolResponse | Tool-report payload validated and staged by Runtime storage prior to finalization | harness/domain/records.class:start |
 | duraagent.harness.domain.ModelResultEvent | Definitive model variant of Final result | harness/domain/records.class:final |
 | duraagent.harness.domain.ToolResultEvent | Definitive tool variant of Final result, referencing its accepted Call | harness/domain/records.class:final |
 | duraagent.harness.domain.ContributedEvent | Descriptive extension-owned Event, not a lifecycle command | harness/extensions/contracts.class:interception |
@@ -1845,6 +1843,8 @@ not production contracts. Concrete store selection belongs to
 | duraagent.harness.extensions.builtin.register | Register builtin's typed factory and return its trusted declaration | extensions/builtin/tool-approval.sequence:approval |
 | duraagent.harness.codec.encode_event | Serialize a proposed or accepted record without a storage envelope | harness/domain/records.class:events |
 | duraagent.harness.codec.decode_event | Validate and reconstruct the serialized record | harness/domain/records.class:events |
+| duraagent.harness.codec.encode_report | Serialize a staged model or tool report payload without a storage envelope | harness/domain/records.class:admission |
+| duraagent.harness.codec.decode_report | Validate and reconstruct a serialized staged report payload | harness/domain/records.class:admission |
 | duraagent.harness.testing.MockModelProvider | Scripted provider exercising the real execution path | harness/execution/call-execution.activity:report |
 | duraagent.harness.testing.MOCK_MODEL | Explicit canonical model choice for scripted execution scenarios | harness/execution/contracts.class:catalog |
 | duraagent.services.testing.create_store | Select the real persistence adapter outside the Harness for its contract suite | harness/execution/call-execution.activity:after |
@@ -1861,9 +1861,8 @@ not production contracts. Concrete store selection belongs to
 
 Event types end in `Event`; their encoding uses version `1`, `session_id` and
 `event_id`, with `call_id` on Call records. Unsupported encodings are rejected.
-`ModelReportedEvent(report=...)` and `ToolReportedEvent(report=...)` carry
-wire-neutral reports; `ExternalInputEvent(source, name, value)` carries a named
-finite-JSON observation. Resume and turn-limit records follow RUN-006. Fresh
+`ExternalInputEvent(source, name, value)` carries a named finite-JSON
+observation. Resume and turn-limit records follow RUN-006. Fresh
 identities may be allocated when omitted; their generation format is unspecified.
 
 | API | Observation or transition |
@@ -2037,14 +2036,14 @@ fails or subscribers are slow or absent.
 
 ### SVC-001 — REST resources preserve Harness semantics
 
-`GET /v1/runtimes/{runtime}/models` returns `ModelResource[]` for the selected
-Runtime's globally configured provider contributions. Each resource contains `name`, `provider_id`, `provider_type`,
+`GET /v1/models` returns `ModelResource[]` for the Service Runtime's
+globally configured provider contributions. Each resource contains `name`, `provider_id`, `provider_type`,
 `vendor` and `model_id`, following MOD-003. It requires no Session and performs no
 Session admission or execution. Discovery failures use the request-handler failure
 boundary, not a successful empty list. Resources contain identity data, not picker
 selection, presentation order, a recommended model or client interaction policy.
 
-All Session paths below start with `/v1/runtimes/{runtime}/sessions`. Path identifiers are
+All Session paths below start with `/v1/sessions`. Path identifiers are
 URL-encoded strings. POST bodies MUST be finite JSON objects with the declared
 fields; unknown fields, duplicate keys and wrong types are rejected before Harness
 admission. Collection discovery returns `SessionIdentity[]`; creation and inspection
@@ -2082,7 +2081,7 @@ model invocation, tool execution or idle boundary.
 | `POST /{session_id}/calls/{call_id}/receipts` | `outcome`, `result` | 200, InputReceipt for an ordinary Tool response |
 
 Expected rejections use `{"error":{"code":...,"message":...}}`: invalid request
-400, missing Runtime/Session 404, and state/binding/execution conflicts 409.
+400, missing Session 404, and state/binding/execution conflicts 409.
 Authentication uses 401. HTTP 200 MUST NOT imply a successful Final result.
 Recovery diagnostics are execution-layer information, not a fourth Call status.
 An `input_id` retries the same admission without replacing its first payload.
@@ -2108,21 +2107,22 @@ a new prompt or any other new Input event also resumes the Session.
 
 ### SVC-002 — Explicit routing and shared host ownership
 
-`GET /v1/runtimes` lists the host's configured names. A request addresses a Service,
-a Runtime name and a Session identity; Session identity alone is not sufficient.
+Each Service address hosts a single initialized Runtime. A request addresses a
+Service URL and a Session identity; Session identity alone is not sufficient
+across independent Services.
 Several clients MUST be able to inspect/use the same initialized Runtime, while
-one client may select different Runtime names or different Service URLs.
+one client may connect to different Service URLs.
 Multiple clients may concurrently subscribe to and operate on the same Session.
 The Session belongs to the host, not to a connection; each client owns its local
 read model and synchronization progress, not an independent execution of that Session.
-The Service composition root initializes Harness instances, not individual requests.
-Clients closing their HTTP sessions or subscriptions MUST NOT stop shared Harness
-instances. Store selection is host configuration; deliberately sharing storage
+The Service composition root initializes the Harness Runtime, not individual requests.
+Clients closing their HTTP sessions or subscriptions MUST NOT stop the shared Harness
+instance. Store selection is host configuration; deliberately sharing storage
 also shares its Session namespace and execution authority.
 
 ### SVC-003 — Live Events and client-owned synchronization
 
-`GET /v1/runtimes/{runtime}/sessions/{session_id}/events` upgrades to a
+`GET /v1/sessions/{session_id}/events` upgrades to a
 read-only subscription. The client first sends
 `{"type":"authenticate","token":"..."}`; authentication precedes target lookup.
 Subscription query parameters are rejected. The server reads the current committed
@@ -2195,8 +2195,8 @@ policy; the baseline does not claim to implement them.
 
 ### SVC-006 — Persisted Session identity discovery
 
-`GET /v1/runtimes/{runtime}/sessions` returns every Session identity persisted in
-the selected Runtime's store as `SessionIdentity[]`. Each item contains exactly
+`GET /v1/sessions` returns every Session identity persisted in
+the Service Runtime's store as `SessionIdentity[]`. Each item contains exactly
 `session_id: str`; an empty store returns `[]`. IDs appear once, in ascending,
 case-sensitive lexical (Unicode code point) order, without locale collation or
 normalization. A successful creation is visible to subsequent queries.
@@ -2213,13 +2213,13 @@ independent of this read. Different stores have separate directories; Runtimes
 deliberately sharing one store see the same persisted identities.
 
 The operation uses the existing authentication-before-lookup and error boundary:
-401 for absent/invalid authority, 404 `runtime_not_found` for an unknown Runtime,
-and logged HTTP 500 `internal_error` for unexpected storage failures. Failures MUST
-NOT be converted to an empty directory. The response has no state summary, title,
-pagination, search, archive/delete semantics or client presentation policy.
+401 for absent/invalid authority, and logged HTTP 500 `internal_error` for
+unexpected storage failures. Failures MUST NOT be converted to an empty directory.
+The response has no state summary, title, pagination, search, archive/delete
+semantics or client presentation policy.
 
 Client `Connection.sessions()` and `HttpConnection.sessions()` return the same
-identity list. `dura-agent --runtime NAME sessions` prints this JSON array on stdout
+identity list. `dura-agent session list --json` prints this JSON array on stdout
 and exits 0 on success; request, transport and response-validation failures use
 stderr and exit 1 without success output. The CLI needs no Harness or local store.
 
@@ -2234,9 +2234,9 @@ assets into `dist/`. The browser connects directly to a configurable HTTP(S)
 Service URL (default `http://127.0.0.1:8765`, overridable via `VITE_SERVICE_URL`
 or the connection bar). The Service MUST NOT import, mount or install this client.
 
-The browser MUST let a user connect with an existing Service token, discover and
-select a Runtime, discover its saved Sessions, and inspect a selected
-`SessionResource` plus ordered `HistoryItem[]`. Refresh reloads discovery and
+The browser MUST let a user connect with an existing Service token, discover its
+saved Sessions, and inspect a selected `SessionResource` plus ordered `HistoryItem[]`.
+Refresh reloads discovery and
 selected resources; disconnect clears local connection and presentation state.
 The directory may be empty. History MUST retain every received event, including
 unrecognized types, with position, recorded time, available type/identity and
@@ -2249,17 +2249,16 @@ announced loading/error state and a narrow-screen layout MUST support basic acce
 
 The browser connects directly to the user-configured HTTP(S) Service origin
 (credentials, paths, query and fragments are rejected from the base URL) using
-the Service's public REST and WebSocket endpoints: GET `/v1/runtimes`,
-`/v1/runtimes/{runtime}/models`, `/v1/runtimes/{runtime}/sessions`,
-`/v1/runtimes/{runtime}/sessions/{session}` and
-`/v1/runtimes/{runtime}/sessions/{session}/history`; POST
-`/v1/runtimes/{runtime}/sessions` (create),
-`/v1/runtimes/{runtime}/sessions/{session}/messages` (send),
-`/v1/runtimes/{runtime}/sessions/{session}/continuations` (resume) and
-`/v1/runtimes/{runtime}/sessions/{session}/calls/{call}/receipts` (answer);
-and WebSocket `/v1/runtimes/{runtime}/events` and
-`/v1/runtimes/{runtime}/sessions/{session}/events` (`ws://` for `http://`,
-`wss://` for `https://`). Runtime, Session and Call identities MUST be
+the Service's public REST and WebSocket endpoints: GET `/v1/models`,
+`/v1/sessions`, `/v1/sessions/{session}` and
+`/v1/sessions/{session}/history`; POST
+`/v1/sessions` (create),
+`/v1/sessions/{session}/messages` (send),
+`/v1/sessions/{session}/continuations` (resume) and
+`/v1/sessions/{session}/calls/{call}/receipts` (answer);
+and WebSocket `/v1/events` and
+`/v1/sessions/{session}/events` (`ws://` for `http://`,
+`wss://` for `https://`). Session and Call identities MUST be
 individually percent-encoded per path component (preserving slash, Unicode,
 percent and embedded dot characters; note that browser WHATWG URL parsing
 normalizes bare `.` and `..` path segments). Call receipts accept exactly

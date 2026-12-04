@@ -328,7 +328,7 @@ async def application(location, effects, *, allowed_origins=()):
     )
     await runtime.initialize()
     return create_app(
-        {"main": runtime},
+        runtime,
         token=os.environ["DURA_AGENT_TOKEN"],
         allowed_origins=allowed_origins,
     )

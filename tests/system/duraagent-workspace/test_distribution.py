@@ -245,7 +245,7 @@ from importlib.util import find_spec
 from duraagent.clients.cli import parser
 from duraagent.clients.cli.transport import HttpConnection
 assert parser().parse_args(["session", "status", "demo"]).session == "demo"
-args = parser().parse_args(["--runtime", "research", "session", "list"])
+args = parser().parse_args(["session", "list"])
 assert (args.resource, args.action) == ("session", "list")
 assert callable(HttpConnection.sessions)
 assert find_spec("duraagent.harness") is None

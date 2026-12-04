@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from dataclasses import dataclass, field
+import re
 from unittest.mock import AsyncMock
 
 import pytest
@@ -10,8 +10,13 @@ from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
 from playwright.async_api import expect
 
-from duraagent.harness.domain import ModelSettings, ModelToolCall, SessionChoices
-from duraagent.harness.extensions.api import Extension, ExtensionRegistry, ExtensionSpec
+from duraagent.harness.domain import (
+    ModelSettings,
+    ModelToolCall,
+    SessionChoices,
+    TurnLimitReachedEvent,
+)
+from duraagent.harness.extensions.api import ExtensionRegistry, ExtensionSpec
 from duraagent.harness.extensions.builtin import register as register_builtin
 from duraagent.harness.runtime import ModelDescriptor, ModelResponse, create_runtime
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
@@ -22,8 +27,13 @@ from tests._support.browser import (
     connect,
     cors_headers,
     cors_middleware,
+    disconnect,
+    open_debug_tab,
+    refresh,
     running_web,
     screenshot,
+    select_model,
+    select_session,
     wait_for_event,
 )
 from tests._support.browser import browser_page as browser_page
@@ -31,10 +41,29 @@ from tests._support.browser import browser_page as browser_page
 
 def _write_pattern(operation: str) -> str:
     return {
-        "create": "**/v1/runtimes/*/sessions",
-        "send": "**/v1/runtimes/*/sessions/*/messages",
-        "resume": "**/v1/runtimes/*/sessions/*/continuations",
+        "create": "**/v1/sessions",
+        "send": "**/v1/sessions/*/messages",
+        "resume": "**/v1/sessions/*/continuations",
     }[operation]
+
+
+async def _pause_at_turn_limit(store, session_id: str) -> None:
+    assert await store.acquire_run(session_id=session_id, owner="test-turn-limit", lease_seconds=30)
+    try:
+        history = await store.read_history(session_id=session_id)
+        await store.append(
+            session_id=session_id,
+            owner="test-turn-limit",
+            lease_seconds=30,
+            expected_next_index=len(history),
+            events=(
+                TurnLimitReachedEvent(
+                    session_id=session_id, turn_id="turn-limit", limit=1, operations=1
+                ),
+            ),
+        )
+    finally:
+        await store.release_run(session_id=session_id, owner="test-turn-limit")
 
 
 pytestmark = pytest.mark.contract
@@ -62,14 +91,17 @@ async def test_real_browser_reads_saved_sessions_history_and_clears_authority(
     requests = []
     page.on("request", lambda request: requests.append(request))
     async with running_web() as address:
-        url = await serve({"a/研究": runtime, "empty": empty}, allowed_origins=(address,))
-        await connect(page, address, url)
-        await expect(page.get_by_role("status")).to_contain_text("Connected")
-        await expect(page.get_by_label("Service token", exact=True)).to_have_value("")
-        await page.get_by_label("Runtime", exact=True).select_option(label="empty")
+        empty_url = await serve(empty, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
+        await connect(page, address, empty_url)
         await expect(page.get_by_role("status")).to_contain_text("No saved Sessions")
-        await page.get_by_label("Runtime", exact=True).select_option(label="a/研究")
-        await page.get_by_label("Saved Session", exact=True).select_option(label=identity)
+        await expect(page.get_by_label("Service token", exact=True)).to_have_count(0)
+        await disconnect(page)
+        await connect(page, address, url)
+        await expect(page.get_by_role("status")).to_have_attribute(
+            "data-state", re.compile(r"^(ready|empty)$")
+        )
+        await select_session(page, identity)
         await expect(page.locator("#selected")).to_have_text(identity)
         await expect(page.locator("#snapshot")).to_contain_text(UNSAFE.replace('"', '\\"'))
         assert await page.locator("#history li").count() == len(before.history)
@@ -78,8 +110,10 @@ async def test_real_browser_reads_saved_sessions_history_and_clears_authority(
         assert "SessionCreatedEvent" in positions[0]
         assert before.history[0].event.event_id in positions[0]
         assert any("ModelResultEvent" in value for value in positions)
+        await open_debug_tab(page, "Events")
         await page.locator("#history summary").first.click()
         await expect(page.locator("#history pre").first).to_be_visible()
+        await page.get_by_role("button", name="Close inspector", exact=True).click()
         assert await page.evaluate("window.historyExecuted") is None
         assert await page.locator("#content img, #content script").count() == 0
         await screenshot(page, "web-desktop.png")
@@ -87,10 +121,10 @@ async def test_real_browser_reads_saved_sessions_history_and_clears_authority(
         assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         await screenshot(page, "web-mobile.png")
         await runtime.create_session(session_id="newly-created")
-        await page.get_by_role("button", name="Refresh", exact=True).click()
+        await refresh(page)
         await expect(page.locator("#selected")).to_have_text(identity)
-        await expect(page.locator("#session option")).to_have_count(4)
-        await page.get_by_label("Saved Session", exact=True).select_option(label="a..b")
+        await expect(page.locator("[data-session-item]")).to_have_count(3)
+        await select_session(page, "a..b")
         await expect(page.locator("#selected")).to_have_text("a..b")
         assert await page.evaluate("localStorage.length + sessionStorage.length") == 0
         assert await page.context.cookies() == []
@@ -103,11 +137,13 @@ async def test_real_browser_reads_saved_sessions_history_and_clears_authority(
         await expect(page.get_by_role("status")).to_contain_text("Disconnected")
         await expect(page.locator("#snapshot")).to_be_empty()
         await connect(page, address, url)
-        await expect(page.get_by_role("status")).to_contain_text("Connected")
-        await page.get_by_role("button", name="Disconnect", exact=True).click()
+        await expect(page.get_by_role("status")).to_have_attribute(
+            "data-state", re.compile(r"^(ready|empty)$")
+        )
+        await disconnect(page)
         await expect(page.get_by_role("status")).to_contain_text("Token and displayed data cleared")
         await expect(page.get_by_label("Service token", exact=True)).to_be_enabled()
-        await expect(page.locator("#runtime")).to_be_disabled()
+        await expect(page.locator("#quick-new-session")).to_have_count(0)
 
 
 @pytest.mark.requirement("WEB-002", "WEB-003")
@@ -119,15 +155,17 @@ async def test_browser_reports_auth_storage_failures_and_unavailable_service(
     runtime, store = await make_runtime(MockModelProvider([]))
     page = browser_page
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await connect(page, address, url, token="wrong")
         await expect(page.get_by_role("status")).to_have_attribute("data-state", "unauthorized")
         await expect(page.locator("#token")).to_be_enabled()
         await expect(page.locator("#token")).to_have_value("")
         await connect(page, address, url)
-        await expect(page.get_by_role("status")).to_contain_text("Connected")
+        await expect(page.get_by_role("status")).to_have_attribute(
+            "data-state", re.compile(r"^(ready|empty)$")
+        )
         monkeypatch.setattr(store, "read_snapshots", AsyncMock(side_effect=OSError("test failure")))
-        await page.get_by_label("Runtime", exact=True).select_option(label="main")
+        await refresh(page)
         await expect(page.get_by_role("status")).to_have_attribute("data-state", "unavailable")
         await expect(page.get_by_role("status")).to_contain_text("Internal service failure")
         assert "test failure" not in await page.locator("body").inner_text()
@@ -153,10 +191,10 @@ async def test_browser_validates_responses_and_keeps_unrecognized_facts_visible(
     """Given unusual data, when read, then reject invalid envelopes but retain unknown facts."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     await runtime.create_session(session_id="saved")
-    real_url = await serve({"main": runtime})
+    real_url = await serve(runtime)
     async with (
         ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as http,
-        http.get(real_url + "/v1/runtimes/main/sessions/saved") as response,
+        http.get(real_url + "/v1/sessions/saved") as response,
     ):
         snapshot = await response.json()
 
@@ -169,17 +207,17 @@ async def test_browser_validates_responses_and_keeps_unrecognized_facts_visible(
             async for _ in ws:
                 pass
             return ws
-        if request.path == "/v1/runtimes":
+        if request.path == "/v1/models":
+            return web.json_response({"models": []})
+        if request.path == "/v1/sessions":
             if case == "empty":
-                return web.json_response({"runtimes": []})
+                return web.json_response([])
             if case == "malformed":
                 return web.Response(text="{", content_type="application/json")
             if case == "bad-shape":
-                return web.json_response({"runtimes": [4]})
+                return web.json_response([4])
             if case == "redirect":
-                raise web.HTTPFound(real_url + "/v1/runtimes")
-            return web.json_response({"runtimes": ["main"]})
-        if request.path.endswith("/sessions"):
+                raise web.HTTPFound(real_url + "/v1/sessions")
             return web.json_response([{"session_id": "saved"}])
         if request.path.endswith("/history"):
             return web.json_response(
@@ -207,9 +245,10 @@ async def test_browser_validates_responses_and_keeps_unrecognized_facts_visible(
     async with TestServer(app) as service, running_web() as address:
         await connect(page, address, str(service.make_url("/")).rstrip("/"))
         if case in {"unknown-event", "bad-order", "wrong-identity"}:
-            await expect(page.get_by_role("status")).to_contain_text("Connected")
-            await page.get_by_label("Runtime", exact=True).select_option(label="main")
-            await page.get_by_label("Saved Session", exact=True).select_option(label="saved")
+            await expect(page.get_by_role("status")).to_have_attribute(
+                "data-state", re.compile(r"^(ready|empty)$")
+            )
+            await select_session(page, "saved")
         expected = (
             "empty"
             if case == "empty"
@@ -221,6 +260,7 @@ async def test_browser_validates_responses_and_keeps_unrecognized_facts_visible(
         )
         await expect(page.get_by_role("status")).to_have_attribute("data-state", expected)
         if case == "unknown-event":
+            await open_debug_tab(page, "Events")
             await expect(page.locator("#history")).to_contain_text("FutureEvent")
             await page.locator("#history summary").click()
             assert (
@@ -270,35 +310,25 @@ async def test_browser_switch_refresh_and_disconnect_invalidate_delayed_reads(
 
     monkeypatch.setattr(store, "read_history", delayed)
     async with running_web() as address:
-        url = await serve({"main": main, "other": other}, allowed_origins=(address,))
+        url = await serve(main, allowed_origins=(address,))
         await connect(page, address, url)
-        await expect(page.get_by_role("status")).to_contain_text("Connected")
-        await page.get_by_label("Runtime", exact=True).select_option(label="main")
-        await page.get_by_label("Saved Session", exact=True).select_option(label="slow")
+        await expect(page.get_by_role("status")).to_have_attribute(
+            "data-state", re.compile(r"^(ready|empty)$")
+        )
+        await select_session(page, "slow")
         await asyncio.wait_for(entered.wait(), 5)
         await expect(page.get_by_role("status")).to_have_attribute("data-state", "loading")
-        await page.get_by_label("Saved Session", exact=True).select_option(label="fast")
+        await select_session(page, "fast")
         await expect(page.locator("#selected")).to_have_text("fast")
         await finish_old_request()
         await expect(page.locator("#selected")).to_have_text("fast")
-        await page.get_by_role("button", name="Refresh", exact=True).click(click_count=3)
+        await refresh(page, count=3)
         await expect(page.locator("#selected")).to_have_text("fast")
         release.clear()
         entered.clear()
-        await page.get_by_label("Saved Session", exact=True).select_option(label="slow")
+        await select_session(page, "slow")
         await asyncio.wait_for(entered.wait(), 5)
-        await page.get_by_label("Runtime", exact=True).select_option(label="other")
-        await expect(page.locator("#session option")).to_have_text(
-            ["Select a Session", "other-only"]
-        )
-        await finish_old_request()
-        await expect(page.locator("#resource")).to_be_hidden()
-        release.clear()
-        entered.clear()
-        await page.get_by_label("Runtime", exact=True).select_option(label="main")
-        await page.get_by_label("Saved Session", exact=True).select_option(label="slow")
-        await asyncio.wait_for(entered.wait(), 5)
-        await page.get_by_role("button", name="Disconnect", exact=True).click()
+        await disconnect(page)
         await finish_old_request()
         await expect(page.get_by_role("status")).to_have_attribute("data-state", "disconnected")
         await expect(page.locator("#snapshot")).to_be_empty()
@@ -327,20 +357,18 @@ async def test_runtime_directory_races_and_old_failures_cannot_clear_a_new_conne
     monkeypatch.setattr(store, "read_snapshots", delayed_directory)
     page = browser_page
     async with running_web() as address:
-        url = await serve({"main": main, "other": other}, allowed_origins=(address,))
-        await connect(page, address, url)
-        await expect(page.get_by_role("status")).to_contain_text("Connected")
-        await page.get_by_label("Runtime", exact=True).select_option(label="main")
+        url_main = await serve(main, allowed_origins=(address,))
+        url_other = await serve(other, allowed_origins=(address,))
+        await connect(page, address, url_main)
         await asyncio.wait_for(entered.wait(), 5)
-        await page.get_by_label("Runtime", exact=True).select_option(label="other")
-        await page.get_by_label("Saved Session", exact=True).select_option(label="other-only")
-        await expect(page.locator("#selected")).to_have_text("other-only")
-        await page.get_by_role("button", name="Disconnect", exact=True).click()
+        await disconnect(page)
+        await page.get_by_label("Service URL", exact=True).fill(url_other)
         await page.get_by_label("Service token", exact=True).fill(TOKEN)
         await page.get_by_role("button", name="Connect", exact=True).click()
-        await expect(page.get_by_role("status")).to_contain_text("Connected")
-        await page.get_by_label("Runtime", exact=True).select_option(label="other")
-        await page.get_by_label("Saved Session", exact=True).select_option(label="other-only")
+        await expect(page.get_by_role("status")).to_have_attribute(
+            "data-state", re.compile(r"^(ready|empty)$")
+        )
+        await select_session(page, "other-only")
         await expect(page.locator("#selected")).to_have_text("other-only")
         release.set()
         await asyncio.wait_for(completed.wait(), 5)
@@ -357,16 +385,19 @@ MODEL = ModelDescriptor(
 )
 
 
-async def open_creation_options(page):
-    if not await page.locator("#create-panel").is_visible():
-        await page.get_by_role("button", name="New Session options", exact=True).click()
-        await expect(page.locator("#create-panel")).to_be_visible()
+async def open_new_session(page):
+    if not await page.locator('#input-panel[data-mode="new-session"]').is_visible():
+        await page.locator("#quick-new-session").click()
+        await expect(page.locator('#input-panel[data-mode="new-session"]')).to_be_visible()
 
 
-async def fill_creation(page, identity="new"):
-    await open_creation_options(page)
-    await page.get_by_label("New Session ID", exact=True).fill(identity)
-    await page.get_by_label("Model", exact=True).select_option(label=MODEL.name)
+MODEL_LABEL = f"{MODEL.provider_id} / {MODEL.vendor} / {MODEL.model_id}"
+
+
+async def fill_creation(page, prompt="Start session"):
+    await open_new_session(page)
+    await select_model(page, MODEL_LABEL)
+    await page.get_by_label("User message", exact=True).fill(prompt)
 
 
 @pytest.mark.requirement("MOD-003", "EXT-001", "EXT-003", "WEB-004", "SVC-001")
@@ -383,35 +414,24 @@ async def test_browser_selects_a_contributed_provider_and_executes_its_session_c
     runtime = await configured(make_store(), registry=registration(attempts=attempts))
     page = browser_page
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
-        await open_creation_options(page)
-        await expect(page.get_by_label("Model", exact=True).locator("option")).to_have_count(3)
-        await page.get_by_label("New Session ID", exact=True).fill("selected-provider")
-        await page.get_by_label("Model", exact=True).select_option(label="personal/vendor/model")
-        await page.get_by_label("Configuration overrides (JSON)", exact=True).fill(
-            json.dumps(
-                {
-                    "extension_config": {
-                        "models": {
-                            "instances": [
-                                {"provider_id": "personal", "label": "browser-session"},
-                            ]
-                        }
-                    }
-                }
-            )
-        )
-        await page.get_by_role("button", name="Create Session", exact=True).click()
-        await expect(page.locator("#selected")).to_have_text("selected-provider")
+        await open_new_session(page)
+        await page.locator("#model").click()
+        await page.locator('[data-model-submenu-trigger="model"]').click()
+        await expect(page.locator("[data-model-provider]")).to_have_count(2)
+        await page.locator('[data-model-provider="personal"]').click()
+        await page.locator('[data-model-label="personal / vendor / model"]').click()
         assert attempts == []
         await page.get_by_label("User message", exact=True).fill("Use the selected provider")
         await page.get_by_role("button", name="Send message", exact=True).click()
-        await expect(page.locator("#history")).to_contain_text("browser-session")
-        saved = await runtime.restore(session_id="selected-provider")
+        await expect(page.locator("#input-panel")).to_have_attribute("data-mode", "conversation")
+        await expect(page.locator("#history")).to_contain_text("schema")
+        created_id = (await page.locator("#selected").text_content() or "").strip()
+        saved = await runtime.restore(session_id=created_id)
         assert answer(saved) == {
             "provider_id": "personal",
-            "label": "browser-session",
+            "label": "schema",
             "model": "personal/vendor/model",
         }
         assert len(attempts) == 1 and attempts[0][0].provider_id == "personal"
@@ -419,7 +439,7 @@ async def test_browser_selects_a_contributed_provider_and_executes_its_session_c
 
 @pytest.mark.requirement("WEB-004", "SES-001", "EXT-001", "PRO-002")
 @pytest.mark.diagram("clients/web/browse.sequence:write")
-async def test_browser_configuration_inherits_globals_and_rejects_invalid_overrides(
+async def test_browser_configuration_inherits_globals_and_exposes_minimal_controls(
     make_store,
     serve,
     browser_page,
@@ -428,8 +448,22 @@ async def test_browser_configuration_inherits_globals_and_rejects_invalid_overri
     store = make_store()
     registry = ExtensionRegistry()
     register_builtin(registry)
+    capable_model = ModelDescriptor(
+        provider_id=MODEL.provider_id,
+        provider_type=MODEL.provider_type,
+        vendor=MODEL.vendor,
+        model_id=MODEL.model_id,
+        reasoning_efforts=("low", "medium", "high"),
+        max_context_window_tokens=200_000,
+    )
     provider = MockModelProvider(
-        [], models=(MODEL,), provider_id=MODEL.provider_id, provider_type=MODEL.provider_type
+        [
+            ModelResponse(session_id="template", call_id="template", content="first"),
+            ModelResponse(session_id="template", call_id="template", content="second"),
+        ],
+        models=(capable_model,),
+        provider_id=MODEL.provider_id,
+        provider_type=MODEL.provider_type,
     )
     runtime = create_runtime(
         store=store,
@@ -461,184 +495,43 @@ async def test_browser_configuration_inherits_globals_and_rejects_invalid_overri
         ),
     )
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
-        await open_creation_options(page)
+        await open_new_session(page)
         await expect(page.locator("#system-prompt")).to_have_count(0)
         await expect(page.locator("#session-mode")).to_have_count(0)
-        await page.get_by_label("New Session ID", exact=True).fill("inherited")
-        await page.get_by_label("Model", exact=True).select_option(label=MODEL.name)
-        overrides = page.get_by_label("Configuration overrides (JSON)", exact=True)
-        for raw, message in (
-            ("[]", "must be a JSON object"),
-            ('{"max_operations_per_run":1e999}', "finite JSON"),
-            ('{"max_operations_per_run":9007199254740993}', "exact range"),
-            ('{"tools":[],"tools":null}', "Duplicate configuration field"),
-            (
-                '{"extension_config":{"builtin":{"require_approval":[],"require_approval":[]}}}',
-                "Duplicate configuration field",
-            ),
-            ('{"system_prompt":"override"}', "Unknown configuration"),
-            ('{"unknown":true}', "Unknown configuration"),
-        ):
-            await overrides.fill(raw)
-            await page.get_by_role("button", name="Create Session", exact=True).click()
-            await expect(page.locator("#create-status")).to_contain_text(message)
-        assert requests == [] and await store.list_sessions() == ()
-        await overrides.fill("")
-        await page.get_by_role("button", name="Create Session", exact=True).click()
-        await expect(page.locator("#selected")).to_have_text("inherited")
-        assert requests[-1].post_data_json == {"session_id": "inherited", "model": MODEL.name}
-        inherited = await runtime.restore(session_id="inherited")
+        await expect(page.locator("#configuration-overrides")).to_have_count(0)
+        await expect(page.locator("#new-session-options")).to_have_count(0)
+        await select_model(page, MODEL_LABEL)
+        await page.get_by_label("User message", exact=True).fill("inherit defaults")
+        await page.get_by_role("button", name="Send message", exact=True).click()
+        await expect(page.locator("#input-panel")).to_have_attribute("data-mode", "conversation")
+        inherited_id = (await page.locator("#selected").text_content() or "").strip()
+        assert requests[-1].post_data_json == {
+            "session_id": inherited_id,
+            "model": MODEL.name,
+            "reasoning_effort": "medium",
+            "context_window_tokens": 128_000,
+        }
+        inherited = await runtime.restore(session_id=inherited_id)
         assert inherited.config.system_prompt == "global prompt"
-        assert inherited.config.model.reasoning_effort == "high"
+        assert inherited.config.model.reasoning_effort == "medium"
+        assert inherited.config.model.context_window_tokens == 128_000
         assert inherited.config.max_operations_per_run == 7
         assert next(
             item.config for item in inherited.binding.extensions if item.id == "builtin"
         ) == {"require_approval": ["delete"]}
 
-        await open_creation_options(page)
-        await page.get_by_label("New Session ID", exact=True).fill("overridden")
-        await page.get_by_label("Reasoning effort (optional)", exact=True).fill("null")
-        await overrides.fill(
-            json.dumps(
-                {
-                    "extension_config": {"builtin": {"require_approval": []}},
-                    "max_operations_per_run": 2,
-                    "context_window_tokens": None,
-                    "tools": [],
-                }
-            )
-        )
-        await page.get_by_role("button", name="Create Session", exact=True).click()
-        await expect(page.locator("#selected")).to_have_text("overridden")
-        explicit = await runtime.restore(session_id="overridden")
+        await open_new_session(page)
+        await select_model(page, MODEL_LABEL, reasoning="low", context=200_000)
+        await page.get_by_label("User message", exact=True).fill("override capabilities")
+        await page.get_by_role("button", name="Send message", exact=True).click()
+        await expect(page.locator("#input-panel")).to_have_attribute("data-mode", "conversation")
+        overridden_id = (await page.locator("#selected").text_content() or "").strip()
+        explicit = await runtime.restore(session_id=overridden_id)
         assert explicit.config.system_prompt == "global prompt"
-        assert explicit.config.model.reasoning_effort is None
-        assert explicit.config.model.context_window_tokens is None
-        assert explicit.config.max_operations_per_run == 2 and explicit.config.tools == ()
-        assert next(
-            item.config for item in explicit.binding.extensions if item.id == "builtin"
-        ) == {"require_approval": []}
-        assert (await runtime.restore(session_id="inherited")).history == inherited.history
-        assert provider.requests == []
-
-
-@dataclass(frozen=True)
-class FloatConfiguration:
-    value: float = 0.5
-    values: list[float] = field(default_factory=list)
-    nested: dict[str, float] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class IntegerConfiguration:
-    value: int = 2
-    values: list[int] = field(default_factory=list)
-    nested: dict[str, int] = field(default_factory=dict)
-
-
-@pytest.mark.parametrize("number", ["1.0", "1e0", "-0.0", "9007199254740992.0"])
-@pytest.mark.parametrize(
-    "settings_type,expected_status", [(FloatConfiguration, 201), (IntegerConfiguration, 400)]
-)
-@pytest.mark.requirement("WEB-004", "WEB-005", "EXT-001", "SES-001")
-@pytest.mark.diagram("clients/web/browse.sequence:write", "clients/web/browse.sequence:retry")
-async def test_browser_preserves_exact_configuration_number_types_and_retry_body(
-    make_store, serve, browser_page, settings_type, expected_status, number
-):
-    """Given exact numeric JSON, when creating and retrying, then retain raw Service semantics."""
-    selected = ExtensionRegistry()
-
-    async def forward(context, call_next):
-        return await call_next(context)
-
-    selected.register(
-        "numeric",
-        "1",
-        settings_type,
-        lambda settings: Extension(id="numeric", version="1", run=(forward,)),
-    )
-    store = make_store()
-    provider = MockModelProvider(
-        [], models=(MODEL,), provider_id=MODEL.provider_id, provider_type=MODEL.provider_type
-    )
-    runtime = create_runtime(
-        store=store,
-        tool_executions=store,
-        extension_registry=selected,
-        extension_specs=(ExtensionSpec(id="numeric", version="1"),),
-        extensions=(provider.extension(),),
-        default_session_config=SessionChoices(model=MOCK_MODEL),
-    )
-    await runtime.initialize()
-    async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
-        raw = (
-            '{\n "extension_config": {"numeric": {"value": '
-            + number
-            + ', "values": ['
-            + number
-            + '], "nested": {"value": '
-            + number
-            + "}}}\n}"
-        )
-        raw_request = json.dumps({"session_id": "http", "model": MODEL.name})[:-1] + "," + raw[1:]
-        async with (
-            ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as client,
-            client.post(
-                url + "/v1/runtimes/main/sessions",
-                data=raw_request,
-                headers={"Content-Type": "application/json"},
-            ) as response,
-        ):
-            assert response.status == expected_status
-
-        page = browser_page
-        requests, statuses = [], []
-
-        async def lose_first(route):
-            if route.request.method != "POST":
-                await route.continue_()
-                return
-            requests.append(route.request.post_data)
-            response = await route.fetch()
-            statuses.append(response.status)
-            if len(requests) == 1:
-                await route.abort("connectionreset")
-            else:
-                await route.fulfill(response=response)
-
-        await page.route("**/v1/runtimes/*/sessions", lose_first)
-        await choose_runtime(page, address, url)
-        await fill_creation(page, "browser")
-        await page.get_by_label("Configuration overrides (JSON)", exact=True).fill(raw)
-        await page.locator("#create").click()
-        await expect(page.locator("#create-status")).to_contain_text("Result unknown")
-        assert statuses == [expected_status]
-        assert raw[1:-1] in requests[0]
-        await expect(page.locator("#configuration-overrides")).to_be_disabled()
-        assert number in await page.locator("#create-payload").inner_text()
-        before = await store.read_history(session_id="browser")
-        if expected_status == 201:
-            saved = await runtime.inspect(session_id="browser")
-            values = next(item.config for item in saved.binding.extensions if item.id == "numeric")
-            assert type(values["value"]) is float
-            assert type(values["values"][0]) is float
-            assert type(values["nested"]["value"]) is float
-        else:
-            assert before == ()
-        await page.get_by_role("button", name="Refresh", exact=True).click()
-        await expect(page.locator("#runtime")).to_be_enabled()
-        await page.get_by_role("button", name="Retry original creation", exact=True).click()
-        await expect(page.locator("#create-status")).to_contain_text(
-            "session_exists" if expected_status == 201 else "invalid_request"
-        )
-        await expect(page.locator("#create-status")).to_have_attribute("data-state", "unknown")
-        assert requests == [requests[0], requests[0]]
-        assert statuses == [expected_status, 409 if expected_status == 201 else 400]
-        assert await store.read_history(session_id="browser") == before
-        assert provider.requests == []
+        assert explicit.config.model.reasoning_effort == "low"
+        assert explicit.config.model.context_window_tokens == 200_000
 
 
 @pytest.mark.requirement("WEB-001", "WEB-004", "WEB-005")
@@ -647,20 +540,32 @@ async def test_browser_creates_with_advertised_model_and_sends_without_double_ad
     make_runtime, serve, browser_page
 ):
     """Given advertised models, when creating and sending, then select and display saved facts."""
+    capable_model = ModelDescriptor(
+        provider_id=MODEL.provider_id,
+        provider_type=MODEL.provider_type,
+        vendor=MODEL.vendor,
+        model_id=MODEL.model_id,
+        reasoning_efforts=("low", "high"),
+    )
     provider = MockModelProvider(
-        [ModelResponse(session_id="template", call_id="template", content="deterministic answer")],
-        models=(MODEL,),
+        [
+            ModelResponse(session_id="template", call_id="template", content="initial answer"),
+            ModelResponse(
+                session_id="template", call_id="template", content="deterministic answer"
+            ),
+        ],
+        models=(capable_model,),
         provider_id=MODEL.provider_id,
         provider_type=MODEL.provider_type,
     )
     runtime, _ = await make_runtime(provider)
     page = browser_page
-    identity = "会话/a%2Fb?#"
     writes = []
     entered, release = asyncio.Event(), asyncio.Event()
+    hold_next_send = False
 
     async def hold_send(route):
-        if route.request.method != "POST":
+        if route.request.method != "POST" or not hold_next_send:
             await route.continue_()
             return
         writes.append(route.request.post_data_json)
@@ -669,39 +574,38 @@ async def test_browser_creates_with_advertised_model_and_sends_without_double_ad
         await release.wait()
         await route.fulfill(response=response)
 
-    await page.route("**/v1/runtimes/*/sessions/*/messages", hold_send)
+    await page.route("**/v1/sessions/*/messages", hold_send)
     async with running_web() as address:
-        url = await serve({"a/研究%": runtime}, allowed_origins=(address,))
-        await choose_runtime(page, address, url, "a/研究%")
-        await fill_creation(page, identity)
-        await page.get_by_label("Reasoning effort (optional)", exact=True).fill("test-effort")
-        await page.get_by_role("button", name="Create Session", exact=True).click()
-        await expect(page.locator("#selected")).to_have_text(identity)
-        await expect(page.locator("#create-status")).to_have_text("Session created.")
+        url = await serve(runtime, allowed_origins=(address,))
+        await choose_runtime(page, address, url)
+        await select_model(page, MODEL_LABEL, reasoning="high")
+        await page.get_by_label("User message", exact=True).fill("Kickoff")
+        await page.get_by_role("button", name="Send message", exact=True).click()
+        await expect(page.locator("#input-panel")).to_have_attribute("data-mode", "conversation")
+        identity = (await page.locator("#selected").text_content() or "").strip()
+        await wait_for_event(runtime, identity, "ModelResultEvent")
         snapshot = await runtime.restore(session_id=identity)
         assert snapshot.config.model.name == MODEL.name
-        assert snapshot.config.model.reasoning_effort == "test-effort"
+        assert snapshot.config.model.reasoning_effort == "high"
         assert snapshot.config.system_prompt == ""
-        assert provider.requests == []
+
+        hold_next_send = True
         await page.get_by_label("User message", exact=True).fill(UNSAFE)
         try:
             await page.get_by_role("button", name="Send message", exact=True).click(click_count=2)
             await asyncio.wait_for(entered.wait(), 5)
             await expect(page.locator("#send")).to_be_disabled()
-            await expect(page.locator("#resume")).to_be_disabled()
-            await page.get_by_role("button", name="Refresh", exact=True).click()
+            await expect(page.locator("#resume")).to_have_count(0)
+            await refresh(page)
             await expect(page.locator("#selected")).to_have_text(identity)
             assert len(writes) == 1
         finally:
             release.set()
         await expect(page.locator("#input-status")).to_contain_text("not execution completion")
         await expect(page.locator("#message")).to_have_value("")
-        await wait_for_event(runtime, identity, "ModelResultEvent")
-        await page.get_by_role("button", name="Refresh", exact=True).click()
-        await expect(page.locator("#history")).to_contain_text("ModelResultEvent")
         await expect(page.locator("#history")).to_contain_text("deterministic answer")
-        assert len(await wait_for_event(runtime, identity, "UserInputEvent")) == 1
-        assert len(provider.requests) == 1
+        assert len(await wait_for_event(runtime, identity, "UserInputEvent")) == 2
+        assert len(provider.requests) == 2
         assert await page.evaluate("window.historyExecuted") is None
         assert await page.locator("#input-panel img, #input-panel script").count() == 0
         await screenshot(page, "web-input-desktop.png")
@@ -720,8 +624,10 @@ async def test_browser_lost_receipt_retry_reuses_original_identity_and_payload(
     provider = MockModelProvider(
         [ModelResponse(session_id="template", call_id="template", content="done")]
     )
-    runtime, _ = await make_runtime(provider)
+    runtime, store = await make_runtime(provider)
     await runtime.create_session(session_id="a..b")
+    if operation == "resume":
+        await _pause_at_turn_limit(store, "a..b")
     await runtime.create_session(session_id="other")
     page = browser_page
     requests = []
@@ -739,9 +645,9 @@ async def test_browser_lost_receipt_retry_reuses_original_identity_and_payload(
 
     await page.route(_write_pattern(operation), lose_first)
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
-        await page.get_by_label("Saved Session", exact=True).select_option(label="a..b")
+        await select_session(page, "a..b")
         if operation == "send":
             await page.get_by_label("User message", exact=True).fill("original message")
         await page.locator("#send" if operation == "send" else "#resume").click()
@@ -750,21 +656,22 @@ async def test_browser_lost_receipt_retry_reuses_original_identity_and_payload(
         assert original[1]["input_id"]
         if operation == "send":
             await expect(page.locator("#message")).to_have_value("original message")
-        await page.get_by_role("button", name="Refresh", exact=True).click()
+        await refresh(page)
         await expect(page.locator("#selected")).to_have_text("a..b")
         await expect(page.locator("#input-status")).to_contain_text("Result unknown")
-        await page.get_by_label("Saved Session", exact=True).select_option(label="other")
+        await select_session(page, "other")
         await expect(page.locator("#input-status")).to_be_empty()
         await expect(page.locator("#message")).to_have_value("")
-        await page.get_by_label("Saved Session", exact=True).select_option(label="a..b")
+        await select_session(page, "a..b")
         await expect(page.locator("#input-status")).to_contain_text("Result unknown")
-        await page.get_by_role("button", name="Disconnect", exact=True).click()
-        await expect(page.locator("#input-panel")).to_be_hidden()
+        await disconnect(page)
+        await expect(page.locator("#input-panel")).to_have_count(0)
         await page.get_by_label("Service token", exact=True).fill(TOKEN)
         await page.get_by_role("button", name="Connect", exact=True).click()
-        await expect(page.get_by_role("status")).to_contain_text("Connected")
-        await page.get_by_label("Runtime", exact=True).select_option(label="main")
-        await page.get_by_label("Saved Session", exact=True).select_option(label="a..b")
+        await expect(page.get_by_role("status")).to_have_attribute(
+            "data-state", re.compile(r"^(ready|empty)$")
+        )
+        await select_session(page, "a..b")
         await page.get_by_role("button", name="Retry original input", exact=True).click()
         await expect(page.locator("#input-status")).to_contain_text("already admitted")
         await expect(page.locator("#input-status")).to_have_attribute("data-state", "accepted")
@@ -783,9 +690,19 @@ async def test_browser_uncertain_creation_conflict_is_never_success_or_overwrite
     make_runtime, serve, browser_page
 ):
     """Given a created Session with a lost response, when retried, then show session_exists."""
+    capable_model = ModelDescriptor(
+        provider_id=MODEL.provider_id,
+        provider_type=MODEL.provider_type,
+        vendor=MODEL.vendor,
+        model_id=MODEL.model_id,
+        reasoning_efforts=("low", "high"),
+    )
     runtime, _ = await make_runtime(
         MockModelProvider(
-            [], models=(MODEL,), provider_id=MODEL.provider_id, provider_type=MODEL.provider_type
+            [],
+            models=(capable_model,),
+            provider_id=MODEL.provider_id,
+            provider_type=MODEL.provider_type,
         )
     )
     page = browser_page
@@ -802,34 +719,34 @@ async def test_browser_uncertain_creation_conflict_is_never_success_or_overwrite
         else:
             await route.fulfill(response=response)
 
-    await page.route("**/v1/runtimes/*/sessions", lose_first)
+    await page.route("**/v1/sessions", lose_first)
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
-        await fill_creation(page, "a..b")
-        await page.get_by_label("Configuration overrides (JSON)", exact=True).fill(
-            '{"max_operations_per_run":3}'
-        )
-        await page.locator("#create").click()
+        await open_new_session(page)
+        await select_model(page, MODEL_LABEL, reasoning="high")
+        await page.get_by_label("User message", exact=True).fill("Create uncertain")
+        await page.locator("#send").click()
         await expect(page.locator("#create-status")).to_contain_text("Result unknown")
-        await expect(page.locator("#configuration-overrides")).to_be_disabled()
-        before = await runtime.restore(session_id="a..b")
-        assert before.config.max_operations_per_run == 3
+        await expect(page.locator("#model")).to_be_disabled()
+        created_id = requests[0]["session_id"]
+        before = await runtime.restore(session_id=created_id)
+        assert before.config.model.reasoning_effort == "high"
         await page.get_by_role("button", name="Retry original creation", exact=True).click()
         await expect(page.locator("#create-status")).to_contain_text("session_exists")
         await expect(page.locator("#create-status")).to_have_attribute("data-state", "unknown")
         page.once("dialog", lambda dialog: dialog.dismiss())
         await page.locator("#edit-create").click()
-        await expect(page.locator("#new-session")).to_be_disabled()
-        await expect(page.locator("#selected")).to_have_text("No Session selected")
-        await expect(page.locator("#new-session")).to_have_value("a..b")
-        after = await runtime.restore(session_id="a..b")
+        await expect(page.locator("#message")).to_be_disabled()
+        await expect(page.locator("#selected")).to_have_count(0)
+        await expect(page.locator("#message")).to_have_value("Create uncertain")
+        after = await runtime.restore(session_id=created_id)
         assert before.history == after.history
         assert requests[0] == requests[1]
-        assert requests[0]["max_operations_per_run"] == 3
-        await page.get_by_role("button", name="Refresh", exact=True).click()
-        await page.get_by_label("Saved Session", exact=True).select_option(label="a..b")
-        await expect(page.locator("#selected")).to_have_text("a..b")
+        assert requests[0]["reasoning_effort"] == "high"
+        await refresh(page)
+        await select_session(page, created_id)
+        await expect(page.locator("#selected")).to_have_text(created_id)
 
 
 @pytest.mark.parametrize("failure", ["empty", "error", "malformed"])
@@ -855,17 +772,16 @@ async def test_model_discovery_failure_never_invents_models_or_blocks_browsing(
                 headers=cors_headers(), json=[{"name": "invented-without-metadata"}]
             )
 
-        await page.route("**/v1/runtimes/*/models", bad_models)
+        await page.route("**/v1/models", bad_models)
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
         await expect(page.locator("#model-status")).to_contain_text(
             "No models" if failure == "empty" else "Model discovery failed"
         )
-        await open_creation_options(page)
         await expect(page.locator("#model")).to_be_disabled()
-        await expect(page.locator("#create")).to_be_disabled()
-        await page.get_by_label("Saved Session", exact=True).select_option(label="saved")
+        await expect(page.locator("#send")).to_be_disabled()
+        await select_session(page, "saved")
         await expect(page.locator("#selected")).to_have_text("saved")
         assert provider.requests == []
 
@@ -884,9 +800,9 @@ async def test_rejection_retains_draft_and_refresh_failure_does_not_change_admis
     await runtime.create_session(session_id="saved")
     page = browser_page
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
-        await page.get_by_label("Saved Session", exact=True).select_option(label="saved")
+        await select_session(page, "saved")
         await expect(page.locator("#selected")).to_have_text("saved")
         if failure != "refresh":
 
@@ -905,7 +821,7 @@ async def test_rejection_retains_draft_and_refresh_failure_does_not_change_admis
                     },
                 )
 
-            await page.route("**/v1/runtimes/*/sessions/*/messages", reject_send)
+            await page.route("**/v1/sessions/*/messages", reject_send)
         else:
 
             async def fail_history(route):
@@ -918,21 +834,22 @@ async def test_rejection_retains_draft_and_refresh_failure_does_not_change_admis
                     json={"error": {"code": "internal_error", "message": "Read failed"}},
                 )
 
-            await page.route("**/v1/runtimes/*/sessions/*/history", fail_history)
+            await page.route("**/v1/sessions/*/history", fail_history)
         await page.get_by_label("User message", exact=True).fill("retained draft")
         await page.locator("#send").click()
         if failure == "refresh":
             await expect(page.get_by_role("status")).to_contain_text("Read failed")
             await expect(page.locator("#input-status")).to_contain_text("Input accepted")
-            await expect(page.locator("#retry-input")).to_be_hidden()
+            await expect(page.locator("#retry-input")).to_have_count(0)
             await expect(page.locator("#message")).to_have_value("")
         else:
             await expect(page.locator("#input-status")).to_contain_text("Rejected")
             await expect(page.locator("#message")).to_have_value("retained draft")
+            await open_debug_tab(page, "Protocol")
             original = json.loads(await page.locator("#input-payload").inner_text())
             await page.get_by_role("button", name="Edit as new input", exact=True).click()
             await page.get_by_label("User message", exact=True).fill("edited message")
-            await page.unroute("**/v1/runtimes/*/sessions/*/messages")
+            await page.unroute("**/v1/sessions/*/messages")
             await page.locator("#send").click()
             await expect(page.locator("#input-status")).to_contain_text("Input accepted")
             updated = json.loads(await page.locator("#input-payload").inner_text())
@@ -968,11 +885,11 @@ async def test_browser_requires_explicit_resume_at_each_turn_limit(
     writes = []
     page.on("request", lambda request: writes.append(request) if request.method == "POST" else None)
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
-        await page.get_by_label("Saved Session", exact=True).select_option(label="saved")
+        await select_session(page, "saved")
         await expect(page.locator("#history")).to_contain_text("TurnLimitReachedEvent")
-        await page.get_by_role("button", name="Refresh", exact=True).click()
+        await refresh(page)
         await expect(page.locator("#selected")).to_have_text("saved")
         assert writes == []
         assert (await runtime.restore(session_id="saved")).history == before.history
@@ -980,7 +897,7 @@ async def test_browser_requires_explicit_resume_at_each_turn_limit(
         await expect(page.locator("#input-status")).to_contain_text("Input accepted")
         assert len(await wait_for_event(runtime, "saved", "TurnLimitReachedEvent", 2)) == 2
         after = await runtime.restore(session_id="saved")
-        await page.get_by_role("button", name="Refresh", exact=True).click()
+        await refresh(page)
         await expect(page.locator("#selected")).to_have_text("saved")
         assert len(writes) == 1 and writes[0].url.endswith("/continuations")
         assert (await runtime.restore(session_id="saved")).history == after.history
@@ -990,10 +907,9 @@ async def test_browser_requires_explicit_resume_at_each_turn_limit(
 @pytest.mark.parametrize(
     ("operation", "move"),
     [
-        ("create", "runtime"),
         ("create", "session"),
         ("send", "session"),
-        ("resume", "runtime"),
+        ("resume", "session"),
         ("send", "disconnect"),
         ("create", "disconnect"),
     ],
@@ -1002,7 +918,7 @@ async def test_browser_requires_explicit_resume_at_each_turn_limit(
 @pytest.mark.requirement("WEB-003", "WEB-004", "WEB-005")
 @pytest.mark.diagram("clients/web/browse.sequence:write", "clients/web/browse.sequence:retry")
 async def test_late_write_results_cannot_change_new_target_or_connection(
-    make_runtime, make_store, serve, browser_page, operation, move, reply
+    make_runtime, serve, browser_page, operation, move, reply
 ):
     """Given an in-flight write, when switching targets or authority, then isolate late results."""
     provider = MockModelProvider(
@@ -1011,11 +927,11 @@ async def test_late_write_results_cannot_change_new_target_or_connection(
         provider_id=MODEL.provider_id,
         provider_type=MODEL.provider_type,
     )
-    runtime, _ = await make_runtime(provider)
-    other, _ = await make_runtime(MockModelProvider([]), store=make_store("other"))
+    runtime, store = await make_runtime(provider)
     await runtime.create_session(session_id="original")
+    if operation == "resume":
+        await _pause_at_turn_limit(store, "original")
     await runtime.create_session(session_id="new-target")
-    await other.create_session(session_id="new-target")
     page = browser_page
     entered, release, completed = asyncio.Event(), asyncio.Event(), asyncio.Event()
     requests = []
@@ -1040,24 +956,26 @@ async def test_late_write_results_cannot_change_new_target_or_connection(
 
     await page.route(_write_pattern(operation), delayed)
     async with running_web() as address:
-        url = await serve({"main": runtime, "other": other}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
-        await page.get_by_label("Saved Session", exact=True).select_option(label="original")
+        await select_session(page, "original")
         if operation == "create":
             await fill_creation(page, "created-late")
         elif operation == "send":
             await page.get_by_label("User message", exact=True).fill("original payload")
         try:
-            await page.locator(f"#{operation}").click(click_count=2)
+            await page.locator(f"#{'send' if operation == 'create' else operation}").click(
+                click_count=2
+            )
             await asyncio.wait_for(entered.wait(), 5)
             if move == "disconnect":
-                await page.get_by_role("button", name="Disconnect", exact=True).click()
+                await disconnect(page)
                 await page.get_by_label("Service token", exact=True).fill(TOKEN)
                 await page.get_by_role("button", name="Connect", exact=True).click()
-                await expect(page.get_by_role("status")).to_contain_text("Connected")
-            if move != "session":
-                await page.get_by_label("Runtime", exact=True).select_option(label="other")
-            await page.get_by_label("Saved Session", exact=True).select_option(label="new-target")
+                await expect(page.get_by_role("status")).to_have_attribute(
+                    "data-state", re.compile(r"^(ready|empty)$")
+                )
+            await select_session(page, "new-target")
             await expect(page.locator("#selected")).to_have_text("new-target")
             await page.get_by_label("User message", exact=True).fill("new target draft")
             assert len(requests) == 1
@@ -1071,16 +989,15 @@ async def test_late_write_results_cannot_change_new_target_or_connection(
         await expect(page.locator("#selected")).to_have_text("new-target")
         await expect(page.locator("#input-status")).to_be_empty()
         await expect(page.locator("#message")).to_have_value("new target draft")
-        await expect(page.locator("#connect")).to_be_disabled()
+        await expect(page.locator("#connect")).to_have_count(0)
         await expect(page.get_by_role("status")).to_have_attribute("data-state", "ready")
         assert len(requests) == 1
-        assert "/v1/runtimes/main/" in requests[0][0]
+        assert "/v1/sessions" in requests[0][0]
         if operation == "send":
             assert requests[0][1]["content"] == "original payload"
         if move == "disconnect":
-            await page.get_by_label("Runtime", exact=True).select_option(label="main")
             if operation == "send":
-                await page.get_by_label("Saved Session", exact=True).select_option(label="original")
+                await select_session(page, "original")
             await expect(
                 page.locator("#input-status" if operation == "send" else "#create-status")
             ).to_contain_text("Result unknown")
@@ -1119,11 +1036,11 @@ async def test_ambiguous_write_response_is_unknown_and_editing_is_an_explicit_ne
                 json={"session_id": "elsewhere", "event_id": "wrong", "created": True},
             )
 
-    await page.route("**/v1/runtimes/*/sessions/*/messages", ambiguous)
+    await page.route("**/v1/sessions/*/messages", ambiguous)
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
-        await page.get_by_label("Saved Session", exact=True).select_option(label="saved")
+        await select_session(page, "saved")
         await page.get_by_label("User message", exact=True).fill("retained")
         await page.locator("#send").click()
         try:
@@ -1171,34 +1088,39 @@ async def test_model_discovery_survives_session_selection_but_not_runtime_switch
         await route.fulfill(response=response)
         completed.set()
 
-    await page.route("**/v1/runtimes/main/models", delayed)
     async with running_web() as address:
-        url = await serve({"main": runtime, "other": other}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
+        other_url = await serve(other, allowed_origins=(address,))
+        await page.route(f"{url}/v1/models", delayed)
         await choose_runtime(page, address, url)
         try:
             await asyncio.wait_for(entered.wait(), 5)
-            await page.get_by_label("Saved Session", exact=True).select_option(label="saved")
+            await select_session(page, "saved")
             await expect(page.locator("#selected")).to_have_text("saved")
         finally:
             release.set()
         await asyncio.wait_for(completed.wait(), 5)
-        await open_creation_options(page)
+        await open_new_session(page)
         await expect(page.locator("#model")).to_be_enabled()
-        await page.get_by_label("Model", exact=True).select_option(label=MODEL.name)
+        await select_model(page, MODEL_LABEL)
         entered.clear()
         release.clear()
         completed.clear()
-        await page.get_by_role("button", name="Refresh", exact=True).click()
+        await refresh(page)
         try:
             await asyncio.wait_for(entered.wait(), 5)
-            await page.get_by_label("Runtime", exact=True).select_option(label="other")
+            await disconnect(page)
+            await page.get_by_label("Service URL", exact=True).fill(other_url)
+            await page.get_by_label("Service token", exact=True).fill(TOKEN)
+            await page.get_by_role("button", name="Connect", exact=True).click()
+            await open_new_session(page)
             await expect(page.locator("#model-status")).to_contain_text("No models")
         finally:
             release.set()
         await asyncio.wait_for(completed.wait(), 5)
         await expect(page.locator("#model-status")).to_contain_text("No models")
         await expect(page.locator("#model")).to_be_disabled()
-        await expect(page.locator("#create")).to_be_disabled()
+        await expect(page.locator("#send")).to_be_disabled()
 
 
 @pytest.mark.requirement("WEB-004", "WEB-005")
@@ -1209,32 +1131,47 @@ async def test_creation_uses_service_value_validation_and_preserves_rejected_fie
     """Given invalid creation values, when submitting, then reject without losing the form."""
     runtime, _ = await make_runtime(
         MockModelProvider(
-            [], models=(MODEL,), provider_id=MODEL.provider_id, provider_type=MODEL.provider_type
+            [
+                ModelResponse(session_id="template", call_id="template", content="ok 1"),
+                ModelResponse(session_id="template", call_id="template", content="ok 2"),
+            ],
+            models=(MODEL,),
+            provider_id=MODEL.provider_id,
+            provider_type=MODEL.provider_type,
         )
     )
     page = browser_page
     writes = []
-    page.on("request", lambda request: writes.append(request) if request.method == "POST" else None)
+    reject_once = True
+
+    async def reject_first_create(route):
+        nonlocal reject_once
+        if route.request.method != "POST":
+            await route.continue_()
+            return
+        writes.append(route.request)
+        if reject_once:
+            reject_once = False
+            await route.fulfill(
+                status=400,
+                headers=cors_headers(),
+                json={"error": {"code": "invalid_request", "message": "Invalid model parameter"}},
+            )
+            return
+        await route.continue_()
+
+    await page.route("**/v1/sessions", reject_first_create)
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
-        await fill_creation(page)
-        await page.get_by_label("New Session ID", exact=True).fill("   ")
-        await page.locator("#create").click()
-        await expect(page.locator("#create-status")).to_contain_text("nonblank")
-        assert writes == []
-        await page.get_by_label("New Session ID", exact=True).fill("new")
-        await page.get_by_label("Reasoning effort (optional)", exact=True).fill("   ")
-        await page.locator("#create").click()
+        await fill_creation(page, "Keep my prompt")
+        await page.locator("#send").click()
         await expect(page.locator("#create-status")).to_contain_text("invalid_request")
-        await expect(page.locator("#new-session")).to_have_value("new")
-        await expect(page.locator("#reasoning")).to_have_value("   ")
+        await expect(page.locator("#message")).to_have_value("Keep my prompt")
         await page.get_by_role("button", name="Edit creation", exact=True).click()
-        await page.get_by_label("Reasoning effort (optional)", exact=True).fill("null")
-        await page.locator("#create").click()
-        await expect(page.locator("#selected")).to_have_text("new")
+        await page.locator("#send").click()
+        await expect(page.locator("#input-panel")).to_have_attribute("data-mode", "conversation")
         assert len(writes) == 2
-        assert writes[1].post_data_json["reasoning_effort"] is None
 
         async def fail_sessions(route):
             if route.request.method != "GET":
@@ -1246,15 +1183,16 @@ async def test_creation_uses_service_value_validation_and_preserves_rejected_fie
                 json={"error": {"code": "internal_error", "message": "Read failed"}},
             )
 
-        await page.route("**/v1/runtimes/*/sessions", fail_sessions)
-        await open_creation_options(page)
-        await page.get_by_label("New Session ID", exact=True).fill("another")
-        await page.locator("#create").click()
+        await page.route("**/v1/sessions", fail_sessions)
+        await fill_creation(page, "Create while list fails")
+        await page.locator("#send").click()
         await expect(page.get_by_role("status")).to_contain_text("Read failed")
         await expect(page.locator("#create-status")).to_have_text("Session created.")
-        await expect(page.locator("#session option:checked")).to_have_text("another")
-        await expect(page.locator("#input-target")).to_have_text("Input target: main / another")
-        assert (await runtime.restore(session_id="another")).config.model.name == MODEL.name
+        created_item = page.locator('[data-session-item][aria-current="true"]')
+        await expect(created_item).to_be_visible()
+        created_id = await created_item.get_attribute("data-session-item")
+        assert created_id
+        assert (await runtime.restore(session_id=created_id)).config.model.name == MODEL.name
 
 
 @pytest.mark.parametrize("operation", ["send", "resume"])
@@ -1266,12 +1204,14 @@ async def test_rejected_retry_cannot_clear_original_admission_uncertainty(
     make_runtime, serve, browser_page, operation, reconnect, rejection
 ):
     """Given a lost admission reply, when retry is rejected, then retain uncertainty."""
-    runtime, _ = await make_runtime(
+    runtime, store = await make_runtime(
         MockModelProvider(
             [ModelResponse(session_id="template", call_id="template", content="done")]
         )
     )
     await runtime.create_session(session_id="saved")
+    if operation == "resume":
+        await _pause_at_turn_limit(store, "saved")
     page = browser_page
     requests, dialogs = [], []
 
@@ -1303,9 +1243,9 @@ async def test_rejected_retry_cannot_clear_original_admission_uncertainty(
 
     await page.route(_write_pattern(operation), replies)
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
-        await page.get_by_label("Saved Session", exact=True).select_option(label="saved")
+        await select_session(page, "saved")
         await page.get_by_label("User message", exact=True).fill("preserved draft")
         await page.locator(f"#{operation}").click()
         await expect(page.locator("#input-status")).to_contain_text("Result unknown")
@@ -1317,12 +1257,13 @@ async def test_rejected_retry_cannot_clear_original_admission_uncertainty(
         await expect(page.locator("#input-status")).to_have_attribute("data-state", "unknown")
         assert requests[0] == requests[1]
         if reconnect:
-            await page.get_by_role("button", name="Disconnect", exact=True).click()
+            await disconnect(page)
             await page.get_by_label("Service token", exact=True).fill(TOKEN)
             await page.get_by_role("button", name="Connect", exact=True).click()
-            await expect(page.get_by_role("status")).to_contain_text("Connected")
-            await page.get_by_label("Runtime", exact=True).select_option(label="main")
-            await page.get_by_label("Saved Session", exact=True).select_option(label="saved")
+            await expect(page.get_by_role("status")).to_have_attribute(
+                "data-state", re.compile(r"^(ready|empty)$")
+            )
+            await select_session(page, "saved")
             await expect(page.locator("#input-status")).to_contain_text("Result unknown")
         page.once("dialog", dismiss)
         await page.locator("#edit-input").click()
@@ -1378,30 +1319,29 @@ async def test_write_success_during_directory_refresh_restores_all_selectors(
         await route.fulfill(response=response)
 
     async def hold_directory(route):
-        if route.request.method == "OPTIONS":
-            await route.continue_()
+        if route.request.method != "GET":
+            await route.fallback()
             return
         entered_directory.set()
         await release_directory.wait()
         await route.fulfill(response=await route.fetch())
 
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
-        await page.get_by_label("Saved Session", exact=True).select_option(label="saved")
+        await select_session(page, "saved")
         await expect(page.locator("#selected")).to_have_text("saved")
         await page.route(_write_pattern(operation), hold_write)
-        await page.route("**/v1/runtimes", hold_directory)
+        await page.route("**/v1/sessions", hold_directory)
         if operation == "send":
             await page.get_by_label("User message", exact=True).fill("send during refresh")
         else:
             await fill_creation(page, "created-during-refresh")
         try:
-            await page.locator(f"#{operation}").click()
+            await page.locator("#send").click()
             await asyncio.wait_for(entered_write.wait(), 5)
-            await page.locator("#refresh").click()
+            await refresh(page)
             await asyncio.wait_for(entered_directory.wait(), 5)
-            await expect(page.locator("#runtime option")).to_have_text(["Refreshing Runtimes"])
             release_write.set()
             await expect(
                 page.locator("#input-status" if operation == "send" else "#create-status")
@@ -1409,20 +1349,17 @@ async def test_write_success_during_directory_refresh_restores_all_selectors(
         finally:
             release_write.set()
             release_directory.set()
-        selected = "saved" if operation == "send" else "created-during-refresh"
+        selected = (
+            "saved"
+            if operation == "send"
+            else (await page.locator("#selected").text_content() or "").strip()
+        )
         await expect(page.locator("#selected")).to_have_text(selected)
         await expect(page.locator("#status")).to_have_attribute("data-state", "ready")
-        await expect(page.locator("#runtime")).to_be_enabled()
-        await expect(page.locator("#runtime option")).to_have_text(["Select a Runtime", "main"])
-        await expect(page.locator("#runtime option:checked")).to_have_text("main")
-        await expect(page.locator("#session")).to_be_enabled()
-        await expect(page.locator("#session option:checked")).to_have_text(selected)
-        await expect(page.locator("#input-target")).to_have_text(f"Input target: main / {selected}")
         await screenshot(page, f"r2-refresh-race-{operation}.png")
-        await page.get_by_label("Saved Session", exact=True).select_option(label="other")
+        await select_session(page, "other")
         await expect(page.locator("#selected")).to_have_text("other")
-        await page.get_by_label("Runtime", exact=True).select_option(label="main")
-        await page.get_by_label("Saved Session", exact=True).select_option(label=selected)
+        await select_session(page, selected)
         await expect(page.locator("#selected")).to_have_text(selected)
 
 
@@ -1458,9 +1395,9 @@ async def test_live_send_result_updates_without_history_polling_or_losing_draft(
         ),
     )
     async with running_web() as address:
-        url = await serve({"a/研究%": runtime}, allowed_origins=(address,))
-        await choose_runtime(page, address, url, "a/研究%")
-        await page.locator("#session").select_option(label="会话/a%2Fb?#")
+        url = await serve(runtime, allowed_origins=(address,))
+        await choose_runtime(page, address, url)
+        await select_session(page, "会话/a%2Fb?#")
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
         await page.locator("#message").fill("start")
         try:
@@ -1529,7 +1466,7 @@ async def test_checkpoint_first_catchup_merges_all_snapshot_live_orderings(
 
         source.on_message(on_frame)
 
-    await page.route_web_socket("**/v1/runtimes/*/sessions/*/events", intercept)
+    await page.route_web_socket("**/v1/sessions/*/events", intercept)
 
     async def catchup(route):
         if route.request.method == "OPTIONS":
@@ -1547,11 +1484,11 @@ async def test_checkpoint_first_catchup_merges_all_snapshot_live_orderings(
         await release.wait()
         await route.fulfill(response=response or await route.fetch())
 
-    await page.route("**/v1/runtimes/*/sessions/*/history", catchup)
+    await page.route("**/v1/sessions/*/history", catchup)
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
-        await page.locator("#session").select_option(label="saved")
+        await select_session(page, "saved")
         try:
             await asyncio.wait_for(received.wait(), 5)
         finally:
@@ -1590,12 +1527,12 @@ async def test_disconnect_reconnect_catches_offline_facts_without_input_replay(
         else:
             await ws.close(code=1012, reason="test offline")
 
-    await page.route_web_socket("**/v1/runtimes/*/sessions/*/events", intercept)
+    await page.route_web_socket("**/v1/sessions/*/events", intercept)
     page.on("request", lambda r: writes.append(r) if r.method == "POST" else None)
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
-        await page.locator("#session").select_option(label="saved")
+        await select_session(page, "saved")
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
         await page.locator("#message").fill("unsent draft")
         allow = False
@@ -1611,6 +1548,7 @@ async def test_disconnect_reconnect_catches_offline_facts_without_input_replay(
         await expect(page.locator("#history li")).to_have_count(len(snapshot.history))
         assert writes == [] and len(provider.requests) == 1 and len(sockets) >= 2
         await screenshot(page, "web-reconnected.png")
+        await open_debug_tab(page, "Protocol")
         await page.locator("#stop-stream").click()
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "stopped")
         count = len(sockets)
@@ -1618,7 +1556,7 @@ async def test_disconnect_reconnect_catches_offline_facts_without_input_replay(
         assert len(sockets) == count
         await page.locator("#reconnect").click()
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
-        await page.locator("#disconnect").click()
+        await disconnect(page)
         count = len(sockets)
         await page.wait_for_timeout(700)
         assert len(sockets) == count
@@ -1711,7 +1649,7 @@ async def test_invalid_stream_or_stale_catchup_is_explicit_and_never_retried(
 
         ws.on_message(authenticated)
 
-    await page.route_web_socket("**/v1/runtimes/*/sessions/*/events", intercept)
+    await page.route_web_socket("**/v1/sessions/*/events", intercept)
     if case == "empty":
 
         async def stale(route):
@@ -1720,7 +1658,7 @@ async def test_invalid_stream_or_stale_catchup_is_explicit_and_never_retried(
                 return
             await route.fulfill(headers=cors_headers(), json=[])
 
-        await page.route("**/v1/runtimes/*/sessions/*/history", stale)
+        await page.route("**/v1/sessions/*/history", stale)
     if case == "conflict":
 
         async def conflicting(route):
@@ -1733,11 +1671,11 @@ async def test_invalid_stream_or_stale_catchup_is_explicit_and_never_retried(
                 headers=cors_headers(), json=[*events, {**item, "event": {"different": True}}]
             )
 
-        await page.route("**/v1/runtimes/*/sessions/*/history", conflicting)
+        await page.route("**/v1/sessions/*/history", conflicting)
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
-        await page.locator("#session").select_option(label="saved")
+        await select_session(page, "saved")
         if case == "conflict":
             await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
             connections[0].send(json.dumps({"type": "event", "item": item}))
@@ -1786,9 +1724,9 @@ async def test_empty_checkpoint_unknown_facts_and_coalesced_resource_refresh(
             return
         await route.fulfill(headers=cors_headers(), json=[])
 
-    await page.route_web_socket("**/v1/runtimes/*/sessions/*/events", intercept)
-    await page.route("**/v1/runtimes/*/sessions/*/history", empty_history)
-    await page.route("**/v1/runtimes/main/sessions/saved", resource_read)
+    await page.route_web_socket("**/v1/sessions/*/events", intercept)
+    await page.route("**/v1/sessions/*/history", empty_history)
+    await page.route("**/v1/sessions/saved", resource_read)
 
     def emit(index):
         connections[0].send(
@@ -1806,9 +1744,9 @@ async def test_empty_checkpoint_unknown_facts_and_coalesced_resource_refresh(
         connections[0].send(json.dumps({"type": "checkpoint", "cursor": index}))
 
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
-        await page.locator("#session").select_option(label="saved")
+        await select_session(page, "saved")
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
         await expect(page.locator("#history li")).to_have_count(0)
         emit(0)
@@ -1824,6 +1762,7 @@ async def test_empty_checkpoint_unknown_facts_and_coalesced_resource_refresh(
         async with asyncio.timeout(5):
             while len(resource_reads) != 3:
                 await asyncio.sleep(0.01)
+        await open_debug_tab(page, "Events")
         await page.locator("#history summary").first.click()
         emit(5)
         await expect(page.locator("#history li")).to_have_count(6)
@@ -1851,15 +1790,16 @@ async def test_reconnect_budget_is_finite_and_manual_stop_cancels_scheduled_retr
         connections.append(ws)
         await ws.close(code=1012, reason="test outage")
 
-    await page.route_web_socket("**/v1/runtimes/*/sessions/*/events", close)
+    await page.route_web_socket("**/v1/sessions/*/events", close)
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
-        await page.locator("#session").select_option(label="saved")
+        await select_session(page, "saved")
         await expect(page.locator("#stream-status")).to_have_attribute(
             "data-state", "error", timeout=25000
         )
         assert len(connections) == 6
+        await open_debug_tab(page, "Protocol")
         await page.locator("#reconnect").click()
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "reconnecting")
         await page.locator("#stop-stream").click()
@@ -1884,11 +1824,11 @@ async def test_checkpoint_waits_are_bounded(make_runtime, serve, browser_page, k
         if kind == "batch":
             ws.on_message(lambda _: ws.send(json.dumps({"type": "checkpoint", "cursor": 0})))
 
-    await page.route_web_socket("**/v1/runtimes/*/sessions/*/events", intercept)
+    await page.route_web_socket("**/v1/sessions/*/events", intercept)
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
-        await page.locator("#session").select_option(label="saved")
+        await select_session(page, "saved")
         if kind == "batch":
             await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
             connections[0].send(
@@ -1907,7 +1847,7 @@ async def test_checkpoint_waits_are_bounded(make_runtime, serve, browser_page, k
             "checkpoint timed out", timeout=12000
         )
         assert len(connections) == 1
-        await page.locator("#disconnect").click()
+        await disconnect(page)
 
 
 @pytest.mark.parametrize("action", ["selection", "refresh", "disconnect", "pagehide", "stop"])
@@ -1942,24 +1882,25 @@ async def test_delayed_catchup_and_stream_are_retired_together(
         finally:
             completed.set()
 
-    await page.route_web_socket("**/v1/runtimes/*/sessions/*/events", intercept)
-    await page.route("**/v1/runtimes/main/sessions/slow/history", hold_history)
+    await page.route_web_socket("**/v1/sessions/*/events", intercept)
+    await page.route("**/v1/sessions/slow/history", hold_history)
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
-        await page.locator("#session").select_option(label="slow")
+        await select_session(page, "slow")
         try:
             await asyncio.wait_for(entered.wait(), 5)
             await page.locator("#message").fill("retained draft")
             if action == "selection":
-                await page.locator("#session").select_option(label="fast")
+                await select_session(page, "fast")
                 await expect(page.locator("#selected")).to_have_text("fast")
             elif action == "refresh":
-                await page.locator("#refresh").click()
+                await refresh(page)
                 await expect(page.locator("#selected")).to_have_text("slow")
             elif action == "disconnect":
-                await page.locator("#disconnect").click()
+                await disconnect(page)
             elif action == "stop":
+                await open_debug_tab(page, "Protocol")
                 await page.locator("#stop-stream").click()
             else:
                 await page.evaluate("dispatchEvent(new PageTransitionEvent('pagehide'))")
@@ -1998,12 +1939,14 @@ async def test_reconnect_cannot_regress_or_replace_already_observed_facts(
     make_runtime, serve, browser_page, kind, trigger
 ):
     """Given observed facts, when any reread regresses, then fail instead of replace."""
-    runtime, _ = await make_runtime(
+    runtime, store = await make_runtime(
         MockModelProvider(
             [ModelResponse(session_id="template", call_id="template", content="admitted result")]
         )
     )
     await runtime.create_session(session_id="saved")
+    if trigger == "resume":
+        await _pause_at_turn_limit(store, "saved")
     page = browser_page
     connections = []
 
@@ -2031,20 +1974,25 @@ async def test_reconnect_cannot_regress_or_replace_already_observed_facts(
             await route.fulfill(response=response)
 
     tamper = False
-    await page.route_web_socket("**/v1/runtimes/*/sessions/*/events", intercept)
-    await page.route("**/v1/runtimes/*/sessions/*/history", history_read)
+    await page.route_web_socket("**/v1/sessions/*/events", intercept)
+    await page.route("**/v1/sessions/*/history", history_read)
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
-        await page.locator("#session").select_option(label="saved")
+        await select_session(page, "saved")
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
         tamper = True
         if trigger == "automatic":
             await connections[0].close(code=1012)
         elif trigger in {"reconnect", "refresh", "fallback"}:
-            await page.locator("#refresh" if trigger == "fallback" else f"#{trigger}").click()
+            if trigger == "reconnect":
+                await open_debug_tab(page, "Protocol")
+                await page.locator("#reconnect").click()
+            else:
+                await refresh(page)
         else:
             if trigger == "stopped-send":
+                await open_debug_tab(page, "Protocol")
                 await page.locator("#stop-stream").click()
             await page.locator("#message").fill("an explicit input")
             await page.locator("#resume" if trigger == "resume" else "#send").click()
@@ -2064,12 +2012,14 @@ async def test_late_write_receipt_refreshes_catalog_without_restarting_stopped_o
     make_runtime, serve, browser_page, operation
 ):
     """Given a pending write, when observation stops, then its late receipt cannot restart it."""
-    runtime, _ = await make_runtime(
+    runtime, store = await make_runtime(
         MockModelProvider(
             [ModelResponse(session_id="template", call_id="template", content="accepted work")]
         )
     )
     await runtime.create_session(session_id="saved")
+    if operation == "resume":
+        await _pause_at_turn_limit(store, "saved")
     page = browser_page
     sockets, requests, writes = [], [], []
     entered, release = asyncio.Event(), asyncio.Event()
@@ -2088,14 +2038,15 @@ async def test_late_write_receipt_refreshes_catalog_without_restarting_stopped_o
         await release.wait()
         await route.fulfill(response=response)
 
-    await page.route_web_socket("**/v1/runtimes/*/sessions/*/events", intercept)
+    await page.route_web_socket("**/v1/sessions/*/events", intercept)
     await page.route(_write_pattern(operation), late_receipt)
     page.on("request", lambda r: requests.append(r.url))
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
-        await page.locator("#session").select_option(label="saved")
+        await select_session(page, "saved")
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
+        await open_debug_tab(page, "Protocol")
         await page.locator("#message").fill("retained until admission")
         try:
             await page.locator(f"#{operation}").click()
@@ -2109,17 +2060,15 @@ async def test_late_write_receipt_refreshes_catalog_without_restarting_stopped_o
         await expect(page.locator("#input-status")).to_contain_text(writes[0]["input_id"])
         await expect(page.locator("#status")).to_contain_text("snapshot loaded")
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "stopped")
-        await expect(page.locator("#runtime")).to_be_enabled()
-        await expect(page.locator("#session")).to_be_enabled()
+        await expect(page.locator('[data-session-item="saved"]')).to_be_enabled()
         await expect(page.locator("#message")).to_have_value(
             "" if operation == "send" else "retained until admission"
         )
         for suffix in [
-            "/v1/runtimes",
-            "/v1/runtimes/main/sessions",
-            "/v1/runtimes/main/models",
-            "/v1/runtimes/main/sessions/saved",
-            "/v1/runtimes/main/sessions/saved/history",
+            "/v1/sessions",
+            "/v1/models",
+            "/v1/sessions/saved",
+            "/v1/sessions/saved/history",
         ]:
             assert any(req_url.endswith(suffix) for req_url in requests[before:])
         await page.wait_for_timeout(650)
@@ -2154,23 +2103,25 @@ async def test_observation_intent_and_fact_baseline_are_scoped_to_selection_and_
         else:
             await route.fulfill(response=response)
 
-    await page.route("**/v1/runtimes/*/sessions/*/history", history_read)
+    await page.route("**/v1/sessions/*/history", history_read)
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
-        await page.locator("#session").select_option(label="saved")
+        await select_session(page, "saved")
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
+        await open_debug_tab(page, "Protocol")
         await page.locator("#stop-stream").click()
-        await page.locator("#session").select_option(label="other")
+        await select_session(page, "other")
         await expect(page.locator("#selected")).to_have_text("other")
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
-        await page.locator("#disconnect").click()
+        await disconnect(page)
         replace = True
         await page.locator("#token").fill(TOKEN)
         await page.locator("#connect").click()
-        await expect(page.locator("#status")).to_contain_text("Connected")
-        await page.locator("#runtime").select_option(label="main")
-        await page.locator("#session").select_option(label="other")
+        await expect(page.locator("#status")).to_have_attribute(
+            "data-state", re.compile(r"^(ready|empty)$")
+        )
+        await select_session(page, "other")
         await expect(page.locator("#history")).to_contain_text('"new_authority_fact": true')
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
 
@@ -2194,7 +2145,7 @@ async def test_manual_refresh_can_read_snapshot_when_stream_transport_is_unavail
         else:
             await ws.close(code=1012)
 
-    await page.route_web_socket("**/v1/runtimes/*/sessions/*/events", intercept)
+    await page.route_web_socket("**/v1/sessions/*/events", intercept)
     page.on(
         "request",
         lambda r: (
@@ -2202,11 +2153,11 @@ async def test_manual_refresh_can_read_snapshot_when_stream_transport_is_unavail
         ),
     )
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
-        await page.locator("#session").select_option(label="saved")
+        await select_session(page, "saved")
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "reconnecting")
-        await page.locator("#refresh").click()
+        await refresh(page)
         await expect(page.locator("#history")).to_contain_text("SessionCreatedEvent")
         await expect(page.locator("#status")).to_contain_text("without live coverage")
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "error")
@@ -2214,6 +2165,7 @@ async def test_manual_refresh_can_read_snapshot_when_stream_transport_is_unavail
         await page.wait_for_timeout(700)
         assert len(connections) == count and len(history_reads) == 1
         available = True
+        await open_debug_tab(page, "Protocol")
         await page.locator("#reconnect").click()
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
         assert len(history_reads) == 2

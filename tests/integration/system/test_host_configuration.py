@@ -34,7 +34,6 @@ def test_service_command_wires_file_values_into_public_session_creation(tmp_path
             async with TestServer(await application) as server:
                 connection = HttpConnection(
                     str(server.make_url("/")),
-                    runtime="main",
                     token=TOKEN,
                 )
                 resource = await connection.create(session_id="saved", model="chosen")
@@ -55,8 +54,8 @@ def test_service_command_wires_file_values_into_public_session_creation(tmp_path
             [
                 "--config",
                 str(path),
-                "--runtime",
-                f"main={tmp_path / 'store'}",
+                "--data-dir",
+                str(tmp_path / "store"),
                 "--extension",
                 "duraagent.harness.extensions.builtin:register",
                 "serve",

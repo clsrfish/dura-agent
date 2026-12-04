@@ -20,8 +20,12 @@ from tests._support.browser import (
     UNSAFE,
     choose_runtime,
     cors_headers,
+    disconnect,
+    open_debug_tab,
+    refresh,
     running_web,
     screenshot,
+    select_session,
     wait_for_event,
 )
 from tests._support.browser import browser_page as browser_page
@@ -63,7 +67,7 @@ async def pending_inquiries(make_runtime, *, identity="saved", prompts=("Which?"
 
 async def select(page, address, service_url, identity="saved", runtime="main"):
     await choose_runtime(page, address, service_url, runtime)
-    await page.get_by_label("Saved Session", exact=True).select_option(label=identity)
+    await select_session(page, identity)
     await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
 
 
@@ -96,8 +100,8 @@ async def test_inquiry_answers_exact_json_and_continues_conversation(
     writes = []
     page.on("request", lambda request: writes.append(request) if request.method == "POST" else None)
     async with running_web() as address:
-        url = await serve({"r/研究%": runtime}, allowed_origins=(address,))
-        await select(page, address, url, "a/研究%", "r/研究%")
+        url = await serve(runtime, allowed_origins=(address,))
+        await select(page, address, url, "a/研究%")
         row = inquiry(page, calls[0])
         await expect(row).to_contain_text(UNSAFE)
         await row.get_by_label("Answer mode", exact=True).select_option(mode)
@@ -116,14 +120,12 @@ async def test_inquiry_answers_exact_json_and_continues_conversation(
         await expect(page.locator("#history")).to_contain_text("answered")
         assert len(writes) == 1
         expected_path = (
-            f"/v1/runtimes/{quote('r/研究%', safe='')}"
-            f"/sessions/{quote('a/研究%', safe='')}"
-            f"/calls/{quote(calls[0], safe='')}/receipts"
+            f"/v1/sessions/{quote('a/研究%', safe='')}/calls/{quote(calls[0], safe='')}/receipts"
         )
         assert urlsplit(writes[0].url).path == expected_path
         assert writes[0].post_data_json == {"outcome": "succeeded", "result": {"answer": answer}}
-        reports = await wait_for_event(runtime, "a/研究%", "ToolReportedEvent")
-        assert len(reports) == 1 and reports[0].report.result == {"answer": answer}
+        results = await wait_for_event(runtime, "a/研究%", "ToolResultEvent")
+        assert len(results) == 1 and results[0].result == {"answer": answer}
         assert len(provider.requests) == 2
         assert await page.evaluate("window.historyExecuted") is None
         assert await row.locator("img,script").count() == 0
@@ -183,13 +185,11 @@ async def test_approval_answers_only_derived_inquiry_after_runtime_service_resta
     page = browser_page
     async with (
         running_web() as address,
-        TestServer(
-            service_app({"main": runtime}, token=TOKEN, allowed_origins=(address,))
-        ) as old_service,
+        TestServer(service_app(runtime, token=TOKEN, allowed_origins=(address,))) as old_service,
     ):
         await select(page, address, str(old_service.make_url("/")).rstrip("/"))
         await expect(inquiry(page, child.request.call_id)).to_contain_text(parent.request.call_id)
-        await page.get_by_role("button", name="Disconnect", exact=True).click()
+        await disconnect(page)
     resumed, _ = await make_runtime(
         MockModelProvider(
             [
@@ -216,9 +216,9 @@ async def test_approval_answers_only_derived_inquiry_after_runtime_service_resta
         else:
             await route.fulfill(response=response)
 
-    await page.route("**/v1/runtimes/*/sessions/*/calls/*/receipts", receipt)
+    await page.route("**/v1/sessions/*/calls/*/receipts", receipt)
     async with running_web() as address:
-        url = await serve({"main": resumed}, allowed_origins=(address,))
+        url = await serve(resumed, allowed_origins=(address,))
         await select(page, address, url)
         row = inquiry(page, child.request.call_id)
         await expect(row.get_by_label("Answer", exact=True)).to_be_visible()
@@ -240,8 +240,7 @@ async def test_approval_answers_only_derived_inquiry_after_runtime_service_resta
         result = next(item for item in results if item.call_id == parent.request.call_id)
         assert result.outcome == ("succeeded" if answer is True else "failed")
         assert effects == ([parent.request.call_id] if answer is True else [])
-        reports = await wait_for_event(resumed, "saved", "ToolReportedEvent")
-        assert len([item for item in reports if item.report.call_id == child.request.call_id]) == 1
+        assert len([item for item in results if item.call_id == child.request.call_id]) == 1
         assert len(writes) == (2 if lost else 1)
         assert all(write == writes[0] for write in writes)
         assert urlsplit(writes[0][0]).path.endswith(
@@ -279,9 +278,9 @@ async def test_lost_answer_retry_retains_unknown_across_later_rejection_and_disc
         else:
             await route.fulfill(response=await route.fetch())
 
-    await page.route("**/v1/runtimes/*/sessions/*/calls/*/receipts", replies)
+    await page.route("**/v1/sessions/*/calls/*/receipts", replies)
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await select(page, address, url)
         row = inquiry(page, calls[0])
         await row.get_by_label("Answer", exact=True).fill("original")
@@ -293,22 +292,21 @@ async def test_lost_answer_retry_retains_unknown_across_later_rejection_and_disc
         await expect(row.locator(".answer-status")).to_contain_text("Latest attempt rejected")
         await expect(row.locator(".answer-status")).to_have_attribute("data-state", "unknown")
         await expect(row.get_by_role("button", name="Edit rejected answer")).to_be_hidden()
-        await page.get_by_role("button", name="Disconnect", exact=True).click()
-        await expect(page.locator("#inquiries")).to_be_empty()
+        await disconnect(page)
+        await expect(page.locator("#inquiries")).to_have_count(0)
         await page.get_by_label("Service token", exact=True).fill(TOKEN)
         await page.get_by_role("button", name="Connect", exact=True).click()
-        await page.get_by_label("Runtime", exact=True).select_option(label="main")
-        await page.get_by_label("Saved Session", exact=True).select_option(label="saved")
+        await select_session(page, "saved")
         await expect(row.locator(".answer-status")).to_have_attribute("data-state", "unknown")
         await row.get_by_role("button", name="Retry original answer").click()
         await expect(row.locator(".answer-status")).to_contain_text("already admitted")
         assert len(writes) == 3 and writes[0] == writes[1] == writes[2]
         assert "input_id" not in writes[0][1]
-        reports = await wait_for_event(runtime, "saved", "ToolReportedEvent")
-        assert len(reports) == 1 and len(provider.requests) == 2
+        results = await wait_for_event(runtime, "saved", "ToolResultEvent")
+        assert len(results) == 1 and len(provider.requests) == 2
         await page.reload()
         await expect(page.get_by_role("status")).to_contain_text("Disconnected")
-        await expect(page.locator("#inquiries")).to_be_empty()
+        await expect(page.locator("#inquiries")).to_have_count(0)
 
 
 @pytest.mark.parametrize("case", ["5xx", "malformed", "bad-session", "empty-event", "bad-created"])
@@ -342,9 +340,9 @@ async def test_ambiguous_answer_receipt_never_claims_admission(
                 },
             )
 
-    await page.route("**/v1/runtimes/*/sessions/*/calls/*/receipts", ambiguous)
+    await page.route("**/v1/sessions/*/calls/*/receipts", ambiguous)
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await select(page, address, url)
         row = inquiry(page, calls[0])
         await row.get_by_label("Answer", exact=True).fill("draft")
@@ -367,7 +365,7 @@ async def test_json_validation_and_other_client_completion_never_send_local_draf
     writes = []
     page.on("request", lambda request: writes.append(request) if request.method == "POST" else None)
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await select(page, address, url)
         row = inquiry(page, calls[0])
         await row.get_by_label("Answer mode", exact=True).select_option("json")
@@ -377,7 +375,7 @@ async def test_json_validation_and_other_client_completion_never_send_local_draf
             await expect(row.locator(".answer-status")).to_contain_text("Invalid JSON")
         await row.get_by_label("Answer", exact=True).fill('"unsent"')
         async with ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as http:
-            path = f"{url}/v1/runtimes/main/sessions/saved/calls/{calls[0]}/receipts"
+            path = f"{url}/v1/sessions/saved/calls/{calls[0]}/receipts"
             async with http.post(
                 path,
                 json={
@@ -393,7 +391,7 @@ async def test_json_validation_and_other_client_completion_never_send_local_draf
         assert writes == []
 
 
-@pytest.mark.parametrize("change", ["session", "runtime", "disconnect", "stop"])
+@pytest.mark.parametrize("change", ["session", "disconnect", "stop"])
 @pytest.mark.requirement("WEB-006", "WEB-008")
 @pytest.mark.diagram("clients/web/browse.sequence:answer", "clients/web/browse.sequence:observe")
 async def test_late_answer_preserves_selection_authority_stop_and_full_catalog(
@@ -416,9 +414,9 @@ async def test_late_answer_preserves_selection_authority_stop_and_full_catalog(
         await release.wait()
         await route.fulfill(response=response)
 
-    await page.route("**/v1/runtimes/*/sessions/*/calls/*/receipts", delay)
+    await page.route("**/v1/sessions/*/calls/*/receipts", delay)
     async with running_web() as address:
-        url = await serve({"main": runtime, "alias": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await select(page, address, url)
         row = inquiry(page, calls[0])
         await row.get_by_label("Answer", exact=True).fill("original")
@@ -426,33 +424,30 @@ async def test_late_answer_preserves_selection_authority_stop_and_full_catalog(
         await asyncio.wait_for(entered.wait(), 5)
         try:
             if change == "session":
-                await page.get_by_label("Saved Session", exact=True).select_option(label="other")
+                await select_session(page, "other")
                 await expect(page.locator("#selected")).to_have_text("other")
-            elif change == "runtime":
-                await page.get_by_label("Runtime", exact=True).select_option(label="alias")
             elif change == "disconnect":
-                await page.get_by_role("button", name="Disconnect", exact=True).click()
+                await disconnect(page)
             else:
+                await open_debug_tab(page, "Protocol")
                 await page.get_by_role("button", name="Stop observation", exact=True).click()
                 await runtime.create_session(session_id="added")
         finally:
             release.set()
         if change == "stop":
             await expect(row.locator(".answer-status")).to_contain_text("Answer accepted")
-            await expect(page.locator("#session option")).to_have_count(4)
-            await expect(page.locator("#runtime option")).to_have_count(3)
+            await expect(page.locator("[data-session-item]")).to_have_count(3)
             await expect(page.locator("#stream-status")).to_have_attribute("data-state", "stopped")
             await expect(page.get_by_role("status")).to_contain_text("Observation remains stopped")
         else:
-            await expect(page.locator("#inquiries")).to_be_empty()
             if change == "disconnect":
+                await expect(page.locator("#inquiries")).to_have_count(0)
                 await expect(page.get_by_role("status")).to_contain_text("Disconnected")
                 await page.get_by_label("Service token", exact=True).fill(TOKEN)
                 await page.get_by_role("button", name="Connect", exact=True).click()
-                await page.get_by_label("Runtime", exact=True).select_option(label="main")
-            elif change == "runtime":
-                await page.get_by_label("Runtime", exact=True).select_option(label="main")
-            await page.get_by_label("Saved Session", exact=True).select_option(label="saved")
+            else:
+                await expect(page.locator("#inquiries")).to_be_empty()
+            await select_session(page, "saved")
             await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
             await expect(row.locator(".answer-status")).to_have_attribute(
                 "data-state",
@@ -510,13 +505,13 @@ async def test_write_followup_refresh_keeps_inquiry_focus_cursor_and_typing(
             directory_done.set()
 
     receipt_pattern = (
-        "**/v1/runtimes/*/sessions/*/calls/*/receipts"
+        "**/v1/sessions/*/calls/*/receipts"
         if operation == "answer"
-        else "**/v1/runtimes/*/sessions/*/messages"
+        else "**/v1/sessions/*/messages"
     )
     await page.route(receipt_pattern, hold_receipt)
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         try:
             await select(page, address, url)
             first, editing = inquiry(page, calls[0]), inquiry(page, calls[-1])
@@ -531,7 +526,7 @@ async def test_write_followup_refresh_keeps_inquiry_focus_cursor_and_typing(
             await answer.fill("draft stays")
             await answer.focus()
             await answer.evaluate("el => el.setSelectionRange(3, 3)")
-            await page.route("**/v1/runtimes", hold_directory)
+            await page.route("**/v1/sessions", hold_directory)
             release_receipt.set()
             await asyncio.wait_for(directory_entered.wait(), 5)
             await expect(answer).to_be_focused()
@@ -549,8 +544,9 @@ async def test_write_followup_refresh_keeps_inquiry_focus_cursor_and_typing(
                 await runtime.run(session_id="saved")
             release_directory.set()
             await expect(page.get_by_role("status")).to_contain_text("Loaded Session resource")
-            await expect(page.locator("#session option")).to_have_count(3)
-            await expect(page.locator("#runtime option")).to_have_count(2)
+            await expect(
+                page.locator('[data-session-list="sessions"] [data-session-item]')
+            ).to_have_count(2)
             if completed:
                 await expect(answer).to_be_hidden()
                 await expect(editing.get_by_role("button", name="Submit answer")).to_be_hidden()
@@ -584,7 +580,7 @@ async def test_multiple_inquiry_drafts_focus_and_target_independence_on_live_upd
     await runtime.create_session(session_id="other")
     page = browser_page
     async with running_web() as address:
-        url = await serve({"main": runtime, "alias": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await select(page, address, url)
         first, second = [inquiry(page, call) for call in calls]
         await first.get_by_label("Answer", exact=True).fill("draft one")
@@ -595,15 +591,9 @@ async def test_multiple_inquiry_drafts_focus_and_target_independence_on_live_upd
         await expect(second.get_by_label("Answer", exact=True)).to_be_focused()
         await expect(first.get_by_label("Answer", exact=True)).to_have_value("draft one")
         await expect(second.get_by_label("Answer", exact=True)).to_have_value("draft two")
-        await page.get_by_label("Saved Session", exact=True).select_option(label="other")
+        await select_session(page, "other")
         await expect(page.locator("#inquiries")).to_be_empty()
-        await page.get_by_label("Saved Session", exact=True).select_option(label="saved")
-        await expect(second.get_by_label("Answer", exact=True)).to_have_value("draft two")
-        await page.get_by_label("Runtime", exact=True).select_option(label="alias")
-        await page.get_by_label("Saved Session", exact=True).select_option(label="saved")
-        await expect(second.get_by_label("Answer", exact=True)).to_have_value("")
-        await page.get_by_label("Runtime", exact=True).select_option(label="main")
-        await page.get_by_label("Saved Session", exact=True).select_option(label="saved")
+        await select_session(page, "saved")
         await expect(second.get_by_label("Answer", exact=True)).to_have_value("draft two")
         await first.get_by_role("button", name="Submit answer").click()
         await expect(first.locator(".answer-status")).to_contain_text("Answer accepted")
@@ -672,9 +662,9 @@ async def test_unrecognized_or_inconsistent_inquiry_facts_have_no_answer_form(
             value["calls"].append(call)
         await route.fulfill(headers=cors_headers(), json=value)
 
-    await page.route("**/v1/runtimes/main/sessions/saved", resource)
+    await page.route("**/v1/sessions/saved", resource)
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await select(page, address, url)
         await expect(page.locator("#snapshot")).to_contain_text(calls[0])
         await expect(page.locator("#inquiry-notice")).to_contain_text("unsupported or inconsistent")
@@ -692,10 +682,11 @@ async def test_service_rejects_conflicting_foreign_and_stale_answers_without_ove
     other, _, _, other_calls = await pending_inquiries(make_runtime, identity="other")
     page = browser_page
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await select(page, address, url)
         row = inquiry(page, calls[0])
         await row.get_by_label("Answer", exact=True).fill("my draft")
+        await open_debug_tab(page, "Protocol")
         await page.get_by_role("button", name="Stop observation", exact=True).click()
         if fault == "conflicting":
             await runtime.submit_tool_result(
@@ -715,18 +706,18 @@ async def test_service_rejects_conflicting_foreign_and_stale_answers_without_ove
                 target = route.request.url.replace(calls[0], invalid)
                 await route.fulfill(response=await route.fetch(url=target))
 
-            await page.route("**/v1/runtimes/*/sessions/*/calls/*/receipts", wrong_call)
+            await page.route("**/v1/sessions/*/calls/*/receipts", wrong_call)
         await row.get_by_role("button", name="Submit answer").click()
         await expect(row.locator(".answer-status")).to_have_attribute("data-state", "rejected")
         await expect(row.locator(".answer-status")).to_contain_text("invalid_request")
         assert "Answer accepted" not in await row.inner_text()
         state = await runtime.restore(session_id="saved")
-        reports = [item for item in state.history if type(item).__name__ == "ToolReportedEvent"]
-        assert [item.report.result for item in reports] == (
+        results = [item for item in state.history if type(item).__name__ == "ToolResultEvent"]
+        assert [item.result for item in results] == (
             [{"answer": "other answer"}] if fault == "conflicting" else []
         )
         assert (await other.restore(session_id="other")).call(other_calls[0]).result is None
-        await page.get_by_role("button", name="Refresh", exact=True).click()
+        await refresh(page)
         if fault == "conflicting":
             await expect(row.get_by_label("Answer", exact=True)).to_be_hidden()
             await expect(row.get_by_role("button", name="Edit rejected answer")).to_be_hidden()

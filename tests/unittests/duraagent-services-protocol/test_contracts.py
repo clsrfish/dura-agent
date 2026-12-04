@@ -48,6 +48,7 @@ def test_session_summary_and_metadata_contracts_are_plain_mappings():
         "pending_input_count": 0,
         "last_wake_source": "external:email/received",
         "needs_attention": True,
+        "can_resume": False,
         "created_at": "2026-01-01T00:00:00+00:00",
         "updated_at": "2026-01-01T00:01:00+00:00",
     }
@@ -70,6 +71,7 @@ def test_runtime_observation_contract_is_a_plain_mapping():
         "pending_input_count": 1,
         "last_wake_source": "user",
         "needs_attention": False,
+        "can_resume": False,
         "created_at": "2026-01-01T00:00:00+00:00",
         "updated_at": "2026-01-01T00:01:00+00:00",
     }

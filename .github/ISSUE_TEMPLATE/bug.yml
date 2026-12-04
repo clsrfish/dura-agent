@@ -1,0 +1,32 @@
+name: Bug Report
+description: Report a reproducible defect with expected vs. actual behavior and regression test criteria.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal / Expected Behavior
+      description: What should happen instead?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction & Actual Behavior
+      description: Minimal steps, inputs, or logs to reproduce the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria
+      description: Observable conditions confirming the bug is resolved without regressions.
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Test Verification
+      description: Regression test(s) that fail before the fix and pass after.
+    validations:
+      required: true

@@ -29,21 +29,25 @@ def object_schema(properties: dict[str, Any]) -> dict[str, Any]:
 
 TEXT = {"type": "string"}
 NULLABLE_TEXT = {"type": ["string", "null"]}
-RUNTIMES_SCHEMA = object_schema(
-    {
-        "runtimes": {
+MODEL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        **{
+            field: {"type": "string", "minLength": 1}
+            for field in ("name", "provider_id", "provider_type", "vendor", "model_id")
+        },
+        "display_name": {"type": "string", "pattern": r"\S"},
+        "reasoning_efforts": {
             "type": "array",
-            "items": {"type": "string", "minLength": 1},
+            "items": {"type": "string", "pattern": r"\S"},
             "uniqueItems": True,
-        }
-    }
-)
-MODEL_SCHEMA = object_schema(
-    {
-        field: {"type": "string", "minLength": 1}
-        for field in ("name", "provider_id", "provider_type", "vendor", "model_id")
-    }
-)
+        },
+        "max_context_window_tokens": {"type": "integer", "minimum": 1},
+        "max_output_tokens": {"type": "integer", "minimum": 1},
+    },
+    "required": ["name", "provider_id", "provider_type", "vendor", "model_id"],
+    "additionalProperties": False,
+}
 MODELS_SCHEMA = {"type": "array", "items": MODEL_SCHEMA}
 SESSION_SUMMARY_SCHEMA = object_schema(
     {
@@ -55,6 +59,7 @@ SESSION_SUMMARY_SCHEMA = object_schema(
         "pending_input_count": {"type": "integer", "minimum": 0},
         "last_wake_source": {"type": ["string", "null"], "pattern": r"\S"},
         "needs_attention": {"type": "boolean"},
+        "can_resume": {"type": "boolean"},
         "created_at": {"type": "string", "minLength": 1},
         "updated_at": {"type": "string", "minLength": 1},
     }

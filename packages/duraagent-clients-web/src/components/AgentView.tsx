@@ -2,7 +2,8 @@ import { AlertCircle, GitBranch, Network, Radio } from "lucide-react";
 import { useMemo } from "react";
 import type { SessionExecutionState } from "../api/types";
 import {
-  buildSessionTree,
+  collectSessionTreeSummaries,
+  findSessionTreeForSession,
   getSessionTitle,
   isBackgroundSession,
   type SessionTreeNode,
@@ -11,6 +12,7 @@ import type { WebClientViewState } from "../state/WebClientStore";
 
 interface AgentViewProps {
   state: WebClientViewState;
+  sessionId: string;
   onOpenSession: (sessionId: string) => void;
 }
 
@@ -149,20 +151,25 @@ function AgentTreeBranch({
   );
 }
 
-export function AgentView({ state, onOpenSession }: AgentViewProps) {
-  const tree = useMemo(() => buildSessionTree(state.sessions), [state.sessions]);
+export function AgentView({ state, sessionId, onOpenSession }: AgentViewProps) {
+  const rootNode = useMemo(
+    () => findSessionTreeForSession(sessionId, state.sessions),
+    [sessionId, state.sessions],
+  );
+  const tree = useMemo(() => (rootNode ? [rootNode] : []), [rootNode]);
 
   const counts = useMemo(() => {
+    const items = rootNode ? collectSessionTreeSummaries(rootNode) : [];
     let running = 0;
     let attention = 0;
     let background = 0;
-    for (const s of state.sessions) {
+    for (const s of items) {
       if (s.execution_state === "running") running += 1;
       if (s.needs_attention) attention += 1;
       if (isBackgroundSession(s)) background += 1;
     }
-    return { total: state.sessions.length, running, attention, background };
-  }, [state.sessions]);
+    return { total: items.length, running, attention, background };
+  }, [rootNode]);
 
   const runtimeLive = state.runtimeStreamState === "live";
 
@@ -215,10 +222,6 @@ export function AgentView({ state, onOpenSession }: AgentViewProps) {
           {!state.connected ? (
             <div className="rounded-xl border border-dashed border-neutral-200 bg-white/70 px-4 py-8 text-center text-xs text-neutral-500">
               Connect with a Service token to view the Agent session tree.
-            </div>
-          ) : state.runtimeId === null ? (
-            <div className="rounded-xl border border-dashed border-neutral-200 bg-white/70 px-4 py-8 text-center text-xs text-neutral-500">
-              Select a Runtime to inspect its Agent topology.
             </div>
           ) : tree.length === 0 ? (
             <div className="rounded-xl border border-dashed border-neutral-200 bg-white/70 px-4 py-8 text-center text-xs text-neutral-500">

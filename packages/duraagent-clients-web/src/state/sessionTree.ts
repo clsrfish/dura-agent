@@ -179,6 +179,27 @@ export function buildSessionTree(sessions: readonly SessionSummary[]): SessionTr
   return roots;
 }
 
+function treeContainsSession(node: SessionTreeNode, sessionId: string): boolean {
+  if (node.session.session_id === sessionId) return true;
+  return node.children.some((child) => treeContainsSession(child, sessionId));
+}
+
+export function findSessionTreeForSession(
+  sessionId: string,
+  sessions: readonly SessionSummary[],
+): SessionTreeNode | null {
+  const forest = buildSessionTree(sessions);
+  return forest.find((root) => treeContainsSession(root, sessionId)) ?? null;
+}
+
+export function collectSessionTreeSummaries(node: SessionTreeNode): SessionSummary[] {
+  const result: SessionSummary[] = [node.session];
+  for (const child of node.children) {
+    result.push(...collectSessionTreeSummaries(child));
+  }
+  return result;
+}
+
 export interface SidebarSessionGroups {
   attention: SessionSummary[];
   foreground: SessionTreeNode[];

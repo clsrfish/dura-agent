@@ -104,6 +104,51 @@ async def test_catalog_allows_empty_availability_and_optional_endpoint_metadata(
     assert [model.name for model in await provider.models()] == [MODEL]
 
 
+async def test_catalog_extracts_display_name_reasoning_efforts_and_token_limits(catalog_http):
+    _, responses = catalog_http
+    data = [
+        model_entry(
+            "claude-sonnet-4.6",
+            vendor="Anthropic",
+            name="Claude Sonnet 4.6",
+            capabilities={
+                "type": "chat",
+                "supports": {"reasoning_effort": ["low", "medium", "high"]},
+                "limits": {
+                    "max_context_window_tokens": 200_000,
+                    "max_output_tokens": 64_000,
+                },
+            },
+        ),
+        model_entry(
+            "gpt-4o",
+            vendor="Azure OpenAI",
+            name="GPT-4o",
+            capabilities={
+                "type": "chat",
+                "supports": {"tool_calls": True},
+                "limits": {"max_context_window_tokens": 128_000},
+            },
+        ),
+    ]
+    responses.append(httpx.Response(200, json={"data": data}))
+    models = await GitHubCopilotProvider().models()
+    assert len(models) == 2
+
+    sonnet, gpt4o = models
+    assert sonnet.display_name == "Claude Sonnet 4.6"
+    assert sonnet.reasoning_efforts == ("low", "medium", "high")
+    assert sonnet.max_context_window_tokens == 200_000
+    assert sonnet.max_output_tokens == 64_000
+
+    assert gpt4o.display_name == "GPT-4o"
+    assert gpt4o.vendor == "azure openai"
+    assert gpt4o.name == "github-copilot/azure%20openai/gpt-4o"
+    assert gpt4o.reasoning_efforts == ()
+    assert gpt4o.max_context_window_tokens == 128_000
+    assert gpt4o.max_output_tokens is None
+
+
 @pytest.mark.parametrize(
     "data",
     [

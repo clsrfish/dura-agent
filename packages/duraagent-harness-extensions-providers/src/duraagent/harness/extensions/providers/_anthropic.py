@@ -392,12 +392,19 @@ class AnthropicProvider:
                 model_id = item.get("id")
                 if not isinstance(model_id, str) or not model_id.strip():
                     raise ValueError("Anthropic model id must be nonblank text")
+                raw_display_name = item.get("display_name")
+                display_name = (
+                    raw_display_name.strip()
+                    if isinstance(raw_display_name, str) and raw_display_name.strip()
+                    else None
+                )
                 descriptors.append(
                     ModelDescriptor(
                         provider_id=self.provider_id,
                         provider_type=self.provider_type,
                         vendor=self.vendor,
                         model_id=model_id,
+                        display_name=display_name,
                     )
                 )
             if payload.get("has_more") is not True:

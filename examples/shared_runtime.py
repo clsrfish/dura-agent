@@ -45,15 +45,21 @@ async def create_runtimes(locations: Mapping[str, Path]) -> dict[str, Runtime]:
 @asynccontextmanager
 async def connect(locations: Mapping[str, Path]) -> AsyncIterator[dict[str, HttpConnection]]:
     runtimes = await create_runtimes(locations)
-    token = secrets.token_urlsafe(32)
-    runner = web.AppRunner(create_app(runtimes, token=token), handler_cancellation=False)
-    await runner.setup()
+    runners: list[web.AppRunner] = []
+    connections: dict[str, HttpConnection] = {}
     try:
-        await web.TCPSite(runner, "127.0.0.1", 0).start()
-        url = f"http://127.0.0.1:{runner.addresses[0][1]}"
-        yield {name: HttpConnection(url, runtime=name, token=token) for name in runtimes}
+        for name, runtime in runtimes.items():
+            token = secrets.token_urlsafe(32)
+            runner = web.AppRunner(create_app(runtime, token=token), handler_cancellation=False)
+            await runner.setup()
+            runners.append(runner)
+            await web.TCPSite(runner, "127.0.0.1", 0).start()
+            url = f"http://127.0.0.1:{runner.addresses[0][1]}"
+            connections[name] = HttpConnection(url, token=token)
+        yield connections
     finally:
-        await runner.cleanup()
+        for runner in reversed(runners):
+            await runner.cleanup()
 
 
 async def run(locations: Mapping[str, Path]) -> None:

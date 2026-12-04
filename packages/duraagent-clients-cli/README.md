@@ -11,7 +11,6 @@ Output is plain text or JSON (`--json`) without ANSI styling.
 Set `DURA_AGENT_TOKEN` in the client environment to the same private Service token.
 
 ```bash
-dura-agent runtime list
 dura-agent model list
 # Replace the placeholder with an exact name returned above.
 dura-agent session create --model '<advertised-name>' --title 'Demo'
@@ -24,14 +23,13 @@ dura-agent session history <session-id>
 Global routing options precede `<resource> <action>`:
 
 ```bash
-dura-agent --url http://127.0.0.1:8765 --runtime main session status <session-id>
+dura-agent --url http://127.0.0.1:8765 session status <session-id>
 ```
 
 ## Commands
 
-- `runtime list [--json]` — list available Runtimes
 - `runtime watch [--json]` — stream live Session and sub-agent observations
-- `model list [--json]` — list models from the selected Runtime's provider
+- `model list [--json]` — list models from the Service Runtime's provider
 - `session list [--tree] [--mode foreground|background] [--attention] [--json]` — browse Sessions, agent hierarchy, and attention state
 - `session create [--session-id ID] --model MODEL [--title STR] [--metadata JSON]` — create a foreground Session (auto-generates UUID v4 if ID is omitted; background Sessions are only created as subagents by an owning Session)
 - `session update <session> [--title STR] [--metadata JSON] [--event-id ID]` — durably merge Session metadata

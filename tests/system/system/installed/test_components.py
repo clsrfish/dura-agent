@@ -40,18 +40,13 @@ async def test_installed_stock_entries_validate_configuration_without_model_cred
     for entry in (host, cli, provider):
         assert "usage:" in (await invoke([entry, "--help"], tmp_path, env)).stdout
     cases = (
-        ([host, "serve"], env, "at least 32 characters"),
-        (
-            [host, "--runtime", "invalid", "serve"],
-            {**env, "DURA_AGENT_TOKEN": TOKEN},
-            "NAME=STORE_DIRECTORY",
-        ),
+        ([host, "serve"], {**env, "DURA_AGENT_TOKEN": "short"}, "at least 32 characters"),
         (
             [host, "--extension", "invalid", "serve"],
             {**env, "DURA_AGENT_TOKEN": TOKEN},
             "MODULE:REGISTER",
         ),
-        ([cli, "session", "list"], env, "token"),
+        ([cli, "--url", "ftp://invalid", "session", "list"], env, "http(s) url"),
     )
     for arguments, environment, message in cases:
         result = await invoke(arguments, tmp_path, environment, expected=1)
@@ -62,8 +57,8 @@ async def test_installed_stock_entries_validate_configuration_without_model_cred
         service = start(
             [
                 host,
-                "--runtime",
-                f"main={tmp_path / 'stock-store'}",
+                "--data-dir",
+                str(tmp_path / "stock-store"),
                 "--port",
                 str(port),
                 "serve",
@@ -72,9 +67,7 @@ async def test_installed_stock_entries_validate_configuration_without_model_cred
             "installed-stock-service",
         )
         url = f"http://127.0.0.1:{port}"
-        assert json.loads(await ready(service, url + "/v1/runtimes", token=TOKEN)) == {
-            "runtimes": ["main"]
-        }
+        assert json.loads(await ready(service, url + "/v1/sessions", token=TOKEN)) == []
         result = await invoke(
             [cli, "--url", url, "session", "list", "--json"],
             tmp_path,
@@ -123,8 +116,8 @@ async def test_installed_copilot_registration_and_saved_configuration_restore_wi
     )
     arguments = [
         host,
-        "--runtime",
-        f"main={tmp_path / 'provider-store'}",
+        "--data-dir",
+        str(tmp_path / "provider-store"),
         "--port",
         str(port),
         "--config",
@@ -140,7 +133,7 @@ async def test_installed_copilot_registration_and_saved_configuration_restore_wi
 
     async with processes(tmp_path) as start:
         service = start(arguments, env, "installed-provider-1")
-        await ready(service, url + "/v1/runtimes", token=TOKEN)
+        await ready(service, url + "/v1/sessions", token=TOKEN)
         original = await client(
             "session",
             "create",
@@ -186,7 +179,7 @@ async def test_installed_copilot_registration_and_saved_configuration_restore_wi
             )
         )
         service = start(arguments, env, "installed-provider-2")
-        await ready(service, url + "/v1/runtimes", token=TOKEN)
+        await ready(service, url + "/v1/sessions", token=TOKEN)
         assert (await client("session", "resume", "saved", "--event-id", "offline-resume"))[
             "created"
         ]
@@ -237,8 +230,8 @@ async def test_installed_stock_telemetry_registration_exports_and_restores_scope
     )
     arguments = [
         host,
-        "--runtime",
-        f"main={tmp_path / 'telemetry-store'}",
+        "--data-dir",
+        str(tmp_path / "telemetry-store"),
         "--port",
         str(port),
         "--config",
@@ -270,7 +263,7 @@ async def test_installed_stock_telemetry_registration_exports_and_restores_scope
 
     async with processes(tmp_path) as start:
         service = start(arguments, env, "installed-telemetry-1")
-        await ready(service, url + "/v1/runtimes", token=TOKEN)
+        await ready(service, url + "/v1/sessions", token=TOKEN)
         original = await client(
             "session",
             "create",
@@ -333,7 +326,7 @@ async def test_installed_stock_telemetry_registration_exports_and_restores_scope
             )
         )
         service = start(arguments, env, "installed-telemetry-2")
-        await ready(service, url + "/v1/runtimes", token=TOKEN)
+        await ready(service, url + "/v1/sessions", token=TOKEN)
         assert (await client("session", "status", "scoped"))["config"] == original["config"]
         await client("session", "send", "scoped", "again", "--event-id", "again")
         await wait_spans("scoped", 2)
@@ -396,8 +389,8 @@ async def test_installed_stock_skills_registration_calls_tools_and_restores_acce
     url = f"http://127.0.0.1:{port}"
     arguments = [
         host,
-        "--runtime",
-        f"main={tmp_path / 'skills-store'}",
+        "--data-dir",
+        str(tmp_path / "skills-store"),
         "--port",
         str(port),
         "--config",
@@ -429,7 +422,7 @@ async def test_installed_stock_skills_registration_calls_tools_and_restores_acce
 
     async with processes(tmp_path) as start:
         service = start(arguments, env, "installed-skills-1")
-        await ready(service, url + "/v1/runtimes", token=TOKEN)
+        await ready(service, url + "/v1/sessions", token=TOKEN)
         await client(
             "session",
             "create",
@@ -476,19 +469,19 @@ async def test_installed_stock_skills_registration_calls_tools_and_restores_acce
             )
         )
         service = start(arguments, env, "installed-skills-2")
-        await ready(service, url + "/v1/runtimes", token=TOKEN)
+        await ready(service, url + "/v1/sessions", token=TOKEN)
         for identity in ("inherited", "scoped"):
             assert await client("session", "history", identity) == before[identity]
         (tmp_path / "alpha" / "alpha" / "note.txt").write_text("changed")
         async with ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as http:
             async with http.post(
-                url + "/v1/runtimes/main/sessions/inherited/messages",
+                url + "/v1/sessions/inherited/messages",
                 json={"content": "not admitted", "input_id": "not-admitted"},
             ) as result:
                 assert result.status == 409
                 assert (await result.json())["error"]["code"] == "binding_mismatch"
             async with http.post(
-                url + "/v1/runtimes/main/sessions",
+                url + "/v1/sessions",
                 json={
                     "session_id": "bad",
                     "model": "installed-test/test/delivery",
@@ -503,7 +496,7 @@ async def test_installed_stock_skills_registration_calls_tools_and_restores_acce
                 skill.mkdir(parents=True)
                 (skill / "SKILL.md").write_text(invalid_frontmatter(case), encoding="utf-8")
                 async with http.post(
-                    url + "/v1/runtimes/main/sessions",
+                    url + "/v1/sessions",
                     json={
                         "session_id": case,
                         "model": "installed-test/test/delivery",
@@ -516,13 +509,13 @@ async def test_installed_stock_skills_registration_calls_tools_and_restores_acce
                     error = json.loads((await result.read()).decode("utf-8"))["error"]
                     assert error["code"] == "invalid_request"
                     assert error["message"].encode("utf-8")
-                async with http.get(url + f"/v1/runtimes/main/sessions/{case}/history") as result:
+                async with http.get(url + f"/v1/sessions/{case}/history") as result:
                     assert result.status == 404
                 if case.startswith("length-"):
                     document = (skill / "SKILL.md").read_text()
                     (skill / "SKILL.md").write_text(document.replace("x" * 1024, "x" * 1023))
                     async with http.post(
-                        url + "/v1/runtimes/main/sessions",
+                        url + "/v1/sessions",
                         json={
                             "session_id": f"valid-{case}",
                             "model": "installed-test/test/delivery",
@@ -535,7 +528,7 @@ async def test_installed_stock_skills_registration_calls_tools_and_restores_acce
             document = tmp_path / "beta" / "beta" / "SKILL.md"
             document.write_text(document.read_text().replace("\\u5206\\u6790", "\\uD800"))
             async with http.post(
-                url + "/v1/runtimes/main/sessions/scoped/messages",
+                url + "/v1/sessions/scoped/messages",
                 json={"content": "invalid decoded metadata", "input_id": "invalid-unicode"},
             ) as result:
                 assert result.status == 409

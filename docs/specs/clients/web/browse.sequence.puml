@@ -11,9 +11,9 @@ participant "Service\npublic resources" as Service
 ' @contract read WEB-001 ARC-003
 User -> Assets : open built SPA (or Vite dev server)
 Assets --> Browser : HTML / CSS / JavaScript bundle
-User -> Browser : configure Service URL, connect and choose Runtime / saved Session
+User -> Browser : configure Service URL, connect and choose saved Session
 Browser -> Service : direct public GET resource + Authorization (CORS --allow-origin)
-Service --> Browser : public JSON (Runtime names / identities / Session resource / history)
+Service --> Browser : public JSON (Session identities / Session resource / history)
 Browser --> User : resource and ordered expandable event JSON\nseparate read snapshots, unknown facts retained
 ' @contract-end
 
@@ -72,8 +72,8 @@ end note
 ' @contract-end
 
 ' @contract write WEB-004
-User -> Browser : select Runtime and discover models
-Browser -> Service : direct GET /v1/runtimes/{runtime}/models + Authorization
+User -> Browser : connect and discover models
+Browser -> Service : direct GET /v1/models + Authorization
 Service --> Browser : ModelResource[] with authoritative names
 User -> Browser : create with selected name / send message / Resume
 Browser -> Browser : capture immutable target and payload\nnew input_id for each logical message / Resume
@@ -116,7 +116,7 @@ Service --> Browser : public executing inquire request/start, result schema and 
 Browser -> Browser : validate version and Session/Call identity\nretain original unsupported facts without form
 Browser --> User : text question + Call and structured parent/origin
 User -> Browser : text string / explicit JSON answer (including boolean)
-Browser -> Browser : preserve per-Call draft/focus across live reads\ncapture immutable Runtime/Session/Call/outcome/result
+Browser -> Browser : preserve per-Call draft/focus across live reads\ncapture immutable Session/Call/outcome/result
 Browser -> Service : direct POST selected inquiry Call /receipts + JSON\nno input_id; never guarded parent or generic event
 Service --> Browser : InputReceipt with Service-generated event_id
 Browser --> User : admission only, not permission or execution completion

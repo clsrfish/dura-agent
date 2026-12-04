@@ -17,12 +17,10 @@ from duraagent.harness.domain import (
     ExternalInputEvent,
     ModelCall,
     ModelCallRequestEvent,
-    ModelReportedEvent,
     ModelResultEvent,
     ResumeRequestedEvent,
     Session,
     ToolCall,
-    ToolReportedEvent,
     ToolResponse,
     TurnLimitReachedEvent,
     UserInputEvent,
@@ -282,18 +280,16 @@ class SessionExecution:
         )
         if ordinary and turn.operations == 0:
             retries = []
-            reported = {
-                event.report.call_id
-                for event in inputs
-                if isinstance(event, ModelReportedEvent | ToolReportedEvent)
-            }
             if any(isinstance(event, ResumeRequestedEvent) for event in ordinary):
                 for call in session.calls.values():
                     if (
                         call.finished
                         or call.attempt_failure is None
                         or call.retry is not None
-                        or call.request.call_id in reported
+                        or await self.store.read_response(
+                            session_id=session_id, call_id=call.request.call_id
+                        )
+                        is not None
                     ):
                         continue
                     evidence = (
@@ -852,14 +848,8 @@ class SessionExecution:
 
     async def _runnable(self, call: ModelCall | ToolCall) -> bool:
         if call.attempt_failure is not None:
-            inputs = await self.store.pending_inputs(session_id=call.request.session_id)
             if (
-                any(
-                    isinstance(event, ModelReportedEvent)
-                    and event.report.call_id == call.request.call_id
-                    for event in inputs
-                )
-                or await self.store.read_response(
+                await self.store.read_response(
                     session_id=call.request.session_id, call_id=call.request.call_id
                 )
                 is not None
@@ -926,15 +916,10 @@ class SessionExecution:
                     owner,
                 )
                 call = session.calls[call.request.call_id]
-            supplied = next(
-                (
-                    event.report
-                    for event in await self.store.pending_inputs(session_id=session.session_id)
-                    if isinstance(event, ModelReportedEvent)
-                    and event.report.call_id == call.request.call_id
-                ),
-                None,
+            response = await self.store.read_response(
+                session_id=session.session_id, call_id=call.request.call_id
             )
+            supplied = response if isinstance(response, ModelResponse) else None
             produced: ModelResponse | None = None
             rejected: ModelResponse | None = None
             invoked = False
@@ -946,6 +931,12 @@ class SessionExecution:
                     raise boundary_error
                 if invoked:
                     raise ValueError("A model continuation cannot invoke its provider twice")
+                existing = await self.store.read_response(
+                    session_id=session.session_id, call_id=call.request.call_id
+                )
+                if isinstance(existing, ModelResponse):
+                    produced = deepcopy(existing)
+                    return existing
                 try:
                     await self.store.begin_operation(
                         session_id=session.session_id,
@@ -1631,18 +1622,12 @@ class SessionExecution:
         await self._finalize(session, call, staged, owner)
 
     async def _receive(self, session: Session, report: Report, owner: str) -> StagedResult:
-        staged = await self.store.stage_result(
+        return await self.store.stage_result(
             session_id=session.session_id,
             owner=owner,
             lease_seconds=self.lease_seconds,
             response=report,
         )
-        if staged.created:
-            history = await self.store.read_history(session_id=session.session_id)
-            await self._observe(
-                next(entry for entry in history if entry.event.event_id == staged.result_id)
-            )
-        return staged
 
     def _validated_transformed_report(
         self, call: ModelCall | ToolCall, original: Report, proposed: Report

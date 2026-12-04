@@ -16,6 +16,8 @@ from tests._support.browser import (
     choose_runtime,
     running_web,
     screenshot,
+    select_model,
+    select_session,
     wait_for_event,
 )
 
@@ -34,7 +36,7 @@ class EchoArgs:
 
 async def _select(page, address, service_url, identity="saved", runtime="main"):
     await choose_runtime(page, address, service_url, runtime)
-    await page.get_by_label("Saved Session", exact=True).select_option(label=identity)
+    await select_session(page, identity)
     await expect(page.locator("#selected")).to_have_text(identity)
 
 
@@ -73,7 +75,7 @@ async def test_markdown_rendering_syntax_highlight_copy_and_xss_safety(
     await runtime.run(session_id="saved")
     page = browser_page
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await _select(page, address, url)
         conv = page.locator("#conversation")
         await expect(conv.get_by_role("heading", name="Deployment Summary")).to_be_visible()
@@ -113,7 +115,7 @@ async def test_composer_enter_shift_enter_and_ime_composition_safety(
     await runtime.create_session(session_id="saved")
     page = browser_page
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await _select(page, address, url)
         box = page.locator("#message")
         await box.focus()
@@ -148,33 +150,108 @@ async def test_composer_enter_shift_enter_and_ime_composition_safety(
 
 @pytest.mark.requirement("WEB-004")
 async def test_one_click_new_session_and_custom_title_options(make_runtime, serve, browser_page):
-    """Given advertised models, one-click New Session creates a UUID v4 and options saves title."""
+    """New Session centers composer with config and slides to bottom on Enter."""
+    reasoning_model = ModelDescriptor(
+        provider_id=MODEL.provider_id,
+        provider_type=MODEL.provider_type,
+        vendor="vendor",
+        model_id="reasoner-1",
+        display_name="Reasoner 1",
+        reasoning_efforts=("low", "medium", "high"),
+        max_context_window_tokens=200_000,
+        max_output_tokens=64_000,
+    )
+    chat_model = ModelDescriptor(
+        provider_id=MODEL.provider_id,
+        provider_type=MODEL.provider_type,
+        vendor="azure openai",
+        model_id="gpt-4o",
+        display_name="GPT-4o",
+        reasoning_efforts=(),
+        max_context_window_tokens=128_000,
+    )
     provider = MockModelProvider(
-        [], models=(MODEL,), provider_id=MODEL.provider_id, provider_type=MODEL.provider_type
+        [ModelResponse(session_id="template", call_id="template", content="Started!")],
+        models=(reasoning_model, chat_model),
+        provider_id=MODEL.provider_id,
+        provider_type=MODEL.provider_type,
     )
     runtime, _ = await make_runtime(provider)
     page = browser_page
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
-        await page.locator("#quick-new-session").click()
-        await expect(page.locator("#create-status")).to_have_text("Session created.")
-        await expect(page.locator("#selected")).to_have_text(UUID_V4_RE)
+        await expect(page.locator("#input-panel")).to_have_attribute("data-mode", "new-session")
+        # Debug toggle is session-scoped and absent on the New Session page.
+        debug_toggle = page.get_by_role("button", name="Toggle protocol inspector", exact=True)
+        await expect(debug_toggle).to_have_count(0)
+        await expect(page.locator("#new-session-options")).to_have_count(0)
 
-        # Custom options popover saves metadata.title and auto-closes on success.
-        await page.get_by_role("button", name="New Session options", exact=True).click()
-        await expect(page.locator("#create-panel")).to_be_visible()
-        await page.get_by_label("New Session ID", exact=True).fill("titled-session")
-        await page.get_by_label("Model", exact=True).select_option(label=MODEL.name)
-        await page.get_by_label("Title (optional)", exact=True).fill("Release Planning")
-        await page.get_by_role("button", name="Create Session", exact=True).click()
-        await expect(page.locator("#selected")).to_have_text("titled-session")
-        await expect(page.locator("#create-panel")).to_be_hidden()
-        await expect(page.get_by_role("complementary", name="Resource selection")).to_contain_text(
-            "Release Planning"
+        # Root menu shows Model / Effort / Context window with defaults (Medium, smallest context).
+        await expect(page.locator("#model")).to_contain_text("Reasoner 1 · Medium")
+        await page.locator("#model").click()
+        await expect(page.locator('[data-model-submenu-trigger="model"]')).to_contain_text(
+            "Reasoner 1"
         )
-        saved = await runtime.restore(session_id="titled-session")
-        assert saved.metadata.get("title") == "Release Planning"
+        await expect(page.locator('[data-model-submenu-trigger="effort"]')).to_contain_text(
+            "Medium"
+        )
+        await expect(page.locator('[data-model-submenu-trigger="context"]')).to_contain_text("128K")
+
+        # Clicking Effort shows model-supported efforts (no Auto).
+        await page.locator('[data-model-submenu-trigger="effort"]').click()
+        await expect(page.locator("#reasoning-preset button")).to_have_text(
+            ["Low", "Medium", "High"]
+        )
+        await page.locator('[data-reasoning-option="high"]').click()
+
+        # Context window shows ascending tiers; selecting 200K updates trigger.
+        await page.locator('[data-model-submenu-trigger="context"]').click()
+        await expect(page.locator("#context-window-preset")).to_have_attribute(
+            "data-context-tokens", "200000"
+        )
+        await expect(page.locator("#context-window-preset button")).to_have_text(["128K", "200K"])
+        await page.locator('[data-context-option="200000"]').click()
+        await expect(page.locator("#model")).to_contain_text("Reasoner 1 · High · 200K")
+
+        # Model submenu supports name filtering; non-reasoning models hide Effort.
+        await page.locator('[data-model-submenu-trigger="model"]').click()
+        await expect(page.locator("[data-model-provider]")).to_have_count(1)
+        await expect(page.locator(f'[data-model-provider="{MODEL.provider_id}"]')).to_contain_text(
+            f"{MODEL.provider_id} ({MODEL.provider_type})"
+        )
+        await expect(page.locator("[data-model-option]")).to_have_count(2)
+        await page.locator("#model-filter").fill("gpt")
+        await expect(page.locator("[data-model-option]")).to_have_count(1)
+        await page.locator('[data-model-label="GPT-4o (azure openai)"]').click()
+        await expect(page.locator('[data-model-submenu-trigger="effort"]')).to_have_count(0)
+        await expect(page.locator('[data-model-submenu-trigger="context"]')).to_have_attribute(
+            "data-context-tokens", "128000"
+        )
+        await expect(page.locator('[data-model-submenu-trigger="context"]')).to_contain_text("64K")
+
+        # Switch back to reasoning model and kick off with high reasoning + 200K context.
+        await select_model(page, "Reasoner 1 (vendor)", reasoning="high", context=200_000)
+        composer = page.get_by_label("User message", exact=True)
+        await composer.fill("Kick off with high reasoning")
+        await composer.press("Enter")
+        await expect(page.locator("#input-panel")).to_have_attribute("data-mode", "conversation")
+        await expect(page.locator("#selected")).to_have_text(UUID_V4_RE)
+        await expect(page.locator("#conversation")).to_contain_text("Started!")
+        await expect(debug_toggle).to_be_visible()
+        await debug_toggle.click()
+        inspector = page.get_by_role("complementary", name="Protocol inspector")
+        await expect(inspector).to_be_visible()
+        created_id = (await page.locator("#selected").text_content() or "").strip()
+        started = await runtime.restore(session_id=created_id)
+        assert started.config.model.reasoning_effort == "high"
+        assert started.config.model.context_window_tokens == 200_000
+
+        # Clicking New Session returns to the centered composer and closes session-scoped Debug.
+        await page.locator("#quick-new-session").click()
+        await expect(page.locator("#input-panel")).to_have_attribute("data-mode", "new-session")
+        await expect(debug_toggle).to_have_count(0)
+        await expect(inspector).to_be_hidden()
 
 
 @pytest.mark.requirement("WEB-007", "WEB-008")
@@ -237,7 +314,7 @@ async def test_collapsible_tool_timeline_and_inline_approval_card(
 
     page = browser_page
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await _select(page, address, url)
         # Compact tool row appears in conversation stream and expands on click.
         tool_row = page.locator(f'[data-tool-call-id="{echo_call_id}"]')

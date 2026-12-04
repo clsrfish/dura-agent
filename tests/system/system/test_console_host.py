@@ -96,8 +96,8 @@ async def network_hosts():
     [
         (
             "duraagent.clients.cli",
-            ["model", "list"],
-            "Connection requires an HTTP(S) URL, Runtime name and token",
+            ["--url", "ftp://invalid", "model", "list"],
+            "Connection requires an HTTP(S) URL",
         ),
         (
             "duraagent.services",
@@ -109,7 +109,7 @@ async def network_hosts():
 def test_command_errors_remain_on_stderr_without_logging_configuration(module, arguments, message):
     result = subprocess.run(
         [sys.executable, "-m", module, *arguments],
-        env={**os.environ, "DURA_AGENT_TOKEN": "", "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
+        env={**os.environ, "DURA_AGENT_TOKEN": "short", "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
         capture_output=True,
         text=True,
         timeout=30,

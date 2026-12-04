@@ -14,7 +14,14 @@ from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import ModelDescriptor, ModelResponse
 from duraagent.harness.testing import MockModelProvider
 from duraagent.services.bootstrap import create_app as service_app
-from tests._support.browser import TOKEN, connect, running_web, wait_for_event
+from tests._support.browser import (
+    TOKEN,
+    connect,
+    disconnect,
+    running_web,
+    select_model,
+    wait_for_event,
+)
 from tests._support.browser import browser_page as browser_page
 from tests._support.paths import ROOT
 
@@ -96,7 +103,7 @@ async def test_direct_cross_origin_http_and_websockets_via_connect_ui(make_runti
         return response
 
     async with running_web() as browser_origin:
-        app = service_app({"main": runtime}, token=TOKEN, allowed_origins=(browser_origin,))
+        app = service_app(runtime, token=TOKEN, allowed_origins=(browser_origin,))
         app.middlewares.insert(0, recorder)
         async with TestServer(app) as server:
             service_url = str(server.make_url("/")).rstrip("/")
@@ -126,35 +133,32 @@ async def test_direct_cross_origin_http_and_websockets_via_connect_ui(make_runti
             await page.get_by_label("Service token", exact=True).fill(TOKEN)
             await page.get_by_role("button", name="Connect", exact=True).click()
             await expect(page.get_by_role("status")).to_have_attribute("data-state", "ready")
-            await expect(page.locator("#token")).to_have_value("")
+            await expect(page.locator("#token")).to_have_count(0)
 
-            # Select Runtime -> opens Runtime WS (/v1/runtimes/main/events).
-            await page.get_by_label("Runtime", exact=True).select_option(label="main")
+            # Connected -> Runtime WS (/v1/events) is live when inspecting a session's Agent View.
+            await page.locator('[data-session-item="initial-session"]').click()
             await page.locator("#view-agents").click()
             await expect(page.locator("#runtime-stream-badge")).to_have_attribute(
                 "data-state", "live"
             )
             await expect(page.locator('[data-agent-node="initial-session"]')).to_be_visible()
 
-            # Create a new Session via HTTP POST and verify Runtime WS updates Agent View live.
-            await page.get_by_role("button", name="New Session options", exact=True).click()
-            await page.get_by_label("New Session ID", exact=True).fill("cross-origin-session")
-            await page.get_by_label("Model", exact=True).select_option(label=MODEL.name)
-            await page.get_by_role("button", name="Create Session", exact=True).click()
-            await expect(page.locator('[data-agent-node="cross-origin-session"]')).to_be_visible()
-
-            # Drill down into Conversation View and verify Session WS becomes live.
-            await page.locator('[data-agent-node="cross-origin-session"] button').first.click()
-            await expect(page.locator("#selected")).to_have_text("cross-origin-session")
-            await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
-
-            # Send a message via HTTP POST and verify Session WS streams the assistant response.
+            # Create a new Session and send its first message via HTTP POST.
+            await page.locator("#quick-new-session").click()
+            await select_model(page, f"{MODEL.provider_id} / {MODEL.vendor} / {MODEL.model_id}")
             await page.locator("#message").fill("Hello across origins")
             await page.get_by_role("button", name="Send message", exact=True).click()
-            await wait_for_event(runtime, "cross-origin-session", "ModelResultEvent")
+            await expect(page.locator("#input-panel")).to_have_attribute(
+                "data-mode", "conversation"
+            )
+            await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
+            created_session_id = (await page.locator("#selected").text_content() or "").strip()
+            await wait_for_event(runtime, created_session_id, "ModelResultEvent")
             await expect(page.locator("#conversation")).to_contain_text(
                 "Cross-origin reply received."
             )
+            await page.get_by_role("button", name="Agent View", exact=True).click()
+            await expect(page.locator(f'[data-agent-node="{created_session_id}"]')).to_be_visible()
 
             # Verify cross-origin CORS headers and absence of credentials/token leaks.
             methods = {method for method, _, _, _, _ in server_http}
@@ -172,8 +176,8 @@ async def test_direct_cross_origin_http_and_websockets_via_connect_ui(make_runti
                 assert "origin" in resp_headers.get("vary", "").lower()
                 assert "access-control-allow-credentials" not in resp_headers
 
-            assert f"{ws_base}/v1/runtimes/main/events" in websockets
-            assert f"{ws_base}/v1/runtimes/main/sessions/cross-origin-session/events" in websockets
+            assert f"{ws_base}/v1/events" in websockets
+            assert f"{ws_base}/v1/sessions/{created_session_id}/events" in websockets
             assert all(TOKEN not in ws_url for ws_url in websockets)
             await _assert_in_memory_only_token(page)
 
@@ -211,7 +215,7 @@ async def test_non_allowlisted_browser_origin_rejected_without_token_leak_or_emp
         )
         return response
 
-    app = service_app({"main": runtime}, token=TOKEN, allowed_origins=allowed_origins)
+    app = service_app(runtime, token=TOKEN, allowed_origins=allowed_origins)
     app.middlewares.insert(0, recorder)
 
     page = browser_page
@@ -228,14 +232,14 @@ async def test_non_allowlisted_browser_origin_rejected_without_token_leak_or_emp
         status_text = await status.inner_text()
         assert "Connected" not in status_text
         assert "No saved Sessions" not in status_text
-        await expect(page.locator("#runtime")).to_be_disabled()
-        await expect(page.locator("#token")).to_have_value("")
+        await expect(page.locator("[data-session-item]")).to_have_count(0)
+        await expect(page.locator("#token")).to_have_count(0)
 
         # Server rejected the cross-origin preflight with 401 and never received the Bearer token.
         preflights = [
             entry
             for entry in observed_server_requests
-            if entry[0] == "OPTIONS" and entry[1] == "/v1/runtimes"
+            if entry[0] == "OPTIONS" and entry[1] in {"/v1/models", "/v1/sessions"}
         ]
         assert preflights
         for _, _, code, origin, auth, acao in preflights:
@@ -248,8 +252,8 @@ async def test_non_allowlisted_browser_origin_rejected_without_token_leak_or_emp
         # Direct WebSocket handshakes from the non-allowlisted browser origin also fail with 401.
         ws_base = _ws_origin(service_url)
         for ws_path in (
-            "/v1/runtimes/main/events",
-            "/v1/runtimes/main/sessions/saved/events",
+            "/v1/events",
+            "/v1/sessions/saved/events",
         ):
             outcome = await page.evaluate(
                 """(url) => new Promise((resolve) => {
@@ -266,7 +270,7 @@ async def test_non_allowlisted_browser_origin_rejected_without_token_leak_or_emp
             for entry in observed_server_requests
             if entry[0] == "GET" and entry[1].endswith("/events")
         ]
-        assert len(ws_handshakes) == 2
+        assert {entry[1] for entry in ws_handshakes} == {"/v1/events", "/v1/sessions/saved/events"}
         assert all(
             code == 401 and origin == browser_origin and auth is None and acao is None
             for _, _, code, origin, auth, acao in ws_handshakes
@@ -274,7 +278,7 @@ async def test_non_allowlisted_browser_origin_rejected_without_token_leak_or_emp
 
         # Token is never persisted or rendered, and Disconnect restores the Connect form cleanly.
         await _assert_in_memory_only_token(page)
-        await page.get_by_role("button", name="Disconnect", exact=True).click()
+        await disconnect(page)
         await expect(status).to_have_attribute("data-state", "disconnected")
         await expect(page.locator("#connect")).to_be_enabled()
         await expect(page.locator("#token")).to_be_enabled()
@@ -377,14 +381,13 @@ async def test_strict_csp_compliance_zero_inline_styles_and_in_memory_token(
         )
 
     async with running_web(csp=strict_csp) as browser_origin:
-        service_url = await serve({"main": runtime}, allowed_origins=(browser_origin,))
+        service_url = await serve(runtime, allowed_origins=(browser_origin,))
         connect_targets.extend([service_url, _ws_origin(service_url)])
 
         await connect(page, browser_origin, service_url)
         await expect(page.get_by_role("status")).to_have_attribute("data-state", "ready")
-        await page.get_by_label("Runtime", exact=True).select_option(label="main")
         await page.locator('[data-session-item="csp-session"]').first.click()
-        await expect(page.locator("#selected")).to_have_text("csp-session")
+        await expect(page.locator("#selected")).to_have_text("CSP Verification")
 
         # Conversation view: Markdown, syntax highlighting, tool row, and approval card render.
         conv = page.locator("#conversation")
@@ -396,6 +399,7 @@ async def test_strict_csp_compliance_zero_inline_styles_and_in_memory_token(
 
         # Protocol Inspector drawer and Agent View also have zero inline styles.
         await page.get_by_role("button", name="Toggle protocol inspector", exact=True).click()
+        await page.get_by_role("tab", name="Snapshot", exact=True).click()
         await expect(page.locator("#snapshot")).to_contain_text("csp-session")
         assert await page.locator("[style]").count() == 0
         await page.keyboard.press("Escape")

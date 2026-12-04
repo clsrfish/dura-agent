@@ -19,30 +19,30 @@ def _auth(origin: str | None = None) -> dict[str, str]:
 
 async def test_default_deny_preserves_existing_origin_behavior(make_runtime, serve):
     runtime, _ = await make_runtime(MockModelProvider([]))
-    url = await serve({"main": runtime})
+    url = await serve(runtime)
 
     async with ClientSession() as http:
-        async with http.get(url + "/v1/runtimes", headers=_auth()) as reply:
+        async with http.get(url + "/v1/models", headers=_auth()) as reply:
             assert reply.status == 200
             assert "Access-Control-Allow-Origin" not in reply.headers
 
-        async with http.get(url + "/v1/runtimes", headers=_auth(url)) as reply:
+        async with http.get(url + "/v1/models", headers=_auth(url)) as reply:
             assert reply.status == 200
             assert "Access-Control-Allow-Origin" not in reply.headers
 
-        async with http.get(url + "/v1/runtimes", headers=_auth(ALLOWED_ORIGIN)) as reply:
+        async with http.get(url + "/v1/models", headers=_auth(ALLOWED_ORIGIN)) as reply:
             assert reply.status == 401
             assert (await reply.json())["error"]["code"] == "unauthorized"
             assert "Access-Control-Allow-Origin" not in reply.headers
 
-        async with http.options(url + "/v1/runtimes", headers={"Origin": ALLOWED_ORIGIN}) as reply:
+        async with http.options(url + "/v1/models", headers={"Origin": ALLOWED_ORIGIN}) as reply:
             assert reply.status == 401
             assert (await reply.json())["error"]["code"] == "unauthorized"
             assert "Access-Control-Allow-Origin" not in reply.headers
 
         with pytest.raises(WSServerHandshakeError) as exc_info:
             async with http.ws_connect(
-                url + "/v1/runtimes/main/events",
+                url + "/v1/events",
                 headers={"Origin": ALLOWED_ORIGIN},
             ):
                 pass
@@ -52,13 +52,13 @@ async def test_default_deny_preserves_existing_origin_behavior(make_runtime, ser
 async def test_preflight_options_allows_allowlisted_origin_without_bearer(make_runtime, serve):
     runtime, _ = await make_runtime(MockModelProvider([]))
     url = await serve(
-        {"main": runtime},
+        runtime,
         allowed_origins=("HTTP://LocalHost:5173", "https://app.example.com:443"),
     )
 
     async with ClientSession() as http:
         async with http.options(
-            url + "/v1/runtimes/main/sessions",
+            url + "/v1/sessions",
             headers={
                 "Origin": "http://localhost:5173",
                 "Access-Control-Request-Method": "POST",
@@ -74,7 +74,7 @@ async def test_preflight_options_allows_allowlisted_origin_without_bearer(make_r
             assert "Access-Control-Allow-Credentials" not in reply.headers
 
         async with http.options(
-            url + "/v1/runtimes",
+            url + "/v1/models",
             headers={"Origin": "https://app.example.com"},
         ) as reply:
             assert reply.status == 204
@@ -82,7 +82,7 @@ async def test_preflight_options_allows_allowlisted_origin_without_bearer(make_r
             assert reply.headers["Vary"] == "Origin"
 
         async with http.options(
-            url + "/v1/runtimes",
+            url + "/v1/models",
             headers={"Origin": OTHER_ORIGIN},
         ) as reply:
             assert reply.status == 401
@@ -94,17 +94,17 @@ async def test_allowlisted_http_methods_and_errors_include_cors_headers(
     make_runtime, serve, monkeypatch
 ):
     runtime, _ = await make_runtime(MockModelProvider([]))
-    url = await serve({"main": runtime}, allowed_origins=(ALLOWED_ORIGIN,))
+    url = await serve(runtime, allowed_origins=(ALLOWED_ORIGIN,))
 
     async with ClientSession() as http:
-        async with http.get(url + "/v1/runtimes", headers=_auth(ALLOWED_ORIGIN)) as reply:
+        async with http.get(url + "/v1/models", headers=_auth(ALLOWED_ORIGIN)) as reply:
             assert reply.status == 200
             assert reply.headers["Access-Control-Allow-Origin"] == ALLOWED_ORIGIN
             assert reply.headers["Vary"] == "Origin"
             assert "Access-Control-Allow-Credentials" not in reply.headers
 
         async with http.post(
-            url + "/v1/runtimes/main/sessions",
+            url + "/v1/sessions",
             headers=_auth(ALLOWED_ORIGIN),
             json={"session_id": "cors-session", "model": MOCK_MODEL.name},
         ) as reply:
@@ -114,7 +114,7 @@ async def test_allowlisted_http_methods_and_errors_include_cors_headers(
             assert "Access-Control-Allow-Credentials" not in reply.headers
 
         async with http.patch(
-            url + "/v1/runtimes/main/sessions/cors-session/metadata",
+            url + "/v1/sessions/cors-session/metadata",
             headers=_auth(ALLOWED_ORIGIN),
             json={"metadata": {"title": "CORS test"}},
         ) as reply:
@@ -124,7 +124,7 @@ async def test_allowlisted_http_methods_and_errors_include_cors_headers(
             assert "Access-Control-Allow-Credentials" not in reply.headers
 
         # 401 missing Bearer token still carries CORS headers for allowlisted origin
-        async with http.get(url + "/v1/runtimes", headers={"Origin": ALLOWED_ORIGIN}) as reply:
+        async with http.get(url + "/v1/models", headers={"Origin": ALLOWED_ORIGIN}) as reply:
             assert reply.status == 401
             assert (await reply.json())["error"]["code"] == "unauthorized"
             assert reply.headers["Access-Control-Allow-Origin"] == ALLOWED_ORIGIN
@@ -133,7 +133,7 @@ async def test_allowlisted_http_methods_and_errors_include_cors_headers(
 
         # 400 invalid request body
         async with http.post(
-            url + "/v1/runtimes/main/sessions",
+            url + "/v1/sessions",
             headers=_auth(ALLOWED_ORIGIN),
             json={"unexpected": True},
         ) as reply:
@@ -144,7 +144,7 @@ async def test_allowlisted_http_methods_and_errors_include_cors_headers(
 
         # 404 unknown session and unknown route
         async with http.get(
-            url + "/v1/runtimes/main/sessions/missing",
+            url + "/v1/sessions/missing",
             headers=_auth(ALLOWED_ORIGIN),
         ) as reply:
             assert reply.status == 404
@@ -159,7 +159,7 @@ async def test_allowlisted_http_methods_and_errors_include_cors_headers(
 
         # 409 duplicate session
         async with http.post(
-            url + "/v1/runtimes/main/sessions",
+            url + "/v1/sessions",
             headers=_auth(ALLOWED_ORIGIN),
             json={"session_id": "cors-session", "model": MOCK_MODEL.name},
         ) as reply:
@@ -174,7 +174,7 @@ async def test_allowlisted_http_methods_and_errors_include_cors_headers(
 
         monkeypatch.setattr(runtime, "list_session_summaries", boom)
         async with http.get(
-            url + "/v1/runtimes/main/sessions",
+            url + "/v1/sessions",
             headers=_auth(ALLOWED_ORIGIN),
         ) as reply:
             assert reply.status == 500
@@ -183,7 +183,7 @@ async def test_allowlisted_http_methods_and_errors_include_cors_headers(
             assert reply.headers["Vary"] == "Origin"
 
         # Non-allowlisted origin receives 401 without CORS headers
-        async with http.get(url + "/v1/runtimes", headers=_auth(OTHER_ORIGIN)) as reply:
+        async with http.get(url + "/v1/models", headers=_auth(OTHER_ORIGIN)) as reply:
             assert reply.status == 401
             assert (await reply.json())["error"]["code"] == "unauthorized"
             assert "Access-Control-Allow-Origin" not in reply.headers
@@ -191,18 +191,18 @@ async def test_allowlisted_http_methods_and_errors_include_cors_headers(
 
 async def test_allowlisted_websocket_upgrades_and_rejects_unlisted_origins(make_runtime, serve):
     runtime, _ = await make_runtime(MockModelProvider([]))
-    url = await serve({"main": runtime}, allowed_origins=(ALLOWED_ORIGIN,))
+    url = await serve(runtime, allowed_origins=(ALLOWED_ORIGIN,))
 
     async with ClientSession() as http:
         async with http.post(
-            url + "/v1/runtimes/main/sessions",
+            url + "/v1/sessions",
             headers=_auth(ALLOWED_ORIGIN),
             json={"session_id": "ws-session", "model": MOCK_MODEL.name},
         ) as reply:
             assert reply.status == 201
 
         async with http.ws_connect(
-            url + "/v1/runtimes/main/sessions/ws-session/events",
+            url + "/v1/sessions/ws-session/events",
             headers={"Origin": ALLOWED_ORIGIN},
         ) as ws:
             await ws.send_json({"type": "authenticate", "token": TOKEN})
@@ -210,7 +210,7 @@ async def test_allowlisted_websocket_upgrades_and_rejects_unlisted_origins(make_
             assert first["type"] == "checkpoint"
 
         async with http.ws_connect(
-            url + "/v1/runtimes/main/events",
+            url + "/v1/events",
             headers={"Origin": ALLOWED_ORIGIN},
         ) as ws:
             await ws.send_json({"type": "authenticate", "token": TOKEN})
@@ -218,8 +218,8 @@ async def test_allowlisted_websocket_upgrades_and_rejects_unlisted_origins(make_
             assert first == {"type": "ready"}
 
         for path in (
-            "/v1/runtimes/main/sessions/ws-session/events",
-            "/v1/runtimes/main/events",
+            "/v1/sessions/ws-session/events",
+            "/v1/events",
         ):
             with pytest.raises(WSServerHandshakeError) as exc_info:
                 async with http.ws_connect(url + path, headers={"Origin": OTHER_ORIGIN}):

@@ -43,6 +43,38 @@ async def connect(page, address, service_url, token=TOKEN):
     await page.get_by_role("button", name="Connect", exact=True).click()
 
 
+async def select_model(
+    page,
+    label: str,
+    *,
+    provider: str | None = None,
+    reasoning: str | None = None,
+    context: int | None = None,
+    close: bool = True,
+):
+    if not await page.locator("#model-menu").is_visible():
+        await page.locator("#model").click()
+    if not await page.locator("#model-catalog-submenu").is_visible():
+        await page.locator('[data-model-submenu-trigger="model"]').click()
+    if provider is not None:
+        await page.locator(f'[data-model-provider="{provider}"]').click()
+    await page.locator(f'[data-model-label="{label}"]').click()
+    if reasoning is not None:
+        if not await page.locator("#model-menu").is_visible():
+            await page.locator("#model").click()
+        await page.locator('[data-model-submenu-trigger="effort"]').click()
+        await page.locator(f'[data-reasoning-option="{reasoning}"]').click()
+    if context is not None:
+        if not await page.locator("#model-menu").is_visible():
+            await page.locator("#model").click()
+        await page.locator('[data-model-submenu-trigger="context"]').click()
+        await page.locator(f'[data-context-option="{context}"]').click()
+    if close and await page.locator("#model-menu").is_visible():
+        await page.keyboard.press("Escape")
+        if await page.locator("#model-menu").is_visible():
+            await page.keyboard.press("Escape")
+
+
 async def screenshot(page, name):
     if directory := os.environ.get("DURA_WEB_TEST_ARTIFACTS"):
         root = Path(directory)
@@ -119,8 +151,54 @@ async def running_web(*, port: int = 0, csp: str | Callable[[], str] | None = No
 
 async def choose_runtime(page, address, service_url, name="main"):
     await connect(page, address, service_url)
-    await expect(page.get_by_role("status")).to_contain_text("Connected")
-    await page.get_by_label("Runtime", exact=True).select_option(label=name)
+    await expect(page.locator("#quick-new-session")).to_be_visible()
+
+
+async def select_session(page, identity: str):
+    toggle = page.get_by_role("button", name="Toggle sidebar", exact=True)
+    if await toggle.is_visible() and await toggle.get_attribute("aria-expanded") == "false":
+        await toggle.click()
+    await page.wait_for_function(
+        """(id) => Array.from(document.querySelectorAll('button[data-session-item]')).some(
+            (btn) => btn.getAttribute('data-session-item') === id
+        )""",
+        arg=identity,
+    )
+    await page.evaluate(
+        """(id) => {
+            const buttons = document.querySelectorAll('button[data-session-item]');
+            for (const btn of buttons) {
+                if (btn.getAttribute('data-session-item') === id) {
+                    btn.click();
+                    return;
+                }
+            }
+            throw new Error(`Session item not found in sidebar: ${id}`);
+        }""",
+        identity,
+    )
+
+
+async def disconnect(page):
+    await page.locator("#connection-button").click()
+    await page.locator("#disconnect").click()
+
+
+async def refresh(page, *, count: int = 1):
+    for _ in range(count):
+        await page.locator("#connection-button").click()
+        await page.locator("#refresh").click()
+
+
+async def open_debug_tab(page, tab: str):
+    """Open the docked right Debug sidebar and select Events, Snapshot, or Protocol."""
+    toggle = page.get_by_role("button", name="Toggle protocol inspector", exact=True)
+    if await toggle.get_attribute("aria-expanded") != "true":
+        await toggle.click()
+    if tab == "Events":
+        await page.get_by_role("tab", name="Events").click()
+    else:
+        await page.get_by_role("tab", name=tab, exact=True).click()
 
 
 async def wait_for_event(runtime, identity, name, count=1):

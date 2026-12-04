@@ -20,13 +20,11 @@ from .events import (
     ExternalInputEvent,
     FinalResultEvent,
     ModelCallRequestEvent,
-    ModelReportedEvent,
     ModelResultEvent,
     ResumeRequestedEvent,
     SessionCreatedEvent,
     SessionMetadataUpdatedEvent,
     ToolCallRequestEvent,
-    ToolReportedEvent,
     ToolResultEvent,
     TurnLimitReachedEvent,
     UserInputEvent,
@@ -54,8 +52,6 @@ _RECORDS = (
     ToolResultEvent,
     ContributedEvent,
     CallReportTransformedEvent,
-    ModelReportedEvent,
-    ToolReportedEvent,
     CallAttemptFailedEvent,
     CallRetryScheduledEvent,
 )
@@ -301,8 +297,6 @@ class Session:
                         )
             elif isinstance(event, CallRequestEvent):
                 self._check_request(event)
-            elif isinstance(event, ModelReportedEvent | ToolReportedEvent):
-                self.validate_report(event.report)
             elif isinstance(event, CallEvent):
                 if event.call_id not in self._calls:
                     raise ValueError("Call record has no accepted request")

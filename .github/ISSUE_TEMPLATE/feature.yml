@@ -1,0 +1,38 @@
+name: Feature / Roadmap Issue
+description: Propose a new capability, refactor, or milestone work item with clear acceptance criteria and test verification.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: What concrete user or system outcome does this issue achieve?
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope & Architectural Boundaries
+      description: Packages/modules affected, non-goals, and architectural invariants (e.g., extension boundary, namespace/tenant extensibility, no core pollution).
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria
+      description: Observable, verifiable outcomes that define done.
+      placeholder: |
+        - ...
+        - ...
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Test Verification
+      description: Specific unit, integration, system, or E2E tests and commands that codify the acceptance criteria.
+      placeholder: |
+        - Unit/Integration: ...
+        - E2E/Acceptance: ...
+    validations:
+      required: true

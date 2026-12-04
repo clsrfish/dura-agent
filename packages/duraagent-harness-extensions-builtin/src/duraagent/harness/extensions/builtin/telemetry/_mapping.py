@@ -8,10 +8,8 @@ from duraagent.harness.domain import (
     CallAttemptFailedEvent,
     CallRetryScheduledEvent,
     ExternalInputEvent,
-    ModelReportedEvent,
     ModelResultEvent,
     ToolCallRequestEvent,
-    ToolReportedEvent,
     ToolResponse,
     ToolResultEvent,
     TurnLimitReachedEvent,
@@ -223,9 +221,6 @@ def committed(entry: HistoryEntry) -> tuple[Attributes, SeverityNumber]:
         attributes["duraagent.call.source_point"] = event.origin.point
         if event.origin.status != "completed":
             attributes["duraagent.call.waiting_source_id"] = event.origin.call_id
-    if isinstance(event, ModelReportedEvent | ToolReportedEvent):
-        attributes["duraagent.call.id"] = event.report.call_id
-        attributes["duraagent.call.outcome"] = event.report.outcome
     if isinstance(event, ModelResultEvent | ToolResultEvent):
         attributes["duraagent.call.outcome"] = event.outcome
         if event.outcome == "failed":

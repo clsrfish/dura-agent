@@ -8,7 +8,6 @@ import type {
   JsonObject,
   JsonValue,
   ModelResource,
-  RuntimeList,
   RuntimeObservationItem,
   SessionConfiguration,
   SessionResource,
@@ -146,10 +145,8 @@ export const validateSessions = (value: unknown): value is SessionSummary[] =>
   isArrayOf(value, (item): item is SessionSummary => isObject(item) && isString(item.session_id)) &&
   new Set(value.map((item) => item.session_id)).size === value.length;
 
-export const validateRuntimes = (value: unknown): value is RuntimeList =>
-  isObject(value) &&
-  isArrayOf(value.runtimes, isString) &&
-  new Set(value.runtimes).size === value.runtimes.length;
+const isPositiveInt = (value: unknown): value is number =>
+  typeof value === "number" && Number.isInteger(value) && value > 0;
 
 export const validateModels = (value: unknown): value is ModelResource[] =>
   isArrayOf(
@@ -159,7 +156,14 @@ export const validateModels = (value: unknown): value is ModelResource[] =>
       (["name", "provider_id", "provider_type", "vendor", "model_id"] as const).every((key) =>
         isString(item[key]),
       ) &&
-      isNonBlank(item.name),
+      isNonBlank(item.name) &&
+      (item.display_name === undefined || isNonBlank(item.display_name)) &&
+      (item.reasoning_efforts === undefined ||
+        (isArrayOf(item.reasoning_efforts, isNonBlank) &&
+          new Set(item.reasoning_efforts).size === item.reasoning_efforts.length)) &&
+      (item.max_context_window_tokens === undefined ||
+        isPositiveInt(item.max_context_window_tokens)) &&
+      (item.max_output_tokens === undefined || isPositiveInt(item.max_output_tokens)),
   ) && new Set(value.map((item) => item.name)).size === value.length;
 
 export const validateRuntimeObservationItem = (item: unknown): item is RuntimeObservationItem =>
@@ -229,58 +233,6 @@ export function extractInquiryFact(value: CallResource, identity: string): Inqui
       }
     : null;
   return { prompt: args.prompt, origin };
-}
-
-const ALLOWED_OVERRIDE_FIELDS = [
-  "extension_config",
-  "tools",
-  "max_operations_per_run",
-  "context_window_tokens",
-  "reasoning_effort",
-  "metadata",
-] as const;
-
-export function parseCreationOverrides(draft: string): { value: JsonObject; source: string } {
-  if (!draft.trim()) return { value: {}, source: "{}" };
-  const value: unknown = JSON.parse(draft);
-  if (!isObject(value)) {
-    throw new Error("Configuration overrides must be a JSON object");
-  }
-  const tokens =
-    draft.match(/"(?:\\[\s\S]|[^"\\])*"|[{}[\]:]|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g) ?? [];
-  const keys: (Set<string> | null)[] = [];
-  for (let index = 0; index < tokens.length; index += 1) {
-    const item = tokens[index]!;
-    if (item === "{") {
-      keys.push(new Set());
-    } else if (item === "[") {
-      keys.push(null);
-    } else if (item === "}" || item === "]") {
-      keys.pop();
-    } else if (item.startsWith('"') && tokens[index + 1] === ":") {
-      const name = JSON.parse(item) as string;
-      const top = keys.at(-1);
-      if (top && top.has(name)) {
-        throw new Error(`Duplicate configuration field: ${name}`);
-      }
-      top?.add(name);
-    } else if (/^-?\d/.test(item)) {
-      if (!Number.isFinite(Number(item))) {
-        throw new Error("Use finite JSON numbers");
-      }
-      if (!/[.eE]/.test(item) && !Number.isSafeInteger(Number(item))) {
-        throw new Error("Use integers within the browser's exact range");
-      }
-    }
-  }
-  if (
-    Object.keys(value).some(
-      (key) => !(ALLOWED_OVERRIDE_FIELDS as readonly string[]).includes(key),
-    )
-  ) {
-    throw new Error("Unknown configuration override field");
-  }
-  return { value, source: draft.trim() };
 }
 
 export function validateFiniteExactJson(value: unknown): void {

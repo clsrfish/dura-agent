@@ -11,13 +11,12 @@ from duraagent.clients.cli import console
 from duraagent.harness.domain import (
     ModelToolCall,
     SessionChoices,
-    ToolReportedEvent,
     ToolResponse,
     UserInputEvent,
 )
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import ModelResponse, create_runtime
-from duraagent.harness.runtime._contracts import Admission
+from duraagent.harness.runtime._contracts import ResponseAdmission
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.application.runtime import RuntimeEndpoint
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
@@ -81,13 +80,10 @@ async def waiting(tmp_path, monkeypatch):
 
 
 def report(inquiry, value):
-    return ToolReportedEvent(
+    return ToolResponse(
         session_id="session",
-        report=ToolResponse(
-            session_id="session",
-            call_id=inquiry.request.call_id,
-            result={"answer": value},
-        ),
+        call_id=inquiry.request.call_id,
+        result={"answer": value},
     )
 
 
@@ -112,39 +108,46 @@ async def test_concurrent_receipts_deduplicate_equal_results_and_reject_conflict
     def submit(value):
         independent = SqliteStore(location=store.path.parent, now=lambda: datetime.now(UTC))
         gate.wait()
-        return asyncio.run(independent.enqueue(session_id="session", item=report(inquiry, value)))
+        return asyncio.run(
+            independent.admit_response(session_id="session", response=report(inquiry, value))
+        )
 
     outcomes = await asyncio.gather(
         *(asyncio.to_thread(submit, value) for value in values),
         return_exceptions=True,
     )
-    admissions = [item for item in outcomes if isinstance(item, Admission)]
+    admissions = [item for item in outcomes if isinstance(item, ResponseAdmission)]
     conflicts = [item for item in outcomes if isinstance(item, ValueError)]
     assert sum(item.created for item in admissions) == 1
     assert len(conflicts) == int(values[0] != values[1]), outcomes
-    winner = next(item.item for item in admissions if item.created)
-    assert await store.pending_inputs(session_id="session") == (winner,)
+    winner = next(item for item in admissions if item.created)
+    assert await store.read_response(session_id="session", call_id=inquiry.request.call_id) == (
+        winner.response
+    )
     assert effects == []
     await runtime.start()
     await runtime.activate(session_id="session")
     await runtime.wait_idle(session_id="session")
-    assert effects == ([(2, 3)] if winner.report.result["answer"] else [])
+    assert effects == ([(2, 3)] if winner.response.result["answer"] else [])
     assert len(provider.requests) == 2
     assert await store.pending_inputs(session_id="session") == ()
-    assert await store.enqueue(session_id="session", item=winner) == Admission(
+    assert await store.admit_response(
+        session_id="session",
+        response=winner.response,
+        response_id=winner.response_id,
+    ) == ResponseAdmission(
         created=False,
-        item=winner,
+        response_id=winner.response_id,
+        response=winner.response,
     )
     with pytest.raises(ValueError, match="Conflicting"):
-        await store.enqueue(
+        await store.admit_response(
             session_id="session",
-            item=replace(
-                winner,
-                report=replace(
-                    winner.report,
-                    result={"answer": not winner.report.result["answer"]},
-                ),
+            response=replace(
+                winner.response,
+                result={"answer": not winner.response.result["answer"]},
             ),
+            response_id=winner.response_id,
         )
     assert len(provider.requests) == 2
 
@@ -167,11 +170,9 @@ async def test_console_remains_connected_after_receipt_conflict(waiting, capsys)
     resource = json.loads(output.out[end:])
     assert receipt["created"] and receipt["session_id"] == "session"
     assert any(call["call_id"] == inquiry.request.call_id for call in resource["calls"])
-    assert resource["pending_inputs"] == [
-        {"event_id": receipt["event_id"], "type": "ToolReportedEvent"}
-    ]
-    pending = await store.pending_inputs(session_id="session")
-    assert len(pending) == 1 and pending[0].report.result == {"answer": True}
+    assert resource["pending_inputs"] == []
+    stored = await store.read_response(session_id="session", call_id=inquiry.request.call_id)
+    assert stored is not None and stored.result == {"answer": True}
     assert effects == []
     await runtime.start()
     await runtime.activate(session_id="session")
@@ -195,9 +196,9 @@ async def test_invalid_receipt_is_rejected_without_changing_history_or_queue(wai
     incoming = report(inquiry, True)
     if changes == {"call_id": "start-event"}:
         changes = {"call_id": inquiry.start.event_id}
-    incoming = replace(incoming, report=replace(incoming.report, **changes))
+    incoming = replace(incoming, **changes)
     with pytest.raises((ValueError, KeyError)):
-        await runtime.submit_event(incoming)
+        await runtime.submit_response(session_id="session", response=incoming)
     assert await store.read_history(session_id="session") == before
     assert await store.pending_inputs(session_id="session") == ()
     assert effects == []
@@ -208,12 +209,17 @@ async def test_receipt_retry_cannot_use_another_inputs_identity(waiting, report_
     _, store, _, effects, inquiry = waiting
     receipt = report(inquiry, True)
     message = UserInputEvent(session_id="session", content="Next")
-    items = (receipt, message) if report_first else (message, receipt)
-    for item in items:
-        await store.enqueue(session_id="session", item=item)
+    if report_first:
+        await store.admit_response(session_id="session", response=receipt)
+        await store.enqueue(session_id="session", item=message)
+    else:
+        await store.enqueue(session_id="session", item=message)
+        await store.admit_response(session_id="session", response=receipt)
     before = await store.read_snapshot(session_id="session")
     with pytest.raises(ValueError):
-        await store.enqueue(session_id="session", item=replace(receipt, event_id=message.event_id))
+        await store.admit_response(
+            session_id="session", response=receipt, response_id=message.event_id
+        )
     assert await store.read_snapshot(session_id="session") == before
     assert effects == []
 

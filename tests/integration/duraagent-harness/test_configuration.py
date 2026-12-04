@@ -325,8 +325,8 @@ async def test_factory_fault_is_an_internal_failure_not_a_configuration_rejectio
         await runtime.create_session(session_id="saved", extension_config=overrides)
     before = await store.read_history(session_id="saved")
     failing = True
-    url = await serve({"main": runtime})
-    path = "/v1/runtimes/main/sessions"
+    url = await serve(runtime)
+    path = "/v1/sessions"
     payload = {"session_id": "saved", "model": "chosen", "extension_config": overrides}
     if operation == "restore":
         path += "/saved/messages"
@@ -480,8 +480,8 @@ async def test_saved_capability_collision_is_an_explicit_binding_mismatch(
         ),
     )
     before = await store.read_history(session_id="saved")
-    url = await serve({"main": resumed})
-    path = "/v1/runtimes/main/sessions"
+    url = await serve(resumed)
+    path = "/v1/sessions"
     payload = {
         "session_id": "saved",
         "model": "chosen",
@@ -503,9 +503,9 @@ async def test_saved_capability_collision_is_an_explicit_binding_mismatch(
                 await resumed.restore(session_id="saved")
             assert isinstance(caught.value.__cause__, ValueError)
             assert "Duplicate tool names" in str(caught.value.__cause__)
-            async with client.get(url + "/v1/runtimes/main/sessions/saved") as inspected:
+            async with client.get(url + "/v1/sessions/saved") as inspected:
                 assert inspected.status == 200
-            async with client.get(url + "/v1/runtimes/main/sessions/saved/history") as history:
+            async with client.get(url + "/v1/sessions/saved/history") as history:
                 assert history.status == 200
     assert await store.read_history(session_id="saved") == before
     assert not resumed.composition.providers
@@ -682,10 +682,9 @@ async def test_public_creation_inherits_omitted_globals_and_preserves_explicit_e
         ),
     )
     await runtime.initialize()
-    url = await serve({"main": runtime})
-    connection = HttpConnection(url, runtime="main", token=TOKEN)
+    url = await serve(runtime)
+    connection = HttpConnection(url, token=TOKEN)
     options = {
-        "system_prompt": "",
         "reasoning_effort": None,
         "context_window_tokens": None,
         "max_operations_per_run": 2,
@@ -710,7 +709,7 @@ async def test_public_creation_inherits_omitted_globals_and_preserves_explicit_e
     assert inherited["model"]["context_window_tokens"] == 4096
     assert inherited["extension_config"] == {"builtin": {"require_approval": ["add"]}}
     explicit = (await connection.status(session_id="override"))["config"]
-    assert explicit["system_prompt"] == "" and explicit["tools"] == []
+    assert explicit["system_prompt"] == "global instructions" and explicit["tools"] == []
     assert explicit["model"]["reasoning_effort"] is None
     assert explicit["model"]["context_window_tokens"] is None
     assert explicit["max_operations_per_run"] == 2
@@ -750,11 +749,11 @@ async def test_service_rejects_configuration_before_creating_history(
     with pytest.raises(RequestError) as caught:
         await RuntimeEndpoint(runtime).create(session_id="bad", model="chosen", **overrides)
     assert caught.value.code == "invalid_request"
-    url = await serve({"main": runtime})
+    url = await serve(runtime)
     async with (
         ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as client,
         client.post(
-            url + "/v1/runtimes/main/sessions",
+            url + "/v1/sessions",
             json={"session_id": "bad", "model": "chosen", **overrides},
         ) as response,
     ):

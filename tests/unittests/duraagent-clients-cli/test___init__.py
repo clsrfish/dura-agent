@@ -41,6 +41,7 @@ def _summary(
         "pending_input_count": 0,
         "last_wake_source": last_wake_source,
         "needs_attention": needs_attention,
+        "can_resume": False,
         "created_at": "2026-01-01T00:00:00+00:00",
         "updated_at": "2026-01-01T00:00:00+00:00",
     }
@@ -49,7 +50,6 @@ def _summary(
 @pytest.mark.parametrize(
     ("arguments", "method", "parameters"),
     [
-        (["runtime", "list", "--json"], "runtimes", {}),
         (["model", "list", "--json"], "models", {}),
         (["session", "list", "--json"], "sessions", {}),
         (
@@ -165,9 +165,7 @@ def _summary(
 async def test_cli_uses_only_protocol_operations(arguments, method, parameters, snapshot, capsys):
     connection = Mock(spec_set=Connection)
     response = (
-        ["main"]
-        if method == "runtimes"
-        else []
+        []
         if method in {"models", "sessions", "history"}
         else snapshot
         if method in {"create", "status"}
@@ -234,13 +232,6 @@ def test_session_create_rejects_mode_and_system_prompt_flags(extra):
     with pytest.raises(SystemExit) as caught:
         cli.parser().parse_args(["session", "create", "--model", "m/v/x", *extra])
     assert caught.value.code == 2
-
-
-async def test_runtime_list_outputs_plain_text_by_default(capsys):
-    connection = Mock(spec_set=Connection)
-    connection.runtimes.return_value = ["alpha", "main"]
-    assert await cli.execute(cli.parser().parse_args(["runtime", "list"]), connection) == 0
-    assert capsys.readouterr().out == "alpha\nmain\n"
 
 
 async def test_model_list_outputs_plain_text_by_default_and_json_when_requested(capsys):

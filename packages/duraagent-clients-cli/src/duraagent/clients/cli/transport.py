@@ -31,7 +31,6 @@ from ._wire import (
     INPUT_RECEIPT_SCHEMA,
     MODELS_SCHEMA,
     RUNTIME_OBSERVATION_ITEM_SCHEMA,
-    RUNTIMES_SCHEMA,
     SESSION_SCHEMA,
     SESSION_SUMMARY_SCHEMA,
     SESSIONS_SCHEMA,
@@ -41,8 +40,6 @@ from ._wire import (
 
 class Connection(Protocol):
     """Client-side access to Service operations using transport-independent input/output data."""
-
-    async def runtimes(self) -> list[str]: ...
 
     async def models(self) -> list[ModelResource]: ...
 
@@ -147,28 +144,21 @@ def _frame(message: WSMessage) -> dict[str, Json]:
 
 
 class HttpConnection:
-    def __init__(self, base_url: str, *, runtime: str, token: str):
-        if not base_url.startswith(("http://", "https://")) or not runtime.strip() or not token:
-            raise ValueError("Connection requires an HTTP(S) URL, Runtime name and token")
+    def __init__(self, base_url: str, *, token: str = ""):
+        if not base_url.startswith(("http://", "https://")):
+            raise ValueError("Connection requires an HTTP(S) URL")
         self._base_url = base_url.rstrip("/")
-        self._runtime_url = f"{self._base_url}/v1/runtimes/{_segment(runtime)}"
-        self._root = self._runtime_url + "/sessions"
+        self._api_url = f"{self._base_url}/v1"
+        self._root = self._api_url + "/sessions"
         self._token = token
 
     def session_url(self, session_id: str) -> str:
         return f"{self._root}/{_segment(session_id)}"
 
-    async def runtimes(self) -> list[str]:
-        payload = cast(
-            dict[str, list[str]],
-            await self._request("GET", self._base_url + "/v1/runtimes", schema=RUNTIMES_SCHEMA),
-        )
-        return payload["runtimes"]
-
     async def models(self) -> list[ModelResource]:
         return cast(
             list[ModelResource],
-            await self._request("GET", self._runtime_url + "/models", schema=MODELS_SCHEMA),
+            await self._request("GET", self._api_url + "/models", schema=MODELS_SCHEMA),
         )
 
     async def sessions(self) -> list[SessionSummary]:
@@ -181,13 +171,14 @@ class HttpConnection:
         return result
 
     async def _request(self, method: str, url: str, *, body=None, schema=SESSION_SCHEMA):
+        headers = {"Authorization": f"Bearer {self._token}"} if self._token else {}
         async with (
             ClientSession(timeout=ClientTimeout(total=None, sock_connect=30)) as client,
             client.request(
                 method,
                 URL(url, encoded=True),
                 json=body,
-                headers={"Authorization": f"Bearer {self._token}"},
+                headers=headers,
                 allow_redirects=False,
             ) as response,
         ):
@@ -265,7 +256,7 @@ class HttpConnection:
     @asynccontextmanager
     async def runtime_events(self) -> AsyncIterator[AsyncIterator[RuntimeObservationItem]]:
         """Establish a live Runtime observation subscription before yielding."""
-        async with self._ws_connect(self._runtime_url + "/events") as ws:
+        async with self._ws_connect(self._api_url + "/events") as ws:
             initial = _frame(await ws.receive())
             if initial != {"type": "ready"}:
                 raise ServiceError("WebSocket runtime subscription requires an initial ready frame")

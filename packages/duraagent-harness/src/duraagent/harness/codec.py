@@ -7,6 +7,7 @@ from datetime import datetime
 from duraagent.harness.domain import events, value_objects
 from duraagent.harness.domain._validation import finite_json, revalidated
 from duraagent.harness.domain.events import Event
+from duraagent.harness.domain.value_objects import ModelResponse, ToolResponse
 
 _TYPES = {
     value.__name__: value
@@ -74,4 +75,25 @@ def decode_event(serialized: str) -> Event:
     record = _decode(data["record"])
     if not isinstance(record, Event):
         raise ValueError("Encoding does not contain an Event")
+    return record
+
+
+def encode_report(report: ModelResponse | ToolResponse) -> str:
+    if not isinstance(report, ModelResponse | ToolResponse):
+        raise ValueError("Only ModelResponse or ToolResponse records have a report encoding")
+    return json.dumps({"version": 1, "record": _encode(revalidated(report))}, allow_nan=False)
+
+
+def decode_report(serialized: str) -> ModelResponse | ToolResponse:
+    data = json.loads(serialized)
+    if (
+        not isinstance(data, dict)
+        or set(data) != {"version", "record"}
+        or type(data["version"]) is not int
+        or data["version"] != 1
+    ):
+        raise ValueError("Unsupported report encoding")
+    record = _decode(data["record"])
+    if not isinstance(record, ModelResponse | ToolResponse):
+        raise ValueError("Encoding does not contain a report")
     return record

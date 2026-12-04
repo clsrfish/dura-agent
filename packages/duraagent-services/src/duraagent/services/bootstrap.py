@@ -7,7 +7,7 @@ import json
 import logging
 import os
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,7 +34,6 @@ logger = logging.getLogger(__name__)
 
 _ERROR_STATUS: dict[RequestErrorCode, int] = {
     "unauthorized": 401,
-    "runtime_not_found": 404,
     "invalid_request": 400,
     "session_not_found": 404,
     "session_exists": 409,
@@ -92,21 +91,21 @@ def _apply_cors_headers(response: web.StreamResponse, origin: str | None) -> web
 
 
 def create_app(
-    runtimes: Mapping[str, Runtime],
+    runtime: Runtime,
     *,
-    token: str,
+    token: str | None = None,
     allowed_origins: Sequence[str] = (),
 ) -> web.Application:
-    """Compose the HTTP host and manage the lifetime of initialized Runtime instances."""
-    if not runtimes or any(not name.strip() for name in runtimes):
-        raise ValueError("Service requires nonblank, explicitly named Runtime instances")
-    if not isinstance(token, str) or len(token) < 32:
+    """Compose the HTTP host and manage the lifetime of the initialized Runtime."""
+    if token is not None and (not isinstance(token, str) or len(token) < 32):
         raise ValueError("Service token must contain at least 32 characters")
     permitted_origins = _normalize_allowed_origins(allowed_origins)
-    targets = {name: RuntimeEndpoint(runtime) for name, runtime in runtimes.items()}
+    target = RuntimeEndpoint(runtime)
     sockets: set[web.WebSocketResponse] = set()
 
     def authorized(candidate: str) -> bool:
+        if token is None:
+            return True
         return hmac.compare_digest(candidate.encode(), token.encode())
 
     @web.middleware
@@ -135,7 +134,10 @@ def create_app(
                             "Vary": "Origin",
                         },
                     )
-            if request.match_info.route.name not in {"events", "runtime_events"}:
+            if token is not None and request.match_info.route.name not in {
+                "events",
+                "runtime_events",
+            }:
                 supplied = request.headers.get("Authorization", "")
                 if not supplied.startswith("Bearer ") or not authorized(supplied[7:]):
                     raise RequestError(
@@ -176,27 +178,14 @@ def create_app(
             await ws.close(code=1001, message=b"Service shutting down")
 
     async def runtime_lifetime(app: web.Application):
-        started = []
+        await runtime.start()
         try:
-            for runtime in dict.fromkeys(runtimes.values()):
-                await runtime.start()
-                started.append(runtime)
             yield
         finally:
-            errors: list[Exception] = []
-            for runtime in reversed(started):
-                try:
-                    await runtime.close()
-                except Exception as error:
-                    logger.exception("Runtime failed to close")
-                    errors.append(error)
-            if len(errors) == 1:
-                raise errors[0]
-            if len(errors) > 1:
-                raise ExceptionGroup("One or more runtimes failed to close", errors)
+            await runtime.close()
 
     app = web.Application(middlewares=[boundary], client_max_size=1024 * 1024)
-    app.add_routes(Endpoints(targets, authorized=authorized, sockets=sockets).routes())
+    app.add_routes(Endpoints(target, authorized=authorized, sockets=sockets).routes())
     app.on_shutdown.append(shutdown)
     app.cleanup_ctx.append(runtime_lifetime)
     return app
@@ -261,33 +250,36 @@ def _extensions(
     )
 
 
-async def create_runtimes(
-    locations: Mapping[str, Path],
+async def create_service_runtime(
+    location: Path,
     *,
     extensions: tuple[Extension, ...] = (),
     extension_specs: tuple[ExtensionSpec, ...] = (),
     extension_registry: ExtensionRegistry | None = None,
     default_session_config: SessionChoices | None = None,
-) -> dict[str, Runtime]:
-    runtimes = {}
-    for name, location in locations.items():
-        store = SqliteStore(location=location, now=lambda: datetime.now(UTC))
-        runtime = create_runtime(
-            store=store,
-            tool_executions=store,
-            extensions=extensions,
-            extension_specs=extension_specs,
-            extension_registry=extension_registry,
-            default_session_config=default_session_config,
-        )
-        await runtime.initialize()
-        runtimes[name] = runtime
-    return runtimes
+) -> Runtime:
+    store = SqliteStore(location=location, now=lambda: datetime.now(UTC))
+    runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        extensions=extensions,
+        extension_specs=extension_specs,
+        extension_registry=extension_registry,
+        default_session_config=default_session_config,
+    )
+    await runtime.initialize()
+    return runtime
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runtime", action="append", default=[], metavar="NAME=STORE_DIRECTORY")
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        metavar="STORE_DIRECTORY",
+        help="Directory for persisted Runtime state (defaults to ~/.local/share/dura-agent)",
+    )
     parser.add_argument("--extension", action="append", default=[], metavar="MODULE:REGISTER")
     parser.add_argument(
         "--config",
@@ -305,25 +297,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("command", choices=("serve",))
     args = parser.parse_args(argv)
     try:
-        token = os.environ.get("DURA_AGENT_TOKEN", "")
-        if len(token) < 32:
+        raw_token = os.environ.get("DURA_AGENT_TOKEN", "")
+        token: str | None
+        if not raw_token:
+            token = None
+        elif len(raw_token) < 32:
             raise ValueError("Set DURA_AGENT_TOKEN to a random secret of at least 32 characters")
-        locations = {}
-        for item in args.runtime:
-            name, separator, path = item.partition("=")
-            if not separator or not name.strip() or not path.strip() or name in locations:
-                raise ValueError("Runtimes require unique NAME=STORE_DIRECTORY entries")
-            locations[name] = Path(path).expanduser()
-        if not locations:
-            locations["main"] = Path.home() / ".local" / "share" / "dura-agent"
+        else:
+            token = raw_token
+        location = (
+            args.data_dir.expanduser()
+            if args.data_dir is not None
+            else Path.home() / ".local" / "share" / "dura-agent"
+        )
         allowed_origins = tuple(_normalize_origin(origin) for origin in args.allow_origin)
         defaults, extension_config = _configuration(args.config)
         registry, declarations = _extensions(args.extension, extension_config)
 
         async def application():
             return create_app(
-                await create_runtimes(
-                    locations,
+                await create_service_runtime(
+                    location,
                     extension_specs=declarations,
                     extension_registry=registry,
                     default_session_config=defaults,

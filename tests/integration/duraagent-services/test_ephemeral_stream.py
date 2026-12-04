@@ -139,11 +139,11 @@ async def test_service_ws_streams_ephemeral_without_persisting_and_reconnect_cat
         default_session_config=SessionChoices(model=MOCK_MODEL),
     )
     await runtime.initialize()
-    app = create_app({"main": runtime}, token=TOKEN)
+    app = create_app(runtime, token=TOKEN)
 
     async with TestServer(app) as server:
         base_url = str(server.make_url("/"))
-        conn = HttpConnection(base_url, runtime="main", token=TOKEN)
+        conn = HttpConnection(base_url, token=TOKEN)
         await conn.create(session_id="s1", model=MOCK_MODEL.name)
 
         ephemerals: list[EphemeralUpdateItem] = []
@@ -201,7 +201,7 @@ async def test_service_ws_streams_ephemeral_without_persisting_and_reconnect_cat
         reconnected_ephemerals: list[EphemeralUpdateItem] = []
         async with (
             ClientSession() as http,
-            http.ws_connect(f"{base_url}v1/runtimes/main/sessions/s1/events") as ws,
+            http.ws_connect(f"{base_url}v1/sessions/s1/events") as ws,
         ):
             await ws.send_json({"type": "authenticate", "token": TOKEN})
             initial = await ws.receive_json(timeout=5)
@@ -266,17 +266,17 @@ async def test_disconnected_or_slow_ws_client_never_blocks_harness_execution(mak
         default_session_config=SessionChoices(model=MOCK_MODEL),
     )
     await runtime.initialize()
-    app = create_app({"main": runtime}, token=TOKEN)
+    app = create_app(runtime, token=TOKEN)
 
     async with TestServer(app) as server:
         base_url = str(server.make_url("/"))
-        conn = HttpConnection(base_url, runtime="main", token=TOKEN)
+        conn = HttpConnection(base_url, token=TOKEN)
         await conn.create(session_id="s-burst", model=MOCK_MODEL.name)
 
         # Open a slow WS client that authenticates and then stops reading
         async with (
             ClientSession() as http,
-            http.ws_connect(f"{base_url}v1/runtimes/main/sessions/s-burst/events") as ws,
+            http.ws_connect(f"{base_url}v1/sessions/s-burst/events") as ws,
         ):
             await ws.send_json({"type": "authenticate", "token": TOKEN})
             initial = await ws.receive_json(timeout=5)
@@ -339,16 +339,16 @@ async def test_ws_does_not_drop_ephemeral_dequeued_during_history_poll(
         return await original_read_history(session_id=session_id)
 
     monkeypatch.setattr(store, "read_history", racy_read_history)
-    app = create_app({"main": runtime}, token=TOKEN)
+    app = create_app(runtime, token=TOKEN)
 
     async with TestServer(app) as server:
         base_url = str(server.make_url("/"))
-        conn = HttpConnection(base_url, runtime="main", token=TOKEN)
+        conn = HttpConnection(base_url, token=TOKEN)
         await conn.create(session_id="s-race", model=MOCK_MODEL.name)
 
         async with (
             ClientSession() as http,
-            http.ws_connect(f"{base_url}v1/runtimes/main/sessions/s-race/events") as ws,
+            http.ws_connect(f"{base_url}v1/sessions/s-race/events") as ws,
         ):
             await ws.send_json({"type": "authenticate", "token": TOKEN})
             initial = await ws.receive_json(timeout=5)
@@ -370,16 +370,16 @@ async def test_ws_preserves_strict_fifo_order_for_ephemeral_burst_while_waiting(
         default_session_config=SessionChoices(model=MOCK_MODEL),
     )
     await runtime.initialize()
-    app = create_app({"main": runtime}, token=TOKEN)
+    app = create_app(runtime, token=TOKEN)
 
     async with TestServer(app) as server:
         base_url = str(server.make_url("/"))
-        conn = HttpConnection(base_url, runtime="main", token=TOKEN)
+        conn = HttpConnection(base_url, token=TOKEN)
         await conn.create(session_id="s-fifo", model=MOCK_MODEL.name)
 
         async with (
             ClientSession() as http,
-            http.ws_connect(f"{base_url}v1/runtimes/main/sessions/s-fifo/events") as ws,
+            http.ws_connect(f"{base_url}v1/sessions/s-fifo/events") as ws,
         ):
             await ws.send_json({"type": "authenticate", "token": TOKEN})
             initial = await ws.receive_json(timeout=5)

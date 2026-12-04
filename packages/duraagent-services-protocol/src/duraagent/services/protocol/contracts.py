@@ -13,7 +13,6 @@ type RuntimeObservationKind = Literal[
 ]
 type RequestErrorCode = Literal[
     "unauthorized",
-    "runtime_not_found",
     "invalid_request",
     "session_not_found",
     "session_exists",
@@ -95,6 +94,10 @@ class ModelResource(TypedDict):
     provider_type: str
     vendor: str
     model_id: str
+    display_name: NotRequired[str]
+    reasoning_efforts: NotRequired[list[str]]
+    max_context_window_tokens: NotRequired[int]
+    max_output_tokens: NotRequired[int]
 
 
 class ModelConfiguration(TypedDict):
@@ -147,6 +150,7 @@ class SessionSummary(TypedDict):
     pending_input_count: int
     last_wake_source: str | None
     needs_attention: bool
+    can_resume: bool
     created_at: str
     updated_at: str
 

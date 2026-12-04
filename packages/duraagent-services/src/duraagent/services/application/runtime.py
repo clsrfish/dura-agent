@@ -18,7 +18,6 @@ from duraagent.harness.codec import decode_event, encode_event
 from duraagent.harness.domain import (
     ExternalInputEvent,
     ResumeRequestedEvent,
-    ToolReportedEvent,
     ToolResponse,
     UserInputEvent,
 )
@@ -99,6 +98,7 @@ def _summary(summary: HarnessSessionSummary) -> SessionSummary:
         "pending_input_count": summary.pending_input_count,
         "last_wake_source": summary.last_wake_source,
         "needs_attention": summary.needs_attention,
+        "can_resume": summary.can_resume,
         "created_at": summary.created_at.isoformat(),
         "updated_at": summary.updated_at.isoformat(),
     }
@@ -116,16 +116,25 @@ class RuntimeEndpoint:
 
     @_operation
     async def models(self) -> list[ModelResource]:
-        return [
-            {
+        result: list[ModelResource] = []
+        for model in await self._runtime.models():
+            resource: ModelResource = {
                 "name": model.name,
                 "provider_id": model.provider_id,
                 "provider_type": model.provider_type,
                 "vendor": model.vendor,
                 "model_id": model.model_id,
             }
-            for model in await self._runtime.models()
-        ]
+            if model.display_name is not None:
+                resource["display_name"] = model.display_name
+            if model.reasoning_efforts is not None:
+                resource["reasoning_efforts"] = list(model.reasoning_efforts)
+            if model.max_context_window_tokens is not None:
+                resource["max_context_window_tokens"] = model.max_context_window_tokens
+            if model.max_output_tokens is not None:
+                resource["max_output_tokens"] = model.max_output_tokens
+            result.append(resource)
+        return result
 
     @_operation
     async def create(
@@ -289,16 +298,24 @@ class RuntimeEndpoint:
         outcome: Outcome = "succeeded",
     ) -> InputReceipt:
         with _request_values():
-            event = ToolReportedEvent(
+            response = ToolResponse(
                 session_id=session_id,
-                report=ToolResponse(
-                    session_id=session_id,
-                    call_id=call_id,
-                    result=result,
-                    outcome=outcome,
-                ),
+                call_id=call_id,
+                result=result,
+                outcome=outcome,
             )
-        return await self._admit(event)
+        try:
+            admission = await self._runtime.submit_response(
+                session_id=session_id,
+                response=response,
+            )
+        except InputRejectedError as error:
+            raise RequestError(code="invalid_request", message=str(error)) from error
+        return {
+            "session_id": session_id,
+            "created": admission.created,
+            "event_id": admission.response_id,
+        }
 
     def subscribe_ephemeral(
         self,

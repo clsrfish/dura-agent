@@ -184,8 +184,6 @@ async def test_clients_can_choose_session_models_without_mutating_shared_default
                 "cli",
                 "--model",
                 "mock/vendor/cli-model",
-                "--system-prompt",
-                "CLI instructions",
             ]
         ),
         connection,
@@ -193,16 +191,15 @@ async def test_clients_can_choose_session_models_without_mutating_shared_default
     await connection.create(
         session_id="api",
         model="mock/vendor/api-model",
-        system_prompt="API instructions",
     )
     await connection.send(session_id="api", content="API input")
     await runtime.wait_idle(session_id="api")
     await cli.execute(cli.parser().parse_args(["session", "send", "cli", "CLI input"]), connection)
     await runtime.wait_idle(session_id="cli")
     capsys.readouterr()
-    assert [(request.model.name, request.system_prompt) for request in provider.requests] == [
-        ("mock/vendor/api-model", "API instructions"),
-        ("mock/vendor/cli-model", "CLI instructions"),
+    assert [request.model.name for request in provider.requests] == [
+        "mock/vendor/api-model",
+        "mock/vendor/cli-model",
     ]
     assert runtime.defaults == SessionChoices(
         model=MOCK_MODEL,
@@ -261,7 +258,7 @@ async def test_cli_and_python_clients_target_multiple_runtimes_with_the_same_ses
             store=store,
             tool_executions=store,
             extensions=(provider.extension(),),
-            default_session_config=SessionChoices(model=MOCK_MODEL),
+            default_session_config=SessionChoices(model=MOCK_MODEL, system_prompt=name),
         )
         await runtime.initialize()
         await host(runtime)
@@ -277,8 +274,6 @@ async def test_cli_and_python_clients_target_multiple_runtimes_with_the_same_ses
                         "same-session",
                         "--model",
                         f"mock/vendor/{name}",
-                        "--system-prompt",
-                        name,
                     ]
                 ),
                 connections[name],
@@ -327,6 +322,7 @@ async def test_cli_and_python_clients_target_multiple_runtimes_with_the_same_ses
         )
         assert runtime.defaults == SessionChoices(
             model=MOCK_MODEL,
+            system_prompt=name,
         )
 
     for name in ("right", "left"):

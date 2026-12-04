@@ -13,7 +13,10 @@ from duraagent.harness.testing import MockModelProvider
 from tests._support.browser import browser_page as browser_page
 from tests._support.browser import (
     choose_runtime,
+    disconnect,
+    refresh,
     running_web,
+    select_session,
     wait_for_event,
 )
 
@@ -81,13 +84,17 @@ async def test_agent_view_tree_live_runtime_updates_and_cycle_safety(
 
     page = browser_page
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
+        # Agent View is scoped to a selected session, not shown on the New Session page.
+        await expect(page.locator("#view-agents")).to_have_count(0)
+
+        await page.locator('[data-session-item="root-1"]').click()
         await page.locator("#view-agents").click()
         await expect(page.locator("#agent-view")).to_be_visible()
         await expect(page.locator("#runtime-stream-badge")).to_have_attribute("data-state", "live")
 
-        # Parent -> child nesting and cycle nodes are all rendered.
+        # Parent -> child nesting for root-1 only (unrelated sessions are excluded).
         root_node = page.locator('[data-agent-node="root-1"]')
         child_node = page.locator('[data-agent-node="child-1"]')
         await expect(root_node).to_contain_text("Coordinator")
@@ -95,8 +102,8 @@ async def test_agent_view_tree_live_runtime_updates_and_cycle_safety(
         await expect(child_node).to_contain_text("Researcher")
         await expect(child_node).to_contain_text("researcher")
         await expect(child_node).to_contain_text("background")
-        await expect(page.locator('[data-agent-node="cycle-a"]')).to_be_visible()
-        await expect(page.locator('[data-agent-node="cycle-b"]')).to_be_visible()
+        await expect(page.locator('[data-agent-node="cycle-a"]')).to_have_count(0)
+        await expect(page.locator('[data-agent-node="cycle-b"]')).to_have_count(0)
 
         # Live runtime observation: spawn a grandchild session after page load without Refresh.
         await runtime.create_session(
@@ -121,8 +128,15 @@ async def test_agent_view_tree_live_runtime_updates_and_cycle_safety(
 
         # Clicking the grandchild node opens its live Conversation view.
         await grandchild_node.get_by_role("button", name="Verifier").click()
-        await expect(page.locator("#selected")).to_have_text("grandchild-1")
+        await expect(page.locator("#selected")).to_have_text("Verifier")
         await expect(page.locator("#conversation")).to_contain_text("Grandchild reply")
+
+        # Cycle-safe tree construction never drops nodes or loops when inspecting cycle-a.
+        await page.locator('[data-session-item="cycle-a"]').click()
+        await page.locator("#view-agents").click()
+        await expect(page.locator('[data-agent-node="cycle-a"]')).to_be_visible()
+        await expect(page.locator('[data-agent-node="cycle-b"]')).to_be_visible()
+        await expect(page.locator('[data-agent-node="root-1"]')).to_have_count(0)
 
 
 @pytest.mark.requirement("WEB-004", "WEB-006")
@@ -157,29 +171,35 @@ async def test_foreground_background_creation_grouping_immutable_mode_and_readon
 
     page = browser_page
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
 
-        # Nested background subagent stays grouped under its owning foreground parent in sidebar.
-        fg_group = page.locator('[data-session-group="foreground"]')
-        await expect(fg_group).to_contain_text("Main Task")
-        await expect(fg_group).to_contain_text("Helper Child")
+        # Sidebar shows foreground sessions only — no Foreground/Background split or child rows.
+        session_list = page.locator('[data-session-list="sessions"]')
+        await expect(session_list).to_contain_text("Main Task")
+        await expect(session_list).not_to_contain_text("Helper Child")
+        await expect(page.locator('[data-session-group="foreground"]')).to_have_count(0)
         await expect(page.locator('[data-session-group="background"]')).to_have_count(0)
 
-        # Foreground session shows read-only foreground badge, composer, and no mode-switch buttons.
-        await fg_group.locator('[data-session-item="fg-root"]').click()
-        await expect(page.locator("#selected")).to_have_text("fg-root")
-        await expect(page.locator("#session-mode-badge")).to_have_text("foreground")
+        # Selecting the foreground session shows composer (without Resume when idle),
+        # no mode badge, and surfaces its child under Background tasks.
+        await session_list.locator('[data-session-item="fg-root"]').click()
+        await expect(page.locator("#selected")).to_have_text("Main Task")
+        await expect(page.locator("#session-mode-badge")).to_have_count(0)
         await expect(page.locator("#input-panel")).to_be_visible()
-        await expect(page.locator("#resume")).to_be_visible()
+        await expect(page.locator("#resume")).to_have_count(0)
         await expect(page.locator('[data-background-readonly="true"]')).to_have_count(0)
         await expect(page.get_by_role("button", name="Move to Background")).to_have_count(0)
         await expect(page.get_by_role("button", name="Bring to Foreground")).to_have_count(0)
 
-        # Selecting the nested background subagent opens read-only inspection with jump-to-owner.
-        await fg_group.locator('[data-session-item="fg-child"]').click()
-        await expect(page.locator("#selected")).to_have_text("fg-child")
-        await expect(page.locator("#session-mode-badge")).to_have_text("background")
+        bg_tasks = page.locator('[data-background-tasks="true"]')
+        await expect(bg_tasks).to_be_visible()
+        await expect(bg_tasks).to_contain_text("Helper Child")
+
+        # Clicking the background task opens read-only inspection with jump-to-owner.
+        await bg_tasks.locator('[data-background-task="fg-child"]').click()
+        await expect(page.locator("#selected")).to_have_text("Helper Child")
+        await expect(page.locator("#session-mode-badge")).to_have_count(0)
         readonly_banner = page.locator('[data-background-readonly="true"]')
         await expect(readonly_banner).to_be_visible()
         await expect(page.locator("#input-panel")).to_have_count(0)
@@ -190,37 +210,47 @@ async def test_foreground_background_creation_grouping_immutable_mode_and_readon
 
         # Jump button returns directly to the owning foreground session.
         await readonly_banner.get_by_role("button", name="Open owning session (Main Task)").click()
-        await expect(page.locator("#selected")).to_have_text("fg-root")
+        await expect(page.locator("#selected")).to_have_text("Main Task")
         await expect(page.locator("#input-panel")).to_be_visible()
         await expect(page.locator('[data-background-readonly="true"]')).to_have_count(0)
 
-        # Create an orphan background session via New Session options popover.
-        await page.get_by_role("button", name="New Session options", exact=True).click()
-        await page.get_by_label("New Session ID", exact=True).fill("bg-worker")
-        await page.get_by_label("Model", exact=True).select_option(label=MODEL.name)
-        await page.get_by_label("Title (optional)", exact=True).fill("Nightly Worker")
-        await page.get_by_label("Mode", exact=True).select_option("background")
-        await page.get_by_role("button", name="Create Session", exact=True).click()
+        # New Session creates foreground sessions only (no Mode, Options drawer, or Agent View).
+        await page.locator("#quick-new-session").click()
+        await expect(page.locator("#new-session-options")).to_have_count(0)
+        await expect(page.get_by_label("Mode", exact=True)).to_have_count(0)
+        await expect(page.locator("#view-agents")).to_have_count(0)
 
-        await expect(page.locator("#selected")).to_have_text("bg-worker")
-        bg_group = page.locator('[data-session-group="background"]')
-        await expect(bg_group).to_contain_text("Nightly Worker")
-        await expect(bg_group).not_to_contain_text("Helper Child")
-        saved_bg = await runtime.restore(session_id="bg-worker")
-        assert saved_bg.metadata.get("mode") == "background"
-        await expect(page.locator("#session-mode-badge")).to_have_text("background")
-        await expect(page.locator('[data-background-readonly="true"]')).to_be_visible()
-        await expect(page.locator("#input-panel")).to_have_count(0)
-        await expect(page.locator("#resume")).to_have_count(0)
+        # An internally created orphan background session stays out of the sidebar.
+        await runtime.create_session(
+            session_id="bg-worker",
+            metadata={"title": "Nightly Worker", "mode": "background"},
+        )
+        await refresh(page)
+        await expect(session_list).not_to_contain_text("Nightly Worker")
+        await expect(page.locator('[data-session-group="background"]')).to_have_count(0)
 
-        # Agent View also shows read-only mode badges and zero mode-switching buttons.
+        # Session-scoped Agent View shows the selected session's hierarchy and children.
+        await session_list.locator('[data-session-item="fg-root"]').click()
         await page.locator("#view-agents").click()
         await expect(page.locator("#agent-view")).to_be_visible()
         await expect(page.locator('[data-agent-node="fg-root"]')).to_contain_text("foreground")
         await expect(page.locator('[data-agent-node="fg-child"]')).to_contain_text("background")
-        await expect(page.locator('[data-agent-node="bg-worker"]')).to_contain_text("background")
+        await expect(page.locator('[data-agent-node="bg-worker"]')).to_have_count(0)
         await expect(page.get_by_role("button", name="Move to Background")).to_have_count(0)
         await expect(page.get_by_role("button", name="Bring to Foreground")).to_have_count(0)
+
+        await (
+            page.locator('[data-agent-node="fg-child"]')
+            .get_by_role("button", name="Helper Child")
+            .click()
+        )
+        await expect(page.locator("#selected")).to_have_text("Helper Child")
+        saved_bg = await runtime.restore(session_id="fg-child")
+        assert saved_bg.metadata.get("mode") == "background"
+        await expect(page.locator("#session-mode-badge")).to_have_count(0)
+        await expect(page.locator('[data-background-readonly="true"]')).to_be_visible()
+        await expect(page.locator("#input-panel")).to_have_count(0)
+        await expect(page.locator("#resume")).to_have_count(0)
 
 
 @pytest.mark.requirement("WEB-006", "WEB-007", "WEB-008")
@@ -294,12 +324,12 @@ async def test_background_subagent_approval_bubbles_up_to_owning_foreground_sess
 
     page = browser_page
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
 
         # Open the owning foreground session before the subagent triggers an approval.
         await page.locator('[data-session-item="owner-fg"]').click()
-        await expect(page.locator("#selected")).to_have_text("owner-fg")
+        await expect(page.locator("#selected")).to_have_text("Owner Chat")
         await expect(page.locator("#attention-count")).to_have_text("0")
 
         # Trigger the background subagent to wait on approval; bubble-up must arrive live over WS.
@@ -316,7 +346,7 @@ async def test_background_subagent_approval_bubbles_up_to_owning_foreground_sess
 
         # Navigate away to another view/session and click Needs Attention for the background child.
         await page.locator('[data-session-item="other-fg"]').click()
-        await expect(page.locator("#selected")).to_have_text("other-fg")
+        await expect(page.locator("#selected")).to_have_text("Other Chat")
         await page.locator("#view-agents").click()
         await expect(page.locator("#agent-view")).to_be_visible()
 
@@ -327,7 +357,7 @@ async def test_background_subagent_approval_bubbles_up_to_owning_foreground_sess
         await expect(popover).to_be_hidden()
 
         # Needs Attention jumps straight to the owning foreground session in Conversation View.
-        await expect(page.locator("#selected")).to_have_text("owner-fg")
+        await expect(page.locator("#selected")).to_have_text("Owner Chat")
         await expect(page.locator("#conversation")).to_be_visible()
         await expect(bubbled_card).to_be_visible()
 
@@ -338,9 +368,9 @@ async def test_background_subagent_approval_bubbles_up_to_owning_foreground_sess
         await expect(page.locator("#attention-count")).to_have_text("0")
         assert executed == ["bubbled-approval"]
 
-        # Inspecting the background subagent confirms its run finished in read-only mode.
-        await page.locator('[data-session-item="worker-bg"]').click()
-        await expect(page.locator("#selected")).to_have_text("worker-bg")
+        # Inspecting the background subagent via Background tasks confirms it finished read-only.
+        await page.locator('[data-background-task="worker-bg"]').click()
+        await expect(page.locator("#selected")).to_have_text("Deploy Worker")
         await expect(page.locator('[data-background-readonly="true"]')).to_be_visible()
         await expect(page.locator("#conversation")).to_contain_text(
             "Subagent deploy completed after foreground approval."
@@ -405,11 +435,11 @@ async def test_global_needs_attention_queue_and_one_click_approval(
 
     page = browser_page
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
         # Select the foreground session while the background session triggers an approval.
-        await page.get_by_label("Saved Session", exact=True).select_option(label="active-fg")
-        await expect(page.locator("#selected")).to_have_text("active-fg")
+        await select_session(page, "active-fg")
+        await expect(page.locator("#selected")).to_have_text("Active Chat")
         await expect(page.locator("#attention-count")).to_have_text("0")
 
         await runtime.submit_message(session_id="bg-approval-session", content="Run deploy")
@@ -429,7 +459,7 @@ async def test_global_needs_attention_queue_and_one_click_approval(
 
         await popover.get_by_role("button", name="Deploy Job").click()
         await expect(popover).to_be_hidden()
-        await expect(page.locator("#selected")).to_have_text("bg-approval-session")
+        await expect(page.locator("#selected")).to_have_text("Deploy Job")
 
         # Approve inline and verify execution completes and attention queue clears live.
         approval_card = page.locator(".inquiry").first
@@ -474,12 +504,15 @@ async def test_agent_view_and_attention_queue_zero_overflow_desktop_and_mobile(
 
     page = browser_page
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         for width, height in ((1280, 800), (390, 844)):
             await page.set_viewport_size({"width": width, "height": height})
             if width == 1280:
                 await choose_runtime(page, address, url)
-            await page.locator("#view-agents").click()
+                await page.locator(
+                    '[data-session-item="root-session-with-a-very-long-identifier-for-overflow-check"]'
+                ).click()
+                await page.locator("#view-agents").click()
             await expect(page.locator("#agent-view")).to_be_visible()
             overflow = await page.evaluate(
                 "document.documentElement.scrollWidth > window.innerWidth"
@@ -580,8 +613,9 @@ async def test_agent_view_live_external_event_lifecycle_and_disconnect_disables_
 
     page = browser_page
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
+        await page.locator('[data-session-item="parent-live"]').click()
         await page.locator("#view-agents").click()
         await expect(page.locator("#runtime-stream-badge")).to_have_attribute("data-state", "live")
 
@@ -618,7 +652,7 @@ async def test_agent_view_live_external_event_lifecycle_and_disconnect_disables_
 
         # Drill into child session from Agent View and approve the pending tool.
         await child_node.get_by_role("button", name="Background Sync").click()
-        await expect(page.locator("#selected")).to_have_text("child-live")
+        await expect(page.locator("#selected")).to_have_text("Background Sync")
         await (
             page.locator(".inquiry").first.get_by_role("button", name="Approve", exact=True).click()
         )
@@ -639,8 +673,8 @@ async def test_agent_view_live_external_event_lifecycle_and_disconnect_disables_
         await expect(page.locator("#attention-button")).to_be_enabled()
 
         # Disconnect clears authority and removes/disables session controls.
-        await page.get_by_role("button", name="Disconnect", exact=True).click()
+        await disconnect(page)
         await expect(page.locator("#status")).to_have_attribute("data-state", "disconnected")
         await expect(page.locator("[data-agent-node]")).to_have_count(0)
         await expect(page.locator("#session-mode-toggle")).to_have_count(0)
-        await expect(page.locator("#attention-button")).to_be_disabled()
+        await expect(page.locator("#attention-button")).to_have_count(0)

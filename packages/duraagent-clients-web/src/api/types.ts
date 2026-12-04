@@ -34,16 +34,16 @@ export type StreamState =
 
 export type AttemptState = "pending" | "accepted" | "rejected" | "unknown";
 
-export interface RuntimeList {
-  runtimes: string[];
-}
-
 export interface ModelResource {
   name: string;
   provider_id: string;
   provider_type: string;
   vendor: string;
   model_id: string;
+  display_name?: string;
+  reasoning_efforts?: string[];
+  max_context_window_tokens?: number;
+  max_output_tokens?: number;
 }
 
 export interface ModelConfiguration {
@@ -86,6 +86,7 @@ export interface SessionSummary {
   pending_input_count?: number;
   last_wake_source?: string | null;
   needs_attention?: boolean;
+  can_resume?: boolean;
   created_at?: string;
   updated_at?: string;
 }
@@ -150,10 +151,12 @@ export interface WriteAttempt {
 export interface CreationDraftState {
   session_id: string;
   title: string;
+  prompt: string;
   model: string | null;
   reasoning_effort: string | null;
-  configuration: string;
+  context_window_tokens: number | null;
   models: string[];
+  modelResources: ModelResource[];
   modelMessage: string;
   attempt: WriteAttempt | null;
 }
@@ -177,7 +180,7 @@ export interface InquiryFact {
 }
 
 export interface InquiryEntry {
-  readonly parameters: Readonly<{ runtime: string; session: string; call: string }>;
+  readonly parameters: Readonly<{ session: string; call: string }>;
   readonly fact: InquiryFact;
   readonly request: JsonObject;
   readonly start: JsonObject | null;

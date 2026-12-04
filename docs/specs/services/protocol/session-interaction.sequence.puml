@@ -20,14 +20,14 @@ Service -> Service : validate authority and browser origin\nbefore looking up ta
 ' @contract-end
 
 ' @contract routing SVC-002
-Client -> Service : select Service URL, Runtime name\nand Session identity
-Service -> Service : resolve a host-owned started Runtime\nshared across clients
+Client -> Service : select Service URL and Session identity
+Service -> Service : route to the host-owned started Runtime\nshared across clients
 ' @contract-end
 
 == REST commands and queries ==
 ' @contract discovery SVC-006
-Client -> Service : GET /v1/runtimes/{runtime}/sessions
-Service -> Store : selected Runtime's ""RuntimeStore.list_sessions()""
+Client -> Service : GET /v1/sessions
+Service -> Store : Runtime's ""RuntimeStore.list_sessions()""
 Store --> Service : all persisted identities in lexical order\nor storage failure
 Service --> Client : SessionIdentity[] or explicit request-handler error
 note over Service, Store
@@ -37,7 +37,7 @@ note over Service, Store
 end note
 ' @contract-end
 ' @contract catalog MOD-003 SVC-001
-Client -> Service : GET /v1/runtimes/{runtime}/models
+Client -> Service : GET /v1/models
 Service -> Runtime : aggregate globally configured extension provider catalogs\nwithout a Session
 Runtime --> Service : model identities or discovery failure
 Service --> Client : ModelResource[] or explicit request-handler error

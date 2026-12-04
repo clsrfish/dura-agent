@@ -5,7 +5,7 @@ import json
 import logging
 import threading
 from collections import deque
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from typing import Any, TypeVar
 
@@ -17,7 +17,7 @@ from duraagent.services.protocol import EphemeralUpdateItem, RequestError, Runti
 from ..application.runtime import RuntimeEndpoint
 
 logger = logging.getLogger(__name__)
-PREFIX = "/v1/runtimes/{runtime}/sessions"
+PREFIX = "/v1/sessions"
 _CLOSED_MESSAGES = {WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED, WSMsgType.ERROR}
 _EPHEMERAL_QUEUE_MAX = 256
 _RUNTIME_OBSERVATION_QUEUE_MAX = 256
@@ -116,20 +116,19 @@ _REQUEST_SCHEMAS = {
 class Endpoints:
     def __init__(
         self,
-        targets: Mapping[str, RuntimeEndpoint],
+        target: RuntimeEndpoint,
         *,
         authorized: Callable[[str], bool],
         sockets: set[web.WebSocketResponse],
     ):
-        self._targets = targets
+        self._target = target
         self._authorized = authorized
         self._sockets = sockets
 
     def routes(self) -> list[web.RouteDef]:
         return [
-            web.get("/v1/runtimes", self.list_runtimes),
-            web.get("/v1/runtimes/{runtime}/models", self.operate, name="models"),
-            web.get("/v1/runtimes/{runtime}/events", self.runtime_events, name="runtime_events"),
+            web.get("/v1/models", self.operate, name="models"),
+            web.get("/v1/events", self.runtime_events, name="runtime_events"),
             web.get(PREFIX, self.operate, name="sessions"),
             web.post(PREFIX, self.operate, name="create"),
             web.get(PREFIX + "/{session_id}", self.operate, name="status"),
@@ -151,18 +150,11 @@ class Endpoints:
             web.get(PREFIX + "/{session_id}/events", self.events, name="events"),
         ]
 
-    def _target(self, request: web.Request) -> RuntimeEndpoint:
-        name = request.match_info["runtime"]
-        if name not in self._targets:
-            raise RequestError(code="runtime_not_found", message=f"Unknown Runtime: {name}")
-        return self._targets[name]
-
     async def operate(self, request: web.Request) -> web.Response:
-        target = self._target(request)
         operation = request.match_info.route.name
         if operation is None:
             raise RuntimeError("Operation route has no name")
-        arguments = {key: value for key, value in request.match_info.items() if key != "runtime"}
+        arguments: dict[str, Any] = dict(request.match_info.items())
         if request.method in {"POST", "PATCH"}:
             if request.content_type != "application/json":
                 raise RequestError(code="invalid_request", message="Expected application/json")
@@ -174,15 +166,12 @@ class Endpoints:
                     code="invalid_request", message="Invalid request body"
                 ) from error
             arguments.update(body)
-        result = await getattr(target, operation)(**arguments)
+        result = await getattr(self._target, operation)(**arguments)
         return web.json_response(
             result,
             status=201 if operation == "create" else 200,
             dumps=lambda value: json.dumps(value, allow_nan=False),
         )
-
-    async def list_runtimes(self, request: web.Request) -> web.Response:
-        return web.json_response({"runtimes": sorted(self._targets)})
 
     async def _authenticate_ws(
         self, ws: web.WebSocketResponse, request: web.Request
@@ -202,13 +191,12 @@ class Endpoints:
             or not self._authorized(credentials["token"])
         ):
             raise RequestError(code="unauthorized", message="WebSocket authentication required")
-        target = self._target(request)
         if request.query:
             raise RequestError(
                 code="invalid_request",
                 message="Live subscriptions do not accept query parameters",
             )
-        return target
+        return self._target
 
     async def _run_ws(
         self,

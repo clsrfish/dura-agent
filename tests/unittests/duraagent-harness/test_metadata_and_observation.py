@@ -128,6 +128,13 @@ def test_session_summary_and_runtime_notification_validation_and_hub():
     with pytest.raises(ValueError):
         SessionSummary(
             session_id="s1",
+            can_resume="yes",  # type: ignore[arg-type]
+            created_at=now,
+            updated_at=now,
+        )
+    with pytest.raises(ValueError):
+        SessionSummary(
+            session_id="s1",
             created_at=datetime(2030, 1, 1),
             updated_at=now,
         )

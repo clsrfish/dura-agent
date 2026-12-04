@@ -14,7 +14,6 @@ from duraagent.harness.domain import (
     ModelToolCall,
     SessionChoices,
     ToolCallRequestEvent,
-    ToolReportedEvent,
     ToolResponse,
     ToolResultEvent,
 )
@@ -409,9 +408,9 @@ async def test_reply_receipt_time_not_resume_time_decides_expiry(
             await runtime.submit_tool_result(**reply)
     else:
         accepted = await runtime.submit_tool_result(**reply)
-        assert accepted.created and accepted.item.report.received_at == storage_clock.current
+        assert accepted.created and accepted.response.received_at == storage_clock.current
         duplicate = await runtime.submit_tool_result(**reply)
-        assert not duplicate.created and duplicate.item == accepted.item
+        assert not duplicate.created and duplicate.response == accepted.response
         with pytest.raises(ValueError):
             await runtime.submit_tool_result(**reply | {"result": 8})
     storage_clock.current = expires + timedelta(seconds=1)
@@ -481,14 +480,11 @@ async def test_receipt_lookup_preserves_session_scope_for_equal_call_ids(
     reports = {}
     for identity, value in (("left", 7), ("right", 8)):
         assert await store.read_response(session_id=identity, call_id=request.call_id) is None
-        admitted = await store.enqueue(
+        admitted = await store.admit_response(
             session_id=identity,
-            item=ToolReportedEvent(
-                session_id=identity,
-                report=ToolResponse(session_id=identity, call_id=request.call_id, result=value),
-            ),
+            response=ToolResponse(session_id=identity, call_id=request.call_id, result=value),
         )
-        reports[identity] = admitted.item.report
+        reports[identity] = admitted.response
     for identity, report in reports.items():
         assert await store.read_response(session_id=identity, call_id=request.call_id) == report
         assert await store.read_response(session_id=identity, call_id=start.event_id) is None
@@ -502,8 +498,6 @@ async def test_consumer_timestamp_cannot_override_store_receipt_time(
     make_runtime, storage_clock, arrives_late
 ):
     """Given a forged timestamp, when accepting a reply, then store time is authoritative."""
-    from duraagent.harness.domain import ToolReportedEvent
-
     original_time = storage_clock.current
     expires = original_time + timedelta(seconds=10)
     runtime, store = await make_runtime(
@@ -520,15 +514,14 @@ async def test_consumer_timestamp_cannot_override_store_receipt_time(
         result=7,
         received_at=original_time if arrives_late else expires + timedelta(days=1),
     )
-    event = ToolReportedEvent(session_id="session", report=forged)
     if arrives_late:
         storage_clock.current = expires
         with pytest.raises(ValueError):
-            await store.enqueue(session_id="session", item=event)
+            await store.admit_response(session_id="session", response=forged)
         assert await store.read_response(session_id="session", call_id=dispatch.call_id) is None
     else:
-        accepted = await store.enqueue(session_id="session", item=event)
-        assert accepted.item.report.received_at == original_time
+        accepted = await store.admit_response(session_id="session", response=forged)
+        assert accepted.response.received_at == original_time
 
 
 @pytest.mark.requirement("RUN-002")
@@ -1011,8 +1004,6 @@ async def test_receipt_arriving_after_a_read_miss_prevents_expiry_or_execution(
     make_runtime, make_store, store_proxy, storage_clock, race
 ):
     """Given a concurrent receipt, when expiring or claiming, then accepted evidence wins."""
-    from duraagent.harness.domain import ToolReportedEvent
-
     expires = storage_clock.current + timedelta(seconds=10)
     effects = []
 
@@ -1030,8 +1021,19 @@ async def test_receipt_arriving_after_a_read_miss_prevents_expiry_or_execution(
         async def read_response(self, **kwargs):
             report = await self.store.read_response(**kwargs)
             if report is None and not self.injected:
-                self.injected = True
                 history = await self.store.read_history(session_id=kwargs["session_id"])
+                request = next(
+                    (
+                        entry.event
+                        for entry in history
+                        if isinstance(entry.event, ToolCallRequestEvent)
+                        and entry.event.call_id == kwargs["call_id"]
+                    ),
+                    None,
+                )
+                if request is None:
+                    return report
+                self.injected = True
                 start = next(
                     entry.event
                     for entry in history
@@ -1039,24 +1041,15 @@ async def test_receipt_arriving_after_a_read_miss_prevents_expiry_or_execution(
                     and entry.event.call_id == kwargs["call_id"]
                 )
                 if race == "claimed":
-                    request = next(
-                        entry.event
-                        for entry in history
-                        if isinstance(entry.event, ToolCallRequestEvent)
-                        and entry.event.call_id == start.call_id
-                    )
                     await self.store.claim_tool_call(
                         session_id=kwargs["session_id"], request=request, owner=self.owner
                     )
-                await self.store.enqueue(
+                await self.store.admit_response(
                     session_id=kwargs["session_id"],
-                    item=ToolReportedEvent(
+                    response=ToolResponse(
                         session_id=kwargs["session_id"],
-                        report=ToolResponse(
-                            session_id=kwargs["session_id"],
-                            call_id=start.call_id,
-                            result=7,
-                        ),
+                        call_id=start.call_id,
+                        result=7,
                     ),
                 )
                 if race in {"expiry", "claimed"}:
@@ -1169,11 +1162,7 @@ async def test_retry_restores_intent_identity_and_input_without_repeating_known_
     make_runtime, storage_clock, receipt_wins
 ):
     """Given retry intent, when restarted, then wait until due or reuse an earlier report."""
-    from duraagent.harness.domain import (
-        CallAttemptFailedEvent,
-        CallRetryScheduledEvent,
-        ModelReportedEvent,
-    )
+    from duraagent.harness.domain import CallAttemptFailedEvent, CallRetryScheduledEvent
 
     invocations = []
 
@@ -1218,13 +1207,11 @@ async def test_retry_restores_intent_identity_and_input_without_repeating_known_
     await resumed.run(session_id="session")
     assert len(invocations) == 1
     if receipt_wins:
-        await resumed.submit_event(
-            ModelReportedEvent(
-                session_id="session",
-                report=ModelResponse(
-                    session_id="session", call_id=call.request.call_id, content="recovered"
-                ),
-            )
+        await resumed.submit_response(
+            session_id="session",
+            response=ModelResponse(
+                session_id="session", call_id=call.request.call_id, content="recovered"
+            ),
         )
     else:
         storage_clock.current = retry.retry_at
@@ -1270,7 +1257,7 @@ async def test_failure_fact_persistence_error_is_not_an_execution_result(
 @pytest.mark.parametrize("failure", [ValueError, ConnectionError, TimeoutError, "derive"])
 async def test_model_wrapper_failure_preserves_known_output(make_runtime, failure):
     """Given provider output, when its wrapper fails, then recover without repeating it."""
-    from duraagent.harness.domain import CallAttemptFailedEvent, ModelReportedEvent
+    from duraagent.harness.domain import CallAttemptFailedEvent
     from duraagent.harness.runtime import Await
 
     visits = []
@@ -1295,13 +1282,16 @@ async def test_model_wrapper_failure_preserves_known_output(make_runtime, failur
     extensions = (
         Extension(id="wrapper", version="1", model_call=CallContributions(wrappers=(broken,))),
     )
-    runtime, _ = await make_runtime(provider, extensions=extensions)
+    runtime, store = await make_runtime(provider, extensions=extensions)
     await runtime.submit_message(session_id="session", content="Work")
     with pytest.raises(ValueError if failure == "derive" else failure):
         await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
     assert session.active_call.result is None
-    assert sum(isinstance(event, ModelReportedEvent) for event in session.history) == 1
+    assert (
+        await store.read_response(session_id="session", call_id=session.active_call.request.call_id)
+        is not None
+    )
     assert not any(isinstance(event, CallAttemptFailedEvent) for event in session.history)
     resumed, _ = await make_runtime(provider, extensions=extensions)
     await resumed.run(session_id="session")
@@ -1405,7 +1395,7 @@ async def test_definitive_model_failure_records_attempt_even_when_report_wins(
     make_runtime, receipt
 ):
     """Given an invocation error, when a valid report races it, then preserve that report."""
-    from duraagent.harness.domain import CallAttemptFailedEvent, ModelReportedEvent
+    from duraagent.harness.domain import CallAttemptFailedEvent
 
     class Provider(MockModelProvider):
         calls = 0
@@ -1413,13 +1403,11 @@ async def test_definitive_model_failure_records_attempt_even_when_report_wins(
         async def complete(self, model_input, *, session_id, call_id):
             self.calls += 1
             if receipt:
-                await runtime.submit_event(
-                    ModelReportedEvent(
-                        session_id=session_id,
-                        report=ModelResponse(
-                            session_id=session_id, call_id=call_id, content="received"
-                        ),
-                    )
+                await runtime.submit_response(
+                    session_id=session_id,
+                    response=ModelResponse(
+                        session_id=session_id, call_id=call_id, content="received"
+                    ),
                 )
             raise ValueError("invalid invocation")
 
@@ -1500,7 +1488,7 @@ async def test_report_admitted_inside_wrapper_prevents_terminal_invocation(
     make_runtime, kind, retry
 ):
     """Given a newly admitted report, when a wrapper continues, then reuse it without an effect."""
-    from duraagent.harness.domain import ModelReportedEvent, ResumeRequestedEvent
+    from duraagent.harness.domain import ResumeRequestedEvent
 
     effects = []
     visits = []
@@ -1515,13 +1503,11 @@ async def test_report_admitted_inside_wrapper_prevents_terminal_invocation(
         if retry and call.attempt_failure is None:
             return await call_next()
         if kind == "model":
-            await runtime.submit_event(
-                ModelReportedEvent(
-                    session_id=session.session_id,
-                    report=ModelResponse(
-                        session_id=session.session_id, call_id=call_id, content="received"
-                    ),
-                )
+            await runtime.submit_response(
+                session_id=session.session_id,
+                response=ModelResponse(
+                    session_id=session.session_id, call_id=call_id, content="received"
+                ),
             )
         else:
             await runtime.submit_tool_result(
@@ -1792,7 +1778,7 @@ async def test_report_admission_respects_previously_recorded_tool_output(
         admission = await runtime.submit_tool_result(
             session_id="session", call_id=call.request.call_id, result=7
         )
-        assert admission.created and admission.item.report.received_at == received_at
+        assert admission.created and admission.response.received_at == received_at
     resumed, _ = await make_runtime(MockModelProvider([model_result()]), extensions=extensions)
     await resumed.run(session_id="session")
     settled = await resumed.restore(session_id="session")
@@ -2044,7 +2030,7 @@ async def test_retry_policy_scheduled_backoff_survives_restart_without_rerunning
 @pytest.mark.parametrize("kind", ["model", "tool"])
 async def test_retry_policy_exception_retains_concurrent_receipt(make_runtime, kind):
     """Given a concurrent receipt, a raising RetryPolicy retains it and exposes the error."""
-    from duraagent.harness.domain import CallAttemptFailedEvent, ModelReportedEvent
+    from duraagent.harness.domain import CallAttemptFailedEvent
 
     def broken_policy(session, call_id, error, now):
         raise RuntimeError("retry policy crashed")
@@ -2056,15 +2042,13 @@ async def test_retry_policy_exception_retains_concurrent_receipt(make_runtime, k
             nonlocal model_calls
             model_calls += 1
             if kind == "model" and model_calls == 1:
-                await runtime.submit_event(
-                    ModelReportedEvent(
+                await runtime.submit_response(
+                    session_id=session_id,
+                    response=ModelResponse(
                         session_id=session_id,
-                        report=ModelResponse(
-                            session_id=session_id,
-                            call_id=call_id,
-                            content="concurrent model receipt",
-                        ),
-                    )
+                        call_id=call_id,
+                        content="concurrent model receipt",
+                    ),
                 )
                 raise RuntimeError("provider failed after concurrent receipt")
             return await super().complete(model_input, session_id=session_id, call_id=call_id)

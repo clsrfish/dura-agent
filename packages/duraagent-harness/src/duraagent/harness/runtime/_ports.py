@@ -3,13 +3,14 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Protocol
 
-from duraagent.harness.domain import SessionRepository, ToolResponse
+from duraagent.harness.domain import SessionRepository
 from duraagent.harness.domain._validation import Json
 from duraagent.harness.domain.events import CallRequestEvent, Event, SessionMetadataUpdatedEvent
 
 from ._contracts import (
     Admission,
     Report,
+    ResponseAdmission,
     SessionSnapshot,
     StagedResult,
     ToolExecution,
@@ -62,7 +63,11 @@ class RuntimeStore(SessionRepository, Protocol):
         """Read this Session's unacknowledged Agent Inbox inputs in admission order."""
         ...
 
-    async def read_response(self, *, session_id: str, call_id: str) -> ToolResponse | None: ...
+    async def admit_response(
+        self, *, session_id: str, response: Report, response_id: str | None = None
+    ) -> ResponseAdmission: ...
+
+    async def read_response(self, *, session_id: str, call_id: str) -> Report | None: ...
 
     async def acquire_run(self, *, session_id: str, owner: str, lease_seconds: float) -> bool: ...
 

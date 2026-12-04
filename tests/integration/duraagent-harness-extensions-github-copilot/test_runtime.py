@@ -182,24 +182,22 @@ async def test_real_litellm_response_evidence_survives_runtime_rejection_and_rec
     assert len(requests) == len(outcomes) == 1
 
 
-async def test_host_provider_identity_does_not_depend_on_runtime_names(litellm, tmp_path):
-    from duraagent.services.bootstrap import create_runtimes
+async def test_host_provider_identity_does_not_depend_on_store_directory(litellm, tmp_path):
+    from duraagent.services.bootstrap import create_service_runtime
 
-    locations = {name: tmp_path / name for name in ("left", "right")}
-    for _ in range(2):
+    for name in ("left", "right"):
         registry = ExtensionRegistry()
         declaration = register(registry)
-        runtimes = await create_runtimes(
-            locations,
+        runtime = await create_service_runtime(
+            tmp_path / name,
             extension_registry=registry,
             extension_specs=(
                 replace(declaration, config={"instances": [{"provider_id": "team"}]}),
             ),
         )
-        for runtime in runtimes.values():
-            models = await runtime.models()
-            assert [model.name for model in models] == [
-                "team/openai/gpt-4.1",
-                "team/anthropic/claude-sonnet-4",
-            ]
-            await runtime.close()
+        models = await runtime.models()
+        assert [model.name for model in models] == [
+            "team/openai/gpt-4.1",
+            "team/anthropic/claude-sonnet-4",
+        ]
+        await runtime.close()

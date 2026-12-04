@@ -1,4 +1,9 @@
 import {
+  getContextWindowOptions,
+  getDefaultContextWindow,
+  getDefaultReasoningEffort,
+} from "../api/modelFormat";
+import {
   buildWebSocketUrl,
   DEFAULT_SERVICE_URL,
   makeWriteDescriptor,
@@ -34,7 +39,6 @@ import {
   isNonBlank,
   isObject,
   isString,
-  parseCreationOverrides,
   sameJSON,
   validateEphemeralItem,
   validateFiniteExactJson,
@@ -42,13 +46,11 @@ import {
   validateHistoryItem,
   validateModels,
   validateRuntimeObservationItem,
-  validateRuntimes,
   validateSessionResource,
   validateSessions,
 } from "../api/validators";
 
 interface ObservationState {
-  runtime: string | null;
   session: string | null;
   stopped: boolean;
   events: HistoryItem[];
@@ -97,9 +99,6 @@ export interface WebClientViewState {
   runtimeStreamState: StreamState;
   canReconnect: boolean;
   canStopStream: boolean;
-  runtimes: string[];
-  runtimesPlaceholder: string;
-  runtimeId: string | null;
   sessions: SessionSummary[];
   sessionsPlaceholder: string;
   sessionId: string | null;
@@ -124,13 +123,14 @@ export class WebClientStore {
   private version = 0;
 
   // In-memory only; never written to localStorage, sessionStorage, or cookies.
+  private connected = false;
+  private connectionId = 0;
   private token = "";
   private serviceUrl = DEFAULT_SERVICE_URL;
   private generation = 0;
   private controller: AbortController | null = null;
   private modelController: AbortController | null = null;
   private modelGeneration = 0;
-  private runtimeId: string | null = null;
   private sessionId: string | null = null;
   private selectionVersion = 0;
 
@@ -145,8 +145,6 @@ export class WebClientStore {
   private bubbledSessions = new Set<string>();
   private bubbledSignatures = new Map<string, string>();
 
-  private runtimes: string[] = [];
-  private runtimesPlaceholder = "Select a Runtime";
   private sessions: SessionSummary[] = [];
   private sessionsPlaceholder = "Select a Session";
 
@@ -164,6 +162,7 @@ export class WebClientStore {
 
   private creations = new Map<string, CreationDraftState>();
   private createValidationErrors = new Map<string, string>();
+  private pendingFirstMessages = new WeakMap<WriteAttempt, string>();
   private inputs = new Map<string, InputDraftState>();
   private inquiries = new Map<string, InquiryGroupState>();
   private ephemeral = new Map<string, EphemeralDisplayEntry>();
@@ -189,13 +188,10 @@ export class WebClientStore {
 
   getSnapshot = (): WebClientViewState => {
     if (this.cachedSnapshot) return this.cachedSnapshot;
-    const connected = this.token !== "";
-    const creation =
-      connected && this.runtimeId !== null ? this.creationState(this.runtimeId) : null;
+    const connected = this.connected;
+    const creation = connected ? this.creationState() : null;
     const input =
-      connected && this.runtimeId !== null && this.sessionId !== null
-        ? this.inputState(this.runtimeId, this.sessionId)
-        : null;
+      connected && this.sessionId !== null ? this.inputState(this.sessionId) : null;
     const group = this.currentInquiryGroup();
     this.cachedSnapshot = {
       version: this.version,
@@ -208,9 +204,6 @@ export class WebClientStore {
       runtimeStreamState: this.runtimeStreamState,
       canReconnect: connected && this.sessionId !== null,
       canStopStream: Boolean(this.subscription || this.reconnectTimer),
-      runtimes: [...this.runtimes],
-      runtimesPlaceholder: this.runtimesPlaceholder,
-      runtimeId: this.runtimeId,
       sessions: [...this.sessions],
       sessionsPlaceholder: this.sessionsPlaceholder,
       sessionId: this.sessionId,
@@ -221,11 +214,16 @@ export class WebClientStore {
       snapshotText: this.snapshotText,
       history: [...this.history],
       ephemeral: Array.from(this.ephemeral.values()),
-      creation: creation ? { ...creation, models: [...creation.models] } : null,
-      createValidationError:
-        this.runtimeId !== null
-          ? (this.createValidationErrors.get(this.runtimeKey(this.runtimeId)) ?? "")
-          : "",
+      creation: creation
+        ? {
+            ...creation,
+            models: [...creation.models],
+            modelResources: [...creation.modelResources],
+          }
+        : null,
+      createValidationError: connected
+        ? (this.createValidationErrors.get(this.serviceKey()) ?? "")
+        : "",
       input: input ? { ...input } : null,
       inquiryGroup: group,
       inquiryActive: Boolean(group && this.activeInquiryGroup === group),
@@ -235,26 +233,28 @@ export class WebClientStore {
     return this.cachedSnapshot;
   };
 
-  private runtimeKey(runtime: string): string {
-    return JSON.stringify([this.serviceUrl, runtime]);
+  private serviceKey(): string {
+    return this.serviceUrl;
   }
 
-  private sessionKey(runtime: string, session: string): string {
-    return JSON.stringify([this.serviceUrl, runtime, session]);
+  private sessionKey(session: string): string {
+    return JSON.stringify([this.serviceUrl, session]);
   }
 
-  private creationState(runtime: string): CreationDraftState {
-    const key = this.runtimeKey(runtime);
+  private creationState(): CreationDraftState {
+    const key = this.serviceKey();
     let state = this.creations.get(key);
     if (!state) {
       state = {
         session_id: "",
         title: "",
+        prompt: "",
         model: null,
         reasoning_effort: null,
-        configuration: "",
+        context_window_tokens: null,
         models: [],
-        modelMessage: "Select a Runtime to discover models.",
+        modelResources: [],
+        modelMessage: "Connect to discover models.",
         attempt: null,
       };
       this.creations.set(key, state);
@@ -262,8 +262,8 @@ export class WebClientStore {
     return state;
   }
 
-  private inputState(runtime: string, session: string): InputDraftState {
-    const key = this.sessionKey(runtime, session);
+  private inputState(session: string): InputDraftState {
+    const key = this.sessionKey(session);
     let state = this.inputs.get(key);
     if (!state) {
       state = { draft: "", attempt: null, warning: false };
@@ -274,8 +274,8 @@ export class WebClientStore {
 
   private inquiryGroupFor(sessionId?: string | null): InquiryGroupState | null {
     const targetSession = sessionId ?? this.sessionId;
-    if (!this.token || this.runtimeId === null || targetSession === null) return null;
-    const key = this.sessionKey(this.runtimeId, targetSession);
+    if (!this.connected || targetSession === null) return null;
+    const key = this.sessionKey(targetSession);
     let group = this.inquiries.get(key);
     if (!group) {
       group = { entries: new Map(), closed: new Set(), version: -1, notice: "" };
@@ -289,12 +289,12 @@ export class WebClientStore {
   }
 
   private collectBubbledInquiries(): BubbledInquiryItem[] {
-    if (!this.token || this.runtimeId === null || this.bubbledSessions.size === 0) return [];
+    if (!this.connected || this.bubbledSessions.size === 0) return [];
     const items: BubbledInquiryItem[] = [];
     for (const summary of this.sessions) {
       const sid = summary.session_id;
       if (!this.bubbledSessions.has(sid)) continue;
-      const group = this.inquiries.get(this.sessionKey(this.runtimeId, sid));
+      const group = this.inquiries.get(this.sessionKey(sid));
       if (!group) continue;
       const sessionTitle = getSessionTitle(summary.metadata);
       const subagentName = getSubagentMeta(summary.metadata)?.name ?? null;
@@ -325,7 +325,7 @@ export class WebClientStore {
   }
 
   private syncBubbledInquiries(): void {
-    if (!this.token || this.runtimeId === null || this.sessionId === null) {
+    if (!this.connected || this.sessionId === null) {
       if (this.bubbledSessions.size > 0 || this.bubbledControllers.size > 0) {
         this.clearBubbledInquiries();
       }
@@ -367,7 +367,7 @@ export class WebClientStore {
     }
     for (const sid of Array.from(this.bubbledSessions)) {
       if (!waitingIds.has(sid)) {
-        const group = this.inquiries.get(this.sessionKey(this.runtimeId, sid));
+        const group = this.inquiries.get(this.sessionKey(sid));
         if (group) {
           for (const entry of group.entries.values()) {
             entry.available = false;
@@ -396,9 +396,9 @@ export class WebClientStore {
   }
 
   private async fetchBubbledSession(sessionId: string): Promise<void> {
-    if (!this.token || this.runtimeId === null) return;
+    if (!this.connected) return;
     const gen = this.bubbledGeneration;
-    const runtime = this.runtimeId;
+    const connectionId = this.connectionId;
     const token = this.token;
     this.bubbledControllers.get(sessionId)?.abort();
     const controller = new AbortController();
@@ -407,22 +407,21 @@ export class WebClientStore {
       const snapshot = await readResource(
         this.serviceUrl,
         "session",
-        { runtime, session: sessionId },
+        { session: sessionId },
         token,
         validateSessionResource,
         controller.signal,
       );
       if (
         gen !== this.bubbledGeneration ||
-        this.token !== token ||
-        this.runtimeId !== runtime ||
+        this.connectionId !== connectionId ||
         this.bubbledControllers.get(sessionId) !== controller
       ) {
         return;
       }
       this.bubbledControllers.delete(sessionId);
       if (snapshot.session_id !== sessionId) return;
-      this.syncInquiryGroupFromSnapshot(runtime, sessionId, snapshot);
+      this.syncInquiryGroupFromSnapshot(sessionId, snapshot);
       this.emit();
     } catch (error) {
       const isCurrent = this.bubbledControllers.get(sessionId) === controller;
@@ -432,8 +431,7 @@ export class WebClientStore {
       if (
         !isCurrent ||
         gen !== this.bubbledGeneration ||
-        this.token !== token ||
-        this.runtimeId !== runtime ||
+        this.connectionId !== connectionId ||
         (error instanceof DOMException && error.name === "AbortError")
       ) {
         return;
@@ -446,13 +444,8 @@ export class WebClientStore {
   }
 
   private observationState(): ObservationState {
-    if (
-      !this.observation ||
-      this.observation.runtime !== this.runtimeId ||
-      this.observation.session !== this.sessionId
-    ) {
+    if (!this.observation || this.observation.session !== this.sessionId) {
       this.observation = {
-        runtime: this.runtimeId,
         session: this.sessionId,
         stopped: false,
         events: [],
@@ -511,11 +504,12 @@ export class WebClientStore {
     }
   }
 
-  private startRuntimeStream(runtime: string, retries = 0): void {
+  private startRuntimeStream(retries = 0): void {
     this.stopRuntimeStream();
-    if (!this.token || this.runtimeId !== runtime) return;
+    if (!this.connected) return;
+    const connectionId = this.connectionId;
     const token = this.token;
-    const url = buildWebSocketUrl(this.serviceUrl, "runtime-events", { runtime });
+    const url = buildWebSocketUrl(this.serviceUrl, "runtime-events", {});
     const socket = new WebSocket(url);
     this.runtimeSocket = socket;
     let wasReady = false;
@@ -523,7 +517,7 @@ export class WebClientStore {
     this.emit();
 
     const isActive = () =>
-      this.runtimeSocket === socket && this.token === token && this.runtimeId === runtime;
+      this.runtimeSocket === socket && this.connected && this.connectionId === connectionId;
 
     const scheduleReconnect = () => {
       if (!isActive()) return;
@@ -535,8 +529,8 @@ export class WebClientStore {
         this.emit();
         this.runtimeReconnectTimer = setTimeout(() => {
           this.runtimeReconnectTimer = null;
-          if (this.token === token && this.runtimeId === runtime) {
-            this.startRuntimeStream(runtime, retries + 1);
+          if (this.connected && this.connectionId === connectionId) {
+            this.startRuntimeStream(retries + 1);
           }
         }, 500 * 2 ** retries);
       } else {
@@ -673,9 +667,11 @@ export class WebClientStore {
     }
     this.stopRuntimeStream();
     this.serviceUrl = normalizedUrl;
+    this.connected = true;
+    this.connectionId += 1;
     this.token = inputToken;
     this.emit();
-    void this.run((req) => this.loadRuntimes(req));
+    void this.run((req) => this.loadRuntime(req));
   }
 
   disconnect(
@@ -704,31 +700,16 @@ export class WebClientStore {
       }
     }
 
+    this.connected = false;
+    this.connectionId += 1;
     this.token = "";
-    this.runtimeId = null;
     this.sessionId = null;
     this.observation = null;
-    this.runtimes = [];
-    this.runtimesPlaceholder = "Select a Runtime";
     this.sessions = [];
     this.sessionsPlaceholder = "Select a Session";
     this.clearBubbledInquiries();
     this.clearContent("Connect to browse saved work.");
     this.setStatus(state, message);
-  }
-
-  selectRuntime(nextRuntime: string): void {
-    this.selectionVersion += 1;
-    this.invalidateModels();
-    this.clearBubbledInquiries();
-    this.runtimeId = nextRuntime;
-    this.sessionId = null;
-    this.observation = null;
-    this.sessions = [];
-    this.sessionsPlaceholder = "Select a Session";
-    this.emit();
-    this.startRuntimeStream(nextRuntime);
-    void this.run((req) => this.loadRuntime(req));
   }
 
   selectSession(nextSession: string): void {
@@ -750,12 +731,10 @@ export class WebClientStore {
     if (this.observation) this.observation.stopped = false;
     this.invalidateModels();
     this.clearBubbledInquiries();
-    this.runtimes = [];
-    this.runtimesPlaceholder = "Refreshing Runtimes";
     this.sessions = [];
     this.sessionsPlaceholder = "Refreshing Sessions";
     this.emit();
-    void this.run((req) => this.loadRuntimes(req), { manualSnapshot: true });
+    void this.run((req) => this.loadRuntime(req), { manualSnapshot: true });
   }
 
   stopObservation(): void {
@@ -774,118 +753,185 @@ export class WebClientStore {
 
   reconnectObservation(): void {
     if (this.observation) this.observation.stopped = false;
-    void this.run((req) => this.loadRuntimes(req));
+    void this.run((req) => this.loadRuntime(req));
   }
 
   setCreationField(
-    field: "session_id" | "title" | "reasoning_effort" | "configuration",
+    field: "session_id" | "title" | "prompt" | "reasoning_effort",
     value: string,
   ): void {
-    if (this.runtimeId === null) return;
-    const state = this.creationState(this.runtimeId);
+    if (!this.connected) return;
+    const state = this.creationState();
     state[field] = value;
-    this.createValidationErrors.delete(this.runtimeKey(this.runtimeId));
+    this.createValidationErrors.delete(this.serviceKey());
+    this.emit();
+  }
+
+  setCreationReasoning(value: string | null): void {
+    if (!this.connected) return;
+    const state = this.creationState();
+    state.reasoning_effort = value;
+    this.createValidationErrors.delete(this.serviceKey());
+    this.emit();
+  }
+
+  setCreationContextWindow(tokens: number | null): void {
+    if (!this.connected) return;
+    const state = this.creationState();
+    state.context_window_tokens = tokens;
+    this.createValidationErrors.delete(this.serviceKey());
+    this.emit();
+  }
+
+  startNewSession(): void {
+    if (!this.connected) return;
+    this.selectionVersion += 1;
+    this.stopStream();
+    this.observation = null;
+    this.clearBubbledInquiries();
+    this.ephemeral.clear();
+    this.sessionId = null;
+    this.hasResource = false;
+    this.snapshot = null;
+    this.snapshotText = "";
+    this.history = [];
+    this.selectedLabel = "New Session";
+    this.emptyMessage = "";
+    const creation = this.creationState();
+    if (creation.attempt?.state === "accepted") {
+      creation.attempt = null;
+    }
     this.emit();
   }
 
   generateCreationSessionId(): void {
-    if (this.runtimeId === null) return;
-    const state = this.creationState(this.runtimeId);
+    if (!this.connected) return;
+    const state = this.creationState();
     if (state.attempt && state.attempt.state !== "accepted") return;
     state.session_id = crypto.randomUUID();
-    this.createValidationErrors.delete(this.runtimeKey(this.runtimeId));
+    this.createValidationErrors.delete(this.serviceKey());
     this.emit();
   }
 
-  quickCreateSession(): void {
-    if (!this.token || this.runtimeId === null) return;
-    const state = this.creationState(this.runtimeId);
-    if (state.attempt && state.attempt.state !== "accepted") return;
-    const model =
-      state.model && state.models.includes(state.model) ? state.model : (state.models[0] ?? null);
-    if (!model) return;
-    const sessionId = crypto.randomUUID();
-    const body = JSON.stringify({ session_id: sessionId, model });
-    this.createValidationErrors.delete(this.runtimeKey(this.runtimeId));
-    state.attempt = this.createAttempt("create", { runtime: this.runtimeId }, body);
-    void this.submit(state, state.attempt);
+  private reconcileCreationReasoning(state: CreationDraftState): void {
+    const selected = state.modelResources.find((item) => item.name === state.model);
+    if (!selected) {
+      state.reasoning_effort = null;
+      state.context_window_tokens = null;
+      return;
+    }
+    if (selected.reasoning_efforts !== undefined && selected.reasoning_efforts.length > 0) {
+      if (
+        state.reasoning_effort === null ||
+        state.reasoning_effort === "null" ||
+        !selected.reasoning_efforts.includes(state.reasoning_effort)
+      ) {
+        state.reasoning_effort = getDefaultReasoningEffort(selected.reasoning_efforts);
+      }
+    } else {
+      state.reasoning_effort = null;
+    }
+    if (selected.max_context_window_tokens !== undefined) {
+      const options = getContextWindowOptions(selected.max_context_window_tokens);
+      if (
+        state.context_window_tokens === null ||
+        !options.includes(state.context_window_tokens)
+      ) {
+        state.context_window_tokens = getDefaultContextWindow(
+          selected.max_context_window_tokens,
+        );
+      }
+    } else {
+      state.context_window_tokens = null;
+    }
   }
 
   setCreationModel(modelName: string): void {
-    if (this.runtimeId === null) return;
-    const state = this.creationState(this.runtimeId);
+    if (!this.connected) return;
+    const state = this.creationState();
     state.model = modelName;
-    this.createValidationErrors.delete(this.runtimeKey(this.runtimeId));
+    this.reconcileCreationReasoning(state);
+    this.createValidationErrors.delete(this.serviceKey());
     this.emit();
   }
 
+  private buildCreationBody(
+    state: CreationDraftState,
+    options: { allowAutoSessionId: boolean },
+  ): string | null {
+    if (!this.connected) return null;
+    if (
+      (state.attempt && state.attempt.state !== "accepted") ||
+      !state.model ||
+      !state.models.includes(state.model)
+    ) {
+      return null;
+    }
+    const sessionId =
+      options.allowAutoSessionId && !state.session_id.trim()
+        ? crypto.randomUUID()
+        : state.session_id;
+    if (!sessionId.trim()) {
+      this.createValidationErrors.set(this.serviceKey(), "Session ID must be nonblank.");
+      this.emit();
+      return null;
+    }
+    const payload: Record<string, unknown> = {
+      session_id: sessionId,
+      model: state.model,
+    };
+    if (state.title.trim()) {
+      payload.metadata = { title: state.title.trim() };
+    }
+    if (state.reasoning_effort !== null) {
+      payload.reasoning_effort =
+        state.reasoning_effort === "null" ? null : state.reasoning_effort;
+    }
+    if (state.context_window_tokens !== null) {
+      payload.context_window_tokens = state.context_window_tokens;
+    }
+    return JSON.stringify(payload);
+  }
+
   submitCreation(): void {
-    if (!this.token || this.runtimeId === null) return;
-    const state = this.creationState(this.runtimeId);
-    if ((state.attempt && state.attempt.state !== "accepted") || !state.model || !state.models.includes(state.model)) {
-      return;
-    }
-    if (!state.session_id.trim()) {
-      this.createValidationErrors.set(
-        this.runtimeKey(this.runtimeId),
-        "Session ID must be nonblank.",
-      );
-      this.emit();
-      return;
-    }
-    let body: string;
-    try {
-      const overrides = parseCreationOverrides(state.configuration);
-      const payload: Record<string, unknown> = {
-        session_id: state.session_id,
-        model: state.model,
-      };
-      if (state.title.trim()) {
-        if (Object.hasOwn(overrides.value, "metadata")) {
-          throw new Error("Set metadata/title in only one input");
-        }
-        payload.metadata = { title: state.title.trim() };
-      }
-      if (state.reasoning_effort !== null) {
-        if (Object.hasOwn(overrides.value, "reasoning_effort")) {
-          throw new Error("Set reasoning_effort in only one input");
-        }
-        payload.reasoning_effort =
-          state.reasoning_effort === "null" ? null : state.reasoning_effort;
-      }
-      const fields = JSON.stringify(payload);
-      // Preserve validated numeric tokens such as 1.0 instead of serializing JS numbers.
-      body = Object.keys(overrides.value).length
-        ? `${fields.slice(0, -1)},${overrides.source.slice(1)}`
-        : fields;
-    } catch (error) {
-      this.createValidationErrors.set(
-        this.runtimeKey(this.runtimeId),
-        error instanceof Error ? error.message : String(error),
-      );
-      this.emit();
-      return;
-    }
-    this.createValidationErrors.delete(this.runtimeKey(this.runtimeId));
-    state.attempt = this.createAttempt("create", { runtime: this.runtimeId }, body);
+    if (!this.connected) return;
+    const state = this.creationState();
+    const body = this.buildCreationBody(state, { allowAutoSessionId: false });
+    if (body === null) return;
+    this.createValidationErrors.delete(this.serviceKey());
+    state.attempt = this.createAttempt("create", {}, body);
     void this.submit(state, state.attempt);
   }
 
+  submitCreationWithPrompt(): void {
+    if (!this.connected) return;
+    const state = this.creationState();
+    const prompt = state.prompt;
+    if (!prompt.trim()) return;
+    const body = this.buildCreationBody(state, { allowAutoSessionId: true });
+    if (body === null) return;
+    this.createValidationErrors.delete(this.serviceKey());
+    const attempt = this.createAttempt("create", {}, body);
+    this.pendingFirstMessages.set(attempt, prompt);
+    state.attempt = attempt;
+    void this.submit(state, attempt);
+  }
+
   setInputDraft(value: string): void {
-    if (this.runtimeId === null || this.sessionId === null) return;
-    this.inputState(this.runtimeId, this.sessionId).draft = value;
+    if (!this.connected || this.sessionId === null) return;
+    this.inputState(this.sessionId).draft = value;
     this.emit();
   }
 
   submitNewInput(operation: "send" | "resume"): void {
-    if (!this.token || this.runtimeId === null || this.sessionId === null) return;
-    const state = this.inputState(this.runtimeId, this.sessionId);
+    if (!this.connected || this.sessionId === null) return;
+    const state = this.inputState(this.sessionId);
     if (state.attempt && state.attempt.state !== "accepted") return;
     const payload: Record<string, unknown> = { input_id: crypto.randomUUID() };
     if (operation === "send") payload.content = state.draft;
     state.attempt = this.createAttempt(
       operation,
-      { runtime: this.runtimeId, session: this.sessionId },
+      { session: this.sessionId },
       JSON.stringify(payload),
     );
     state.warning = false;
@@ -893,13 +939,13 @@ export class WebClientStore {
   }
 
   private draftForWritePrefix(prefix: "create" | "input"): CreationDraftState | InputDraftState | null {
-    if (this.runtimeId === null) return null;
-    if (prefix === "create") return this.creationState(this.runtimeId);
-    return this.sessionId !== null ? this.inputState(this.runtimeId, this.sessionId) : null;
+    if (!this.connected) return null;
+    if (prefix === "create") return this.creationState();
+    return this.sessionId !== null ? this.inputState(this.sessionId) : null;
   }
 
   retryWrite(prefix: "create" | "input"): void {
-    if (!this.token) return;
+    if (!this.connected) return;
     const state = this.draftForWritePrefix(prefix);
     if (state?.attempt && (state.attempt.state === "unknown" || state.attempt.state === "rejected")) {
       void this.submit(state, state.attempt);
@@ -990,7 +1036,7 @@ export class WebClientStore {
   retryInquiryAnswer(callId: string, targetSessionId?: string): void {
     const entry = this.inquiryGroupFor(targetSessionId)?.entries.get(callId);
     if (
-      this.token &&
+      this.connected &&
       entry?.attempt &&
       (entry.attempt.state === "unknown" || entry.attempt.state === "rejected")
     ) {
@@ -1035,7 +1081,7 @@ export class WebClientStore {
     entry: { attempt: WriteAttempt | null; draft?: string },
     pending: WriteAttempt,
   ): Promise<void> {
-    if (!this.token || pending.serviceUrl !== this.serviceUrl) {
+    if (!this.connected || pending.serviceUrl !== this.serviceUrl) {
       return;
     }
     const serial = ++pending.serial;
@@ -1050,6 +1096,7 @@ export class WebClientStore {
     const deadline = setTimeout(() => pending.controller?.abort(), 20000);
     this.emit();
 
+    let createdResource: SessionResource | null = null;
     try {
       const response = await sendWriteRequest(
         pending.serviceUrl,
@@ -1093,6 +1140,10 @@ export class WebClientStore {
         pending.uncertain = false;
         if (operation === "create") {
           pending.message = "Session created.";
+          createdResource = value as SessionResource;
+          if ("prompt" in entry && typeof entry.prompt === "string") {
+            entry.prompt = "";
+          }
         } else {
           const receipt = value as { created: boolean; event_id: string };
           pending.message = `${operation === "answer" ? "Answer" : "Input"} accepted (${
@@ -1125,8 +1176,7 @@ export class WebClientStore {
     if (
       pending.state !== "accepted" ||
       selectedAtStart !== this.selectionVersion ||
-      !this.token ||
-      this.runtimeId !== parameters.runtime
+      !this.connected
     ) {
       return;
     }
@@ -1141,14 +1191,35 @@ export class WebClientStore {
     }
     if (operation === "create") {
       const createdId = payload.session_id as string;
+      const firstMessage = this.pendingFirstMessages.get(pending);
+      this.pendingFirstMessages.delete(pending);
       this.sessionId = createdId;
       this.selectionVersion += 1;
+      if (createdResource) {
+        this.snapshot = createdResource;
+        this.snapshotText = JSON.stringify(createdResource, null, 2);
+        this.hasResource = true;
+        this.history = [];
+        this.selectedLabel = createdId;
+        this.emptyMessage = "";
+      }
       if (!this.sessions.some((item) => item.session_id === createdId)) {
-        this.sessions = [...this.sessions, { session_id: createdId }];
+        this.sessions = [
+          {
+            session_id: createdId,
+            model: createdResource?.config.model.name ?? (payload.model as string | undefined),
+            metadata: createdResource?.metadata,
+          },
+          ...this.sessions,
+        ];
       }
       this.emit();
+      if (firstMessage) {
+        this.inputState(createdId).draft = firstMessage;
+        this.submitNewInput("send");
+      }
     }
-    await this.run((req) => this.loadRuntimes(req), {
+    await this.run((req) => this.loadRuntime(req), {
       preserveInquiryDrafts: operation !== "create",
     });
   }
@@ -1183,71 +1254,41 @@ export class WebClientStore {
     }
   }
 
-  private async loadRuntimes(request: ReadRequest): Promise<void> {
-    const value = await readResource(
-      this.serviceUrl,
-      "runtimes",
-      {},
-      this.token,
-      validateRuntimes,
-      request.signal,
-    );
-    if (request.generation !== this.generation) return;
-    if (this.runtimeId !== null && !value.runtimes.includes(this.runtimeId)) {
-      this.runtimeId = null;
-      this.sessionId = null;
-      this.observation = null;
-      this.stopRuntimeStream();
-    }
-    this.runtimes = value.runtimes;
-    this.runtimesPlaceholder = "Select a Runtime";
-    this.emit();
-    if (this.runtimeId !== null) {
-      await this.loadRuntime(request);
-    } else {
-      this.clearContent(
-        value.runtimes.length ? "Select a Runtime, then a saved Session." : "No Runtimes available.",
-      );
-      this.setStatus(
-        value.runtimes.length ? "ready" : "empty",
-        value.runtimes.length ? "Connected. Select a Runtime." : "Connected. No Runtimes available.",
-      );
-    }
-  }
-
   private async loadRuntime(request: ReadRequest): Promise<void> {
     if (
-      this.runtimeId !== null &&
+      this.connected &&
       this.runtimeSocket === null &&
       this.runtimeReconnectTimer === null
     ) {
-      this.startRuntimeStream(this.runtimeId);
+      this.startRuntimeStream();
     }
     await Promise.all([this.loadSessions(request), this.loadModels()]);
   }
 
   private async loadModels(): Promise<void> {
-    const currentRuntime = this.runtimeId;
-    if (currentRuntime === null) return;
+    if (!this.connected) return;
     const request = this.invalidateModels();
-    const state = this.creationState(currentRuntime);
+    const state = this.creationState();
     state.models = [];
+    state.modelResources = [];
     state.modelMessage = "Loading models…";
     this.emit();
     try {
       const values = await readResource(
         this.serviceUrl,
         "models",
-        { runtime: currentRuntime },
+        {},
         this.token,
         validateModels,
         request.signal,
       );
       if (request.generation !== this.modelGeneration) return;
+      state.modelResources = values;
       state.models = values.map((item) => item.name);
-      if (state.model !== null && !state.models.includes(state.model)) {
-        state.model = null;
+      if (state.model === null || !state.models.includes(state.model)) {
+        state.model = state.models[0] ?? null;
       }
+      this.reconcileCreationReasoning(state);
       state.modelMessage = values.length
         ? "Select an advertised model."
         : "No models available. Session creation is unavailable.";
@@ -1269,11 +1310,11 @@ export class WebClientStore {
   }
 
   private async loadSessions(request: ReadRequest): Promise<void> {
-    if (this.runtimeId === null) return;
+    if (!this.connected) return;
     const values = await readResource(
       this.serviceUrl,
       "sessions",
-      { runtime: this.runtimeId },
+      {},
       this.token,
       validateSessions,
       request.signal,
@@ -1325,7 +1366,6 @@ export class WebClientStore {
   }
 
   private syncInquiryGroupFromSnapshot(
-    runtime: string,
     sessionId: string,
     snapshot: SessionResource,
   ): InquiryGroupState | null {
@@ -1379,7 +1419,6 @@ export class WebClientStore {
       if (!entry) {
         entry = {
           parameters: Object.freeze({
-            runtime,
             session: sessionId,
             call: value.call_id,
           }),
@@ -1407,8 +1446,8 @@ export class WebClientStore {
   }
 
   private updateInquiries(snapshot: SessionResource): void {
-    if (snapshot.session_id !== this.sessionId || this.runtimeId === null) return;
-    const group = this.syncInquiryGroupFromSnapshot(this.runtimeId, this.sessionId, snapshot);
+    if (snapshot.session_id !== this.sessionId) return;
+    const group = this.syncInquiryGroupFromSnapshot(this.sessionId, snapshot);
     if (!group) return;
     this.activeInquiryGroup = group;
     this.refreshingInquiryGroup = null;
@@ -1441,8 +1480,8 @@ export class WebClientStore {
     state: ObservationState,
     streamError: ReadError | null = null,
   ): Promise<void> {
-    if (state.runtime === null || state.session === null) return;
-    const parameters = { runtime: state.runtime, session: state.session };
+    if (state.session === null) return;
+    const parameters = { session: state.session };
     try {
       const [snapshot, events] = await Promise.all([
         readResource(
@@ -1499,7 +1538,7 @@ export class WebClientStore {
   }
 
   private loadDetails(request: ReadRequest, retries = 0): void {
-    if (this.runtimeId === null || this.sessionId === null || request.generation !== this.generation) {
+    if (this.sessionId === null || request.generation !== this.generation) {
       return;
     }
     this.stopStream();
@@ -1508,7 +1547,7 @@ export class WebClientStore {
       void this.loadSnapshot(request, state);
       return;
     }
-    const parameters = { runtime: this.runtimeId, session: this.sessionId };
+    const parameters = { session: this.sessionId };
     const url = buildWebSocketUrl(this.serviceUrl, "events", parameters);
     const current: ActiveSubscription = {
       socket: new WebSocket(url),
@@ -1555,7 +1594,7 @@ export class WebClientStore {
       if (retryable && retries < 5) {
         this.reconnectTimer = setTimeout(() => {
           this.reconnectTimer = null;
-          if (request.generation === this.generation && this.token) {
+          if (request.generation === this.generation && this.connected) {
             this.loadDetails(request, retries + 1);
           }
         }, 500 * 2 ** retries);

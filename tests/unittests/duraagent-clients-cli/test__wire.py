@@ -21,6 +21,7 @@ def test_resources_and_admission_receipts_have_distinct_wire_contracts(snapshot)
         "pending_input_count": 0,
         "last_wake_source": None,
         "needs_attention": False,
+        "can_resume": False,
         "created_at": "2026-01-01T00:00:00+00:00",
         "updated_at": "2026-01-01T00:00:00+00:00",
     }
@@ -51,6 +52,7 @@ def test_runtime_observation_item_wire_schema():
             "pending_input_count": 0,
             "last_wake_source": "external:email/received",
             "needs_attention": False,
+            "can_resume": False,
             "created_at": "2026-01-01T00:00:00+00:00",
             "updated_at": "2026-01-01T00:00:00+00:00",
         },

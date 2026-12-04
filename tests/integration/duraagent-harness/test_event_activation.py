@@ -506,8 +506,6 @@ async def test_tool_report_event_reactivates_evicted_external_wait(
     make_runtime, start_runtime, storage_clock, external_tool
 ):
     """Given an evicted capped turn, when its result arrives, then resume the same start."""
-    from duraagent.harness.domain import ToolReportedEvent
-
     provider = MockModelProvider(
         [
             ModelResponse(
@@ -543,16 +541,11 @@ async def test_tool_report_event_reactivates_evicted_external_wait(
         lambda view: view.state == "absent",
     )
     assert len(provider.requests) == 1
-    await runtime.submit_event(
-        ToolReportedEvent(
-            session_id="session",
-            event_id="receipt",
-            report=ToolResponse(
-                session_id="session",
-                call_id=tool.request.call_id,
-                result="answer",
-            ),
-        )
+    await runtime.submit_tool_result(
+        session_id="session",
+        call_id=tool.request.call_id,
+        result="answer",
+        response_id="receipt",
     )
     result = await finished(runtime, results=2)
     from duraagent.harness.domain import CallStartedEvent, ToolResultEvent
@@ -763,8 +756,7 @@ async def test_event_ingress_cannot_inject_a_final_result(make_runtime, external
 async def test_model_output_is_a_durable_input_event_until_atomic_final_commit(
     make_runtime, make_store, store_proxy, start_runtime
 ):
-    """Given final commitment failure, when restarted, then consume the original report event."""
-    from duraagent.harness.domain import ModelReportedEvent
+    """Given final commitment failure, when restarted, then consume the original staged report."""
 
     class FailedFinalCommit(store_proxy):
         async def append(self, **kwargs):
@@ -778,20 +770,21 @@ async def test_model_output_is_a_durable_input_event_until_atomic_final_commit(
     await runtime.submit_message(session_id="session", content="Work")
     with pytest.raises(RuntimeError, match="final commit unavailable"):
         await runtime.run(session_id="session")
-    pending = await store.pending_inputs(session_id="session")
-    reports = [event for event in pending if isinstance(event, ModelReportedEvent)]
-    assert len(reports) == 1 and reports[0].report.content == "original"
     received = await runtime.restore(session_id="session")
-    assert received.active_call.result is None and reports[0] in received.history
+    assert received.active_call.result is None
+    staged = await store.read_response(
+        session_id="session", call_id=received.active_call.request.call_id
+    )
+    assert staged is not None and staged.content == "original"
+    assert not any(isinstance(event, ModelResultEvent) for event in received.history)
     no_execution = MockModelProvider([])
     resumed, _ = await make_runtime(no_execution)
     await start_runtime(resumed)
     result = await finished(resumed)
     assert result.history[-1].content == "original"
-    assert sum(event.event_id == reports[0].event_id for event in result.history) == 1
     assert await store.pending_inputs(session_id="session") == ()
-    retry = await resumed.submit_event(reports[0])
-    assert not retry.created and retry.item == reports[0]
+    retry = await resumed.submit_response(session_id="session", response=staged)
+    assert not retry.created and retry.response == staged
     assert len(provider.requests) == 1 and no_execution.requests == []
 
 

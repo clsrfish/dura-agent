@@ -1845,28 +1845,23 @@ def test_limit_notification_roundtrips_without_completing_or_failing_a_call(tool
 @pytest.mark.contract
 @pytest.mark.requirement("EVT-003", "CAL-004", "SES-004")
 @pytest.mark.diagram("harness/domain/records.class:admission")
-def test_report_event_records_receipt_without_final_completion(tool_session, receipt_time):
-    """Given an admitted report, when replayed, then retain receipt without finalizing the Call."""
-    from duraagent.harness.domain import Session, ToolReportedEvent
+def test_report_validation_checks_receipt_without_mutating_history(tool_session, receipt_time):
+    """Given a raw report, when validated, then check constraints without finalizing the Call."""
+    from duraagent.harness.domain import Session
 
     session, request, start = tool_session
     session = session.accept(start)
-    event = ToolReportedEvent(
+    report = ToolResponse(
         session_id="session",
-        report=ToolResponse(
-            session_id="session",
-            call_id=request.call_id,
-            result=7,
-            received_at=receipt_time,
-        ),
+        call_id=request.call_id,
+        result=7,
+        received_at=receipt_time,
     )
-    received = session.accept(event)
-    assert received.history == (*session.history, event)
-    assert received.call(request.call_id).status == "executing"
-    assert received.call(request.call_id).result is None
-    assert Session.replay(received.history).calls == received.calls
-    assert session.calls[request.call_id].result is None
-    finished = received.accept(event.report.final_result())
+    session.validate_report(report)
+    assert session.call(request.call_id).status == "executing"
+    assert session.call(request.call_id).result is None
+    assert Session.replay(session.history).calls == session.calls
+    finished = session.accept(report.final_result())
     assert finished.call(request.call_id).result.result == 7
 
 
@@ -1876,8 +1871,8 @@ def test_report_event_records_receipt_without_final_completion(tool_session, rec
 def test_report_receipt_does_not_require_derived_work_to_be_finished(
     tool_session, start_model, finish_model, receipt_time
 ):
-    """Given blocked work, when its report arrives, then record receipt without finalization."""
-    from duraagent.harness.domain import ModelCallRequestEvent, ToolReportedEvent
+    """Given blocked work, when its report arrives, then validate receipt without finalization."""
+    from duraagent.harness.domain import ModelCallRequestEvent
 
     session, request, start = tool_session
     session = session.accept(start)
@@ -1888,24 +1883,20 @@ def test_report_receipt_does_not_require_derived_work_to_be_finished(
         key="inspect",
     )
     waiting = session.accept(local)
-    report = ToolReportedEvent(
+    report = ToolResponse(
         session_id="session",
-        report=ToolResponse(
-            session_id="session",
-            call_id=request.call_id,
-            result=7,
-            received_at=receipt_time,
-        ),
+        call_id=request.call_id,
+        result=7,
+        received_at=receipt_time,
     )
-    received = waiting.accept(report)
-    assert received.call(request.call_id).waiting
-    assert received.call(request.call_id).result is None
+    waiting.validate_report(report)
+    assert waiting.call(request.call_id).waiting
+    assert waiting.call(request.call_id).result is None
     with pytest.raises(ValueError):
-        received.accept(report.report.final_result())
-    ready = received.accept(start_model(local), finish_model(local))
-    completed = ready.accept(report.report.final_result())
+        waiting.accept(report.final_result())
+    ready = waiting.accept(start_model(local), finish_model(local))
+    completed = ready.accept(report.final_result())
     assert completed.call(request.call_id).result.result == 7
-    assert sum(event.event_id == report.event_id for event in completed.history) == 1
 
 
 @pytest.mark.contract

@@ -4,59 +4,94 @@ import {
   ArrowUp,
   Bell,
   Eye,
+  Network,
+  PanelRight,
   Play,
   Sparkles,
   Wrench,
 } from "lucide-react";
-import { type FormEvent, type KeyboardEvent, useEffect, useMemo, useRef } from "react";
+import { type FormEvent, type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import { formatRequestDescriptor } from "../api/client";
-import type { EphemeralDisplayEntry, HistoryItem } from "../api/types";
-import { isString } from "../api/validators";
-import { buildConversationItems, extractEvent } from "../state/conversation";
+import { formatModelSelector, groupModelsByProvider } from "../api/modelFormat";
+import type { EphemeralDisplayEntry } from "../api/types";
+import { buildConversationItems } from "../state/conversation";
 import {
   findOwningForegroundSessionId,
   getSessionTitle,
+  getSubagentMeta,
   isBackgroundSession,
 } from "../state/sessionTree";
 import type { WebClientStore, WebClientViewState } from "../state/WebClientStore";
+import { AgentView } from "./AgentView";
 import { InquiryPanel } from "./InquiryPanel";
-import { InspectorDrawer } from "./InspectorDrawer";
 import { MarkdownContent } from "./MarkdownContent";
+import { ModelPicker } from "./ModelPicker";
 import { ToolCallRow } from "./ToolCallRow";
 
 interface WorkspaceProps {
   state: WebClientViewState;
   store: WebClientStore;
+  agentViewOpen: boolean;
+  onToggleAgentView: () => void;
   inspectorOpen: boolean;
   onOpenInspector: () => void;
-  onCloseInspector: () => void;
+  onToggleInspector: () => void;
   onSelectSession: (sessionId: string) => void;
-}
-
-function summarizeHistoryItem(item: HistoryItem): { type: string; eventId: string } {
-  const ev = extractEvent(item);
-  return {
-    type: ev?.type ?? "Unrecognized event",
-    eventId: ev && isString(ev.fields.event_id) ? ev.fields.event_id : "No event identity",
-  };
 }
 
 export function Workspace({
   state,
   store,
+  agentViewOpen,
+  onToggleAgentView,
   inspectorOpen,
   onOpenInspector,
-  onCloseInspector,
+  onToggleInspector,
   onSelectSession,
 }: WorkspaceProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const [serviceUrlDraft, setServiceUrlDraft] = useState(state.serviceUrl);
+  const [tokenDraft, setTokenDraft] = useState("");
+
+  const isNewSessionPage = state.connected && state.sessionId === null;
+  const creation = state.creation;
+  const createLocked = Boolean(creation?.attempt && creation.attempt.state !== "accepted");
+  const createAttempt = creation?.attempt ?? null;
+  const createAttemptState = createAttempt?.uncertain ? "unknown" : (createAttempt?.state ?? "");
+  const showCreateRetry = Boolean(
+    createAttempt && (createAttempt.state === "unknown" || createAttempt.state === "rejected"),
+  );
+
+  const modelResources = creation?.modelResources ?? [];
+  const modelGroups = useMemo(
+    () => groupModelsByProvider(modelResources),
+    [modelResources],
+  );
+  const selectedModel = useMemo(
+    () => modelResources.find((item) => item.name === creation?.model) ?? null,
+    [modelResources, creation?.model],
+  );
+
   const input = state.input;
   const inputLocked = Boolean(input?.attempt && input.attempt.state !== "accepted");
   const inputAttempt = input?.attempt ?? null;
-  const inputAttemptState = inputAttempt?.uncertain ? "unknown" : inputAttempt?.state ?? "";
   const showInputRetry = Boolean(
     inputAttempt && (inputAttempt.state === "unknown" || inputAttempt.state === "rejected"),
   );
+
+  useEffect(() => {
+    if (isNewSessionPage) {
+      composerRef.current?.focus();
+    }
+  }, [isNewSessionPage]);
+
+  const handleConnect = (event: FormEvent) => {
+    event.preventDefault();
+    const submitted = tokenDraft;
+    setTokenDraft("");
+    store.connect(submitted, serviceUrlDraft);
+  };
 
   const conversationItems = useMemo(
     () => buildConversationItems(state.history, state.snapshot),
@@ -87,6 +122,29 @@ export function Workspace({
   }, [state.sessionId, state.sessions, state.snapshot]);
 
   const activeIsBg = activeSummary ? isBackgroundSession(activeSummary) : false;
+  const showResume =
+    !isNewSessionPage &&
+    (activeSummary?.can_resume === true || inputAttempt?.request.operation === "resume");
+  const backgroundTasks = useMemo(() => {
+    if (state.sessionId === null || activeIsBg) return [];
+    const byId = new Map(state.sessions.map((s) => [s.session_id, s]));
+    const isDescendantOfActive = (sessionId: string): boolean => {
+      const visited = new Set<string>([sessionId]);
+      let current = byId.get(sessionId);
+      while (current) {
+        const sub = getSubagentMeta(current.metadata);
+        if (!sub?.parentSessionId) return false;
+        if (sub.parentSessionId === state.sessionId) return true;
+        if (visited.has(sub.parentSessionId)) return false;
+        visited.add(sub.parentSessionId);
+        current = byId.get(sub.parentSessionId);
+      }
+      return false;
+    };
+    return state.sessions.filter(
+      (item) => item.session_id !== state.sessionId && isDescendantOfActive(item.session_id),
+    );
+  }, [state.sessionId, state.sessions, activeIsBg]);
   const owningForegroundId = useMemo(() => {
     if (!activeIsBg || state.sessionId === null) return null;
     return findOwningForegroundSessionId(state.sessionId, state.sessions);
@@ -109,7 +167,11 @@ export function Workspace({
 
   const handleMessageSubmit = (event: FormEvent) => {
     event.preventDefault();
-    store.submitNewInput("send");
+    if (isNewSessionPage) {
+      store.submitCreationWithPrompt();
+    } else {
+      store.submitNewInput("send");
+    }
   };
 
   const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -123,11 +185,101 @@ export function Workspace({
       !event.altKey
     ) {
       event.preventDefault();
-      if (!inputLocked && (input?.draft ?? "").trim().length > 0) {
+      if (isNewSessionPage) {
+        if (
+          !createLocked &&
+          creation &&
+          creation.models.length > 0 &&
+          creation.prompt.trim().length > 0
+        ) {
+          store.submitCreationWithPrompt();
+        }
+      } else if (!inputLocked && (input?.draft ?? "").trim().length > 0) {
         store.submitNewInput("send");
       }
     }
   };
+
+  if (!state.connected) {
+    const isError =
+      state.statusState === "unauthorized" ||
+      state.statusState === "unavailable" ||
+      state.statusState === "invalid-response" ||
+      state.statusState === "error";
+
+    return (
+      <section
+        id="content"
+        aria-label="Connect to DuraAgent"
+        className="flex min-w-0 flex-1 items-center justify-center overflow-y-auto bg-[#fafaf9] p-6"
+      >
+        <div className="w-full max-w-sm rounded-2xl border border-neutral-200/80 bg-white p-6 shadow-xs">
+          <div className="mb-5 space-y-1">
+            <h2 className="text-base font-semibold tracking-tight text-neutral-900">
+              Connect to DuraAgent
+            </h2>
+            <p className="text-xs leading-relaxed text-neutral-500">
+              Enter your DuraAgent Service URL to browse and continue Sessions. Leave token blank
+              for local unauthenticated services.
+            </p>
+          </div>
+
+          <form id="connect-form" onSubmit={handleConnect} className="space-y-3.5">
+            <div className="space-y-1">
+              <label htmlFor="service-url" className="block text-xs font-medium text-neutral-700">
+                Service URL
+              </label>
+              <input
+                id="service-url"
+                type="url"
+                autoComplete="off"
+                required
+                spellCheck={false}
+                value={serviceUrlDraft}
+                onChange={(e) => setServiceUrlDraft(e.target.value)}
+                placeholder="http://127.0.0.1:8765"
+                className="h-9 w-full rounded-lg border border-neutral-200 bg-neutral-50 px-3 text-xs text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-400 focus:bg-white focus:outline-none"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor="token" className="block text-xs font-medium text-neutral-700">
+                Service token
+              </label>
+              <input
+                id="token"
+                type="password"
+                autoComplete="off"
+                spellCheck={false}
+                value={tokenDraft}
+                onChange={(e) => setTokenDraft(e.target.value)}
+                placeholder="Optional for local service"
+                className="h-9 w-full rounded-lg border border-neutral-200 bg-neutral-50 px-3 text-xs text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-400 focus:bg-white focus:outline-none"
+              />
+            </div>
+
+            {isError && state.statusMessage && (
+              <p className="rounded-lg border border-red-200 bg-red-50/70 px-3 py-2 text-xs leading-relaxed text-red-800 break-words">
+                {state.statusMessage}
+              </p>
+            )}
+
+            <button
+              id="connect"
+              type="submit"
+              className="h-9 w-full rounded-lg bg-neutral-900 px-3 text-xs font-medium text-white hover:bg-neutral-800"
+            >
+              Connect
+            </button>
+          </form>
+
+          <p className="mt-4 text-[11px] leading-relaxed text-neutral-400">
+            Token stays in page memory only. Reloading clears token, drafts and retry details.
+          </p>
+        </div>
+      </section>
+    );
+  }
 
   return (
     <section
@@ -136,59 +288,106 @@ export function Workspace({
       aria-busy={state.statusState === "loading"}
       className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[#fafaf9]"
     >
-      <div className="shrink-0 border-b border-neutral-200/80 bg-white/80 px-4 py-2.5 backdrop-blur-xs">
-        <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-2">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-baseline gap-2">
-              <h2
-                id="selected"
-                className="truncate text-sm font-semibold tracking-tight text-neutral-900"
-              >
-                {state.selectedLabel}
-              </h2>
-              {sessionTitle && (
-                <span className="truncate text-xs font-normal text-neutral-500">
-                  {sessionTitle}
-                </span>
-              )}
-              {state.hasResource && activeSummary && (
-                <span
-                  id="session-mode-badge"
-                  className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${
-                    activeIsBg
-                      ? "border-neutral-200 bg-neutral-100 text-neutral-600"
-                      : "border-neutral-200 bg-white text-neutral-700"
-                  }`}
-                >
-                  {activeIsBg ? "background" : "foreground"}
-                </span>
+      {!isNewSessionPage && (
+        <div className="shrink-0 border-b border-neutral-200/70 bg-white/80 px-4 py-2.5 backdrop-blur-xs">
+          <div className="mx-auto flex max-w-3xl items-center justify-between gap-3">
+            <div className="min-w-0">
+              {state.hasResource && (
+                <>
+                  <div className="flex items-center gap-2">
+                    <h2
+                      id="selected"
+                      className="truncate text-sm font-semibold tracking-tight text-neutral-900"
+                    >
+                      {sessionTitle ?? state.selectedLabel}
+                    </h2>
+                  </div>
+                  {state.snapshot && (
+                    <p className="mt-0.5 truncate text-[11px] text-neutral-400">
+                      {formatModelSelector(state.snapshot.config.model.name, modelResources)}
+                      {sessionTitle ? ` · ${state.selectedLabel}` : ""}
+                    </p>
+                  )}
+                </>
               )}
             </div>
-            {state.snapshot && (
-              <p className="truncate text-[11px] text-neutral-500">
-                {state.snapshot.config.model.name} · v{state.snapshot.version}
-              </p>
-            )}
-          </div>
-          {state.hasResource && (
-            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+
+            <div className="flex shrink-0 items-center gap-2">
+              {(state.streamState === "error" || state.streamState === "reconnecting") && (
+                <button
+                  type="button"
+                  onClick={onOpenInspector}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] font-medium text-amber-800 hover:bg-amber-100/80"
+                >
+                  <span className="h-1.5 w-1.5 rounded-full bg-amber-500" aria-hidden="true" />
+                  {state.streamState === "error" ? "Stream offline" : "Reconnecting…"}
+                </button>
+              )}
+
+              <button
+                id="view-agents"
+                type="button"
+                onClick={onToggleAgentView}
+                aria-label="Agent View"
+                aria-pressed={agentViewOpen}
+                title="Agent tree for this session"
+                className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-xs font-medium transition-colors ${
+                  agentViewOpen
+                    ? "border-neutral-900 bg-neutral-900 text-white"
+                    : "border-neutral-200/80 bg-white text-neutral-600 hover:bg-neutral-50 hover:text-neutral-900"
+                }`}
+              >
+                <Network className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Agent View</span>
+              </button>
+
               <button
                 type="button"
-                onClick={onOpenInspector}
-                className="shrink-0 rounded-md border border-neutral-200 bg-white px-2.5 py-1 text-xs font-medium text-neutral-600 hover:bg-neutral-50 hover:text-neutral-900"
+                onClick={onToggleInspector}
+                aria-label="Toggle protocol inspector"
+                aria-expanded={inspectorOpen}
+                title="Debug sidebar (Ctrl/Cmd+I)"
+                className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-xs font-medium transition-colors ${
+                  inspectorOpen
+                    ? "border-neutral-900 bg-neutral-900 text-white"
+                    : "border-neutral-200/80 bg-white text-neutral-600 hover:bg-neutral-50 hover:text-neutral-900"
+                }`}
               >
-                Inspect resource
+                <PanelRight className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Debug</span>
               </button>
             </div>
-          )}
+          </div>
         </div>
-      </div>
+      )}
 
-      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-5">
-        <div className="mx-auto max-w-3xl space-y-5">
-          <p id="empty" className="text-sm text-neutral-500 empty:hidden">
-            {state.emptyMessage}
-          </p>
+      {!isNewSessionPage && agentViewOpen && state.sessionId !== null ? (
+        <AgentView
+          state={state}
+          sessionId={state.sessionId}
+          onOpenSession={onSelectSession}
+        />
+      ) : (
+        <>
+          <div
+            ref={scrollRef}
+            className={`min-h-0 flex-1 overflow-y-auto px-4 ${
+              isNewSessionPage ? "flex flex-col" : "py-6"
+            }`}
+          >
+        {isNewSessionPage ? (
+          <div className="mx-auto flex w-full max-w-2xl flex-1 flex-col justify-end pb-4">
+            <InquiryPanel state={state} store={store} onInspectSession={onSelectSession} />
+          </div>
+        ) : (
+          <div className="mx-auto max-w-3xl space-y-5">
+            {!state.hasResource && (
+              <div className="py-16 text-center">
+                <p id="empty" className="text-sm text-neutral-500 empty:hidden">
+                  {state.emptyMessage || "Select a Session or start a new one from the sidebar."}
+                </p>
+              </div>
+            )}
 
           {state.hasResource && activeIsBg && (
             <div
@@ -220,6 +419,53 @@ export function Workspace({
           )}
 
           <div id="resource" hidden={!state.hasResource} className="space-y-6">
+            {backgroundTasks.length > 0 && (
+              <section
+                data-background-tasks="true"
+                aria-label="Background tasks"
+                className="rounded-xl border border-neutral-200/80 bg-white px-3.5 py-2.5 shadow-2xs"
+              >
+                <div className="mb-2 flex items-center justify-between">
+                  <h3 className="text-[11px] font-semibold uppercase tracking-wider text-neutral-500">
+                    Background tasks
+                  </h3>
+                  <span className="text-[11px] text-neutral-400">{backgroundTasks.length}</span>
+                </div>
+                <ul className="space-y-1.5">
+                  {backgroundTasks.map((task) => {
+                    const taskTitle = getSessionTitle(task.metadata);
+                    const sub = getSubagentMeta(task.metadata);
+                    return (
+                      <li key={task.session_id}>
+                        <button
+                          type="button"
+                          data-background-task={task.session_id}
+                          onClick={() => onSelectSession(task.session_id)}
+                          className="flex w-full items-center justify-between gap-2 rounded-lg border border-neutral-200/70 bg-neutral-50/70 px-2.5 py-1.5 text-left text-xs text-neutral-700 transition-colors hover:bg-neutral-100"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <span className="truncate font-medium text-neutral-900">
+                              {taskTitle ?? sub?.name ?? task.session_id}
+                            </span>
+                            {(sub?.name && taskTitle) && (
+                              <span className="ml-1.5 text-[11px] text-neutral-400">
+                                {sub.name}
+                              </span>
+                            )}
+                          </div>
+                          {task.execution_state && (
+                            <span className="shrink-0 rounded bg-neutral-200/70 px-1.5 py-0.5 text-[10px] font-medium text-neutral-700">
+                              {task.execution_state}
+                            </span>
+                          )}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+            )}
+
             <section
               id="conversation"
               aria-label="Conversation"
@@ -392,166 +638,208 @@ export function Workspace({
 
           {/* Inline Inquiry & Tool-Approval Cards (mounted outside #resource to retain focus on refresh) */}
           <InquiryPanel state={state} store={store} onInspectSession={onSelectSession} />
-
-          <section
-            aria-label="History"
-            hidden={!state.hasResource}
-            className="space-y-2 border-t border-neutral-200/70 pt-4"
-          >
-            <div className="flex items-baseline justify-between gap-2">
-              <h3 className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
-                History{" "}
-                <span id="count" className="font-mono-code font-normal text-neutral-400">
-                  {state.hasResource ? `(${state.history.length})` : ""}
-                </span>
-              </h3>
-            </div>
-
-            <ol id="history" className="space-y-1">
-              {state.history.map((item) => {
-                const { type, eventId } = summarizeHistoryItem(item);
-                return (
-                  <li
-                    key={item.index}
-                    data-index={item.index}
-                    className="rounded-lg border border-neutral-200/60 bg-white/80 transition-colors hover:border-neutral-300"
-                  >
-                    <details className="group">
-                      <summary className="flex cursor-pointer list-none flex-wrap items-baseline justify-between gap-x-3 gap-y-1 px-3 py-1.5 text-[11px] font-medium text-neutral-600 select-none">
-                        <span>{`#${item.index} · ${type}`}</span>
-                        <span className="event-meta font-mono-code text-[10px] font-normal text-neutral-400">
-                          {`${item.recorded_at} · ${eventId}`}
-                        </span>
-                      </summary>
-                      <pre className="font-mono-code max-h-96 overflow-auto border-t border-neutral-100 bg-neutral-50/70 p-3 text-[11px] leading-relaxed text-neutral-700">
-                        {JSON.stringify(item, null, 2)}
-                      </pre>
-                    </details>
-                  </li>
-                );
-              })}
-            </ol>
-          </section>
-        </div>
+          </div>
+        )}
       </div>
 
-      <InspectorDrawer
-        state={state}
-        open={inspectorOpen}
-        onClose={onCloseInspector}
-      />
-
-      {!activeIsBg && (
+      {!activeIsBg && (isNewSessionPage || state.sessionId !== null) && (
         <section
           id="input-panel"
-          hidden={!state.connected || state.sessionId === null}
-          aria-label="Session input"
-          className="shrink-0 border-t border-neutral-200/80 bg-[#fafaf9] px-4 py-3"
+          data-mode={isNewSessionPage ? "new-session" : "conversation"}
+          aria-label={isNewSessionPage ? "New Session composer" : "Session input"}
+          className={`shrink-0 bg-[#fafaf9] px-4 transition-colors duration-300 ${
+            isNewSessionPage ? "py-2" : "border-t border-neutral-200/70 py-3"
+          }`}
         >
-          <div className="mx-auto max-w-3xl space-y-2">
-          <form
-            id="message-form"
-            onSubmit={handleMessageSubmit}
-            className="rounded-2xl border border-neutral-200 bg-white p-2.5 shadow-xs transition-colors focus-within:border-neutral-400"
+          <div
+            className={`mx-auto w-full space-y-2.5 transition-[max-width] duration-300 ${
+              isNewSessionPage ? "max-w-2xl" : "max-w-3xl"
+            }`}
           >
-            <label htmlFor="message" className="sr-only">
-              User message
-            </label>
-            <div
-              className="composer-grow max-h-44 min-h-[2.75rem]"
-              data-replicated-value={input?.draft ?? ""}
+            <form
+              id="message-form"
+              onSubmit={handleMessageSubmit}
+              className={`rounded-2xl border border-neutral-200 bg-white p-2.5 transition-all focus-within:border-neutral-400 ${
+                isNewSessionPage ? "shadow-sm" : "shadow-xs"
+              }`}
             >
-              <textarea
-                id="message"
-                rows={1}
-                required
-                disabled={inputLocked}
-                value={input?.draft ?? ""}
-                onChange={(e) => store.setInputDraft(e.target.value)}
-                onKeyDown={handleComposerKeyDown}
-                placeholder="Send a message to this Session… (Enter to send, Shift+Enter for newline)"
-                className="max-h-44 min-h-[2.75rem] w-full bg-transparent px-1.5 py-1 text-sm leading-relaxed text-neutral-900 placeholder:text-neutral-400 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
-              />
-            </div>
+              <label htmlFor="message" className="sr-only">
+                User message
+              </label>
+              <div
+                className={`composer-grow max-h-44 ${
+                  isNewSessionPage ? "min-h-[3.25rem]" : "min-h-[2.5rem]"
+                }`}
+                data-replicated-value={
+                  isNewSessionPage ? (creation?.prompt ?? "") : (input?.draft ?? "")
+                }
+              >
+                <textarea
+                  ref={composerRef}
+                  id="message"
+                  rows={isNewSessionPage ? 2 : 1}
+                  required
+                  disabled={isNewSessionPage ? createLocked || !creation : inputLocked}
+                  value={isNewSessionPage ? (creation?.prompt ?? "") : (input?.draft ?? "")}
+                  onChange={(e) => {
+                    if (isNewSessionPage) {
+                      store.setCreationField("prompt", e.target.value);
+                    } else {
+                      store.setInputDraft(e.target.value);
+                    }
+                  }}
+                  onKeyDown={handleComposerKeyDown}
+                  placeholder={
+                    isNewSessionPage
+                      ? "What would you like to work on? (Enter to start, Shift+Enter for newline)"
+                      : "Message this Session… (Enter to send, Shift+Enter for newline)"
+                  }
+                  className={`max-h-44 w-full bg-transparent px-2 py-1 text-sm leading-relaxed text-neutral-900 placeholder:text-neutral-400 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 ${
+                    isNewSessionPage ? "min-h-[3.25rem]" : "min-h-[2.5rem]"
+                  }`}
+                />
+              </div>
 
-            <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 border-t border-neutral-100 pt-2">
-              <p id="input-target" className="truncate text-[11px] text-neutral-400">
-                {state.connected && state.sessionId !== null
-                  ? `Input target: ${state.runtimeId} / ${state.sessionId}`
-                  : ""}
-              </p>
-              <div className="flex items-center gap-1.5">
+              <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 px-1">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  {isNewSessionPage && (
+                    <ModelPicker
+                      groups={modelGroups}
+                      selectedModel={selectedModel}
+                      reasoningEffort={creation?.reasoning_effort ?? null}
+                      contextWindowTokens={creation?.context_window_tokens ?? null}
+                      statusMessage={
+                        creation && creation.models.length === 0 ? creation.modelMessage : ""
+                      }
+                      disabled={createLocked || !creation || creation.models.length === 0}
+                      onSelectModel={(modelName) => store.setCreationModel(modelName)}
+                      onSelectReasoning={(effort) => store.setCreationReasoning(effort)}
+                      onSelectContextWindow={(tokens) => store.setCreationContextWindow(tokens)}
+                    />
+                  )}
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {showResume && (
+                    <button
+                      id="resume"
+                      type="button"
+                      disabled={inputLocked}
+                      onClick={() => store.submitNewInput("resume")}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-neutral-200 bg-white px-2.5 text-xs font-medium text-neutral-600 hover:bg-neutral-50 hover:text-neutral-900 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      <Play className="h-3 w-3" />
+                      Resume
+                    </button>
+                  )}
+                  <button
+                    id="send"
+                    type="submit"
+                    aria-label="Send message"
+                    disabled={
+                      isNewSessionPage
+                        ? createLocked ||
+                          !creation ||
+                          !creation.model ||
+                          !creation.models.includes(creation.model) ||
+                          creation.prompt.trim().length === 0
+                        : inputLocked || (input?.draft ?? "").trim().length === 0
+                    }
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-neutral-900 px-3 text-xs font-medium text-white hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <ArrowUp className="h-3.5 w-3.5" />
+                    Send
+                  </button>
+                </div>
+              </div>
+            </form>
+
+            <p
+              id="create-status"
+              aria-live="polite"
+              data-state={createAttemptState}
+              className={
+                isNewSessionPage
+                  ? "px-1 text-xs leading-relaxed break-words text-neutral-600 empty:hidden"
+                  : "sr-only"
+              }
+            >
+              {state.createValidationError || createAttempt?.message || ""}
+            </p>
+
+            {isNewSessionPage && showCreateRetry && (
+              <div className="flex flex-wrap items-center gap-1.5 px-1">
                 <button
-                  id="resume"
+                  id="retry-create"
                   type="button"
-                  disabled={inputLocked}
-                  onClick={() => store.submitNewInput("resume")}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-neutral-200 bg-white px-2.5 text-xs font-medium text-neutral-700 hover:bg-neutral-50 disabled:cursor-not-allowed disabled:opacity-40"
+                  onClick={() => store.retryWrite("create")}
+                  className="rounded-lg bg-neutral-900 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-neutral-800"
                 >
-                  <Play className="h-3 w-3" />
-                  Resume
+                  Retry original creation
                 </button>
                 <button
-                  id="send"
-                  type="submit"
-                  disabled={inputLocked}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-neutral-900 px-3 text-xs font-medium text-white hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-40"
+                  id="edit-create"
+                  type="button"
+                  onClick={() => store.editWrite("create")}
+                  className="rounded-lg border border-neutral-200 bg-white px-2.5 py-1.5 text-xs font-medium text-neutral-700 hover:bg-neutral-50"
                 >
-                  <ArrowUp className="h-3.5 w-3.5" />
-                  Send message
+                  Edit creation
                 </button>
               </div>
-            </div>
-          </form>
+            )}
 
-          <p
-            id="input-status"
-            aria-live="polite"
-            data-state={inputAttemptState}
-            className="px-1 text-xs leading-relaxed break-words text-neutral-600 empty:hidden"
-          >
-            {inputAttempt?.message ?? ""}
-          </p>
+            {isNewSessionPage && createAttempt && (
+              <pre
+                id="create-payload"
+                className="font-mono-code max-h-28 overflow-auto rounded-lg border border-neutral-200 bg-neutral-50 p-2 text-[10px] text-neutral-700"
+              >
+                {formatRequestDescriptor(createAttempt.request)}
+              </pre>
+            )}
 
-          <pre
-            id="input-payload"
-            hidden={!inputAttempt}
-            className="font-mono-code max-h-36 overflow-auto rounded-lg border border-neutral-200 bg-white p-2 text-[11px] text-neutral-700"
-          >
-            {inputAttempt ? formatRequestDescriptor(inputAttempt.request) : ""}
-          </pre>
+            {!isNewSessionPage && showInputRetry && inputAttempt && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-900">
+                <span className="min-w-0 flex-1 break-words">{inputAttempt.message}</span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    id="retry-input"
+                    type="button"
+                    onClick={() => store.retryWrite("input")}
+                    className="rounded-md bg-neutral-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-neutral-800"
+                  >
+                    Retry original input
+                  </button>
+                  <button
+                    id="edit-input"
+                    type="button"
+                    onClick={() => store.editWrite("input")}
+                    className="rounded-md border border-neutral-200 bg-white px-2.5 py-1 text-xs font-medium text-neutral-700 hover:bg-neutral-50"
+                  >
+                    Edit as new input
+                  </button>
+                </div>
+              </div>
+            )}
 
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              id="retry-input"
-              type="button"
-              hidden={!showInputRetry}
-              onClick={() => store.retryWrite("input")}
-              className="rounded-lg bg-neutral-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-neutral-800"
-            >
-              Retry original input
-            </button>
-            <button
-              id="edit-input"
-              type="button"
-              hidden={!showInputRetry}
-              onClick={() => store.editWrite("input")}
-              className="rounded-lg border border-neutral-200 bg-white px-2.5 py-1 text-xs font-medium text-neutral-700 hover:bg-neutral-50"
-            >
-              Edit as new input
-            </button>
+            {!isNewSessionPage && (
+              <p
+                id="new-input-warning"
+                hidden={!input?.warning}
+                className="px-1 text-xs text-amber-800"
+              >
+                A new input gets a new ID and may repeat work already accepted. Use Retry original
+                input to keep the same ID.
+              </p>
+            )}
           </div>
+        </section>
+      )}
 
-          <p
-            id="new-input-warning"
-            hidden={!input?.warning}
-            className="px-1 text-xs text-amber-800"
-          >
-            A new input gets a new ID and may repeat work already accepted. Use Retry original input
-            to keep the same ID.
-          </p>
-        </div>
-      </section>
+      <div
+        aria-hidden="true"
+        className={`composer-bottom-spacer ${isNewSessionPage ? "grow" : "grow-0"}`}
+      />
+        </>
       )}
     </section>
   );

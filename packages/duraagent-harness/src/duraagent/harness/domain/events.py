@@ -319,32 +319,4 @@ class ExternalInputEvent(Event):
         object.__setattr__(self, "value", deepcopy(self.value))
 
 
-@dataclass(frozen=True, kw_only=True)
-class ModelReportedEvent(Event):
-    report: ModelResponse
-
-    def __post_init__(self):
-        super().__post_init__()
-        if not isinstance(self.report, ModelResponse) or self.report.session_id != self.session_id:
-            raise ValueError("Model report belongs to another Session")
-        object.__setattr__(self, "report", deepcopy(self.report))
-
-
-@dataclass(frozen=True, kw_only=True)
-class ToolReportedEvent(Event):
-    report: ToolResponse
-
-    def __post_init__(self):
-        super().__post_init__()
-        if not isinstance(self.report, ToolResponse) or self.report.session_id != self.session_id:
-            raise ValueError("Tool report belongs to another Session")
-        object.__setattr__(self, "report", deepcopy(self.report))
-
-
-type InputEvent = (
-    UserInputEvent
-    | ResumeRequestedEvent
-    | ExternalInputEvent
-    | ModelReportedEvent
-    | ToolReportedEvent
-)
+type InputEvent = UserInputEvent | ResumeRequestedEvent | ExternalInputEvent

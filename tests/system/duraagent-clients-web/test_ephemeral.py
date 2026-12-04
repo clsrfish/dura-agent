@@ -9,7 +9,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from playwright.async_api import expect
 
-from tests._support.browser import TOKEN, connect, cors_middleware, running_web
+from tests._support.browser import TOKEN, connect, cors_middleware, running_web, select_session
 from tests._support.browser import browser_page as browser_page
 
 
@@ -57,9 +57,6 @@ async def test_web_renders_ephemeral_deltas_clears_on_commit_and_recovers_on_rec
     ws_connections = 0
     release_commit = asyncio.Event()
     release_disconnect = asyncio.Event()
-
-    async def get_runtimes(_request):
-        return web.json_response({"runtimes": ["main"]})
 
     async def get_models(_request):
         return web.json_response([])
@@ -169,18 +166,16 @@ async def test_web_renders_ephemeral_deltas_clears_on_commit_and_recovers_on_rec
         return ws
 
     upstream = web.Application(middlewares=[cors_middleware()])
-    upstream.router.add_get("/v1/runtimes", get_runtimes)
-    upstream.router.add_get("/v1/runtimes/main/models", get_models)
-    upstream.router.add_get("/v1/runtimes/main/sessions", get_sessions)
-    upstream.router.add_get("/v1/runtimes/main/sessions/s1", get_session)
-    upstream.router.add_get("/v1/runtimes/main/sessions/s1/history", get_history)
-    upstream.router.add_get("/v1/runtimes/main/sessions/s1/events", get_events)
+    upstream.router.add_get("/v1/models", get_models)
+    upstream.router.add_get("/v1/sessions", get_sessions)
+    upstream.router.add_get("/v1/sessions/s1", get_session)
+    upstream.router.add_get("/v1/sessions/s1/history", get_history)
+    upstream.router.add_get("/v1/sessions/s1/events", get_events)
 
     async with TestServer(upstream) as service, running_web() as address:
         page = browser_page
         await connect(page, address, str(service.make_url("/")).rstrip("/"))
-        await page.get_by_label("Runtime", exact=True).select_option(label="main")
-        await page.get_by_label("Saved Session", exact=True).select_option(label="s1")
+        await select_session(page, "s1")
 
         # Live ephemeral panel shows model delta and tool progress while history count stays 1
         await expect(page.locator("#ephemeral-panel")).to_be_visible()

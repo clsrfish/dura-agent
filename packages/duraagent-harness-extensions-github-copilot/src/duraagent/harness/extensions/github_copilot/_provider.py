@@ -403,12 +403,44 @@ class GitHubCopilotProvider:
                 or (endpoints is not None and "/chat/completions" not in endpoints)
             ):
                 continue
+            raw_display_name = item.get("name")
+            display_name = (
+                raw_display_name.strip()
+                if isinstance(raw_display_name, str) and raw_display_name.strip()
+                else None
+            )
+            supports = capabilities.get("supports")
+            reasoning_efforts: tuple[str, ...] | None = None
+            if isinstance(supports, dict):
+                raw_efforts = supports.get("reasoning_effort")
+                if isinstance(raw_efforts, list) and all(
+                    isinstance(effort, str) and effort.strip() for effort in raw_efforts
+                ):
+                    reasoning_efforts = tuple(
+                        dict.fromkeys(effort.strip() for effort in raw_efforts)
+                    )
+                else:
+                    reasoning_efforts = ()
+            limits = capabilities.get("limits")
+            max_context_window_tokens: int | None = None
+            max_output_tokens: int | None = None
+            if isinstance(limits, dict):
+                raw_ctx = limits.get("max_context_window_tokens")
+                if type(raw_ctx) is int and raw_ctx > 0:
+                    max_context_window_tokens = raw_ctx
+                raw_out = limits.get("max_output_tokens")
+                if type(raw_out) is int and raw_out > 0:
+                    max_output_tokens = raw_out
             models.append(
                 ModelDescriptor(
                     provider_id=self.instance_id,
                     provider_type="github-copilot",
                     vendor=vendor.casefold(),
                     model_id=model_id,
+                    display_name=display_name,
+                    reasoning_efforts=reasoning_efforts,
+                    max_context_window_tokens=max_context_window_tokens,
+                    max_output_tokens=max_output_tokens,
                 )
             )
         if len({model.name for model in models}) != len(models):

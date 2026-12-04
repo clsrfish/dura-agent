@@ -343,14 +343,14 @@ async def test_provider_ownership_is_preserved_before_restoration_admission_and_
                 await resumed.submit_message(session_id="saved", content="Do not admit")
             with pytest.raises(SessionBindingError):
                 await resumed.run(session_id="saved")
-            url = await serve({"main": resumed})
+            url = await serve(resumed)
             async with ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as http:
                 for resource, body in (
                     ("messages", {"content": "Do not admit", "input_id": "rejected-message"}),
                     ("continuations", {"input_id": "rejected-resume"}),
                 ):
                     async with http.post(
-                        f"{url}/v1/runtimes/main/sessions/saved/{resource}", json=body
+                        f"{url}/v1/sessions/saved/{resource}", json=body
                     ) as response:
                         assert response.status == 409
                         assert (await response.json())["error"]["code"] == "binding_mismatch"
@@ -432,7 +432,7 @@ async def test_public_cli_catalog_and_creation_use_typed_multi_instance_contribu
             ]
         },
     )
-    connection = HttpConnection(await serve({"main": runtime}), runtime="main", token=TOKEN)
+    connection = HttpConnection(await serve(runtime), token=TOKEN)
     assert await cli.execute(cli.parser().parse_args(["model", "list", "--json"]), connection) == 0
     assert [item["name"] for item in json.loads(capsys.readouterr().out)] == [
         "work/vendor/model",

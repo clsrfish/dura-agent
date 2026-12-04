@@ -52,10 +52,8 @@ def main(argv=None):
             extension_specs=declarations,
         )
         await runtime.initialize()
-        async with TestServer(create_app({"main": runtime}, token=TOKEN)) as server:
-            result = await cli.execute(
-                args, HttpConnection(str(server.make_url("/")), runtime="main", token=TOKEN)
-            )
+        async with TestServer(create_app(runtime, token=TOKEN)) as server:
+            result = await cli.execute(args, HttpConnection(str(server.make_url("/")), token=TOKEN))
             if args.resource == "session" and args.action in {
                 "send",
                 "resume",

@@ -20,8 +20,8 @@ TOKEN = "test-only-service-token-not-a-credential"
 pytestmark = pytest.mark.contract
 
 
-def client(url, runtime="main", token=TOKEN):
-    return HttpConnection(url, runtime=runtime, token=token)
+def client(url, token=TOKEN):
+    return HttpConnection(url, token=token)
 
 
 @pytest.mark.requirement("SVC-006")
@@ -52,16 +52,18 @@ async def test_http_directory_uses_the_selected_store_not_runtime_residency(
     main, _ = await make_runtime(MockModelProvider([]), store=make_store("shared"))
     alias, _ = await make_runtime(MockModelProvider([]), store=make_store("shared"))
     other, _ = await make_runtime(MockModelProvider([]), store=make_store("other"))
-    url = await serve({"main": main, "alias": alias, "other": other})
+    url = await serve(main)
+    alias_url = await serve(alias)
+    other_url = await serve(other)
     assert await client(url).sessions() == []
-    assert await client(url, "alias").sessions() == []
+    assert await client(alias_url).sessions() == []
     for session_id in ("z", "a/b", "A", "a", "\u4f1a\u8bdd"):
         await client(url).create(session_id=session_id, model="mock/vendor/model")
-    await client(url, "other").create(session_id="other-only", model="mock/vendor/model")
+    await client(other_url).create(session_id="other-only", model="mock/vendor/model")
     expected_ids = ["A", "a", "a/b", "z", "\u4f1a\u8bdd"]
     main_sessions = await client(url).sessions()
-    alias_sessions = await client(url, "alias").sessions()
-    other_sessions = await client(url, "other").sessions()
+    alias_sessions = await client(alias_url).sessions()
+    other_sessions = await client(other_url).sessions()
     assert [item["session_id"] for item in main_sessions] == expected_ids
     assert alias_sessions == main_sessions
     assert [item["session_id"] for item in other_sessions] == ["other-only"]
@@ -75,7 +77,7 @@ async def test_http_directory_uses_the_selected_store_not_runtime_residency(
     )
     async with (
         ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as http,
-        http.get(url + "/v1/runtimes/main/sessions") as result,
+        http.get(url + "/v1/sessions") as result,
     ):
         assert result.status == 200 and await result.json() == main_sessions
     assert (await alias.inspect_activation(session_id="z")).state == "absent"
@@ -119,7 +121,7 @@ async def test_reopened_directory_includes_idle_settled_and_external_waiting_wit
     reopened, reader_store = await make_runtime(reader_provider)
     with pytest.raises(SessionBindingError):
         await reopened.restore(session_id="waiting")
-    url = await serve({"main": reopened})
+    url = await serve(reopened)
     with monkeypatch.context() as patch:
         forbidden = []
         for target, names in (
@@ -174,23 +176,19 @@ async def test_directory_does_not_consume_pending_input_or_take_execution_author
 async def test_directory_authentication_precedes_runtime_lookup_and_storage(
     make_runtime, serve, monkeypatch
 ):
-    """Given missing authority or Runtime, when listing, then reject without querying storage."""
+    """Given missing authority, when listing, then reject without querying storage."""
     runtime, store = await make_runtime(MockModelProvider([]))
-    url = await serve({"main": runtime})
+    url = await serve(runtime)
     listing = AsyncMock(side_effect=AssertionError("Rejected requests must not read the store"))
     monkeypatch.setattr(store, "read_snapshots", listing)
-    for runtime_name in ("main", "missing"):
-        with pytest.raises(RequestError) as denied:
-            await client(url, runtime_name, token="wrong").sessions()
-        assert denied.value.code == "unauthorized"
-        async with (
-            ClientSession() as http,
-            http.get(f"{url}/v1/runtimes/{runtime_name}/sessions") as response,
-        ):
-            assert response.status == 401
-    with pytest.raises(RequestError) as missing:
-        await client(url, "missing").sessions()
-    assert missing.value.code == "runtime_not_found"
+    with pytest.raises(RequestError) as denied:
+        await client(url, token="wrong").sessions()
+    assert denied.value.code == "unauthorized"
+    async with (
+        ClientSession() as http,
+        http.get(f"{url}/v1/sessions") as response,
+    ):
+        assert response.status == 401
     listing.assert_not_awaited()
 
 
@@ -201,7 +199,7 @@ async def test_directory_storage_failures_are_logged_not_empty_results(
 ):
     """Given a storage failure, when listing, then expose a generic HTTP 500 and log details."""
     runtime, store = await make_runtime(MockModelProvider([]))
-    url = await serve({"main": runtime})
+    url = await serve(runtime)
     monkeypatch.setattr(
         store, "read_snapshots", AsyncMock(side_effect=OSError("private storage diagnostic"))
     )
@@ -209,7 +207,7 @@ async def test_directory_storage_failures_are_logged_not_empty_results(
         await client(url).sessions()
     async with (
         ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as http,
-        http.get(url + "/v1/runtimes/main/sessions") as response,
+        http.get(url + "/v1/sessions") as response,
     ):
         assert response.status == 500
         assert await response.json() == {
@@ -221,18 +219,16 @@ async def test_directory_storage_failures_are_logged_not_empty_results(
 
 @pytest.mark.requirement("SVC-006", "ARC-003", "SVC-004", "SVC-005")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:discovery")
-@pytest.mark.parametrize("case", ["empty", "populated", "unknown", "unauthorized", "failure"])
+@pytest.mark.parametrize("case", ["empty", "populated", "unauthorized", "failure"])
 async def test_standalone_cli_lists_selected_runtime_or_exits_with_an_error(
     make_runtime, make_store, serve, monkeypatch, case
 ):
     """Given a hosted directory, when running the independent CLI, then print JSON or fail."""
-    main, _ = await make_runtime(MockModelProvider([]), store=make_store("main"))
     selected, store = await make_runtime(MockModelProvider([]), store=make_store("selected"))
-    await main.create_session(session_id="not-selected")
     if case == "populated":
         for identity in ("z", "a"):
             await selected.create_session(session_id=identity)
-    url = await serve({"main": main, "selected": selected})
+    url = await serve(selected)
     if case == "failure":
         monkeypatch.setattr(
             store, "read_snapshots", AsyncMock(side_effect=OSError("private storage diagnostic"))
@@ -244,8 +240,6 @@ async def test_standalone_cli_lists_selected_runtime_or_exits_with_an_error(
         "runpy.run_module('duraagent.clients.cli', run_name='__main__')",
         "--url",
         url,
-        "--runtime",
-        "missing" if case == "unknown" else "selected",
         "session",
         "list",
         "--json",
@@ -266,7 +260,6 @@ async def test_standalone_cli_lists_selected_runtime_or_exits_with_an_error(
     else:
         assert process.returncode == 1 and output == b""
         expected = {
-            "unknown": "runtime_not_found",
             "unauthorized": "unauthorized",
             "failure": "HTTP 500: Internal service failure",
         }

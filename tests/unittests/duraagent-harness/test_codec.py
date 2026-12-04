@@ -3,13 +3,11 @@ from dataclasses import replace
 
 import pytest
 
-from duraagent.harness.codec import decode_event, encode_event
+from duraagent.harness.codec import decode_event, decode_report, encode_event, encode_report
 from duraagent.harness.domain import (
     ModelCallRequestEvent,
-    ModelReportedEvent,
     ModelResponseMetadata,
     Session,
-    ToolResponse,
     UserInputEvent,
 )
 from duraagent.harness.runtime import ModelResponse
@@ -24,26 +22,6 @@ def make_input_event():
             from duraagent.harness.domain import ResumeRequestedEvent
 
             return ResumeRequestedEvent(session_id="session", event_id=event_id)
-        if kind == "model":
-            from duraagent.harness.domain import ModelReportedEvent
-
-            return ModelReportedEvent(
-                session_id="session",
-                event_id=event_id,
-                report=ModelResponse(session_id="session", call_id="model", content="done"),
-            )
-        if kind == "tool":
-            from duraagent.harness.domain import ToolReportedEvent
-
-            return ToolReportedEvent(
-                session_id="session",
-                event_id=event_id,
-                report=ToolResponse(
-                    session_id="session",
-                    call_id="tool",
-                    result=7,
-                ),
-            )
         from duraagent.harness.domain import ExternalInputEvent
 
         assert kind == "external"
@@ -120,7 +98,7 @@ def test_event_encoding_requires_its_declared_format_version(version):
 @pytest.mark.requirement("EVT-001", "EVT-003")
 @pytest.mark.terms("Event", "Input event")
 @pytest.mark.diagram("harness/runtime/session-activation.sequence:admission")
-@pytest.mark.parametrize("kind", ["user", "resume", "model", "tool", "external"])
+@pytest.mark.parametrize("kind", ["user", "resume", "external"])
 def test_all_inputs_are_identified_serializable_events(make_input_event, kind):
     """Given any input kind, when serialized, then preserve its event identity and payload."""
     event = make_input_event(kind)
@@ -144,15 +122,14 @@ def test_metadata_survives_report_codec_final_result_and_session_replay(make_ses
     )
     request = ModelCallRequestEvent(session_id="session", call_id="model")
     session = make_session(request, start_model(request))
-    event = ModelReportedEvent(session_id="session", report=response)
-    recovered = decode_event(encode_event(event))
-    assert recovered.report.metadata == metadata
-    final = decode_event(encode_event(recovered.report.final_result()))
+    recovered = decode_report(encode_report(response))
+    assert recovered.metadata == metadata
+    final = decode_event(encode_event(recovered.final_result()))
     assert final.metadata == metadata and final.stop_reason == "stop"
     replayed = Session.replay(session.accept(final).history)
     assert replayed.history[-1].metadata == metadata
     assert replace(response, metadata=ModelResponseMetadata()).metadata.input_tokens is None
-    payload = json.loads(encode_event(event))
-    payload["record"]["fields"]["report"]["fields"]["metadata"]["fields"]["output_tokens"] = True
+    payload = json.loads(encode_report(response))
+    payload["record"]["fields"]["metadata"]["fields"]["output_tokens"] = True
     with pytest.raises(ValueError):
-        decode_event(json.dumps(payload))
+        decode_report(json.dumps(payload))

@@ -71,8 +71,8 @@ def test_invalid_file_fails_before_server_or_storage(tmp_path, monkeypatch, caps
             [
                 "--config",
                 str(path),
-                "--runtime",
-                f"main={tmp_path / 'store'}",
+                "--data-dir",
+                str(tmp_path / "store"),
                 "--extension",
                 "duraagent.harness.extensions.builtin:register",
                 "serve",
@@ -89,8 +89,8 @@ def test_invalid_file_fails_before_server_or_storage(tmp_path, monkeypatch, caps
     assert capsys.readouterr() == ("", "")
 
 
-def test_missing_service_token_is_logged_before_starting_server(monkeypatch, capsys, caplog):
-    monkeypatch.delenv("DURA_AGENT_TOKEN", raising=False)
+def test_short_service_token_is_logged_before_starting_server(monkeypatch, capsys, caplog):
+    monkeypatch.setenv("DURA_AGENT_TOKEN", "too-short")
     run_app = Mock()
     monkeypatch.setattr(bootstrap.web, "run_app", run_app)
     assert bootstrap.main(["serve"]) == 1
@@ -105,43 +105,45 @@ def test_missing_service_token_is_logged_before_starting_server(monkeypatch, cap
     run_app.assert_not_called()
 
 
-async def test_runtime_lifetime_closes_all_started_runtimes_best_effort():
+def test_missing_service_token_starts_local_unauthenticated_server(monkeypatch, tmp_path):
+    monkeypatch.delenv("DURA_AGENT_TOKEN", raising=False)
+    captured = {}
+
+    def run_app(coro, **kwargs):
+        captured["kwargs"] = kwargs
+        coro.close()
+
+    monkeypatch.setattr(bootstrap.web, "run_app", run_app)
+    assert bootstrap.main(["--data-dir", str(tmp_path), "serve"]) == 0
+    assert captured["kwargs"]["host"] == "127.0.0.1"
+
+
+async def test_runtime_lifetime_starts_and_closes_runtime():
     events: list[str] = []
 
     class FakeRuntime:
-        def __init__(self, name: str, *, close_error: Exception | None = None):
-            self.name = name
+        def __init__(self, *, close_error: Exception | None = None):
             self.close_error = close_error
             self.store = Mock()
 
         async def start(self) -> None:
-            events.append(f"start:{self.name}")
+            events.append("start")
 
         async def close(self) -> None:
-            events.append(f"close:{self.name}")
+            events.append("close")
             if self.close_error is not None:
                 raise self.close_error
 
-    first = FakeRuntime("first", close_error=RuntimeError("first boom"))
-    second = FakeRuntime("second")
-    third = FakeRuntime("third", close_error=ValueError("third boom"))
+    runtime = FakeRuntime(close_error=RuntimeError("boom"))
     app = bootstrap.create_app(
-        {"a": first, "b": second, "c": third},  # type: ignore[arg-type]
+        runtime,  # type: ignore[arg-type]
         token=TOKEN,
     )
     app.freeze()
     await app.startup()
-    with pytest.raises(ExceptionGroup) as group:
+    with pytest.raises(RuntimeError, match="boom"):
         await app.cleanup()
-    assert events == [
-        "start:first",
-        "start:second",
-        "start:third",
-        "close:third",
-        "close:second",
-        "close:first",
-    ]
-    assert [type(error) for error in group.value.exceptions] == [ValueError, RuntimeError]
+    assert events == ["start", "close"]
 
 
 @pytest.mark.parametrize(
@@ -158,7 +160,7 @@ async def test_runtime_lifetime_closes_all_started_runtimes_best_effort():
 )
 def test_create_app_accepts_valid_allowed_origins(origin):
     app = bootstrap.create_app(
-        {"main": Mock()},  # type: ignore[dict-item]
+        Mock(),
         token=TOKEN,
         allowed_origins=(origin,),
     )
@@ -195,7 +197,7 @@ def test_create_app_accepts_valid_allowed_origins(origin):
 def test_create_app_rejects_invalid_allowed_origins(origin):
     with pytest.raises(ValueError):
         bootstrap.create_app(
-            {"main": Mock()},  # type: ignore[dict-item]
+            Mock(),
             token=TOKEN,
             allowed_origins=(origin,),
         )
@@ -204,7 +206,7 @@ def test_create_app_rejects_invalid_allowed_origins(origin):
 def test_create_app_rejects_bare_string_allowed_origins():
     with pytest.raises(ValueError):
         bootstrap.create_app(
-            {"main": Mock()},  # type: ignore[dict-item]
+            Mock(),
             token=TOKEN,
             allowed_origins="http://127.0.0.1:5173",
         )
@@ -214,10 +216,11 @@ async def test_cli_parses_repeatable_allow_origin(tmp_path, monkeypatch):
     monkeypatch.setenv("DURA_AGENT_TOKEN", TOKEN)
     captured: dict[str, object] = {}
 
-    async def fake_create_runtimes(locations, **kwargs):
-        return {"main": Mock()}
+    async def fake_create_service_runtime(location, **kwargs):
+        captured["location"] = location
+        return Mock()
 
-    def fake_create_app(runtimes, *, token, allowed_origins=()):
+    def fake_create_app(runtime, *, token, allowed_origins=()):
         captured["token"] = token
         captured["allowed_origins"] = allowed_origins
         return Mock()
@@ -225,15 +228,15 @@ async def test_cli_parses_repeatable_allow_origin(tmp_path, monkeypatch):
     def fake_run_app(app_coro, **kwargs):
         captured["app_coro"] = app_coro
 
-    monkeypatch.setattr(bootstrap, "create_runtimes", fake_create_runtimes)
+    monkeypatch.setattr(bootstrap, "create_service_runtime", fake_create_service_runtime)
     monkeypatch.setattr(bootstrap, "create_app", fake_create_app)
     monkeypatch.setattr(bootstrap.web, "run_app", fake_run_app)
 
     assert (
         bootstrap.main(
             [
-                "--runtime",
-                f"main={tmp_path / 'store'}",
+                "--data-dir",
+                str(tmp_path / "store"),
                 "--allow-origin",
                 "http://127.0.0.1:5173",
                 "--allow-origin",
@@ -246,6 +249,7 @@ async def test_cli_parses_repeatable_allow_origin(tmp_path, monkeypatch):
     app_coro = captured["app_coro"]
     assert app_coro is not None
     await app_coro  # type: ignore[misc]
+    assert captured["location"] == tmp_path / "store"
     assert captured["token"] == TOKEN
     assert captured["allowed_origins"] == ("http://127.0.0.1:5173", "https://app.example.com")
 
@@ -260,8 +264,8 @@ def test_cli_rejects_invalid_allow_origin_before_starting_server(
     assert (
         bootstrap.main(
             [
-                "--runtime",
-                f"main={tmp_path / 'store'}",
+                "--data-dir",
+                str(tmp_path / "store"),
                 "--allow-origin",
                 "*",
                 "serve",

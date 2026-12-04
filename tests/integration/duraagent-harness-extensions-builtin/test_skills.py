@@ -152,8 +152,8 @@ async def test_invalid_decoded_frontmatter_is_rejected_over_http_before_admissio
         )
     before = await store.read_history(session_id="s")
     (skill / "SKILL.md").write_text(invalid_frontmatter(case), encoding="utf-8")
-    url = await serve({"main": runtime})
-    path = "/v1/runtimes/main/sessions"
+    url = await serve(runtime)
+    path = "/v1/sessions"
     payload = {
         "session_id": "s",
         "model": MOCK_MODEL.name,
@@ -198,10 +198,10 @@ async def test_unicode_frontmatter_survives_http_creation_and_real_provider_utf8
         [response("load_skill"), response("read_skill_resource"), response()]
     )
     runtime = await configured(make_store(), [], provider)
-    url = await serve({"main": runtime})
+    url = await serve(runtime)
     async with ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as client:
         async with client.post(
-            url + "/v1/runtimes/main/sessions",
+            url + "/v1/sessions",
             json={
                 "session_id": "s",
                 "model": MOCK_MODEL.name,
@@ -210,7 +210,7 @@ async def test_unicode_frontmatter_survives_http_creation_and_real_provider_utf8
         ) as created:
             assert created.status == 201
         async with client.post(
-            url + "/v1/runtimes/main/sessions/s/messages",
+            url + "/v1/sessions/s/messages",
             json={
                 "content": "Load the skill and resource",
                 "input_id": "unicode",
@@ -219,7 +219,7 @@ async def test_unicode_frontmatter_survives_http_creation_and_real_provider_utf8
             assert admitted.status == 200
         async with asyncio.timeout(10):
             while True:
-                async with client.get(url + "/v1/runtimes/main/sessions/s/history") as result:
+                async with client.get(url + "/v1/sessions/s/history") as result:
                     assert result.status == 200
                     history = await result.json()
                 if any(
@@ -771,8 +771,8 @@ async def test_source_loss_in_second_typed_construction_preserves_error_category
         await runtime.create_session(session_id="s")
     before = await store.read_history(session_id="s")
     registry.armed = True
-    url = await serve({"main": runtime})
-    path = "/v1/runtimes/main/sessions"
+    url = await serve(runtime)
+    path = "/v1/sessions"
     payload = {"session_id": "s", "model": "mock/vendor/model"}
     if operation == "restore":
         path += "/s/messages"

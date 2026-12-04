@@ -22,7 +22,6 @@ from duraagent.harness.domain import (
     SessionMetadataUpdatedEvent,
     ToolCall,
     ToolCallRequestEvent,
-    ToolReportedEvent,
     ToolResponse,
     TurnLimitReachedEvent,
     UserInputEvent,
@@ -49,6 +48,8 @@ from ._contracts import (
     EphemeralSubscriber,
     ModelDescriptor,
     ObservationContext,
+    Report,
+    ResponseAdmission,
     RunContext,
     RuntimeNotification,
     RuntimeNotificationKind,
@@ -285,11 +286,13 @@ class Runtime:
             and call.attempt_failure is None
             for call in resolved.calls.values()
         )
+        paused_at_turn_limit = _paused_at_turn_limit(resolved.history)
         needs_attention = (
             execution_state == "waiting"
             and pending_count == 0
-            and (has_awaiting_receipt or _paused_at_turn_limit(resolved.history))
+            and (has_awaiting_receipt or paused_at_turn_limit)
         )
+        can_resume = execution_state != "running" and pending_count == 0 and paused_at_turn_limit
         return SessionSummary(
             session_id=resolved.session_id,
             model=resolved.config.model.name if resolved.config.model is not None else None,
@@ -300,6 +303,7 @@ class Runtime:
             pending_input_count=pending_count,
             last_wake_source=_derive_last_wake_source(resolved.history),
             needs_attention=needs_attention,
+            can_resume=can_resume,
             history_version=resolved.version,
             created_at=snapshot.history[0].recorded_at,
             updated_at=snapshot.history[-1].recorded_at,
@@ -751,6 +755,24 @@ class Runtime:
         await self.activate(session_id=event.session_id)
         return admission
 
+    async def submit_response(
+        self,
+        *,
+        session_id: str,
+        response: Report,
+        response_id: str | None = None,
+    ) -> ResponseAdmission:
+        await self.inspect(session_id=session_id)
+        admission = await self.store.admit_response(
+            session_id=session_id,
+            response=response,
+            response_id=response_id,
+        )
+        if admission.created:
+            await self._notify_session_state(session_id)
+        await self.activate(session_id=session_id)
+        return admission
+
     async def submit_tool_result(
         self,
         *,
@@ -758,17 +780,17 @@ class Runtime:
         call_id: str,
         result: Json,
         outcome: str = "succeeded",
-    ) -> Admission:
-        return await self.submit_event(
-            ToolReportedEvent(
+        response_id: str | None = None,
+    ) -> ResponseAdmission:
+        return await self.submit_response(
+            session_id=session_id,
+            response=ToolResponse(
                 session_id=session_id,
-                report=ToolResponse(
-                    session_id=session_id,
-                    call_id=call_id,
-                    result=result,
-                    outcome=outcome,
-                ),
+                call_id=call_id,
+                result=result,
+                outcome=outcome,
             ),
+            response_id=response_id,
         )
 
     async def run(self, *, session_id: str) -> None:

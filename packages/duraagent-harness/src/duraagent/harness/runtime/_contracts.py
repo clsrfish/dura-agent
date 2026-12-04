@@ -51,6 +51,7 @@ class SessionSummary:
     pending_input_count: int = 0
     last_wake_source: str | None = None
     needs_attention: bool = False
+    can_resume: bool = False
     history_version: int = 0
     created_at: datetime
     updated_at: datetime
@@ -74,6 +75,8 @@ class SessionSummary:
             nonblank(self.last_wake_source, "last wake source")
         if type(self.needs_attention) is not bool:
             raise ValueError("needs_attention must be a boolean")
+        if type(self.can_resume) is not bool:
+            raise ValueError("can_resume must be a boolean")
         if not isinstance(self.created_at, datetime) or not isinstance(self.updated_at, datetime):
             raise ValueError("Session timestamps must be aware datetimes")
         aware_time(self.created_at)
@@ -269,6 +272,13 @@ class Admission:
 
 
 @dataclass(frozen=True, kw_only=True)
+class ResponseAdmission:
+    created: bool
+    response_id: str
+    response: Report
+
+
+@dataclass(frozen=True, kw_only=True)
 class StagedResult:
     result_id: str
     response: Report
@@ -344,10 +354,33 @@ class ModelDescriptor:
     provider_type: str
     vendor: str
     model_id: str
+    display_name: str | None = None
+    reasoning_efforts: tuple[str, ...] | None = None
+    max_context_window_tokens: int | None = None
+    max_output_tokens: int | None = None
 
     def __post_init__(self):
         for field_name in ("provider_id", "provider_type", "vendor", "model_id"):
             nonblank(getattr(self, field_name), field_name)
+        if self.display_name is not None:
+            nonblank(self.display_name, "display_name")
+        if self.reasoning_efforts is not None:
+            if not isinstance(self.reasoning_efforts, tuple):
+                raise ValueError("reasoning_efforts must be a tuple of nonblank strings")
+            seen: set[str] = set()
+            for effort in self.reasoning_efforts:
+                nonblank(effort, "reasoning_effort")
+                if effort in seen:
+                    raise ValueError(f"Duplicate reasoning_effort: {effort}")
+                seen.add(effort)
+        if self.max_context_window_tokens is not None and (
+            type(self.max_context_window_tokens) is not int or self.max_context_window_tokens <= 0
+        ):
+            raise ValueError("max_context_window_tokens must be a positive integer")
+        if self.max_output_tokens is not None and (
+            type(self.max_output_tokens) is not int or self.max_output_tokens <= 0
+        ):
+            raise ValueError("max_output_tokens must be a positive integer")
 
     @property
     def name(self) -> str:

@@ -11,7 +11,14 @@ from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinitio
 from duraagent.harness.runtime import ModelDescriptor, ModelResponse
 from duraagent.harness.testing import MockModelProvider
 from duraagent.services.bootstrap import create_app as service_app
-from tests._support.browser import TOKEN, choose_runtime, connect, running_web
+from tests._support.browser import (
+    TOKEN,
+    choose_runtime,
+    connect,
+    disconnect,
+    running_web,
+    select_session,
+)
 from tests._support.browser import browser_page as browser_page
 
 pytestmark = pytest.mark.contract
@@ -112,10 +119,10 @@ async def test_xss_payloads_in_markdown_tool_calls_and_agent_view_never_execute(
 
     page = browser_page
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
         await page.locator('[data-session-item="xss-session"]').click()
-        await expect(page.locator("#selected")).to_have_text("xss-session")
+        await expect(page.locator("#selected")).to_have_text(XSS_TITLE)
 
         # Markdown content is sanitized.
         conv = page.locator("#conversation")
@@ -133,6 +140,7 @@ async def test_xss_payloads_in_markdown_tool_calls_and_agent_view_never_execute(
 
         # Open Protocol Inspector and verify raw JSON snapshot stays inert.
         await page.get_by_role("button", name="Toggle protocol inspector", exact=True).click()
+        await page.get_by_role("tab", name="Snapshot", exact=True).click()
         await expect(page.locator("#snapshot")).to_contain_text("window.xssTitle=1")
         await page.keyboard.press("Escape")
 
@@ -167,18 +175,19 @@ async def test_bearer_token_stays_in_memory_only_across_http_websockets_and_relo
 
     page = browser_page
     async with running_web() as address:
-        url = await serve({"main": runtime}, allowed_origins=(address,))
+        url = await serve(runtime, allowed_origins=(address,))
         await choose_runtime(page, address, url)
-        # Input field clears immediately after Connect.
-        await expect(page.locator("#token")).to_have_value("")
+        # Connect form unmounts immediately after Connect, leaving no token input in DOM.
+        await expect(page.locator("#token")).to_have_count(0)
         await _assert_no_persisted_secrets(page)
 
-        # Open Agent View to ensure Runtime WS (/v1/runtimes/{runtime}/events) is authenticated.
+        # Open session and its Agent View to ensure Runtime WS (/v1/events) is authenticated.
+        await page.locator('[data-session-item="token-session"]').click()
         await page.locator("#view-agents").click()
         await expect(page.locator("#runtime-stream-badge")).to_have_attribute("data-state", "live")
         await _assert_no_persisted_secrets(page)
 
-        # Open session (Session WS /v1/runtimes/{runtime}/sessions/{session}/events) and send.
+        # Open session (Session WS /v1/sessions/{session}/events) and send.
         await page.locator('[data-agent-node="token-session"] button').first.click()
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
         await page.locator("#message").fill("Check token handling")
@@ -194,7 +203,7 @@ async def test_bearer_token_stays_in_memory_only_across_http_websockets_and_relo
         await page.reload()
         await expect(page.locator("#status")).to_have_attribute("data-state", "disconnected")
         await expect(page.locator("#connect")).to_be_enabled()
-        await expect(page.locator("#disconnect")).to_be_disabled()
+        await expect(page.locator("#disconnect")).to_have_count(0)
         await expect(page.locator("#token")).to_have_value("")
         await _assert_no_persisted_secrets(page)
 
@@ -207,11 +216,21 @@ async def test_switching_service_url_isolates_drafts_retries_and_bearer_tokens(
     token_a = "service-a-bearer-token-value-32chars-minimum"
     token_b = "service-b-bearer-token-value-32chars-minimum"
     runtime_a, _ = await make_runtime(
-        MockModelProvider([ModelResponse(session_id="template", call_id="template", content="A")]),
+        MockModelProvider(
+            [ModelResponse(session_id="template", call_id="template", content="A")],
+            models=(MODEL,),
+            provider_id=MODEL.provider_id,
+            provider_type=MODEL.provider_type,
+        ),
         store=make_store("service-a"),
     )
     runtime_b, _ = await make_runtime(
-        MockModelProvider([ModelResponse(session_id="template", call_id="template", content="B")]),
+        MockModelProvider(
+            [ModelResponse(session_id="template", call_id="template", content="B")],
+            models=(MODEL,),
+            provider_id=MODEL.provider_id,
+            provider_type=MODEL.provider_type,
+        ),
         store=make_store("service-b"),
     )
     await runtime_a.create_session(session_id="shared", metadata={"mode": "foreground"})
@@ -223,12 +242,8 @@ async def test_switching_service_url_isolates_drafts_retries_and_bearer_tokens(
 
     async with (
         running_web() as address,
-        TestServer(
-            service_app({"main": runtime_a}, token=token_a, allowed_origins=(address,))
-        ) as server_a,
-        TestServer(
-            service_app({"main": runtime_b}, token=token_b, allowed_origins=(address,))
-        ) as server_b,
+        TestServer(service_app(runtime_a, token=token_a, allowed_origins=(address,))) as server_a,
+        TestServer(service_app(runtime_b, token=token_b, allowed_origins=(address,))) as server_b,
     ):
         url_a = str(server_a.make_url("/")).rstrip("/")
         url_b = str(server_b.make_url("/")).rstrip("/")
@@ -248,8 +263,7 @@ async def test_switching_service_url_isolates_drafts_retries_and_bearer_tokens(
         # Connect to Service A and create an uncertain input + creation draft.
         await connect(page, address, url_a, token=token_a)
         await expect(page.locator("#status")).to_have_attribute("data-state", "ready")
-        await page.get_by_label("Runtime", exact=True).select_option(label="main")
-        await page.get_by_label("Saved Session", exact=True).select_option(label="shared")
+        await select_session(page, "shared")
         await expect(page.locator("#selected")).to_have_text("shared")
         await page.get_by_label("User message", exact=True).fill("Draft for Service A")
         await page.locator("#send").click()
@@ -257,21 +271,20 @@ async def test_switching_service_url_isolates_drafts_retries_and_bearer_tokens(
         await expect(
             page.get_by_role("button", name="Retry original input", exact=True)
         ).to_be_visible()
-        await page.get_by_role("button", name="New Session options", exact=True).click()
-        await page.get_by_label("New Session ID", exact=True).fill("draft-on-a")
+        await page.locator("#quick-new-session").click()
+        await page.get_by_label("User message", exact=True).fill("draft-on-a")
 
         # Disconnect from Service A and clear recorded requests before switching to Service B.
-        await page.get_by_role("button", name="Disconnect", exact=True).click()
+        await disconnect(page)
         await expect(page.locator("#status")).to_have_attribute("data-state", "disconnected")
         requests_to_a.clear()
 
-        # Connect to Service B with Token B and select the same Runtime/Session names.
+        # Connect to Service B with Token B and select the same Session name.
         await page.get_by_label("Service URL", exact=True).fill(url_b)
         await page.get_by_label("Service token", exact=True).fill(token_b)
         await page.get_by_role("button", name="Connect", exact=True).click()
         await expect(page.locator("#status")).to_have_attribute("data-state", "ready")
-        await page.get_by_label("Runtime", exact=True).select_option(label="main")
-        await page.get_by_label("Saved Session", exact=True).select_option(label="shared")
+        await select_session(page, "shared")
         await expect(page.locator("#selected")).to_have_text("shared")
 
         # Service A's draft, retry UI, and creation draft must not appear on Service B.
@@ -280,9 +293,9 @@ async def test_switching_service_url_isolates_drafts_retries_and_bearer_tokens(
         await expect(
             page.get_by_role("button", name="Retry original input", exact=True)
         ).to_have_count(0)
-        if not await page.locator("#create-panel").is_visible():
-            await page.get_by_role("button", name="New Session options", exact=True).click()
-        await expect(page.get_by_label("New Session ID", exact=True)).to_have_value("")
+        await page.locator("#quick-new-session").click()
+        await expect(page.get_by_label("User message", exact=True)).to_have_value("")
+        await select_session(page, "shared")
 
         # Sending a message on Service B must never send Token B or any request to Service A.
         await page.get_by_label("User message", exact=True).fill("Hello Service B")

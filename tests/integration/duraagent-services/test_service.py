@@ -22,8 +22,8 @@ from duraagent.services.protocol import RequestError
 TOKEN = "test-only-service-token-not-a-credential"
 
 
-def client(url, runtime="main"):
-    return HttpConnection(url, runtime=runtime, token=TOKEN)
+def client(url):
+    return HttpConnection(url, token=TOKEN)
 
 
 def response(text="done"):
@@ -39,37 +39,32 @@ pytestmark = pytest.mark.contract
     "services/protocol/session-interaction.sequence:activation",
 )
 @pytest.mark.parametrize("startup_failure", [False, True])
-async def test_host_manages_each_runtime_once_and_cleans_up_partial_startup(
+async def test_host_manages_runtime_lifecycle_and_handles_startup_failure(
     make_runtime, make_store, monkeypatch, startup_failure
 ):
-    """Given aliased Runtimes, when hosting succeeds or fails, then close each started instance."""
-    first, _ = await make_runtime(MockModelProvider([]), store=make_store("first"))
-    second, _ = await make_runtime(MockModelProvider([]), store=make_store("second"))
-    starts = [AsyncMock(wraps=runtime.start) for runtime in (first, second)]
-    closes = [AsyncMock(wraps=runtime.close) for runtime in (first, second)]
-    for runtime, start, close in zip((first, second), starts, closes, strict=True):
-        monkeypatch.setattr(runtime, "start", start)
-        monkeypatch.setattr(runtime, "close", close)
+    """Given a hosted Runtime, when hosting succeeds or fails, then start and close cleanly."""
+    runtime, _ = await make_runtime(MockModelProvider([]), store=make_store("main"))
+    start = AsyncMock(wraps=runtime.start)
+    close = AsyncMock(wraps=runtime.close)
+    monkeypatch.setattr(runtime, "start", start)
+    monkeypatch.setattr(runtime, "close", close)
     if startup_failure:
-        starts[1].side_effect = OSError("Runtime startup unavailable")
-    server = TestServer(create_app({"first": first, "alias": first, "second": second}, token=TOKEN))
+        start.side_effect = OSError("Runtime startup unavailable")
+    server = TestServer(create_app(runtime, token=TOKEN))
     try:
         if startup_failure:
             with pytest.raises(OSError, match="Runtime startup unavailable"):
                 await server.start_server()
         else:
             await server.start_server()
-            for close in closes:
-                close.assert_not_awaited()
+            close.assert_not_awaited()
     finally:
         await server.close()
-    for start in starts:
-        start.assert_awaited_once()
-    closes[0].assert_awaited_once()
+    start.assert_awaited_once()
     if startup_failure:
-        closes[1].assert_not_awaited()
+        close.assert_not_awaited()
     else:
-        closes[1].assert_awaited_once()
+        close.assert_awaited_once()
 
 
 @pytest.mark.requirement("ARC-002", "SVC-003")
@@ -82,9 +77,9 @@ async def test_host_shutdown_closes_live_endpoint_subscriptions(
     runtime, _ = await make_runtime(MockModelProvider([]))
     await runtime.create_session(session_id="session")
     async with (
-        TestServer(create_app({"main": runtime}, token=TOKEN)) as server,
+        TestServer(create_app(runtime, token=TOKEN)) as server,
         ClientSession() as http,
-        http.ws_connect(server.make_url("/v1/runtimes/main/sessions/session/events")) as ws,
+        http.ws_connect(server.make_url("/v1/sessions/session/events")) as ws,
     ):
         if authenticated:
             await ws.send_json({"type": "authenticate", "token": TOKEN})
@@ -99,11 +94,11 @@ async def test_host_shutdown_closes_live_endpoint_subscriptions(
 @pytest.mark.requirement("MOD-003", "SVC-001", "SVC-002")
 @pytest.mark.mechanism("Provider", "ModelDescriptor")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:catalog")
-async def test_model_catalog_routes_by_runtime_and_preserves_provider_instance_identity(
+async def test_model_catalog_routes_by_service_and_preserves_provider_instance_identity(
     make_runtime, make_store, serve
 ):
     """Given two same-type instances, when queried over HTTP, then preserve distinct model names."""
-    runtimes, providers = {}, {}
+    urls, providers = {}, {}
     for instance in ("personal", "work"):
         providers[instance] = MockModelProvider(
             [],
@@ -118,13 +113,13 @@ async def test_model_catalog_routes_by_runtime_and_preserves_provider_instance_i
                 ),
             ),
         )
-        runtimes[instance], _ = await make_runtime(
+        runtime, _ = await make_runtime(
             providers[instance],
             store=make_store(instance),
         )
-    url = await serve(runtimes)
-    for instance in runtimes:
-        catalog = await client(url, instance).models()
+        urls[instance] = await serve(runtime)
+    for instance, url in urls.items():
+        catalog = await client(url).models()
         assert catalog == [
             {
                 "name": f"{instance}/vendor/model",
@@ -136,14 +131,11 @@ async def test_model_catalog_routes_by_runtime_and_preserves_provider_instance_i
         ]
         assert providers[instance].requests == []
         with pytest.raises(RequestError) as caught:
-            await client(url, instance).status(session_id="not-created")
+            await client(url).status(session_id="not-created")
         assert caught.value.code == "session_not_found"
-    with pytest.raises(RequestError) as missing:
-        await client(url, "missing").models()
-    assert missing.value.code == "runtime_not_found"
     async with (
         ClientSession() as http,
-        http.get(url + "/v1/runtimes/work/models") as denied,
+        http.get(urls["work"] + "/v1/models") as denied,
     ):
         assert denied.status == 401
 
@@ -162,7 +154,7 @@ async def test_catalog_failure_is_an_explicit_service_error(make_runtime, serve,
 
     runtime, _ = await make_runtime(Provider([]))
     with pytest.raises(ServiceError, match="HTTP 500"):
-        await client(await serve({"main": runtime})).models()
+        await client(await serve(runtime)).models()
     assert "Service operation failed" in caplog.text
 
 
@@ -204,7 +196,7 @@ async def test_real_cli_queries_models_without_session_or_harness_import(make_ru
             [], models=(model,), provider_id=model.provider_id, provider_type=model.provider_type
         )
     )
-    url = await serve({"main": runtime})
+    url = await serve(runtime)
     process = await asyncio.create_subprocess_exec(
         sys.executable,
         "-c",
@@ -268,7 +260,7 @@ async def test_continuation_admits_resume_and_streams_one_new_limit_notification
     await runtime.run(session_id="session")
     stopped = await runtime.restore(session_id="session")
     assert sum(isinstance(event, TurnLimitReachedEvent) for event in stopped.history) == 1
-    connection = client(await serve({"main": runtime}))
+    connection = client(await serve(runtime))
     before = await connection.history(session_id="session")
     async with connection.events(session_id="session") as stream:
         if request_kind == "client":
@@ -323,7 +315,7 @@ async def test_service_startup_advances_durable_input_without_a_client_command(m
     previous, _ = await make_runtime(provider)
     await previous.submit_message(session_id="session", content="Work")
     runtime, _ = await make_runtime(provider)
-    await serve({"main": runtime})
+    await serve(runtime)
     async with asyncio.timeout(10):
         while True:
             session = await runtime.restore(session_id="session")
@@ -345,7 +337,7 @@ async def test_external_event_endpoint_uses_automatic_harness_ingress(make_runti
     )
     runtime, _ = await make_runtime(provider)
     await runtime.create_session(session_id="session")
-    url = await serve({"main": runtime})
+    url = await serve(runtime)
     event = ExternalInputEvent(
         session_id="session",
         event_id="external",
@@ -356,7 +348,7 @@ async def test_external_event_endpoint_uses_automatic_harness_ingress(make_runti
     async with (
         ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as http,
         http.post(
-            url + "/v1/runtimes/main/sessions/session/events",
+            url + "/v1/sessions/session/events",
             json={"event": json.loads(encode_event(event))},
         ) as admitted,
     ):
@@ -381,22 +373,22 @@ async def test_external_event_endpoint_uses_automatic_harness_ingress(make_runti
 @pytest.mark.requirement("SVC-001", "RUN-008", "RUN-001")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:rest")
 @pytest.mark.parametrize(
-    ("runtime_id", "session_id"),
+    "session_id",
     [
-        ("main", "session"),
-        ("main", "space / encoded"),
-        ("..", "."),
-        (".", ".."),
-        ("runtime/path", "a?b#c%"),
+        "session",
+        "space / encoded",
+        ".",
+        "..",
+        "a?b#c%",
     ],
 )
 async def test_rest_resources_preserve_harness_creation_admission_and_final_results(
-    make_runtime, serve, runtime_id, session_id
+    make_runtime, serve, session_id
 ):
     """Given a Service, when resources change, then Harness guarantees survive the wire."""
     provider = MockModelProvider([response()])
     runtime, _ = await make_runtime(provider)
-    connection = client(await serve({runtime_id: runtime}), runtime_id)
+    connection = client(await serve(runtime))
     created = await connection.create(session_id=session_id, model="mock/vendor/model")
     assert set(created) == {
         "session_id",
@@ -420,7 +412,6 @@ async def test_rest_resources_preserve_harness_creation_admission_and_final_resu
         "UserInputEvent",
         "ModelCallRequestEvent",
         "CallStartedEvent",
-        "ModelReportedEvent",
         "ModelResultEvent",
     ]
     assert all(item["event"]["version"] == 1 for item in history)
@@ -461,11 +452,11 @@ async def test_external_tool_receipt_endpoint_preserves_call_identity(
     await runtime.submit_message(session_id="session", content="Work")
     await runtime.run(session_id="session")
     pending = (await runtime.restore(session_id="session")).active_call
-    url = await serve({"main": runtime})
-    route = f"{url}/v1/runtimes/main/sessions/session/calls/{pending.request.call_id}/receipts"
+    url = await serve(runtime)
+    route = f"{url}/v1/sessions/session/calls/{pending.request.call_id}/receipts"
     async with ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as http:
         async with http.post(
-            f"{url}/v1/runtimes/main/sessions/session/calls/unknown/receipts",
+            f"{url}/v1/sessions/session/calls/unknown/receipts",
             json={
                 "outcome": "succeeded",
                 "result": "answer",
@@ -521,7 +512,7 @@ async def test_resource_preserves_all_current_work_without_selecting_display_res
     await runtime.submit_message(session_id="session", content="Work")
     await runtime.run(session_id="session")
     expected = await runtime.inspect(session_id="session")
-    connection = client(await serve({"main": runtime}))
+    connection = client(await serve(runtime))
     resource = await connection.status(session_id="session")
     assert resource["version"] == expected.version and resource["metadata"] == {"source": "test"}
     assert resource["pending_inputs"] == []
@@ -563,14 +554,14 @@ async def test_resource_preserves_all_current_work_without_selecting_display_res
 async def test_invalid_wire_requests_do_not_admit_input(make_runtime, serve, body):
     """Given malformed request data, when sent over HTTP, then rejection leaves history intact."""
     runtime, _ = await make_runtime(MockModelProvider([]))
-    url = await serve({"main": runtime})
+    url = await serve(runtime)
     connection = client(url)
     await connection.create(session_id="session", model="mock/vendor/model")
     before = await connection.history(session_id="session")
     async with (
         ClientSession() as http,
         http.post(
-            url + "/v1/runtimes/main/sessions/session/messages",
+            url + "/v1/sessions/session/messages",
             data=body,
             headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
         ) as reply,
@@ -582,31 +573,27 @@ async def test_invalid_wire_requests_do_not_admit_input(make_runtime, serve, bod
 
 @pytest.mark.requirement("SVC-002", "ARC-003")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:routing")
-async def test_clients_share_instances_and_select_other_runtimes_and_services(
-    make_runtime, make_store, serve
-):
-    """Given colliding Session IDs, when clients switch targets, then routing is explicit."""
+async def test_clients_share_instances_and_select_other_services(make_runtime, make_store, serve):
+    """Given colliding Session IDs across Services, when switching, then routing is explicit."""
     left, _ = await make_runtime(MockModelProvider([]), store=make_store("left"))
     right, _ = await make_runtime(MockModelProvider([]), store=make_store("right"))
     other, _ = await make_runtime(MockModelProvider([]), store=make_store("other"))
-    url = await serve({"left": left, "right": right})
-    other_url = await serve({"left": other})
+    left_url = await serve(left)
+    right_url = await serve(right)
+    other_url = await serve(other)
     for connection, model in (
-        (client(url, "left"), "left"),
-        (client(url, "right"), "right"),
-        (client(other_url, "left"), "other"),
+        (client(left_url), "left"),
+        (client(right_url), "right"),
+        (client(other_url), "other"),
     ):
         await connection.create(session_id="same", model=model)
     for connection, model in (
-        (client(url, "left"), "left"),
-        (client(other_url, "left"), "other"),
-        (client(url, "right"), "right"),
-        (client(url, "left"), "left"),
+        (client(left_url), "left"),
+        (client(other_url), "other"),
+        (client(right_url), "right"),
+        (client(left_url), "left"),
     ):
         assert (await connection.status(session_id="same"))["config"]["model"]["name"] == model
-    with pytest.raises(RequestError) as rejected:
-        await client(url, "missing").status(session_id="same")
-    assert rejected.value.code == "runtime_not_found"
 
 
 @pytest.mark.requirement("SVC-002", "SVC-003")
@@ -615,7 +602,7 @@ async def test_live_subscribers_share_new_events_without_replaying_history(make_
     """Given two subscribed clients, when either submits work, then both receive every new Event."""
     provider = MockModelProvider([response("old"), response("shared"), response("remaining")])
     runtime, _ = await make_runtime(provider)
-    url = await serve({"main": runtime})
+    url = await serve(runtime)
     first, second = client(url), client(url)
     await first.create(session_id="session", model="mock/vendor/model")
     await first.send(session_id="session", content="before subscription")
@@ -642,7 +629,7 @@ async def test_reconnecting_client_pulls_missed_history_and_applies_only_new_pus
 ):
     """Given an offline client, when reconnecting, then it pulls history before applying pushes."""
     runtime, _ = await make_runtime(MockModelProvider([response("offline"), response("live")]))
-    connection = client(await serve({"main": runtime}))
+    connection = client(await serve(runtime))
     await connection.create(session_id="session", model="mock/vendor/model")
     async with connection.events(session_id="session"):
         local = await connection.history(session_id="session")
@@ -669,7 +656,7 @@ async def test_client_deduplicates_history_and_live_overlap_without_losing_event
 ):
     """Given writes during catch-up, when merging pushes, then local state stays complete."""
     runtime, _ = await make_runtime(MockModelProvider([response("overlap"), response("live")]))
-    connection = client(await serve({"main": runtime}))
+    connection = client(await serve(runtime))
     await connection.create(session_id="session", model="mock/vendor/model")
     before = await connection.history(session_id="session")
     async with connection.events(session_id="session") as stream:
@@ -696,7 +683,7 @@ async def test_subscription_publishes_admitted_facts_before_their_processing(mak
     """Given lease-blocked input, when admitted, then publish receipt without completion."""
     provider = MockModelProvider([response()])
     runtime, store = await make_runtime(provider)
-    url = await serve({"main": runtime})
+    url = await serve(runtime)
     connection = client(url)
     await connection.create(session_id="session", model="mock/vendor/model")
     assert await store.acquire_run(session_id="session", owner="held", lease_seconds=60)
@@ -730,7 +717,7 @@ async def test_subscription_publishes_admitted_facts_before_their_processing(mak
 async def test_live_subscription_rejects_query_parameters(make_runtime, serve, query):
     """Given subscription query parameters, when connecting, then reject rather than replay."""
     runtime, _ = await make_runtime(MockModelProvider([]))
-    connection = client(await serve({"main": runtime}))
+    connection = client(await serve(runtime))
     await connection.create(session_id="session", model="mock/vendor/model")
     async with (
         ClientSession() as http,
@@ -761,7 +748,7 @@ async def test_admission_returns_before_execution_and_client_disconnect_does_not
             return ModelResponse(session_id=session_id, call_id=call_id, content="done")
 
     runtime, _ = await make_runtime(Provider([]))
-    connection = client(await serve({"main": runtime}))
+    connection = client(await serve(runtime))
     await connection.create(session_id="session", model="mock/vendor/model")
     try:
         async with ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as http:
@@ -798,7 +785,7 @@ async def test_internal_failure_is_logged_and_is_not_a_successful_response(
     from unittest.mock import AsyncMock
 
     runtime, store = await make_runtime(MockModelProvider([]))
-    connection = client(await serve({"main": runtime}))
+    connection = client(await serve(runtime))
     await connection.create(session_id="session", model="mock/vendor/model")
     monkeypatch.setattr(
         store, "read_snapshot", AsyncMock(side_effect=ValueError("private diagnostic"))
@@ -818,7 +805,7 @@ async def test_request_failure_is_visible_in_history_and_live_events_without_com
     """Given a request failure, when clients synchronize, then retain it without completion."""
     provider = MockModelProvider([TimeoutError("Model request timed out")])
     runtime, _ = await make_runtime(provider)
-    connection = client(await serve({"main": runtime}))
+    connection = client(await serve(runtime))
     await connection.create(session_id="session", model="mock/vendor/model")
     before = await connection.history(session_id="session")
     async with connection.events(session_id="session") as stream:
@@ -850,23 +837,21 @@ async def test_request_failure_is_visible_in_history_and_live_events_without_com
 async def test_http_requires_explicit_same_origin_authority(make_runtime, serve, headers):
     """Given absent or cross-origin credentials, when querying data, then disclose nothing."""
     runtime, _ = await make_runtime(MockModelProvider([]))
-    url = await serve({"main": runtime})
-    async with ClientSession() as http, http.get(url + "/v1/runtimes", headers=headers) as reply:
+    url = await serve(runtime)
+    async with ClientSession() as http, http.get(url + "/v1/models", headers=headers) as reply:
         assert reply.status == 401
         assert (await reply.json())["error"]["code"] == "unauthorized"
 
 
 @pytest.mark.requirement("SVC-005")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:authentication")
-async def test_websocket_authenticates_before_disclosing_runtime_or_session_existence(
-    make_runtime, serve
-):
+async def test_websocket_authenticates_before_disclosing_session_existence(make_runtime, serve):
     """Given a socket to an unknown target, when credentials are invalid, then only auth fails."""
     runtime, _ = await make_runtime(MockModelProvider([]))
-    url = await serve({"main": runtime})
+    url = await serve(runtime)
     async with (
         ClientSession() as http,
-        http.ws_connect(url + "/v1/runtimes/unknown/sessions/unknown/events") as ws,
+        http.ws_connect(url + "/v1/sessions/unknown/events") as ws,
     ):
         await ws.send_json({"type": "authenticate", "token": "wrong"})
         frame = await ws.receive_json(timeout=5)
@@ -895,7 +880,7 @@ async def test_websocket_redirect_cannot_forward_host_authority():
             raise web.HTTPFound(str(target.make_url("/capture")))
 
         app = web.Application()
-        app.router.add_get("/v1/runtimes/main/sessions/session/events", redirect)
+        app.router.add_get("/v1/sessions/session/events", redirect)
         async with (
             TestServer(app) as source,
         ):
@@ -910,7 +895,7 @@ async def test_websocket_redirect_cannot_forward_host_authority():
 async def test_real_cli_process_uses_service_without_loading_harness(make_runtime, serve):
     """Given a running Service, when a new CLI process inspects, then it uses only the wire."""
     runtime, _ = await make_runtime(MockModelProvider([]))
-    url = await serve({"main": runtime})
+    url = await serve(runtime)
     await client(url).create(session_id="session", model="mock/vendor/model")
     process = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -941,7 +926,7 @@ async def test_real_cli_process_uses_service_without_loading_harness(make_runtim
 async def test_session_metadata_create_and_patch_round_trip_over_http(make_runtime, serve):
     """Given initial metadata and PATCH updates, merge durably with idempotency and error codes."""
     runtime, store = await make_runtime(MockModelProvider([]))
-    url = await serve({"main": runtime})
+    url = await serve(runtime)
     connection = client(url)
 
     created = await connection.create(
@@ -965,6 +950,7 @@ async def test_session_metadata_create_and_patch_round_trip_over_http(make_runti
         "pending_input_count",
         "last_wake_source",
         "needs_attention",
+        "can_resume",
         "created_at",
         "updated_at",
     }
@@ -1008,7 +994,7 @@ async def test_session_metadata_create_and_patch_round_trip_over_http(make_runti
 
     # Invalid HTTP PATCH payloads return 400 invalid_request
     headers = {"Authorization": f"Bearer {TOKEN}"}
-    patch_url = f"{url}/v1/runtimes/main/sessions/meta%2Fsession/metadata"
+    patch_url = f"{url}/v1/sessions/meta%2Fsession/metadata"
     async with ClientSession(headers=headers) as http:
         for body, content_type in (
             ("{not-json", "application/json"),
@@ -1028,7 +1014,7 @@ async def test_session_metadata_create_and_patch_round_trip_over_http(make_runti
 
         # Invalid initial metadata on POST create returns 400 invalid_request
         async with http.post(
-            f"{url}/v1/runtimes/main/sessions",
+            f"{url}/v1/sessions",
             json={"session_id": "bad-meta", "model": "mock/vendor/model", "metadata": [1, 2]},
         ) as response:
             assert response.status == 400
@@ -1040,12 +1026,12 @@ async def test_session_metadata_create_and_patch_round_trip_over_http(make_runti
 async def test_session_mode_immutability_and_validation_over_http(make_runtime, serve):
     """Given HTTP create and PATCH /metadata, reject invalid or mutating mode with HTTP 400."""
     runtime, _ = await make_runtime(MockModelProvider([]))
-    url = await serve({"main": runtime})
+    url = await serve(runtime)
     connection = client(url)
 
     async with ClientSession(headers={"Authorization": f"Bearer {TOKEN}"}) as http:
         async with http.post(
-            url + "/v1/runtimes/main/sessions",
+            url + "/v1/sessions",
             json={
                 "session_id": "bad-mode",
                 "model": "mock/vendor/model",

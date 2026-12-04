@@ -1,7 +1,7 @@
 import type { StatusState, WriteOperation, WriteRequestDescriptor } from "./types";
 import { isObject, isString } from "./validators";
 
-export type ReadOperation = "runtimes" | "models" | "sessions" | "session" | "history";
+export type ReadOperation = "models" | "sessions" | "session" | "history";
 
 export const DEFAULT_SERVICE_URL: string =
   (import.meta.env.VITE_SERVICE_URL as string | undefined)?.trim() || "http://127.0.0.1:8765";
@@ -55,16 +55,14 @@ export function buildReadUrl(
 ): string {
   const origin = normalizeServiceUrl(serviceUrl);
   switch (operation) {
-    case "runtimes":
-      return `${origin}/v1/runtimes`;
     case "models":
-      return `${origin}/v1/runtimes/${requireParam(parameters, "runtime")}/models`;
+      return `${origin}/v1/models`;
     case "sessions":
-      return `${origin}/v1/runtimes/${requireParam(parameters, "runtime")}/sessions`;
+      return `${origin}/v1/sessions`;
     case "session":
-      return `${origin}/v1/runtimes/${requireParam(parameters, "runtime")}/sessions/${requireParam(parameters, "session")}`;
+      return `${origin}/v1/sessions/${requireParam(parameters, "session")}`;
     case "history":
-      return `${origin}/v1/runtimes/${requireParam(parameters, "runtime")}/sessions/${requireParam(parameters, "session")}/history`;
+      return `${origin}/v1/sessions/${requireParam(parameters, "session")}/history`;
   }
 }
 
@@ -74,16 +72,15 @@ export function buildWriteUrl(
   parameters: Readonly<Record<string, string>>,
 ): string {
   const origin = normalizeServiceUrl(serviceUrl);
-  const runtime = requireParam(parameters, "runtime");
   switch (operation) {
     case "create":
-      return `${origin}/v1/runtimes/${runtime}/sessions`;
+      return `${origin}/v1/sessions`;
     case "send":
-      return `${origin}/v1/runtimes/${runtime}/sessions/${requireParam(parameters, "session")}/messages`;
+      return `${origin}/v1/sessions/${requireParam(parameters, "session")}/messages`;
     case "resume":
-      return `${origin}/v1/runtimes/${runtime}/sessions/${requireParam(parameters, "session")}/continuations`;
+      return `${origin}/v1/sessions/${requireParam(parameters, "session")}/continuations`;
     case "answer":
-      return `${origin}/v1/runtimes/${runtime}/sessions/${requireParam(parameters, "session")}/calls/${requireParam(parameters, "call")}/receipts`;
+      return `${origin}/v1/sessions/${requireParam(parameters, "session")}/calls/${requireParam(parameters, "call")}/receipts`;
   }
 }
 
@@ -106,12 +103,13 @@ export async function readResource<T>(
   signal: AbortSignal,
 ): Promise<T> {
   let response: Response;
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
   try {
     response = await fetch(buildReadUrl(serviceUrl, operation, parameters), {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: "application/json",
-      },
+      headers,
       signal,
       cache: "no-store",
       credentials: "omit",
@@ -162,13 +160,16 @@ export async function sendWriteRequest(
   token: string,
   signal: AbortSignal,
 ): Promise<Response> {
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "Content-Type": "application/json",
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
   return fetch(buildWriteUrl(serviceUrl, descriptor.operation, descriptor.parameters), {
     method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: "application/json",
-      "Content-Type": "application/json",
-    },
+    headers,
     body: descriptor.body,
     signal,
     cache: "no-store",
@@ -206,9 +207,8 @@ export function buildWebSocketUrl(
   const wsOrigin = origin.startsWith("https://")
     ? `wss://${origin.slice("https://".length)}`
     : `ws://${origin.slice("http://".length)}`;
-  const runtime = requireParam(parameters, "runtime");
   if (kind === "runtime-events") {
-    return `${wsOrigin}/v1/runtimes/${runtime}/events`;
+    return `${wsOrigin}/v1/events`;
   }
-  return `${wsOrigin}/v1/runtimes/${runtime}/sessions/${requireParam(parameters, "session")}/events`;
+  return `${wsOrigin}/v1/sessions/${requireParam(parameters, "session")}/events`;
 }

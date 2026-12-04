@@ -44,18 +44,18 @@ async def test_runtime_events_rejects_unauthenticated_unknown_runtime_and_querie
     make_runtime, serve
 ):
     runtime, _ = await make_runtime(MockModelProvider([]))
-    url = await serve({"main": runtime})
+    url = await serve(runtime)
 
     # Invalid bearer token
     with pytest.raises(RequestError) as bad_auth:
-        async with HttpConnection(url, runtime="main", token="wrong-token").runtime_events():
+        async with HttpConnection(url, token="wrong-token").runtime_events():
             pytest.fail("Unauthenticated runtime stream must not open")
     assert bad_auth.value.code == "unauthorized"
 
     # Malformed auth frame over raw WS
     async with (
         ClientSession() as http,
-        http.ws_connect(f"{url}/v1/runtimes/main/events") as ws,
+        http.ws_connect(f"{url}/v1/events") as ws,
     ):
         await ws.send_json({"type": "hello"})
         frame = await ws.receive_json(timeout=5)
@@ -64,16 +64,10 @@ async def test_runtime_events_rejects_unauthenticated_unknown_runtime_and_querie
         close_msg = await ws.receive(timeout=5)
         assert close_msg.type == WSMsgType.CLOSE and ws.close_code == 1008
 
-    # Unknown runtime
-    with pytest.raises(RequestError) as missing_runtime:
-        async with HttpConnection(url, runtime="missing", token=TOKEN).runtime_events():
-            pytest.fail("Unknown runtime stream must not open")
-    assert missing_runtime.value.code == "runtime_not_found"
-
     # Query parameters rejected
     async with (
         ClientSession() as http,
-        http.ws_connect(f"{url}/v1/runtimes/main/events?extra=1") as ws,
+        http.ws_connect(f"{url}/v1/events?extra=1") as ws,
     ):
         await ws.send_json({"type": "authenticate", "token": TOKEN})
         frame = await ws.receive_json(timeout=5)
@@ -83,7 +77,7 @@ async def test_runtime_events_rejects_unauthenticated_unknown_runtime_and_querie
     # Read-only enforcement after ready
     async with (
         ClientSession() as http,
-        http.ws_connect(f"{url}/v1/runtimes/main/events") as ws,
+        http.ws_connect(f"{url}/v1/events") as ws,
     ):
         await ws.send_json({"type": "authenticate", "token": TOKEN})
         assert await ws.receive_json(timeout=5) == {"type": "ready"}
@@ -116,8 +110,8 @@ async def test_runtime_events_streams_created_metadata_and_waiting_idle_transiti
         ]
     )
     runtime, _ = await make_runtime(provider, extensions=(external_tool,))
-    url = await serve({"main": runtime})
-    conn = HttpConnection(url, runtime="main", token=TOKEN)
+    url = await serve(runtime)
+    conn = HttpConnection(url, token=TOKEN)
 
     assert runtime.has_runtime_subscribers() is False
     async with conn.runtime_events() as stream:
@@ -243,10 +237,10 @@ async def test_runtime_events_streams_child_session_spawned_by_builtin_subagents
         default_session_config=SessionChoices(model=MOCK_MODEL),
     )
     await runtime.initialize()
-    app = create_app({"main": runtime}, token=TOKEN)
+    app = create_app(runtime, token=TOKEN)
 
     async with TestServer(app) as server:
-        conn = HttpConnection(str(server.make_url("/")), runtime="main", token=TOKEN)
+        conn = HttpConnection(str(server.make_url("/")), token=TOKEN)
         async with conn.runtime_events() as stream:
             await conn.create(session_id="parent", model=MOCK_MODEL.name)
             await conn.send(session_id="parent", content="delegate work")
@@ -292,16 +286,16 @@ async def test_slow_runtime_ws_client_never_blocks_runtime_and_shutdown_closes_s
 ):
     runtime, _ = await make_runtime(MockModelProvider([]))
     async with (
-        TestServer(create_app({"main": runtime}, token=TOKEN)) as server,
+        TestServer(create_app(runtime, token=TOKEN)) as server,
         ClientSession() as http,
-        http.ws_connect(server.make_url("/v1/runtimes/main/events")) as ws,
+        http.ws_connect(server.make_url("/v1/events")) as ws,
     ):
         await ws.send_json({"type": "authenticate", "token": TOKEN})
         assert await ws.receive_json(timeout=5) == {"type": "ready"}
         assert runtime.has_runtime_subscribers() is True
 
         # Create many sessions while the WS client does not read; Runtime must not block
-        conn = HttpConnection(str(server.make_url("/")), runtime="main", token=TOKEN)
+        conn = HttpConnection(str(server.make_url("/")), token=TOKEN)
         for index in range(10):
             await conn.create(session_id=f"s-{index}", model=MOCK_MODEL.name)
         assert len(await conn.sessions()) == 10
@@ -344,8 +338,8 @@ async def test_external_event_ingress_idempotency_wakeup_attribution_and_attenti
         ]
     )
     runtime, _ = await make_runtime(provider, extensions=(external_tool,))
-    url = await serve({"main": runtime})
-    conn = HttpConnection(url, runtime="main", token=TOKEN)
+    url = await serve(runtime)
+    conn = HttpConnection(url, token=TOKEN)
 
     async with conn.runtime_events() as stream:
         await conn.create(session_id="s1", model=MOCK_MODEL.name)

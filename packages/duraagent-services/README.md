@@ -12,7 +12,7 @@ After [workspace setup](../../README.md#set-up-locally), authenticate the
 dura-agent-github-copilot login
 export DURA_AGENT_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
 dura-agent-service \
-  --runtime "main=$HOME/.local/share/dura-agent/main" \
+  --data-dir "$HOME/.local/share/dura-agent" \
   --extension duraagent.harness.extensions.github_copilot:register \
   --extension duraagent.harness.extensions.builtin:register \
   serve
