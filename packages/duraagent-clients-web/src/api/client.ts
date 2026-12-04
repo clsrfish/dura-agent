@@ -57,8 +57,17 @@ export function buildReadUrl(
   switch (operation) {
     case "models":
       return `${origin}/v1/models`;
-    case "sessions":
-      return `${origin}/v1/sessions`;
+    case "sessions": {
+      const params = new URLSearchParams();
+      if (parameters.include_archived === "true") {
+        params.set("include_archived", "true");
+      }
+      if (parameters.query && parameters.query.trim()) {
+        params.set("query", parameters.query.trim());
+      }
+      const qs = params.toString();
+      return qs ? `${origin}/v1/sessions?${qs}` : `${origin}/v1/sessions`;
+    }
     case "session":
       return `${origin}/v1/sessions/${requireParam(parameters, "session")}`;
     case "history":
@@ -83,6 +92,12 @@ export function buildWriteUrl(
       return `${origin}/v1/sessions/${requireParam(parameters, "session")}/cancel`;
     case "answer":
       return `${origin}/v1/sessions/${requireParam(parameters, "session")}/calls/${requireParam(parameters, "call")}/receipts`;
+    case "rename":
+      return `${origin}/v1/sessions/${requireParam(parameters, "session")}/title`;
+    case "archive":
+      return `${origin}/v1/sessions/${requireParam(parameters, "session")}/archive`;
+    case "unarchive":
+      return `${origin}/v1/sessions/${requireParam(parameters, "session")}/unarchive`;
   }
 }
 
@@ -170,7 +185,7 @@ export async function sendWriteRequest(
     headers.Authorization = `Bearer ${token}`;
   }
   return fetch(buildWriteUrl(serviceUrl, descriptor.operation, descriptor.parameters), {
-    method: "POST",
+    method: descriptor.operation === "rename" ? "PATCH" : "POST",
     headers,
     body: descriptor.body,
     signal,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
@@ -69,6 +70,15 @@ from ._contracts import (
 )
 from ._ephemeral import _bind_ephemeral_hub, _EphemeralHub
 from ._execution import SessionExecution, _invoke, _observe_event
+from ._lifecycle import (
+    ARCHIVED_AT_METADATA_KEY,
+    ARCHIVED_METADATA_KEY,
+    TITLE_METADATA_KEY,
+    derive_session_title,
+    is_session_archived,
+    matches_session_query,
+    session_title,
+)
 from ._observation import _bind_observation_context, _RuntimeObservationHub
 from ._ports import RuntimeStore, ToolExecutions
 from ._providers import model_catalog
@@ -170,8 +180,16 @@ class _ToolRuntimeHandle:
     async def summarize_session(self, *, session_id: str) -> SessionSummary:
         return await self._runtime.summarize_session(session_id=session_id)
 
-    async def list_session_summaries(self) -> tuple[SessionSummary, ...]:
-        return await self._runtime.list_session_summaries()
+    async def list_session_summaries(
+        self,
+        *,
+        include_archived: bool = True,
+        query: str | None = None,
+    ) -> tuple[SessionSummary, ...]:
+        return await self._runtime.list_session_summaries(
+            include_archived=include_archived,
+            query=query,
+        )
 
     def subscribe_runtime(self, callback: RuntimeSubscriber) -> Callable[[], None]:
         return self._runtime.subscribe_runtime(callback)
@@ -699,6 +717,103 @@ class Runtime:
             )
         return session
 
+    async def rename_session(
+        self,
+        *,
+        session_id: str,
+        title: str,
+        event_id: str | None = None,
+    ) -> Session:
+        """Durably set a Session's human-readable title without waking execution."""
+        nonblank(title, "session title")
+        return await self.update_session_metadata(
+            session_id,
+            {TITLE_METADATA_KEY: title.strip()},
+            event_id=event_id,
+        )
+
+    async def archive_session(
+        self,
+        *,
+        session_id: str,
+        event_id: str | None = None,
+    ) -> Session:
+        """Durably soft-archive a Session without deleting its history."""
+        existing = await self.inspect(session_id=session_id)
+        if event_id is None and is_session_archived(existing.metadata):
+            return existing
+        return await self.update_session_metadata(
+            session_id,
+            {
+                ARCHIVED_METADATA_KEY: True,
+                ARCHIVED_AT_METADATA_KEY: self.store.now().isoformat(),
+            },
+            event_id=event_id,
+        )
+
+    async def unarchive_session(
+        self,
+        *,
+        session_id: str,
+        event_id: str | None = None,
+    ) -> Session:
+        """Durably restore a soft-archived Session."""
+        existing = await self.inspect(session_id=session_id)
+        if event_id is None and not is_session_archived(existing.metadata):
+            return existing
+        return await self.update_session_metadata(
+            session_id,
+            {
+                ARCHIVED_METADATA_KEY: None,
+                ARCHIVED_AT_METADATA_KEY: None,
+            },
+            event_id=event_id,
+        )
+
+    @property
+    def has_title_generator(self) -> bool:
+        """Return whether any registered extension provides a ``title_generator`` hook."""
+        return any(extension.title_generator is not None for extension in self._extensions)
+
+    async def maybe_auto_title(
+        self,
+        *,
+        session_id: str,
+        event: UserInputEvent,
+    ) -> Session | None:
+        """Derive and persist an initial title on a Session's first user prompt."""
+        session = await self.inspect(session_id=session_id)
+        if session_title(session.metadata) is not None:
+            return None
+        user_inputs = [item for item in session.history if isinstance(item, UserInputEvent)]
+        if len(user_inputs) > 1 or (
+            len(user_inputs) == 1 and user_inputs[0].event_id != event.event_id
+        ):
+            return None
+        try:
+            composition = self._session_composition(session)
+        except SessionBindingError:
+            composition = self.composition
+        derived: str | None = None
+        for extension in composition.extensions:
+            if extension.title_generator is None:
+                continue
+            candidate = extension.title_generator(session, event)
+            if inspect.isawaitable(candidate):
+                candidate = await candidate
+            if isinstance(candidate, str) and candidate.strip():
+                derived = candidate.strip()
+                break
+        if derived is None:
+            derived = derive_session_title(event.content)
+        if derived is None:
+            return None
+        return await self.update_session_metadata(
+            session_id,
+            {TITLE_METADATA_KEY: derived},
+            event_id=f"auto-title:{event.event_id}",
+        )
+
     async def summarize_session(self, *, session_id: str) -> SessionSummary:
         """Summarize one persisted Session from a consistent snapshot."""
         snapshot = await self.store.read_snapshot(session_id=session_id)
@@ -706,12 +821,29 @@ class Runtime:
             raise SessionNotFoundError(f"Unknown Session: {session_id}")
         return self._build_summary(snapshot)
 
-    async def list_session_summaries(self) -> tuple[SessionSummary, ...]:
-        """Summarize all persisted Sessions in ascending ID order from one consistent read."""
+    async def list_session_summaries(
+        self,
+        *,
+        include_archived: bool = True,
+        query: str | None = None,
+    ) -> tuple[SessionSummary, ...]:
+        """Summarize persisted Sessions in ascending ID order from one consistent read."""
+        if type(include_archived) is not bool:
+            raise ValueError("include_archived must be a boolean")
+        if query is not None and not isinstance(query, str):
+            raise ValueError("query must be a string or None")
         snapshots = await self.store.read_snapshots()
-        return tuple(
-            self._build_summary(snapshot) for snapshot in snapshots.values() if snapshot.history
-        )
+        summaries: list[SessionSummary] = []
+        for snapshot in snapshots.values():
+            if not snapshot.history:
+                continue
+            summary = self._build_summary(snapshot)
+            if not include_archived and is_session_archived(summary.metadata):
+                continue
+            if query is not None and not matches_session_query(summary, query):
+                continue
+            summaries.append(summary)
+        return tuple(summaries)
 
     async def inspect(self, *, session_id: str) -> Session:
         history = await self.store.read_history(session_id=session_id)

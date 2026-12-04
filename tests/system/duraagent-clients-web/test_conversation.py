@@ -237,13 +237,16 @@ async def test_one_click_new_session_and_custom_title_options(make_runtime, serv
         await composer.fill("Kick off with high reasoning")
         await composer.press("Enter")
         await expect(page.locator("#input-panel")).to_have_attribute("data-mode", "conversation")
-        await expect(page.locator("#selected")).to_have_text(UUID_V4_RE)
+        await expect(page.locator("#selected")).to_have_attribute("data-session-id", UUID_V4_RE)
+        await expect(page.locator("#selected")).to_have_text("Kick off with high reasoning")
         await expect(page.locator("#conversation")).to_contain_text("Started!")
         await expect(debug_toggle).to_be_visible()
         await debug_toggle.click()
         inspector = page.get_by_role("complementary", name="Protocol inspector")
         await expect(inspector).to_be_visible()
-        created_id = (await page.locator("#selected").text_content() or "").strip()
+        created_id = (
+            await page.locator("#selected").get_attribute("data-session-id") or ""
+        ).strip()
         started = await runtime.restore(session_id=created_id)
         assert started.config.model.reasoning_effort == "high"
         assert started.config.model.context_window_tokens == 200_000

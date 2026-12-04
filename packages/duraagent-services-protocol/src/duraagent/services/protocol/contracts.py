@@ -66,6 +66,24 @@ class UpdateSessionMetadataInput(SessionInput):
     event_id: NotRequired[str | None]
 
 
+class ListSessionsInput(TypedDict, total=False):
+    include_archived: bool
+    query: str | None
+
+
+class RenameSessionInput(SessionInput):
+    title: str
+    event_id: NotRequired[str | None]
+
+
+class ArchiveSessionInput(SessionInput):
+    event_id: NotRequired[str | None]
+
+
+class UnarchiveSessionInput(SessionInput):
+    event_id: NotRequired[str | None]
+
+
 class SendMessageInput(SessionInput):
     content: str
     input_id: NotRequired[str | None]

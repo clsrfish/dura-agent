@@ -36,6 +36,17 @@ from ._contracts import (
     parse_model_selector,
 )
 from ._ephemeral import emit_ephemeral, has_ephemeral_subscribers
+from ._lifecycle import (
+    ARCHIVED_AT_METADATA_KEY,
+    ARCHIVED_METADATA_KEY,
+    DEFAULT_AUTO_TITLE_MAX_LENGTH,
+    TITLE_METADATA_KEY,
+    derive_session_title,
+    is_session_archived,
+    matches_session_query,
+    session_archived_at,
+    session_title,
+)
 from ._model_input import (
     ConversationEvent,
     ModelInput,
@@ -51,6 +62,10 @@ from ._runtime import (
 )
 
 __all__ = [
+    "ARCHIVED_AT_METADATA_KEY",
+    "ARCHIVED_METADATA_KEY",
+    "DEFAULT_AUTO_TITLE_MAX_LENGTH",
+    "TITLE_METADATA_KEY",
     "Await",
     "CancellationResult",
     "Continue",
@@ -92,8 +107,13 @@ __all__ = [
     "create_runtime_for_profile",
     "current_observation_context",
     "current_runtime_handle",
+    "derive_session_title",
     "emit_ephemeral",
     "has_ephemeral_subscribers",
+    "is_session_archived",
+    "matches_session_query",
     "parse_model_selector",
     "prepare_model_input",
+    "session_archived_at",
+    "session_title",
 ]

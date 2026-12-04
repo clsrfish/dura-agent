@@ -53,7 +53,12 @@ class Connection(Protocol):
 
     async def models(self) -> list[ModelResource]: ...
 
-    async def sessions(self) -> list[SessionSummary]: ...
+    async def sessions(
+        self,
+        *,
+        include_archived: bool = False,
+        query: str | None = None,
+    ) -> list[SessionSummary]: ...
 
     async def create(
         self,
@@ -68,6 +73,28 @@ class Connection(Protocol):
         *,
         session_id: str,
         metadata: dict[str, Json],
+        event_id: str | None = None,
+    ) -> SessionSummary: ...
+
+    async def rename(
+        self,
+        *,
+        session_id: str,
+        title: str,
+        event_id: str | None = None,
+    ) -> SessionSummary: ...
+
+    async def archive(
+        self,
+        *,
+        session_id: str,
+        event_id: str | None = None,
+    ) -> SessionSummary: ...
+
+    async def unarchive(
+        self,
+        *,
+        session_id: str,
         event_id: str | None = None,
     ) -> SessionSummary: ...
 
@@ -231,10 +258,21 @@ class HttpConnection:
             await self._request("GET", self._api_url + "/models", schema=MODELS_SCHEMA),
         )
 
-    async def sessions(self) -> list[SessionSummary]:
+    async def sessions(
+        self,
+        *,
+        include_archived: bool = False,
+        query: str | None = None,
+    ) -> list[SessionSummary]:
+        params: dict[str, str] = {}
+        if include_archived:
+            params["include_archived"] = "true"
+        if query is not None and query.strip():
+            params["query"] = query
+        url = self._root if not params else f"{self._root}?{urlencode(params)}"
         result = cast(
             list[SessionSummary],
-            await self._request("GET", self._root, schema=SESSIONS_SCHEMA),
+            await self._request("GET", url, schema=SESSIONS_SCHEMA),
         )
         if len({item["session_id"] for item in result}) != len(result):
             raise ValidationError("Session directory contains duplicate session_id entries")
@@ -388,6 +426,60 @@ class HttpConnection:
             await self._request(
                 "PATCH",
                 self.session_url(session_id) + "/metadata",
+                body=body,
+                schema=SESSION_SUMMARY_SCHEMA,
+            ),
+        )
+
+    async def rename(
+        self,
+        *,
+        session_id: str,
+        title: str,
+        event_id: str | None = None,
+    ) -> SessionSummary:
+        body: dict[str, Json] = {"title": title}
+        if event_id is not None:
+            body["event_id"] = event_id
+        return cast(
+            SessionSummary,
+            await self._request(
+                "PATCH",
+                self.session_url(session_id) + "/title",
+                body=body,
+                schema=SESSION_SUMMARY_SCHEMA,
+            ),
+        )
+
+    async def archive(
+        self,
+        *,
+        session_id: str,
+        event_id: str | None = None,
+    ) -> SessionSummary:
+        body: dict[str, Json] = {} if event_id is None else {"event_id": event_id}
+        return cast(
+            SessionSummary,
+            await self._request(
+                "POST",
+                self.session_url(session_id) + "/archive",
+                body=body,
+                schema=SESSION_SUMMARY_SCHEMA,
+            ),
+        )
+
+    async def unarchive(
+        self,
+        *,
+        session_id: str,
+        event_id: str | None = None,
+    ) -> SessionSummary:
+        body: dict[str, Json] = {} if event_id is None else {"event_id": event_id}
+        return cast(
+            SessionSummary,
+            await self._request(
+                "POST",
+                self.session_url(session_id) + "/unarchive",
                 body=body,
                 schema=SESSION_SUMMARY_SCHEMA,
             ),

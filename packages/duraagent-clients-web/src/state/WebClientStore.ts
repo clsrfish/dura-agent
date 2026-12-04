@@ -13,10 +13,13 @@ import {
   sendWriteRequest,
 } from "../api/client";
 import {
+  deriveSessionTitle,
   getDescendantBackgroundSessionIds,
   getSessionTitle,
   getSubagentMeta,
+  isArchivedSession,
   isBackgroundSession,
+  matchesSessionQuery,
 } from "./sessionTree";
 import type {
   CreationDraftState,
@@ -102,6 +105,9 @@ export interface WebClientViewState {
   canStopStream: boolean;
   sessions: SessionSummary[];
   sessionsPlaceholder: string;
+  searchQuery: string;
+  includeArchived: boolean;
+  lifecyclePendingIds: string[];
   sessionId: string | null;
   selectedLabel: string;
   emptyMessage: string;
@@ -150,6 +156,12 @@ export class WebClientStore {
 
   private sessions: SessionSummary[] = [];
   private sessionsPlaceholder = "Select a Session";
+  private searchQuery = "";
+  private includeArchived = false;
+  private lifecyclePending = new Set<string>();
+  private searchTimer: ReturnType<typeof setTimeout> | null = null;
+  private sessionsFilterController: AbortController | null = null;
+  private sessionsFilterGeneration = 0;
 
   private statusState: StatusState = "disconnected";
   private statusMessage = "Disconnected. Enter a Service token.";
@@ -166,6 +178,7 @@ export class WebClientStore {
   private creations = new Map<string, CreationDraftState>();
   private createValidationErrors = new Map<string, string>();
   private pendingFirstMessages = new WeakMap<WriteAttempt, string>();
+  private pendingAutoTitles = new Map<string, string>();
   private inputs = new Map<string, InputDraftState>();
   private inquiries = new Map<string, InquiryGroupState>();
   private ephemeral = new Map<string, EphemeralDisplayEntry>();
@@ -209,6 +222,9 @@ export class WebClientStore {
       canStopStream: Boolean(this.subscription || this.reconnectTimer),
       sessions: [...this.sessions],
       sessionsPlaceholder: this.sessionsPlaceholder,
+      searchQuery: this.searchQuery,
+      includeArchived: this.includeArchived,
+      lifecyclePendingIds: Array.from(this.lifecyclePending),
       sessionId: this.sessionId,
       selectedLabel: this.selectedLabel,
       emptyMessage: this.emptyMessage,
@@ -567,12 +583,17 @@ export class WebClientStore {
           const summary = frame.item.summary;
           const idx = this.sessions.findIndex((s) => s.session_id === summary.session_id);
           const previous = idx >= 0 ? this.sessions[idx] : undefined;
-          if (idx >= 0) {
-            const next = [...this.sessions];
-            next[idx] = summary;
-            this.sessions = next;
-          } else {
-            this.sessions = [...this.sessions, summary];
+          const visible = this.isSessionVisibleInList(summary);
+          if (visible) {
+            if (idx >= 0) {
+              const next = [...this.sessions];
+              next[idx] = summary;
+              this.sessions = next;
+            } else {
+              this.sessions = [...this.sessions, summary];
+            }
+          } else if (idx >= 0) {
+            this.sessions = this.sessions.filter((s) => s.session_id !== summary.session_id);
           }
           if (
             this.snapshot &&
@@ -720,6 +741,17 @@ export class WebClientStore {
     this.observation = null;
     this.sessions = [];
     this.sessionsPlaceholder = "Select a Session";
+    if (this.searchTimer !== null) {
+      clearTimeout(this.searchTimer);
+      this.searchTimer = null;
+    }
+    this.sessionsFilterGeneration += 1;
+    this.sessionsFilterController?.abort();
+    this.sessionsFilterController = null;
+    this.searchQuery = "";
+    this.includeArchived = false;
+    this.lifecyclePending.clear();
+    this.pendingAutoTitles.clear();
     this.clearBubbledInquiries();
     this.clearContent("Connect to browse saved work.");
     this.setStatus(state, message);
@@ -1269,8 +1301,31 @@ export class WebClientStore {
       }
       this.emit();
       if (firstMessage) {
+        if (!getSessionTitle(createdResource?.metadata)) {
+          const derived = deriveSessionTitle(firstMessage);
+          if (derived) {
+            this.pendingAutoTitles.set(createdId, derived);
+          }
+        }
         this.inputState(createdId).draft = firstMessage;
         this.submitNewInput("send");
+      }
+    }
+    if (operation === "send" && parameters.session) {
+      const pendingTitle = this.pendingAutoTitles.get(parameters.session);
+      if (pendingTitle) {
+        this.pendingAutoTitles.delete(parameters.session);
+        const currentSummary = this.sessions.find((s) => s.session_id === parameters.session);
+        const alreadyTitled = Boolean(
+          getSessionTitle(
+            this.snapshot?.session_id === parameters.session
+              ? this.snapshot.metadata
+              : currentSummary?.metadata,
+          ),
+        );
+        if (!alreadyTitled) {
+          await this.renameSession(parameters.session, pendingTitle);
+        }
       }
     }
     await this.run((req) => this.loadRuntime(req), {
@@ -1363,19 +1418,190 @@ export class WebClientStore {
     this.emit();
   }
 
+  private isSessionVisibleInList(summary: SessionSummary): boolean {
+    if (!this.includeArchived && isArchivedSession(summary)) {
+      return false;
+    }
+    if (this.searchQuery.trim() && !matchesSessionQuery(summary, this.searchQuery)) {
+      return false;
+    }
+    return true;
+  }
+
+  private sessionQueryParams(): Record<string, string> {
+    const params: Record<string, string> = {};
+    if (this.includeArchived) {
+      params.include_archived = "true";
+    }
+    if (this.searchQuery.trim()) {
+      params.query = this.searchQuery.trim();
+    }
+    return params;
+  }
+
+  setSearchQuery(query: string): void {
+    if (!this.connected) return;
+    if (this.searchQuery === query) return;
+    this.searchQuery = query;
+    this.emit();
+    if (this.searchTimer !== null) {
+      clearTimeout(this.searchTimer);
+    }
+    this.searchTimer = setTimeout(() => {
+      this.searchTimer = null;
+      void this.reloadSessionsList();
+    }, 120);
+  }
+
+  setIncludeArchived(include: boolean): void {
+    if (!this.connected) return;
+    if (this.includeArchived === include) return;
+    this.includeArchived = include;
+    this.emit();
+    if (this.searchTimer !== null) {
+      clearTimeout(this.searchTimer);
+      this.searchTimer = null;
+    }
+    void this.reloadSessionsList();
+  }
+
+  private async reloadSessionsList(): Promise<void> {
+    if (!this.connected) return;
+    this.sessionsFilterGeneration += 1;
+    const gen = this.sessionsFilterGeneration;
+    const connectionId = this.connectionId;
+    this.sessionsFilterController?.abort();
+    const controller = new AbortController();
+    this.sessionsFilterController = controller;
+    try {
+      const values = await readResource(
+        this.serviceUrl,
+        "sessions",
+        this.sessionQueryParams(),
+        this.token,
+        validateSessions,
+        controller.signal,
+      );
+      if (
+        !this.connected ||
+        this.connectionId !== connectionId ||
+        gen !== this.sessionsFilterGeneration
+      ) {
+        return;
+      }
+      this.sessions = values;
+      this.syncBubbledInquiries();
+      this.emit();
+    } catch (error) {
+      if (
+        !this.connected ||
+        this.connectionId !== connectionId ||
+        gen !== this.sessionsFilterGeneration ||
+        (error instanceof DOMException && error.name === "AbortError")
+      ) {
+        return;
+      }
+      if (error instanceof ReadError && error.state === "unauthorized") {
+        this.disconnect(error.message, "unauthorized");
+      }
+    } finally {
+      if (this.sessionsFilterController === controller) {
+        this.sessionsFilterController = null;
+      }
+    }
+  }
+
+  async renameSession(sessionId: string, title: string): Promise<boolean> {
+    const trimmed = title.trim();
+    if (!trimmed) return false;
+    return this.mutateSessionLifecycle(
+      sessionId,
+      "rename",
+      JSON.stringify({ title: trimmed }),
+    );
+  }
+
+  async archiveSession(sessionId: string): Promise<boolean> {
+    return this.mutateSessionLifecycle(sessionId, "archive", JSON.stringify({}));
+  }
+
+  async unarchiveSession(sessionId: string): Promise<boolean> {
+    return this.mutateSessionLifecycle(sessionId, "unarchive", JSON.stringify({}));
+  }
+
+  private async mutateSessionLifecycle(
+    sessionId: string,
+    operation: "rename" | "archive" | "unarchive",
+    body: string,
+  ): Promise<boolean> {
+    if (!this.connected || this.lifecyclePending.has(sessionId)) return false;
+    const serviceUrl = this.serviceUrl;
+    const token = this.token;
+    const connectionId = this.connectionId;
+    this.lifecyclePending.add(sessionId);
+    this.emit();
+
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), 20000);
+    const descriptor = makeWriteDescriptor(operation, { session: sessionId }, body);
+    try {
+      const response = await sendWriteRequest(serviceUrl, descriptor, token, controller.signal);
+      const value: unknown = await response.json().catch(() => null);
+      if (this.connectionId !== connectionId || !this.connected) return false;
+      if (response.status === 401) {
+        this.disconnect("Unauthorized: check your service token.", "unauthorized");
+        return false;
+      }
+      if (!response.ok || !isObject(value) || value.session_id !== sessionId) {
+        return false;
+      }
+      const summary = value as unknown as SessionSummary;
+      if (this.snapshot && this.snapshot.session_id === sessionId && summary.metadata) {
+        this.snapshot = { ...this.snapshot, metadata: summary.metadata };
+        this.snapshotText = JSON.stringify(this.snapshot, null, 2);
+      }
+      const idx = this.sessions.findIndex((item) => item.session_id === sessionId);
+      if (this.isSessionVisibleInList(summary)) {
+        if (idx >= 0) {
+          const next = [...this.sessions];
+          next[idx] = summary;
+          this.sessions = next;
+        } else {
+          this.sessions = [summary, ...this.sessions];
+        }
+      } else if (idx >= 0) {
+        this.sessions = this.sessions.filter((item) => item.session_id !== sessionId);
+      }
+      this.syncBubbledInquiries();
+      this.emit();
+      return true;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(deadline);
+      this.lifecyclePending.delete(sessionId);
+      this.emit();
+    }
+  }
+
   private async loadSessions(request: ReadRequest): Promise<void> {
     if (!this.connected) return;
     const values = await readResource(
       this.serviceUrl,
       "sessions",
-      {},
+      this.sessionQueryParams(),
       this.token,
       validateSessions,
       request.signal,
     );
     if (request.generation !== this.generation) return;
     const ids = values.map((item) => item.session_id);
-    if (this.sessionId !== null && !ids.includes(this.sessionId)) {
+    if (
+      this.sessionId !== null &&
+      !ids.includes(this.sessionId) &&
+      !this.searchQuery.trim() &&
+      !this.includeArchived
+    ) {
       this.sessionId = null;
       this.observation = null;
     }

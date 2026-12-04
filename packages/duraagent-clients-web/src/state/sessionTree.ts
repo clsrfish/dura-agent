@@ -23,6 +23,42 @@ export function getSessionTitle(metadata?: JsonObject): string | null {
   return isString(raw) && raw.trim().length > 0 ? raw.trim() : null;
 }
 
+const DEFAULT_AUTO_TITLE_MAX_LENGTH = 60;
+
+export function deriveSessionTitle(
+  prompt: string,
+  maxLength = DEFAULT_AUTO_TITLE_MAX_LENGTH,
+): string | null {
+  const collapsed = prompt.trim().replace(/\s+/g, " ");
+  if (!collapsed) return null;
+  const cleaned = collapsed.replace(/^[#>*\-•\s]+/, "").trim() || collapsed;
+  if (cleaned.length <= maxLength) return cleaned;
+  const budget = maxLength - 1;
+  const cut = cleaned.slice(0, budget);
+  const lastSpace = cut.lastIndexOf(" ");
+  const truncated =
+    lastSpace >= Math.floor(budget / 2) ? cut.slice(0, lastSpace).trimEnd() : cut.trimEnd();
+  return `${truncated}…`;
+}
+
+export function isSessionArchived(metadata?: JsonObject): boolean {
+  if (!metadata) return false;
+  if (typeof metadata.archived === "boolean") return metadata.archived;
+  return isString(metadata.archived_at) && metadata.archived_at.trim().length > 0;
+}
+
+export function isArchivedSession(session: SessionSummary): boolean {
+  return isSessionArchived(session.metadata);
+}
+
+export function matchesSessionQuery(session: SessionSummary, query: string): boolean {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  if (session.session_id.toLowerCase().includes(needle)) return true;
+  const title = getSessionTitle(session.metadata);
+  return title !== null && title.toLowerCase().includes(needle);
+}
+
 function getSessionMode(metadata?: JsonObject): SessionMode | null {
   if (!metadata) return null;
   if (metadata.mode === "foreground") return "foreground";
@@ -214,7 +250,9 @@ export interface SidebarSessionGroups {
  * - `background`: only orphan background trees with no foreground ancestor
  */
 export function groupSidebarSessions(sessions: readonly SessionSummary[]): SidebarSessionGroups {
-  const attention = sessions.filter((item) => item.needs_attention === true);
+  const attention = sessions.filter(
+    (item) => !isArchivedSession(item) && item.needs_attention === true,
+  );
   const fullTree = buildSessionTree(sessions);
 
   const foreground: SessionTreeNode[] = [];

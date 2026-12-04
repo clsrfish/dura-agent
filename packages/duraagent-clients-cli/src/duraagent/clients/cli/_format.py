@@ -51,6 +51,14 @@ def session_title(metadata: Mapping[str, Json]) -> str | None:
     return None
 
 
+def session_archived(metadata: Mapping[str, Json]) -> bool:
+    raw = metadata.get("archived")
+    if isinstance(raw, bool):
+        return raw
+    archived_at = metadata.get("archived_at")
+    return isinstance(archived_at, str) and bool(archived_at.strip())
+
+
 def session_mode(metadata: Mapping[str, Json]) -> SessionMode | None:
     raw = metadata.get("mode")
     if raw == "foreground":
@@ -102,6 +110,8 @@ def format_session_summary(summary: SessionSummary) -> str:
     ]
     if summary["last_wake_source"]:
         parts.append(f"wake={summary['last_wake_source']}")
+    if session_archived(metadata):
+        parts.append("archived=yes")
     link = subagent_meta(metadata)
     if link is not None:
         parts.append(f"parent={link.parent_session_id}")

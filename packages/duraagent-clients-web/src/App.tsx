@@ -92,6 +92,11 @@ export function App() {
             onNewSession={handleNewSession}
             onSelectSession={handleOpenSession}
             onSelectAttentionSession={handleOpenAttentionSession}
+            onSearchChange={(query) => store.setSearchQuery(query)}
+            onToggleArchived={(include) => store.setIncludeArchived(include)}
+            onRenameSession={(sessionId, title) => store.renameSession(sessionId, title)}
+            onArchiveSession={(sessionId) => store.archiveSession(sessionId)}
+            onUnarchiveSession={(sessionId) => store.unarchiveSession(sessionId)}
             onCloseMobile={() => {
               if (window.innerWidth <= 900) setSidebarOpen(false);
             }}

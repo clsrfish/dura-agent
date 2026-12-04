@@ -13,6 +13,7 @@ from duraagent.harness.domain import (
     ModelToolCall,
     SessionChoices,
     SessionMetadataUpdatedEvent,
+    UserInputEvent,
 )
 from duraagent.harness.extensions.api import (
     BoundTool,
@@ -426,3 +427,72 @@ async def test_session_summary_wake_source_and_attention_attribution(make_runtim
         assert exact_done.needs_attention is False
     finally:
         await runtime.close()
+
+
+@pytest.mark.requirement("SES-007", "RUN-015")
+async def test_session_lifecycle_rename_archive_search_and_auto_title_hook(make_runtime):
+    """Given Runtime lifecycle methods and title_generator hook, persist and filter cleanly."""
+
+    async def custom_title(_session, event: UserInputEvent) -> str | None:
+        return f"Hook: {event.content[:16]}"
+
+    title_ext = Extension(
+        id="test.title_gen",
+        version="1",
+        title_generator=custom_title,
+        bind_to_session=False,
+    )
+    provider = MockModelProvider([])
+    runtime, store = await make_runtime(provider, extensions=(title_ext,))
+
+    await runtime.create_session(session_id="alpha")
+    await runtime.create_session(session_id="beta", metadata={"title": "Manual Title"})
+
+    # Auto-title invokes extension hook on untitled session and skips already-titled sessions
+    alpha_admission = await runtime.submit_message(
+        session_id="alpha", content="Investigate billing lag"
+    )
+    assert isinstance(alpha_admission.item, UserInputEvent)
+    await runtime.maybe_auto_title(session_id="alpha", event=alpha_admission.item)
+    assert (await runtime.inspect(session_id="alpha")).metadata["title"] == "Hook: Investigate bill"
+
+    beta_admission = await runtime.submit_message(session_id="beta", content="Should not overwrite")
+    assert isinstance(beta_admission.item, UserInputEvent)
+    await runtime.maybe_auto_title(session_id="beta", event=beta_admission.item)
+    assert (await runtime.inspect(session_id="beta")).metadata["title"] == "Manual Title"
+
+    # Explicit rename updates metadata without losing history
+    renamed = await runtime.rename_session(session_id="alpha", title="Billing Investigation")
+    assert renamed.metadata["title"] == "Billing Investigation"
+
+    # Archive excludes from include_archived=False while remaining durably stored
+    archived = await runtime.archive_session(session_id="alpha")
+    assert archived.metadata["archived"] is True
+    assert isinstance(archived.metadata["archived_at"], str)
+
+    active_only = await runtime.list_session_summaries(include_archived=False)
+    assert [s.session_id for s in active_only] == ["beta"]
+
+    with_archived = await runtime.list_session_summaries(include_archived=True)
+    assert [s.session_id for s in with_archived] == ["alpha", "beta"]
+
+    # Query filters by title and session ID
+    by_title = await runtime.list_session_summaries(include_archived=True, query="billing")
+    assert [s.session_id for s in by_title] == ["alpha"]
+    by_id = await runtime.list_session_summaries(include_archived=False, query="BET")
+    assert [s.session_id for s in by_id] == ["beta"]
+
+    # Unarchive restores to active list and persists across Runtime restart
+    restored_session = await runtime.unarchive_session(session_id="alpha")
+    assert "archived" not in restored_session.metadata
+    assert "archived_at" not in restored_session.metadata
+
+    restarted = create_runtime(
+        store=store,
+        tool_executions=store,
+        extensions=(provider.extension(),),
+    )
+    after_restart = await restarted.list_session_summaries(include_archived=False)
+    assert [s.session_id for s in after_restart] == ["alpha", "beta"]
+    assert after_restart[0].metadata["title"] == "Billing Investigation"
+

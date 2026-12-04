@@ -427,7 +427,9 @@ async def test_browser_selects_a_contributed_provider_and_executes_its_session_c
         await page.get_by_role("button", name="Send message", exact=True).click()
         await expect(page.locator("#input-panel")).to_have_attribute("data-mode", "conversation")
         await expect(page.locator("#history")).to_contain_text("schema")
-        created_id = (await page.locator("#selected").text_content() or "").strip()
+        created_id = (
+            await page.locator("#selected").get_attribute("data-session-id") or ""
+        ).strip()
         saved = await runtime.restore(session_id=created_id)
         assert answer(saved) == {
             "provider_id": "personal",
@@ -506,7 +508,9 @@ async def test_browser_configuration_inherits_globals_and_exposes_minimal_contro
         await page.get_by_label("User message", exact=True).fill("inherit defaults")
         await page.get_by_role("button", name="Send message", exact=True).click()
         await expect(page.locator("#input-panel")).to_have_attribute("data-mode", "conversation")
-        inherited_id = (await page.locator("#selected").text_content() or "").strip()
+        inherited_id = (
+            await page.locator("#selected").get_attribute("data-session-id") or ""
+        ).strip()
         assert requests[-1].post_data_json == {
             "session_id": inherited_id,
             "model": MODEL.name,
@@ -527,7 +531,9 @@ async def test_browser_configuration_inherits_globals_and_exposes_minimal_contro
         await page.get_by_label("User message", exact=True).fill("override capabilities")
         await page.get_by_role("button", name="Send message", exact=True).click()
         await expect(page.locator("#input-panel")).to_have_attribute("data-mode", "conversation")
-        overridden_id = (await page.locator("#selected").text_content() or "").strip()
+        overridden_id = (
+            await page.locator("#selected").get_attribute("data-session-id") or ""
+        ).strip()
         explicit = await runtime.restore(session_id=overridden_id)
         assert explicit.config.system_prompt == "global prompt"
         assert explicit.config.model.reasoning_effort == "low"
@@ -582,7 +588,7 @@ async def test_browser_creates_with_advertised_model_and_sends_without_double_ad
         await page.get_by_label("User message", exact=True).fill("Kickoff")
         await page.get_by_role("button", name="Send message", exact=True).click()
         await expect(page.locator("#input-panel")).to_have_attribute("data-mode", "conversation")
-        identity = (await page.locator("#selected").text_content() or "").strip()
+        identity = (await page.locator("#selected").get_attribute("data-session-id") or "").strip()
         await wait_for_event(runtime, identity, "ModelResultEvent")
         snapshot = await runtime.restore(session_id=identity)
         assert snapshot.config.model.name == MODEL.name
@@ -597,7 +603,7 @@ async def test_browser_creates_with_advertised_model_and_sends_without_double_ad
             await expect(page.locator("#send")).to_be_disabled()
             await expect(page.locator("#resume")).to_have_count(0)
             await refresh(page)
-            await expect(page.locator("#selected")).to_have_text(identity)
+            await expect(page.locator("#selected")).to_have_attribute("data-session-id", identity)
             assert len(writes) == 1
         finally:
             release.set()
@@ -1352,15 +1358,15 @@ async def test_write_success_during_directory_refresh_restores_all_selectors(
         selected = (
             "saved"
             if operation == "send"
-            else (await page.locator("#selected").text_content() or "").strip()
+            else (await page.locator("#selected").get_attribute("data-session-id") or "").strip()
         )
-        await expect(page.locator("#selected")).to_have_text(selected)
+        await expect(page.locator("#selected")).to_have_attribute("data-session-id", selected)
         await expect(page.locator("#status")).to_have_attribute("data-state", "ready")
         await screenshot(page, f"r2-refresh-race-{operation}.png")
         await select_session(page, "other")
         await expect(page.locator("#selected")).to_have_text("other")
         await select_session(page, selected)
-        await expect(page.locator("#selected")).to_have_text(selected)
+        await expect(page.locator("#selected")).to_have_attribute("data-session-id", selected)
 
 
 @pytest.mark.requirement("WEB-006", "WEB-005")

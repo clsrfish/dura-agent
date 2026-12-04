@@ -49,6 +49,7 @@ type ModelInputProjector = Callable[[Session, ModelCallRequestEvent, ModelInput]
 type RetryPolicy = Callable[[Session, str, Exception, datetime], RetryDecision | None]
 type LifecycleHook = Callable[[], Awaitable[None]]
 type ToolProvider = Callable[[], Sequence[BoundTool]]
+type TitleGenerator = Callable[[Session, Event], Awaitable[str | None] | str | None]
 
 
 def _freeze_json(value: object) -> object:
@@ -108,7 +109,12 @@ class ToolRuntimeHandle(Protocol):
 
     async def summarize_session(self, *, session_id: str) -> SessionSummary: ...
 
-    async def list_session_summaries(self) -> tuple[SessionSummary, ...]: ...
+    async def list_session_summaries(
+        self,
+        *,
+        include_archived: bool = True,
+        query: str | None = None,
+    ) -> tuple[SessionSummary, ...]: ...
 
     def subscribe_runtime(self, callback: RuntimeSubscriber) -> Callable[[], None]: ...
 
@@ -246,6 +252,7 @@ class Extension:
     tool_call: CallContributions = field(default_factory=CallContributions)
     run: tuple[Wrapper, ...] = ()
     event_commit: tuple[Wrapper, ...] = ()
+    title_generator: TitleGenerator | None = None
     start: LifecycleHook | None = None
     stop: LifecycleHook | None = None
     bind_to_session: bool = True
@@ -268,6 +275,8 @@ class Extension:
             raise TypeError("Model input projectors must be callable")
         if any(not callable(wrapper) for wrapper in (*self.run, *self.event_commit)):
             raise TypeError("Run and event wrappers must be callable")
+        if self.title_generator is not None and not callable(self.title_generator):
+            raise TypeError("Title generator hook must be callable")
         if self.start is not None and not callable(self.start):
             raise TypeError("Extension lifecycle hooks must be callable")
         if self.stop is not None and not callable(self.stop):
@@ -289,6 +298,7 @@ class Extension:
             or self.tool_call.retry_policies
             or self.run
             or self.event_commit
+            or self.title_generator is not None
             or self.start is not None
             or self.stop is not None
         ):

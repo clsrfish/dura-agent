@@ -93,6 +93,9 @@ _REQUEST_SCHEMAS = {
         {"metadata": {"type": "object"}, "event_id": _NULLABLE_TEXT},
         ["metadata"],
     ),
+    "rename": _object({"title": _TEXT, "event_id": _NULLABLE_TEXT}, ["title"]),
+    "archive": _object({"event_id": _NULLABLE_TEXT}, []),
+    "unarchive": _object({"event_id": _NULLABLE_TEXT}, []),
     "send": _object({"content": _TEXT, "input_id": _NULLABLE_TEXT}, ["content"]),
     "resume": _object({"input_id": _NULLABLE_TEXT}, []),
     "cancel": _object({"reason": _NULLABLE_TEXT}, []),
@@ -135,6 +138,7 @@ _REQUEST_SCHEMAS = {
 }
 
 _QUERY_KEYS: dict[str, frozenset[str]] = {
+    "sessions": frozenset({"include_archived", "query"}),
     "list_triggers": frozenset({"namespace", "session_id", "kind", "status"}),
     "get_trigger": frozenset({"namespace"}),
     "delete_trigger": frozenset({"namespace"}),
@@ -161,6 +165,9 @@ class Endpoints:
             web.post(PREFIX, self.operate, name="create"),
             web.get(PREFIX + "/{session_id}", self.operate, name="status"),
             web.patch(PREFIX + "/{session_id}/metadata", self.operate, name="update_metadata"),
+            web.patch(PREFIX + "/{session_id}/title", self.operate, name="rename"),
+            web.post(PREFIX + "/{session_id}/archive", self.operate, name="archive"),
+            web.post(PREFIX + "/{session_id}/unarchive", self.operate, name="unarchive"),
             web.get(PREFIX + "/{session_id}/history", self.operate, name="history"),
             web.post(PREFIX + "/{session_id}/messages", self.operate, name="send"),
             web.post(PREFIX + "/{session_id}/continuations", self.operate, name="resume"),

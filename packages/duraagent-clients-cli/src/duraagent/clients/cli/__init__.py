@@ -127,6 +127,17 @@ def parser() -> argparse.ArgumentParser:
         help="Filter to Sessions requiring attention",
     )
     session_list.add_argument(
+        "--include-archived",
+        action="store_true",
+        help="Include soft-archived Sessions in results",
+    )
+    session_list.add_argument(
+        "-q",
+        "--query",
+        default=None,
+        help="Filter Sessions by title or Session ID substring",
+    )
+    session_list.add_argument(
         "--json",
         action="store_true",
         dest="json_output",
@@ -202,6 +213,58 @@ def parser() -> argparse.ArgumentParser:
         default=None,
         type=_nonblank("Event ID"),
         help="Stable identity for idempotent metadata update",
+    )
+
+    session_rename = session_actions.add_parser(
+        "rename", help="Rename a Session by setting metadata.title"
+    )
+    session_rename.add_argument("session")
+    session_rename.add_argument("title", type=_nonblank("Title"))
+    session_rename.add_argument(
+        "--event-id",
+        default=None,
+        type=_nonblank("Event ID"),
+        help="Stable identity for idempotent rename",
+    )
+    session_rename.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Emit structured JSON instead of plain text",
+    )
+
+    session_archive = session_actions.add_parser(
+        "archive", help="Soft-archive a Session without deleting its history"
+    )
+    session_archive.add_argument("session")
+    session_archive.add_argument(
+        "--event-id",
+        default=None,
+        type=_nonblank("Event ID"),
+        help="Stable identity for idempotent archive",
+    )
+    session_archive.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Emit structured JSON instead of plain text",
+    )
+
+    session_unarchive = session_actions.add_parser(
+        "unarchive", help="Restore a soft-archived Session"
+    )
+    session_unarchive.add_argument("session")
+    session_unarchive.add_argument(
+        "--event-id",
+        default=None,
+        type=_nonblank("Event ID"),
+        help="Stable identity for idempotent unarchive",
+    )
+    session_unarchive.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Emit structured JSON instead of plain text",
     )
 
     session_status = session_actions.add_parser(
@@ -403,8 +466,17 @@ async def execute(args: argparse.Namespace, connection: Connection) -> int:
 
     if resource == "session":
         if action == "list":
+            include_archived = bool(getattr(args, "include_archived", False))
+            query = getattr(args, "query", None)
+            if include_archived or (isinstance(query, str) and query.strip()):
+                raw_sessions = await connection.sessions(
+                    include_archived=include_archived,
+                    query=query,
+                )
+            else:
+                raw_sessions = await connection.sessions()
             summaries = filter_sessions(
-                await connection.sessions(),
+                raw_sessions,
                 mode=getattr(args, "mode", None),
                 attention_only=bool(getattr(args, "attention", False)),
             )
@@ -457,6 +529,40 @@ async def execute(args: argparse.Namespace, connection: Connection) -> int:
                 event_id=args.event_id,
             )
             _print(report)
+            return 0
+
+        if action == "rename":
+            report = await connection.rename(
+                session_id=args.session,
+                title=args.title,
+                event_id=args.event_id,
+            )
+            if getattr(args, "json_output", False):
+                _print(report)
+            else:
+                print(format_session_summary(report))
+            return 0
+
+        if action == "archive":
+            report = await connection.archive(
+                session_id=args.session,
+                event_id=args.event_id,
+            )
+            if getattr(args, "json_output", False):
+                _print(report)
+            else:
+                print(format_session_summary(report))
+            return 0
+
+        if action == "unarchive":
+            report = await connection.unarchive(
+                session_id=args.session,
+                event_id=args.event_id,
+            )
+            if getattr(args, "json_output", False):
+                _print(report)
+            else:
+                print(format_session_summary(report))
             return 0
 
         if action == "status":

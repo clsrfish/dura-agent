@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import threading
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping
@@ -59,7 +60,20 @@ from duraagent.services.protocol.contracts import (
 
 from .triggers import TriggerManager
 
+logger = logging.getLogger(__name__)
 _RUNTIME_OBSERVATION_BUFFER_MAX = 256
+
+
+def _parse_bool_flag(value: bool | str, *, name: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"true", "1"}:
+            return True
+        if normalized in {"false", "0"}:
+            return False
+    raise ValueError(f"{name} must be a boolean")
 
 
 def _operation[**P, R](
@@ -144,8 +158,23 @@ class RuntimeEndpoint:
             raise
 
     @_operation
-    async def sessions(self) -> list[SessionSummary]:
-        return [_summary(summary) for summary in await self._runtime.list_session_summaries()]
+    async def sessions(
+        self,
+        *,
+        include_archived: bool | str = False,
+        query: str | None = None,
+    ) -> list[SessionSummary]:
+        with _request_values():
+            parsed_include_archived = _parse_bool_flag(include_archived, name="include_archived")
+            if query is not None and not isinstance(query, str):
+                raise ValueError("query must be a string")
+        return [
+            _summary(summary)
+            for summary in await self._runtime.list_session_summaries(
+                include_archived=parsed_include_archived,
+                query=query,
+            )
+        ]
 
     @_operation
     async def models(self) -> list[ModelResource]:
@@ -239,6 +268,60 @@ class RuntimeEndpoint:
         return _summary(await self._runtime.summarize_session(session_id=session_id))
 
     @_operation
+    async def rename(
+        self,
+        *,
+        session_id: str,
+        title: str,
+        event_id: str | None = None,
+    ) -> SessionSummary:
+        with _request_values():
+            nonblank(session_id, "session_id")
+            nonblank(title, "title")
+            if event_id is not None:
+                nonblank(event_id, "event_id")
+            await self._runtime.rename_session(
+                session_id=session_id,
+                title=title,
+                event_id=event_id,
+            )
+        return _summary(await self._runtime.summarize_session(session_id=session_id))
+
+    @_operation
+    async def archive(
+        self,
+        *,
+        session_id: str,
+        event_id: str | None = None,
+    ) -> SessionSummary:
+        with _request_values():
+            nonblank(session_id, "session_id")
+            if event_id is not None:
+                nonblank(event_id, "event_id")
+            await self._runtime.archive_session(
+                session_id=session_id,
+                event_id=event_id,
+            )
+        return _summary(await self._runtime.summarize_session(session_id=session_id))
+
+    @_operation
+    async def unarchive(
+        self,
+        *,
+        session_id: str,
+        event_id: str | None = None,
+    ) -> SessionSummary:
+        with _request_values():
+            nonblank(session_id, "session_id")
+            if event_id is not None:
+                nonblank(event_id, "event_id")
+            await self._runtime.unarchive_session(
+                session_id=session_id,
+                event_id=event_id,
+            )
+        return _summary(await self._runtime.summarize_session(session_id=session_id))
+
+    @_operation
     async def send(
         self,
         *,
@@ -252,7 +335,13 @@ class RuntimeEndpoint:
                 content=content,
                 event_id=new_id() if input_id is None else input_id,
             )
-        return await self._admit(message)
+        receipt = await self._admit(message)
+        if receipt["created"] and self._runtime.has_title_generator:
+            try:
+                await self._runtime.maybe_auto_title(session_id=session_id, event=message)
+            except Exception:
+                logger.warning("Auto-title failed for Session %s", session_id, exc_info=True)
+        return receipt
 
     @_operation
     async def resume(self, *, session_id: str, input_id: str | None = None) -> InputReceipt:

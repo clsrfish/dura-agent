@@ -1,6 +1,7 @@
 """Service input/output contracts, independent of transports and clients."""
 
 from .contracts import (
+    ArchiveSessionInput,
     CallResource,
     CancelSessionInput,
     CancelSessionResult,
@@ -14,10 +15,12 @@ from .contracts import (
     InputReceipt,
     InputReference,
     Json,
+    ListSessionsInput,
     MisfirePolicy,
     ModelConfiguration,
     ModelResource,
     Outcome,
+    RenameSessionInput,
     RequestError,
     RequestErrorCode,
     RequestErrorData,
@@ -38,11 +41,13 @@ from .contracts import (
     TriggerKind,
     TriggerResource,
     TriggerStatus,
+    UnarchiveSessionInput,
     UpdateSessionMetadataInput,
     WebhookDeliveryResult,
 )
 
 __all__ = [
+    "ArchiveSessionInput",
     "CallResource",
     "CancelSessionInput",
     "CancelSessionResult",
@@ -56,10 +61,12 @@ __all__ = [
     "InputReceipt",
     "InputReference",
     "Json",
+    "ListSessionsInput",
     "MisfirePolicy",
     "ModelConfiguration",
     "ModelResource",
     "Outcome",
+    "RenameSessionInput",
     "RequestError",
     "RequestErrorCode",
     "RequestErrorData",
@@ -80,6 +87,7 @@ __all__ = [
     "TriggerKind",
     "TriggerResource",
     "TriggerStatus",
+    "UnarchiveSessionInput",
     "UpdateSessionMetadataInput",
     "WebhookDeliveryResult",
 ]

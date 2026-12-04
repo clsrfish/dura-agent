@@ -21,6 +21,7 @@ import {
   getSessionTitle,
   getSubagentMeta,
   isBackgroundSession,
+  isSessionArchived,
 } from "../state/sessionTree";
 import type { WebClientStore, WebClientViewState } from "../state/WebClientStore";
 import { AgentView } from "./AgentView";
@@ -110,6 +111,7 @@ export function Workspace({
   }, [state.ephemeral]);
 
   const sessionTitle = getSessionTitle(state.snapshot?.metadata);
+  const activeIsArchived = isSessionArchived(state.snapshot?.metadata);
 
   const activeSummary = useMemo(() => {
     if (state.sessionId === null) return null;
@@ -303,10 +305,26 @@ export function Workspace({
                   <div className="flex items-center gap-2">
                     <h2
                       id="selected"
+                      data-session-id={state.sessionId ?? undefined}
                       className="truncate text-sm font-semibold tracking-tight text-neutral-900"
                     >
                       {sessionTitle ?? state.selectedLabel}
                     </h2>
+                    {activeIsArchived && state.sessionId !== null && (
+                      <>
+                        <span className="shrink-0 rounded bg-neutral-200 px-1.5 py-0.5 text-[10px] font-medium uppercase text-neutral-700">
+                          Archived
+                        </span>
+                        <button
+                          id="restore-active-session"
+                          type="button"
+                          onClick={() => void store.unarchiveSession(state.sessionId!)}
+                          className="shrink-0 rounded-md border border-neutral-300 bg-white px-2 py-0.5 text-[11px] font-medium text-neutral-700 hover:bg-neutral-50 hover:text-neutral-900"
+                        >
+                          Restore
+                        </button>
+                      </>
+                    )}
                   </div>
                   {state.snapshot && (
                     <p className="mt-0.5 truncate text-[11px] text-neutral-400">

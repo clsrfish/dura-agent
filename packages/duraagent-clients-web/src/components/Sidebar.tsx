@@ -1,11 +1,21 @@
-import { AlertCircle, Plus, X } from "lucide-react";
-import { useMemo } from "react";
+import {
+  AlertCircle,
+  Archive,
+  ArchiveRestore,
+  Check,
+  Pencil,
+  Plus,
+  Search,
+  X,
+} from "lucide-react";
+import { type FormEvent, useMemo, useState } from "react";
 import { formatModelSelector } from "../api/modelFormat";
 import type { ModelResource, SessionExecutionState, SessionSummary } from "../api/types";
 import {
   getSessionTitle,
   getSubagentMeta,
   groupSidebarSessions,
+  isArchivedSession,
 } from "../state/sessionTree";
 import type { WebClientViewState } from "../state/WebClientStore";
 
@@ -15,6 +25,11 @@ interface SidebarProps {
   onNewSession: () => void;
   onSelectSession: (sessionId: string) => void;
   onSelectAttentionSession: (sessionId: string) => void;
+  onSearchChange: (query: string) => void;
+  onToggleArchived: (include: boolean) => void;
+  onRenameSession: (sessionId: string, title: string) => Promise<boolean>;
+  onArchiveSession: (sessionId: string) => Promise<boolean>;
+  onUnarchiveSession: (sessionId: string) => Promise<boolean>;
   onCloseMobile: () => void;
 }
 
@@ -27,75 +42,221 @@ const EXEC_STATE_STYLE: Record<SessionExecutionState, string> = {
 function SidebarSessionRow({
   item,
   selected,
+  busy,
   modelResources,
   onSelect,
+  onRename,
+  onArchive,
+  onUnarchive,
 }: {
   item: SessionSummary;
   selected: boolean;
+  busy: boolean;
   modelResources: readonly ModelResource[];
   onSelect: (sessionId: string) => void;
+  onRename: (sessionId: string, title: string) => Promise<boolean>;
+  onArchive: (sessionId: string) => Promise<boolean>;
+  onUnarchive: (sessionId: string) => Promise<boolean>;
 }) {
   const title = getSessionTitle(item.metadata);
   const subagent = getSubagentMeta(item.metadata);
+  const archived = isArchivedSession(item);
+  const [renaming, setRenaming] = useState(false);
+  const [draftTitle, setDraftTitle] = useState("");
+
+  const startRename = () => {
+    setDraftTitle(title ?? "");
+    setRenaming(true);
+  };
+
+  const cancelRename = () => {
+    setRenaming(false);
+    setDraftTitle("");
+  };
+
+  const handleRenameSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    const trimmed = draftTitle.trim();
+    if (!trimmed) return;
+    const ok = await onRename(item.session_id, trimmed);
+    if (ok) {
+      setRenaming(false);
+      setDraftTitle("");
+    }
+  };
+
+  if (renaming) {
+    return (
+      <form
+        data-rename-form={item.session_id}
+        onSubmit={(event) => void handleRenameSubmit(event)}
+        className="flex w-full items-center gap-1 rounded-lg border border-neutral-300 bg-white px-2 py-1.5"
+      >
+        <input
+          data-rename-input={item.session_id}
+          type="text"
+          value={draftTitle}
+          autoFocus
+          disabled={busy}
+          aria-label={`Rename ${item.session_id}`}
+          placeholder="Session title"
+          onChange={(e) => setDraftTitle(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              cancelRename();
+            }
+          }}
+          className="min-w-0 flex-1 bg-transparent text-xs text-neutral-900 placeholder:text-neutral-400 focus:outline-none"
+        />
+        <button
+          type="submit"
+          data-rename-save={item.session_id}
+          disabled={busy || !draftTitle.trim()}
+          aria-label="Save title"
+          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-emerald-700 hover:bg-emerald-50 disabled:opacity-40"
+        >
+          <Check className="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          data-rename-cancel={item.session_id}
+          disabled={busy}
+          onClick={cancelRename}
+          aria-label="Cancel rename"
+          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-neutral-500 hover:bg-neutral-100 disabled:opacity-40"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </form>
+    );
+  }
 
   return (
-    <button
-      type="button"
-      data-session-item={item.session_id}
-      aria-current={selected ? "true" : undefined}
-      onClick={() => onSelect(item.session_id)}
-      className={`flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+    <div
+      className={`group flex w-full items-start gap-1 rounded-lg transition-colors ${
         selected
           ? "bg-neutral-900 text-white"
           : "text-neutral-700 hover:bg-neutral-200/60"
       }`}
     >
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1.5">
-          {item.needs_attention && (
-            <span
-              className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500"
-              title="Needs attention"
-            />
+      <button
+        type="button"
+        data-session-item={item.session_id}
+        aria-current={selected ? "true" : undefined}
+        onClick={() => onSelect(item.session_id)}
+        className="flex min-w-0 flex-1 items-start justify-between gap-2 px-2.5 py-1.5 text-left text-xs"
+      >
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            {item.needs_attention && !archived && (
+              <span
+                className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500"
+                title="Needs attention"
+              />
+            )}
+            <span className="truncate font-medium">{title ?? item.session_id}</span>
+            {archived && (
+              <span
+                data-archived-badge={item.session_id}
+                className={`shrink-0 rounded px-1 py-0.5 text-[9px] font-medium uppercase ${
+                  selected
+                    ? "bg-white/15 text-neutral-200"
+                    : "bg-neutral-200 text-neutral-600"
+                }`}
+              >
+                Archived
+              </span>
+            )}
+          </div>
+          {title && (
+            <p
+              className={`font-mono-code truncate text-[10px] ${
+                selected ? "text-neutral-300" : "text-neutral-400"
+              }`}
+            >
+              {item.session_id}
+            </p>
           )}
-          <span className="truncate font-medium">{title ?? item.session_id}</span>
+          {(item.model || subagent?.name) && (
+            <p
+              className={`truncate text-[11px] ${
+                selected ? "text-neutral-300" : "text-neutral-400"
+              }`}
+            >
+              {[
+                subagent?.name,
+                item.model ? formatModelSelector(item.model, modelResources) : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </p>
+          )}
         </div>
-        {title && (
-          <p
-            className={`font-mono-code truncate text-[10px] ${
-              selected ? "text-neutral-300" : "text-neutral-400"
+        {item.execution_state && !archived && (
+          <span
+            className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+              selected
+                ? "bg-white/15 text-neutral-100"
+                : EXEC_STATE_STYLE[item.execution_state]
             }`}
           >
-            {item.session_id}
-          </p>
+            {item.execution_state}
+          </span>
         )}
-        {(item.model || subagent?.name) && (
-          <p
-            className={`truncate text-[11px] ${
-              selected ? "text-neutral-300" : "text-neutral-400"
-            }`}
-          >
-            {[
-              subagent?.name,
-              item.model ? formatModelSelector(item.model, modelResources) : null,
-            ]
-              .filter(Boolean)
-              .join(" · ")}
-          </p>
-        )}
-      </div>
-      {item.execution_state && (
-        <span
-          className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+      </button>
+
+      <div className="flex shrink-0 items-center gap-0.5 pr-1 pt-1">
+        <button
+          type="button"
+          data-rename-session={item.session_id}
+          disabled={busy}
+          onClick={startRename}
+          aria-label={`Rename session ${item.session_id}`}
+          title="Rename session"
+          className={`inline-flex h-6 w-6 items-center justify-center rounded transition-colors disabled:opacity-40 ${
             selected
-              ? "bg-white/15 text-neutral-100"
-              : EXEC_STATE_STYLE[item.execution_state]
+              ? "text-neutral-300 hover:bg-white/15 hover:text-white"
+              : "text-neutral-400 hover:bg-neutral-200 hover:text-neutral-800"
           }`}
         >
-          {item.execution_state}
-        </span>
-      )}
-    </button>
+          <Pencil className="h-3 w-3" />
+        </button>
+        {archived ? (
+          <button
+            type="button"
+            data-unarchive-session={item.session_id}
+            disabled={busy}
+            onClick={() => void onUnarchive(item.session_id)}
+            aria-label={`Restore session ${item.session_id}`}
+            title="Restore session"
+            className={`inline-flex h-6 w-6 items-center justify-center rounded transition-colors disabled:opacity-40 ${
+              selected
+                ? "text-neutral-300 hover:bg-white/15 hover:text-white"
+                : "text-neutral-400 hover:bg-neutral-200 hover:text-neutral-800"
+            }`}
+          >
+            <ArchiveRestore className="h-3 w-3" />
+          </button>
+        ) : (
+          <button
+            type="button"
+            data-archive-session={item.session_id}
+            disabled={busy}
+            onClick={() => void onArchive(item.session_id)}
+            aria-label={`Archive session ${item.session_id}`}
+            title="Archive session"
+            className={`inline-flex h-6 w-6 items-center justify-center rounded transition-colors disabled:opacity-40 ${
+              selected
+                ? "text-neutral-300 hover:bg-white/15 hover:text-white"
+                : "text-neutral-400 hover:bg-neutral-200 hover:text-neutral-800"
+            }`}
+          >
+            <Archive className="h-3 w-3" />
+          </button>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -105,9 +266,18 @@ export function Sidebar({
   onNewSession,
   onSelectSession,
   onSelectAttentionSession,
+  onSearchChange,
+  onToggleArchived,
+  onRenameSession,
+  onArchiveSession,
+  onUnarchiveSession,
   onCloseMobile,
 }: SidebarProps) {
   const groups = useMemo(() => groupSidebarSessions(state.sessions), [state.sessions]);
+  const pendingSet = useMemo(
+    () => new Set(state.lifecyclePendingIds),
+    [state.lifecyclePendingIds],
+  );
 
   return (
     <>
@@ -140,20 +310,56 @@ export function Sidebar({
           </button>
         </div>
 
-        <div className="flex-1 space-y-4 overflow-y-auto p-3">
+        <div className="flex-1 space-y-3 overflow-y-auto p-3">
           {state.connected && (
-            <button
-              id="quick-new-session"
-              type="button"
-              onClick={() => {
-                onNewSession();
-                onCloseMobile();
-              }}
-              className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-neutral-900 px-3 text-xs font-medium text-white shadow-xs transition-colors hover:bg-neutral-800"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              New Session
-            </button>
+            <div className="space-y-2">
+              <button
+                id="quick-new-session"
+                type="button"
+                onClick={() => {
+                  onNewSession();
+                  onCloseMobile();
+                }}
+                className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-neutral-900 px-3 text-xs font-medium text-white shadow-xs transition-colors hover:bg-neutral-800"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                New Session
+              </button>
+
+              <div className="relative">
+                <Search
+                  className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-neutral-400"
+                  aria-hidden="true"
+                />
+                <input
+                  id="session-search"
+                  type="search"
+                  value={state.searchQuery}
+                  onChange={(e) => onSearchChange(e.target.value)}
+                  placeholder="Search sessions…"
+                  aria-label="Search sessions"
+                  className="h-8 w-full rounded-lg border border-neutral-200 bg-white pl-8 pr-2.5 text-xs text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-400 focus:outline-none"
+                />
+              </div>
+
+              <button
+                id="toggle-archived"
+                type="button"
+                aria-pressed={state.includeArchived}
+                onClick={() => onToggleArchived(!state.includeArchived)}
+                className={`inline-flex h-7 w-full items-center justify-between rounded-md border px-2.5 text-[11px] font-medium transition-colors ${
+                  state.includeArchived
+                    ? "border-neutral-900 bg-neutral-900 text-white"
+                    : "border-neutral-200 bg-white text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900"
+                }`}
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <Archive className="h-3 w-3" />
+                  Show archived
+                </span>
+                <span>{state.includeArchived ? "On" : "Off"}</span>
+              </button>
+            </div>
           )}
 
           <section aria-label="Sessions" className="space-y-3">
@@ -167,7 +373,9 @@ export function Sidebar({
             </div>
             {groups.foreground.length === 0 && groups.attention.length === 0 ? (
               <p className="rounded-md border border-dashed border-neutral-200 px-2.5 py-2 text-xs text-neutral-500">
-                No saved Sessions yet.
+                {state.searchQuery.trim()
+                  ? "No matching Sessions."
+                  : "No saved Sessions yet."}
               </p>
             ) : (
               <div className="space-y-3">
@@ -188,11 +396,15 @@ export function Sidebar({
                           <SidebarSessionRow
                             item={item}
                             selected={item.session_id === state.sessionId}
+                            busy={pendingSet.has(item.session_id)}
                             modelResources={state.creation?.modelResources ?? []}
                             onSelect={(sid) => {
                               onSelectAttentionSession(sid);
                               onCloseMobile();
                             }}
+                            onRename={onRenameSession}
+                            onArchive={onArchiveSession}
+                            onUnarchive={onUnarchiveSession}
                           />
                         </li>
                       ))}
@@ -207,11 +419,15 @@ export function Sidebar({
                         <SidebarSessionRow
                           item={node.session}
                           selected={node.session.session_id === state.sessionId}
+                          busy={pendingSet.has(node.session.session_id)}
                           modelResources={state.creation?.modelResources ?? []}
                           onSelect={(sid) => {
                             onSelectSession(sid);
                             onCloseMobile();
                           }}
+                          onRename={onRenameSession}
+                          onArchive={onArchiveSession}
+                          onUnarchive={onUnarchiveSession}
                         />
                       </li>
                     ))}

@@ -863,7 +863,9 @@ async def test_installed_browser_and_cli_recover_durable_approval_across_process
         await expect(page.locator(".inquiry")).to_have_count(1, timeout=15000)
         await expect(page.locator(".inquiry").get_by_label("Answer", exact=True)).to_be_enabled()
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
-        session_id = (await page.locator("#selected").text_content() or "").strip()
+        session_id = (
+            await page.locator("#selected").get_attribute("data-session-id") or ""
+        ).strip()
         before = await agrees_with_cli(session_id)
         initial_effects = effects.read_text().splitlines()
         assert len(initial_effects) == 1

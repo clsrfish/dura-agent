@@ -152,7 +152,9 @@ async def test_direct_cross_origin_http_and_websockets_via_connect_ui(make_runti
                 "data-mode", "conversation"
             )
             await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
-            created_session_id = (await page.locator("#selected").text_content() or "").strip()
+            created_session_id = (
+                await page.locator("#selected").get_attribute("data-session-id") or ""
+            ).strip()
             await wait_for_event(runtime, created_session_id, "ModelResultEvent")
             await expect(page.locator("#conversation")).to_contain_text(
                 "Cross-origin reply received."
