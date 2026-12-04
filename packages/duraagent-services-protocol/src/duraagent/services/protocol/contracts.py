@@ -9,6 +9,7 @@ type SessionExecutionState = Literal["running", "waiting", "idle"]
 type RuntimeObservationKind = Literal[
     "session_created",
     "session_metadata_updated",
+    "session_config_updated",
     "session_state_changed",
 ]
 type RequestErrorCode = Literal[
@@ -70,6 +71,14 @@ class ForkSessionInput(SessionInput):
 
 class UpdateSessionMetadataInput(SessionInput):
     metadata: dict[str, Json]
+    event_id: NotRequired[str | None]
+
+
+class UpdateSessionConfigInput(SessionInput):
+    model: NotRequired[str]
+    reasoning_effort: NotRequired[str | None]
+    context_window_tokens: NotRequired[int | None]
+    max_operations_per_run: NotRequired[int]
     event_id: NotRequired[str | None]
 
 

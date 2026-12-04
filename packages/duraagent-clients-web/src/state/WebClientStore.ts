@@ -120,6 +120,8 @@ export interface WebClientViewState {
   createValidationError: string;
   input: InputDraftState | null;
   cancelling: boolean;
+  configUpdating: boolean;
+  configError: string;
   inquiryGroup: InquiryGroupState | null;
   inquiryActive: boolean;
   inquiryRefreshing: boolean;
@@ -184,6 +186,8 @@ export class WebClientStore {
   private ephemeral = new Map<string, EphemeralDisplayEntry>();
   private activeInquiryGroup: InquiryGroupState | null = null;
   private refreshingInquiryGroup: InquiryGroupState | null = null;
+  private configUpdating = false;
+  private configError = "";
 
   private cachedSnapshot: WebClientViewState | null = null;
 
@@ -245,6 +249,8 @@ export class WebClientStore {
         : "",
       input: input ? { ...input } : null,
       cancelling: this.sessionId !== null && this.cancellingSessionId === this.sessionId,
+      configUpdating: this.configUpdating,
+      configError: this.configError,
       inquiryGroup: group,
       inquiryActive: Boolean(group && this.activeInquiryGroup === group),
       inquiryRefreshing: Boolean(group && this.refreshingInquiryGroup === group),
@@ -738,6 +744,8 @@ export class WebClientStore {
     this.token = "";
     this.sessionId = null;
     this.cancellingSessionId = null;
+    this.configUpdating = false;
+    this.configError = "";
     this.observation = null;
     this.sessions = [];
     this.sessionsPlaceholder = "Select a Session";
@@ -761,6 +769,7 @@ export class WebClientStore {
     this.selectionVersion += 1;
     if (this.sessionId !== nextSession) {
       this.observation = null;
+      this.configError = "";
       this.clearBubbledInquiries();
     }
     this.sessionId = nextSession;
@@ -1527,6 +1536,67 @@ export class WebClientStore {
 
   async unarchiveSession(sessionId: string): Promise<boolean> {
     return this.mutateSessionLifecycle(sessionId, "unarchive", JSON.stringify({}));
+  }
+
+  async updateSessionConfig(
+    sessionId: string,
+    patch: {
+      model?: string;
+      reasoning_effort?: string | null;
+      context_window_tokens?: number | null;
+      max_operations_per_run?: number;
+    },
+  ): Promise<boolean> {
+    if (!this.connected || this.configUpdating) return false;
+    const serviceUrl = this.serviceUrl;
+    const token = this.token;
+    const connectionId = this.connectionId;
+    this.configUpdating = true;
+    this.configError = "";
+    this.emit();
+
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), 20000);
+    const descriptor = makeWriteDescriptor(
+      "update_config",
+      { session: sessionId },
+      JSON.stringify(patch),
+    );
+    try {
+      const response = await sendWriteRequest(serviceUrl, descriptor, token, controller.signal);
+      const value: unknown = await response.json().catch(() => null);
+      if (this.connectionId !== connectionId || !this.connected) return false;
+      if (response.status === 401) {
+        this.disconnect("Unauthorized: check your service token.", "unauthorized");
+        return false;
+      }
+      if (!response.ok || !validateSessionResource(value) || value.session_id !== sessionId) {
+        const errObj = isObject(value) && isObject(value.error) ? value.error : null;
+        this.configError =
+          errObj && typeof errObj.message === "string"
+            ? errObj.message
+            : `Config update failed (HTTP ${response.status})`;
+        return false;
+      }
+      if (this.sessionId === sessionId) {
+        this.snapshot = value;
+        this.snapshotText = JSON.stringify(value, null, 2);
+      }
+      this.sessions = this.sessions.map((item) =>
+        item.session_id === sessionId ? { ...item, model: value.config.model.name } : item,
+      );
+      return true;
+    } catch (error) {
+      if (this.connectionId === connectionId && this.connected) {
+        this.configError =
+          error instanceof Error ? error.message : "Config update failed due to network error";
+      }
+      return false;
+    } finally {
+      clearTimeout(deadline);
+      this.configUpdating = false;
+      this.emit();
+    }
   }
 
   async forkSession(

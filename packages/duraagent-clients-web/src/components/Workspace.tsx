@@ -76,6 +76,13 @@ export function Workspace({
     () => modelResources.find((item) => item.name === creation?.model) ?? null,
     [modelResources, creation?.model],
   );
+  const activeSessionModel = useMemo(
+    () =>
+      state.snapshot
+        ? (modelResources.find((item) => item.name === state.snapshot?.config.model.name) ?? null)
+        : null,
+    [modelResources, state.snapshot],
+  );
 
   const input = state.input;
   const inputLocked = Boolean(input?.attempt && input.attempt.state !== "accepted");
@@ -667,6 +674,31 @@ export function Workspace({
                     );
                   }
 
+                  if (item.kind === "config_updated") {
+                    const parts: string[] = [];
+                    if (item.modelName) parts.push(item.modelName);
+                    if (item.reasoningEffort) parts.push(`reasoning: ${item.reasoningEffort}`);
+                    if (item.contextWindowTokens !== null) {
+                      parts.push(`context: ${item.contextWindowTokens.toLocaleString()}`);
+                    }
+                    if (item.maxOperationsPerRun !== null) {
+                      parts.push(`max ops: ${item.maxOperationsPerRun}`);
+                    }
+                    return (
+                      <div
+                        key={item.id}
+                        data-config-updated="true"
+                        className="flex flex-wrap items-center gap-2 rounded-lg border border-neutral-200/80 bg-neutral-50 px-3 py-1.5 text-xs text-neutral-600"
+                      >
+                        <Sparkles className="h-3.5 w-3.5 shrink-0 text-neutral-400" />
+                        <span className="font-medium text-neutral-700">Config updated</span>
+                        <span className="font-mono-code break-all text-[11px] text-neutral-500">
+                          {parts.join(" · ") || "Updated"}
+                        </span>
+                      </div>
+                    );
+                  }
+
                   if (item.kind === "external") {
                     return (
                       <div
@@ -768,6 +800,16 @@ export function Workspace({
               isNewSessionPage ? "max-w-2xl" : "max-w-3xl"
             }`}
           >
+            {!isNewSessionPage && state.configError && (
+              <div
+                role="alert"
+                data-config-error="true"
+                className="flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800"
+              >
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-red-600" />
+                <span className="break-words">{state.configError}</span>
+              </div>
+            )}
             <form
               id="message-form"
               onSubmit={handleMessageSubmit}
@@ -816,7 +858,7 @@ export function Workspace({
 
               <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 px-1">
                 <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                  {isNewSessionPage && (
+                  {isNewSessionPage ? (
                     <ModelPicker
                       groups={modelGroups}
                       selectedModel={selectedModel}
@@ -830,6 +872,33 @@ export function Workspace({
                       onSelectReasoning={(effort) => store.setCreationReasoning(effort)}
                       onSelectContextWindow={(tokens) => store.setCreationContextWindow(tokens)}
                     />
+                  ) : (
+                    state.snapshot !== null &&
+                    state.sessionId !== null && (
+                      <ModelPicker
+                        groups={modelGroups}
+                        selectedModel={activeSessionModel}
+                        reasoningEffort={state.snapshot.config.model.reasoning_effort}
+                        contextWindowTokens={state.snapshot.config.model.context_window_tokens}
+                        statusMessage={
+                          creation && creation.models.length === 0 ? creation.modelMessage : ""
+                        }
+                        disabled={state.configUpdating || modelResources.length === 0}
+                        onSelectModel={(modelName) =>
+                          void store.updateSessionConfig(state.sessionId!, { model: modelName })
+                        }
+                        onSelectReasoning={(effort) =>
+                          void store.updateSessionConfig(state.sessionId!, {
+                            reasoning_effort: effort,
+                          })
+                        }
+                        onSelectContextWindow={(tokens) =>
+                          void store.updateSessionConfig(state.sessionId!, {
+                            context_window_tokens: tokens,
+                          })
+                        }
+                      />
+                    )
                   )}
                   {queuedCount > 0 && (
                     <span

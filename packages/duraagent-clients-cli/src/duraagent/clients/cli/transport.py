@@ -47,6 +47,8 @@ from ._wire import (
     load_json,
 )
 
+_UNSET: object = object()
+
 
 class Connection(Protocol):
     """Client-side access to Service operations using transport-independent input/output data."""
@@ -76,6 +78,17 @@ class Connection(Protocol):
         up_to_sequence: int | None = None,
         metadata: dict[str, Json] | None = None,
         request_id: str | None = None,
+    ) -> SessionResource: ...
+
+    async def update_config(
+        self,
+        *,
+        session_id: str,
+        model: str | object = _UNSET,
+        reasoning_effort: str | object | None = _UNSET,
+        context_window_tokens: int | object | None = _UNSET,
+        max_operations_per_run: int | object = _UNSET,
+        event_id: str | None = None,
     ) -> SessionResource: ...
 
     async def update_metadata(
@@ -287,6 +300,32 @@ class HttpConnection:
         if len({item["session_id"] for item in result}) != len(result):
             raise ValidationError("Session directory contains duplicate session_id entries")
         return result
+
+    async def update_config(
+        self,
+        *,
+        session_id: str,
+        model: str | object = _UNSET,
+        reasoning_effort: str | object | None = _UNSET,
+        context_window_tokens: int | object | None = _UNSET,
+        max_operations_per_run: int | object = _UNSET,
+        event_id: str | None = None,
+    ) -> SessionResource:
+        body: dict[str, object] = {}
+        if model is not _UNSET:
+            body["model"] = model
+        if reasoning_effort is not _UNSET:
+            body["reasoning_effort"] = reasoning_effort
+        if context_window_tokens is not _UNSET:
+            body["context_window_tokens"] = context_window_tokens
+        if max_operations_per_run is not _UNSET:
+            body["max_operations_per_run"] = max_operations_per_run
+        if event_id is not None:
+            body["event_id"] = event_id
+        return cast(
+            SessionResource,
+            await self._request("PATCH", self.session_url(session_id) + "/config", body=body),
+        )
 
     async def fork(
         self,

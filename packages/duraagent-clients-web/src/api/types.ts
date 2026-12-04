@@ -14,6 +14,7 @@ export type InboxDisposition = "queued" | "pending";
 export type RuntimeObservationKind =
   | "session_created"
   | "session_metadata_updated"
+  | "session_config_updated"
   | "session_state_changed";
 
 export type StatusState =
@@ -141,7 +142,8 @@ export type WriteOperation =
   | "rename"
   | "archive"
   | "unarchive"
-  | "fork";
+  | "fork"
+  | "update_config";
 
 export interface WriteRequestDescriptor {
   readonly operation: WriteOperation;

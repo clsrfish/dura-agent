@@ -100,6 +100,8 @@ export function buildWriteUrl(
       return `${origin}/v1/sessions/${requireParam(parameters, "session")}/unarchive`;
     case "fork":
       return `${origin}/v1/sessions/${requireParam(parameters, "session")}/fork`;
+    case "update_config":
+      return `${origin}/v1/sessions/${requireParam(parameters, "session")}/config`;
   }
 }
 
@@ -187,7 +189,10 @@ export async function sendWriteRequest(
     headers.Authorization = `Bearer ${token}`;
   }
   return fetch(buildWriteUrl(serviceUrl, descriptor.operation, descriptor.parameters), {
-    method: descriptor.operation === "rename" ? "PATCH" : "POST",
+    method:
+      descriptor.operation === "rename" || descriptor.operation === "update_config"
+        ? "PATCH"
+        : "POST",
     headers,
     body: descriptor.body,
     signal,

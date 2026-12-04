@@ -72,6 +72,15 @@ export type ConversationItem =
       callId: string;
       reason: string;
       recordedAt: string;
+    }
+  | {
+      kind: "config_updated";
+      id: string;
+      modelName: string | null;
+      reasoningEffort: string | null;
+      contextWindowTokens: number | null;
+      maxOperationsPerRun: number | null;
+      recordedAt: string;
     };
 
 export function extractEvent(item: HistoryItem): { type: string; fields: JsonObject } | null {
@@ -256,6 +265,32 @@ export function buildConversationItems(
         id: `cancelled-${eventId}`,
         reason: isString(fields.reason) ? fields.reason : "Cancelled by user",
         cancelledCallIds: ids,
+        recordedAt: entry.recorded_at,
+      });
+      continue;
+    }
+
+    if (type === "SessionConfigUpdatedEvent") {
+      let modelName: string | null = null;
+      let reasoningEffort: string | null = null;
+      let contextWindowTokens: number | null = null;
+      const rawModel = fields.model;
+      if (isObject(rawModel) && rawModel.type === "ModelSettings" && isObject(rawModel.fields)) {
+        const mf = rawModel.fields;
+        modelName = isString(mf.name) ? mf.name : null;
+        reasoningEffort = isString(mf.reasoning_effort) ? mf.reasoning_effort : null;
+        contextWindowTokens =
+          typeof mf.context_window_tokens === "number" ? mf.context_window_tokens : null;
+      }
+      const maxOperationsPerRun =
+        typeof fields.max_operations_per_run === "number" ? fields.max_operations_per_run : null;
+      items.push({
+        kind: "config_updated",
+        id: `config-${eventId}`,
+        modelName,
+        reasoningEffort,
+        contextWindowTokens,
+        maxOperationsPerRun,
         recordedAt: entry.recorded_at,
       });
       continue;

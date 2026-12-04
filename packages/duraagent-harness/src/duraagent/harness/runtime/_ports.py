@@ -5,7 +5,12 @@ from typing import Protocol
 
 from duraagent.harness.domain import SessionRepository
 from duraagent.harness.domain._validation import Json
-from duraagent.harness.domain.events import CallRequestEvent, Event, SessionMetadataUpdatedEvent
+from duraagent.harness.domain.events import (
+    CallRequestEvent,
+    Event,
+    SessionConfigUpdatedEvent,
+    SessionMetadataUpdatedEvent,
+)
 
 from ._contracts import (
     Admission,
@@ -38,6 +43,10 @@ class RuntimeStore(SessionRepository, Protocol):
 
     async def update_metadata(self, *, session_id: str, event: SessionMetadataUpdatedEvent) -> bool:
         """Append a SessionMetadataUpdatedEvent atomically; return False on idempotent replay."""
+        ...
+
+    async def update_config(self, *, session_id: str, event: SessionConfigUpdatedEvent) -> bool:
+        """Append a SessionConfigUpdatedEvent atomically; return False on idempotent replay."""
         ...
 
     async def fork_session(

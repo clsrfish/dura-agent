@@ -15,6 +15,7 @@ from duraagent.harness.domain import (
     ExternalInputEvent,
     ResumeRequestedEvent,
     Session,
+    SessionConfigUpdatedEvent,
     SessionCreatedEvent,
     SessionMetadataUpdatedEvent,
     ToolCall,
@@ -466,6 +467,48 @@ class SqliteStore:
                 accepted = decode_event(existing["data"])
                 if isinstance(accepted, SessionMetadataUpdatedEvent) and json_equal(
                     accepted.metadata, event.metadata
+                ):
+                    return False
+                raise ValueError("Event identity is already used by a different Event")
+            session = self._session(connection, session_id)
+            session.accept(event)
+            position = connection.execute(
+                "SELECT COALESCE(MAX(position), -1)+1 FROM history WHERE session_id=?",
+                (session_id,),
+            ).fetchone()[0]
+            connection.execute(
+                "INSERT INTO history VALUES (?, ?, ?, ?, ?)",
+                (
+                    session_id,
+                    position,
+                    event.event_id,
+                    encode_event(event),
+                    self.now().isoformat(),
+                ),
+            )
+            return True
+
+    async def update_config(self, *, session_id: str, event: SessionConfigUpdatedEvent) -> bool:
+        event = revalidated(event)
+        if not isinstance(event, SessionConfigUpdatedEvent):
+            raise ValueError("Config update requires a SessionConfigUpdatedEvent")
+        if event.session_id != session_id:
+            raise ValueError("Config update belongs to another Session")
+        with self._transaction() as connection:
+            if not connection.execute(
+                "SELECT 1 FROM sessions WHERE session_id=?", (session_id,)
+            ).fetchone():
+                raise SessionNotFoundError(f"Unknown Session: {session_id}")
+            existing = connection.execute(
+                "SELECT data FROM history WHERE session_id=? AND event_id=?",
+                (session_id, event.event_id),
+            ).fetchone()
+            if existing is not None:
+                accepted = decode_event(existing["data"])
+                if (
+                    isinstance(accepted, SessionConfigUpdatedEvent)
+                    and accepted.model == event.model
+                    and accepted.max_operations_per_run == event.max_operations_per_run
                 ):
                     return False
                 raise ValueError("Event identity is already used by a different Event")

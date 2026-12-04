@@ -310,6 +310,49 @@ def parser() -> argparse.ArgumentParser:
         help="Emit structured JSON instead of plain text",
     )
 
+    session_config = session_actions.add_parser(
+        "config",
+        help="Update a Session's model, reasoning effort, context window, or turn budget",
+        allow_abbrev=False,
+    )
+    session_config.add_argument("session", help="Session ID to update")
+    session_config.add_argument(
+        "--model",
+        default=argparse.SUPPRESS,
+        type=_nonblank("Model name"),
+        help="Model selector (provider_id/vendor/model_id)",
+    )
+    session_config.add_argument(
+        "--reasoning-effort",
+        default=argparse.SUPPRESS,
+        type=lambda value: None if value == "null" else value,
+        help="Reasoning effort level; pass null to clear",
+    )
+    session_config.add_argument(
+        "--context-window-tokens",
+        default=argparse.SUPPRESS,
+        type=_json_value,
+        help="Positive integer context window or null to clear",
+    )
+    session_config.add_argument(
+        "--max-operations-per-run",
+        default=argparse.SUPPRESS,
+        type=int,
+        help="Positive integer max operations per turn",
+    )
+    session_config.add_argument(
+        "--event-id",
+        default=None,
+        type=_nonblank("Event ID"),
+        help="Stable identity for idempotent config update",
+    )
+    session_config.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Emit structured JSON instead of plain text",
+    )
+
     session_status = session_actions.add_parser(
         "status", help="View Session configuration, Calls and pending inputs"
     )
@@ -572,6 +615,47 @@ async def execute(args: argparse.Namespace, connection: Connection) -> int:
                 event_id=args.event_id,
             )
             _print(report)
+            return 0
+
+        if action == "config":
+            config_kwargs: dict[str, object] = {
+                key: getattr(args, key)
+                for key in (
+                    "model",
+                    "reasoning_effort",
+                    "context_window_tokens",
+                    "max_operations_per_run",
+                )
+                if hasattr(args, key)
+            }
+            if not config_kwargs:
+                raise RequestError(
+                    code="invalid_request",
+                    message=(
+                        "Specify at least one of --model, --reasoning-effort, "
+                        "--context-window-tokens, or --max-operations-per-run"
+                    ),
+                )
+            report = await connection.update_config(
+                session_id=args.session,
+                event_id=args.event_id,
+                **config_kwargs,  # type: ignore[arg-type]
+            )
+            if getattr(args, "json_output", False):
+                _print(report)
+            else:
+                cfg = report["config"]
+                m = cfg["model"]
+                effort = m["reasoning_effort"] if m["reasoning_effort"] is not None else "-"
+                ctx = (
+                    str(m["context_window_tokens"])
+                    if m["context_window_tokens"] is not None
+                    else "-"
+                )
+                print(
+                    f"{report['session_id']} model={m['name']} reasoning={effort} "
+                    f"context={ctx} max_ops={cfg['max_operations_per_run']}"
+                )
             return 0
 
         if action == "rename":

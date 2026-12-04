@@ -22,6 +22,7 @@ from .events import (
     ModelCallRequestEvent,
     ModelResultEvent,
     ResumeRequestedEvent,
+    SessionConfigUpdatedEvent,
     SessionCreatedEvent,
     SessionMetadataUpdatedEvent,
     ToolCallRequestEvent,
@@ -42,6 +43,7 @@ from .value_objects import (
 _RECORDS = (
     SessionCreatedEvent,
     SessionMetadataUpdatedEvent,
+    SessionConfigUpdatedEvent,
     UserInputEvent,
     ResumeRequestedEvent,
     ExternalInputEvent,
@@ -65,6 +67,7 @@ class Session:
         self._events: dict[str, Event] = {}
         self._requests: dict[str, CallRequestEvent] = {}
         self._calls: dict[str, ModelCall | ToolCall] = {}
+        self._config: SessionChoices | None = None
         self._metadata: dict[str, Json] = {}
         for candidate in history:
             if type(candidate) not in _RECORDS:
@@ -94,7 +97,29 @@ class Session:
 
     @property
     def config(self) -> SessionChoices:
-        return deepcopy(self._creation.config)
+        if self._config is None:
+            raise ValueError("Missing Session creation")
+        return deepcopy(self._config)
+
+    def config_at(self, event_id: str) -> SessionChoices:
+        """Reconstruct the Session configuration active at the point of event_id."""
+        if event_id not in self._events:
+            raise ValueError(f"Unknown Event: {event_id}")
+        current = deepcopy(self._creation.config)
+        for item in self._history:
+            if item.event_id == event_id:
+                break
+            if isinstance(item, SessionConfigUpdatedEvent):
+                current = replace(
+                    current,
+                    model=deepcopy(item.model) if item.model is not None else current.model,
+                    max_operations_per_run=(
+                        item.max_operations_per_run
+                        if item.max_operations_per_run is not None
+                        else current.max_operations_per_run
+                    ),
+                )
+        return current
 
     @property
     def binding(self) -> SessionBinding:
@@ -361,7 +386,19 @@ class Session:
                 )
         self._events[event.event_id] = event
         if isinstance(event, SessionCreatedEvent):
+            self._config = deepcopy(event.config)
             self._metadata = deepcopy(event.metadata)
+        elif isinstance(event, SessionConfigUpdatedEvent):
+            assert self._config is not None
+            self._config = replace(
+                self._config,
+                model=deepcopy(event.model) if event.model is not None else self._config.model,
+                max_operations_per_run=(
+                    event.max_operations_per_run
+                    if event.max_operations_per_run is not None
+                    else self._config.max_operations_per_run
+                ),
+            )
         elif isinstance(event, SessionMetadataUpdatedEvent):
             for key, value in event.metadata.items():
                 if value is None:

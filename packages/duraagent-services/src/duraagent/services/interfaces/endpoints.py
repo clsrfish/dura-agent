@@ -93,6 +93,24 @@ _REQUEST_SCHEMAS = {
         {"metadata": {"type": "object"}, "event_id": _NULLABLE_TEXT},
         ["metadata"],
     ),
+    "update_config": {
+        **_object(
+            {
+                "model": _TEXT,
+                "reasoning_effort": _NULLABLE_TEXT,
+                "context_window_tokens": {"type": ["integer", "null"], "minimum": 1},
+                "max_operations_per_run": {"type": "integer", "minimum": 1},
+                "event_id": _NULLABLE_TEXT,
+            },
+            [],
+        ),
+        "anyOf": [
+            {"required": ["model"]},
+            {"required": ["reasoning_effort"]},
+            {"required": ["context_window_tokens"]},
+            {"required": ["max_operations_per_run"]},
+        ],
+    },
     "fork": _object(
         {
             "target_session_id": _NULLABLE_TEXT,
@@ -174,6 +192,7 @@ class Endpoints:
             web.post(PREFIX, self.operate, name="create"),
             web.get(PREFIX + "/{session_id}", self.operate, name="status"),
             web.post(PREFIX + "/{session_id}/fork", self.operate, name="fork"),
+            web.patch(PREFIX + "/{session_id}/config", self.operate, name="update_config"),
             web.patch(PREFIX + "/{session_id}/metadata", self.operate, name="update_metadata"),
             web.patch(PREFIX + "/{session_id}/title", self.operate, name="rename"),
             web.post(PREFIX + "/{session_id}/archive", self.operate, name="archive"),

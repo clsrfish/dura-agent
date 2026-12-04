@@ -255,7 +255,7 @@ class SessionExecution:
         if (
             previous is not None
             and not previous.exhausted
-            and previous.operations == session.config.max_operations_per_run
+            and previous.operations >= session.config.max_operations_per_run
             and not previous.inflight_call_ids
         ):
             session = await self._commit(
@@ -322,7 +322,7 @@ class SessionExecution:
             if turn is None:
                 raise ValueError("Missing durable processing turn")
             if (
-                turn.operations == session.config.max_operations_per_run
+                turn.operations >= session.config.max_operations_per_run
                 and not turn.inflight_call_ids
             ):
                 await self._commit(
@@ -338,7 +338,7 @@ class SessionExecution:
                     owner,
                 )
                 break
-            remaining = session.config.max_operations_per_run - turn.operations
+            remaining = max(0, session.config.max_operations_per_run - turn.operations)
             if turn.inflight_call_ids:
                 inflight = [session.calls[call_id] for call_id in turn.inflight_call_ids]
                 if len(inflight) > 1:

@@ -229,6 +229,8 @@ def prepare_model_input(
     effective_model = (
         call.start.model
         if call.start is not None and call.start.model is not None
+        else session.config_at(call.start.event_id).model
+        if call.start is not None
         else session.config.model
     )
     base = ModelInput(

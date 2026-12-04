@@ -321,3 +321,21 @@ class StreamRenderer:
             text = reason if isinstance(reason, str) and reason.strip() else "Cancelled by user"
             self._out.write(f"[cancelled] {text}\n")
             self._out.flush()
+        elif event_type == "SessionConfigUpdatedEvent":
+            self._finish_open_line()
+            parts: list[str] = []
+            raw_model = unwrap_codec_value(fields.get("model"))
+            if isinstance(raw_model, dict):
+                name = raw_model.get("name")
+                if isinstance(name, str) and name:
+                    parts.append(f"model={name}")
+                effort = raw_model.get("reasoning_effort")
+                parts.append(f"reasoning={effort if isinstance(effort, str) else '-'}")
+                ctx = raw_model.get("context_window_tokens")
+                parts.append(f"context={ctx if isinstance(ctx, int) else '-'}")
+            max_ops = fields.get("max_operations_per_run")
+            if isinstance(max_ops, int):
+                parts.append(f"max_ops={max_ops}")
+            detail = " ".join(parts) if parts else "updated"
+            self._out.write(f"[config_updated] {detail}\n")
+            self._out.flush()

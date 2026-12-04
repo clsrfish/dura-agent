@@ -173,6 +173,7 @@ export const validateRuntimeObservationItem = (item: unknown): item is RuntimeOb
   isObject(item) &&
   (item.kind === "session_created" ||
     item.kind === "session_metadata_updated" ||
+    item.kind === "session_config_updated" ||
     item.kind === "session_state_changed") &&
   isString(item.session_id) &&
   isObject(item.summary) &&

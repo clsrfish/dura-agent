@@ -43,6 +43,7 @@ from .contracts import (
     TriggerResource,
     TriggerStatus,
     UnarchiveSessionInput,
+    UpdateSessionConfigInput,
     UpdateSessionMetadataInput,
     WebhookDeliveryResult,
 )
@@ -90,6 +91,7 @@ __all__ = [
     "TriggerResource",
     "TriggerStatus",
     "UnarchiveSessionInput",
+    "UpdateSessionConfigInput",
     "UpdateSessionMetadataInput",
     "WebhookDeliveryResult",
 ]

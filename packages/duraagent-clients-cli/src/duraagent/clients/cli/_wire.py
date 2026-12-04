@@ -151,6 +151,7 @@ RUNTIME_OBSERVATION_ITEM_SCHEMA = object_schema(
             "enum": [
                 "session_created",
                 "session_metadata_updated",
+                "session_config_updated",
                 "session_state_changed",
             ]
         },

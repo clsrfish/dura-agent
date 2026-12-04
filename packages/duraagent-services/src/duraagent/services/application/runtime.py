@@ -63,6 +63,7 @@ from .triggers import TriggerManager
 
 logger = logging.getLogger(__name__)
 _RUNTIME_OBSERVATION_BUFFER_MAX = 256
+_UNSET: object = object()
 
 
 def _parse_bool_flag(value: bool | str, *, name: str) -> bool:
@@ -282,6 +283,33 @@ class RuntimeEndpoint:
             request_id=request_id,
         )
         return await self._snapshot(forked.session_id)
+
+    @_operation
+    async def update_config(
+        self,
+        *,
+        session_id: str,
+        model: str | object = _UNSET,
+        reasoning_effort: str | object | None = _UNSET,
+        context_window_tokens: int | object | None = _UNSET,
+        max_operations_per_run: int | object = _UNSET,
+        event_id: str | None = None,
+    ) -> SessionResource:
+        with _request_values():
+            nonblank(session_id, "session_id")
+            if event_id is not None:
+                nonblank(event_id, "event_id")
+            kwargs: dict[str, Any] = {"session_id": session_id, "event_id": event_id}
+            if model is not _UNSET:
+                kwargs["model"] = model
+            if reasoning_effort is not _UNSET:
+                kwargs["reasoning_effort"] = reasoning_effort
+            if context_window_tokens is not _UNSET:
+                kwargs["context_window_tokens"] = context_window_tokens
+            if max_operations_per_run is not _UNSET:
+                kwargs["max_operations_per_run"] = max_operations_per_run
+            await self._runtime.update_session_config(**kwargs)
+        return await self._snapshot(session_id)
 
     @_operation
     async def update_metadata(

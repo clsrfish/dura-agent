@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import ClassVar
 from uuid import uuid4
 
-from ._validation import Json, aware_time, finite_json, nonblank, valid_session_mode
+from ._validation import Json, aware_time, finite_json, nonblank, revalidated, valid_session_mode
 from .value_objects import (
     CallOrigin,
     ModelResponse,
@@ -83,6 +83,25 @@ class SessionMetadataUpdatedEvent(Event):
         if "mode" in self.metadata:
             valid_session_mode(self.metadata["mode"])
         object.__setattr__(self, "metadata", deepcopy(self.metadata))
+
+
+@dataclass(frozen=True, kw_only=True)
+class SessionConfigUpdatedEvent(Event):
+    model: ModelSettings | None = None
+    max_operations_per_run: int | None = None
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.model is None and self.max_operations_per_run is None:
+            raise ValueError("Session configuration update must specify at least one setting")
+        if self.model is not None:
+            if not isinstance(self.model, ModelSettings):
+                raise ValueError("Session model update must be ModelSettings")
+            object.__setattr__(self, "model", deepcopy(revalidated(self.model)))
+        if self.max_operations_per_run is not None and (
+            type(self.max_operations_per_run) is not int or self.max_operations_per_run <= 0
+        ):
+            raise ValueError("max_operations_per_run must be a positive integer")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -301,8 +320,8 @@ class TurnLimitReachedEvent(Event):
         nonblank(self.turn_id, "turn identity")
         if type(self.limit) is not int or self.limit <= 0:
             raise ValueError("Turn limit must be positive")
-        if type(self.operations) is not int or self.operations != self.limit:
-            raise ValueError("A turn limit notification requires exactly its charged bound")
+        if type(self.operations) is not int or self.operations < self.limit:
+            raise ValueError("A turn limit notification requires reaching its charged bound")
 
 
 @dataclass(frozen=True, kw_only=True)

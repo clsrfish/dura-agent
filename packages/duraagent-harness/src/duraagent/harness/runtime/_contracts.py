@@ -36,6 +36,7 @@ type InboxDisposition = Literal["queued", "pending"]
 type RuntimeNotificationKind = Literal[
     "session_created",
     "session_metadata_updated",
+    "session_config_updated",
     "session_state_changed",
 ]
 type RuntimeSubscriber = Callable[[RuntimeNotification], None]
@@ -113,6 +114,7 @@ class RuntimeNotification:
         if self.kind not in (
             "session_created",
             "session_metadata_updated",
+            "session_config_updated",
             "session_state_changed",
         ):
             raise ValueError("Invalid Runtime notification kind")

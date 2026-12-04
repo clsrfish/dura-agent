@@ -15,10 +15,12 @@ from math import isfinite
 from duraagent.harness.domain import (
     ExternalInputEvent,
     ModelCallRequestEvent,
+    ModelSettings,
     Profile,
     ResumeRequestedEvent,
     Session,
     SessionChoices,
+    SessionConfigUpdatedEvent,
     SessionCreatedEvent,
     SessionMetadataUpdatedEvent,
     ToolCall,
@@ -67,6 +69,7 @@ from ._contracts import (
     SessionSnapshot,
     SessionSummary,
     SessionVersionConflictError,
+    parse_model_selector,
 )
 from ._ephemeral import _bind_ephemeral_hub, _EphemeralHub
 from ._execution import SessionExecution, _invoke, _observe_event
@@ -81,9 +84,10 @@ from ._lifecycle import (
 )
 from ._observation import _bind_observation_context, _RuntimeObservationHub
 from ._ports import RuntimeStore, ToolExecutions
-from ._providers import model_catalog
+from ._providers import model_catalog, resolve_provider
 
 logger = logging.getLogger(__name__)
+_UNSET: object = object()
 
 
 def _derive_last_wake_source(history: tuple[Event, ...]) -> str | None:
@@ -766,6 +770,160 @@ class Runtime:
             )
             self._emit_runtime_notification(
                 "session_metadata_updated",
+                self._build_summary(snapshot, session=session),
+            )
+        return session
+
+    async def update_session_config(
+        self,
+        *,
+        session_id: str,
+        model: str | object = _UNSET,
+        reasoning_effort: str | object | None = _UNSET,
+        context_window_tokens: int | object | None = _UNSET,
+        max_operations_per_run: int | object = _UNSET,
+        event_id: str | None = None,
+    ) -> Session:
+        """Durably update Session model, reasoning, context, or turn budget without waking."""
+        if (
+            model is _UNSET
+            and reasoning_effort is _UNSET
+            and context_window_tokens is _UNSET
+            and max_operations_per_run is _UNSET
+        ):
+            raise ValueError("At least one configuration field must be provided")
+
+        existing = await self.inspect(session_id=session_id)
+        try:
+            composition = self._session_composition(existing)
+        except SessionBindingError:
+            composition = self.composition
+
+        next_max_ops: int | None = None
+        if max_operations_per_run is not _UNSET:
+            if type(max_operations_per_run) is not int or max_operations_per_run <= 0:
+                raise ValueError("max_operations_per_run must be a positive integer")
+            next_max_ops = max_operations_per_run
+
+        next_model: ModelSettings | None = None
+        if (
+            model is not _UNSET
+            or reasoning_effort is not _UNSET
+            or context_window_tokens is not _UNSET
+        ):
+            current_model = existing.config.model
+            if model is not _UNSET:
+                if not isinstance(model, str):
+                    raise ValueError("model must be a non-blank string")
+                nonblank(model, "model")
+                target_model_name = model.strip()
+                model_changed = target_model_name != current_model.name
+            else:
+                target_model_name = current_model.name
+                model_changed = False
+
+            parse_model_selector(target_model_name)
+            try:
+                resolve_provider(composition.providers, target_model_name)
+            except LookupError as error:
+                raise ValueError(str(error)) from error
+
+            catalog = await model_catalog(composition.providers.values())
+            descriptor = next(
+                (item for item in catalog if item.name == target_model_name),
+                None,
+            )
+            if catalog and descriptor is None:
+                raise ValueError(f"Unknown model selector: {target_model_name!r}")
+
+            if reasoning_effort is not _UNSET:
+                if reasoning_effort is None:
+                    next_reasoning: str | None = None
+                else:
+                    if not isinstance(reasoning_effort, str):
+                        raise ValueError("reasoning_effort must be a non-blank string or null")
+                    nonblank(reasoning_effort, "reasoning_effort")
+                    next_reasoning = reasoning_effort.strip()
+                    if descriptor is not None:
+                        if not descriptor.reasoning_efforts:
+                            raise ValueError(
+                                f"Model {target_model_name!r} does not support reasoning_effort"
+                            )
+                        if next_reasoning not in descriptor.reasoning_efforts:
+                            supported = ", ".join(descriptor.reasoning_efforts)
+                            raise ValueError(
+                                f"Unsupported reasoning_effort {next_reasoning!r} for model "
+                                f"{target_model_name!r}; supported: {supported}"
+                            )
+            else:
+                next_reasoning = current_model.reasoning_effort
+                if (
+                    model_changed
+                    and descriptor is not None
+                    and next_reasoning is not None
+                    and (
+                        descriptor.reasoning_efforts is None
+                        or next_reasoning not in descriptor.reasoning_efforts
+                    )
+                ):
+                    next_reasoning = None
+
+            if context_window_tokens is not _UNSET:
+                if context_window_tokens is None:
+                    next_context: int | None = None
+                else:
+                    if type(context_window_tokens) is not int or context_window_tokens <= 0:
+                        raise ValueError("context_window_tokens must be a positive integer or null")
+                    if (
+                        descriptor is not None
+                        and descriptor.max_context_window_tokens is not None
+                        and context_window_tokens > descriptor.max_context_window_tokens
+                    ):
+                        raise ValueError(
+                            f"context_window_tokens ({context_window_tokens}) exceeds maximum "
+                            f"({descriptor.max_context_window_tokens}) for model "
+                            f"{target_model_name!r}"
+                        )
+                    next_context = context_window_tokens
+            else:
+                next_context = current_model.context_window_tokens
+                if (
+                    model_changed
+                    and descriptor is not None
+                    and descriptor.max_context_window_tokens is not None
+                    and next_context is not None
+                    and next_context > descriptor.max_context_window_tokens
+                ):
+                    next_context = None
+
+            next_model = replace(
+                current_model,
+                name=target_model_name,
+                reasoning_effort=next_reasoning,
+                context_window_tokens=next_context,
+            )
+
+        event = SessionConfigUpdatedEvent(
+            session_id=session_id,
+            model=next_model,
+            max_operations_per_run=next_max_ops,
+            event_id=new_id() if event_id is None else event_id,
+        )
+        created = await self.store.update_config(session_id=session_id, event=event)
+        if type(created) is not bool:
+            raise TypeError("Config update must report whether it recorded a new Event")
+        snapshot = await self.store.read_snapshot(session_id=session_id)
+        if not snapshot.history:
+            raise SessionNotFoundError(f"Unknown Session: {session_id}")
+        session = Session.replay(entry.event for entry in snapshot.history)
+        if created:
+            await _observe_event(
+                composition,
+                next(entry for entry in snapshot.history if entry.event.event_id == event.event_id),
+                context=self._observation_context,
+            )
+            self._emit_runtime_notification(
+                "session_config_updated",
                 self._build_summary(snapshot, session=session),
             )
         return session
