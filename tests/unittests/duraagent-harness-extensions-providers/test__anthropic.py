@@ -239,3 +239,52 @@ async def test_anthropic_models_paginates_and_guards_against_repeated_cursor():
         "https://api.anthropic.com/v1/models?limit=1000",
         "https://api.anthropic.com/v1/models?limit=1000&after_id=claude-sonnet-4-20250514",
     ]
+
+
+@pytest.mark.requirement("MOD-001")
+async def test_anthropic_complete_translates_user_content_blocks():
+    from duraagent.harness.domain import ContentBlock
+
+    captured: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_attach",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-20250514",
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "Seen."}],
+            },
+        )
+
+    provider = AnthropicProvider(
+        AnthropicConfig(api_key="sk-ant-test", models=["claude-sonnet-4-20250514"]),
+        transport=httpx.MockTransport(handler),
+    )
+    model_input = ModelInput(
+        model=ModelSettings(name="anthropic/anthropic/claude-sonnet-4-20250514"),
+        events=(
+            UserInputEvent(
+                session_id="s1",
+                content="Look here",
+                content_blocks=(
+                    ContentBlock(type="file", name="a.txt", media_type="text/plain", text="hello"),
+                    ContentBlock(type="image", name="b.png", media_type="image/png", data="AAAA"),
+                ),
+            ),
+        ),
+    )
+    result = await provider.complete(model_input, session_id="s1", call_id="m1")
+    assert result.content == "Seen."
+    blocks = captured[0]["messages"][0]["content"]
+    assert blocks[0] == {"type": "text", "text": "Look here"}
+    assert "a.txt" in blocks[1]["text"]
+    assert blocks[2] == {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"},
+    }
+

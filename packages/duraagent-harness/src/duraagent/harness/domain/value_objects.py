@@ -34,6 +34,36 @@ class CallOrigin:
 
 
 @dataclass(frozen=True, kw_only=True)
+class ContentBlock:
+    type: str
+    text: str | None = None
+    media_type: str | None = None
+    data: str | None = None
+    name: str | None = None
+
+    def __post_init__(self):
+        if self.type not in {"text", "image", "file"}:
+            raise ValueError("ContentBlock type must be 'text', 'image', or 'file'")
+        if self.name is not None:
+            nonblank(self.name, "content block name")
+        if self.type == "text":
+            if not isinstance(self.text, str):
+                raise ValueError("Text content block requires text")
+        elif self.type == "image":
+            if not isinstance(self.media_type, str) or not self.media_type.startswith("image/"):
+                raise ValueError("Image content block requires an image/* media_type")
+            if not isinstance(self.data, str) or not self.data.strip():
+                raise ValueError("Image content block requires base64 data")
+        elif self.type == "file":
+            nonblank(self.name, "file content block name")
+            nonblank(self.media_type, "file content block media_type")
+            has_text = isinstance(self.text, str)
+            has_data = isinstance(self.data, str) and bool(self.data.strip())
+            if not has_text and not has_data:
+                raise ValueError("File content block requires text or base64 data")
+
+
+@dataclass(frozen=True, kw_only=True)
 class ModelSettings:
     name: str = "default"
     reasoning_effort: str | None = None

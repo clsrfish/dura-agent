@@ -1,5 +1,6 @@
 import {
   Bell,
+  BellOff,
   ChevronDown,
   LogOut,
   PanelLeft,
@@ -235,6 +236,41 @@ export function TopBar({
                         className="inline-flex h-6 w-6 items-center justify-center rounded text-neutral-400 hover:bg-neutral-100 hover:text-neutral-800"
                       >
                         <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-neutral-200/70 bg-neutral-50/80 px-2.5 py-1.5 text-[11px]">
+                      <div className="flex min-w-0 items-center gap-1.5 text-neutral-700">
+                        {state.notificationsEnabled ? (
+                          <Bell className="h-3.5 w-3.5 shrink-0 text-emerald-600" aria-hidden="true" />
+                        ) : (
+                          <BellOff className="h-3.5 w-3.5 shrink-0 text-neutral-400" aria-hidden="true" />
+                        )}
+                        <span className="truncate font-medium">
+                          {state.notificationPermission === "unsupported"
+                            ? "Browser alerts unavailable"
+                            : state.notificationPermission === "denied"
+                              ? "Browser alerts blocked"
+                              : "Browser alerts (unfocused tab)"}
+                        </span>
+                      </div>
+                      <button
+                        id="notifications-toggle"
+                        type="button"
+                        aria-pressed={state.notificationsEnabled}
+                        data-notification-permission={state.notificationPermission}
+                        disabled={
+                          state.notificationPermission === "unsupported" ||
+                          state.notificationPermission === "denied"
+                        }
+                        onClick={() => void store.toggleNotifications()}
+                        className={`shrink-0 rounded-md border px-2 py-0.5 text-[10px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                          state.notificationsEnabled
+                            ? "border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
+                            : "border-neutral-200 bg-white text-neutral-700 hover:bg-neutral-100"
+                        }`}
+                      >
+                        {state.notificationsEnabled ? "On" : "Off"}
                       </button>
                     </div>
 

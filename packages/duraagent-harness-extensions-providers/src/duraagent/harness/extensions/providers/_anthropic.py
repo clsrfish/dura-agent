@@ -130,15 +130,40 @@ def _build_messages(value: ModelInput) -> list[Json]:
     deferred: list[dict[str, Json]] = []
     for event in value.events:
         if isinstance(event, UserInputEvent):
-            if not event.content:
+            user_blocks: list[dict[str, Json]] = []
+            if event.content:
+                user_blocks.append({"type": "text", "text": event.content})
+            for item in event.content_blocks:
+                if item.type == "text" and item.text:
+                    user_blocks.append({"type": "text", "text": item.text})
+                elif item.type == "image" and item.media_type and item.data:
+                    user_blocks.append(
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": item.media_type,
+                                "data": item.data,
+                            },
+                        }
+                    )
+                elif item.type == "file":
+                    header = f"[Attachment: {item.name} ({item.media_type})]"
+                    body = (
+                        item.text
+                        if item.text is not None
+                        else f"(base64 {len(item.data or '')} chars)"
+                    )
+                    user_blocks.append({"type": "text", "text": f"{header}\n{body}"})
+            if not user_blocks:
                 continue
-            block: dict[str, Json] = {"type": "text", "text": event.content}
-            if pending_tools:
-                deferred.append(block)
-            else:
-                _append_user_block(messages, block)
+            for block in user_blocks:
+                if pending_tools:
+                    deferred.append(block)
+                else:
+                    _append_user_block(messages, block)
         elif isinstance(event, ExternalInputEvent):
-            block = {
+            ext_block: dict[str, Json] = {
                 "type": "text",
                 "text": canonical_json(
                     {
@@ -149,9 +174,9 @@ def _build_messages(value: ModelInput) -> list[Json]:
                 ),
             }
             if pending_tools:
-                deferred.append(block)
+                deferred.append(ext_block)
             else:
-                _append_user_block(messages, block)
+                _append_user_block(messages, ext_block)
         elif isinstance(event, ModelResultEvent):
             if deferred:
                 for item in deferred:

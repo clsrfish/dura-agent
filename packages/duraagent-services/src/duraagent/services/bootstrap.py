@@ -186,7 +186,7 @@ def create_app(
             target.mark_draining()
             await runtime.close()
 
-    app = web.Application(middlewares=[boundary], client_max_size=1024 * 1024)
+    app = web.Application(middlewares=[boundary], client_max_size=8 * 1024 * 1024)
     app.add_routes(Endpoints(target, authorized=authorized, sockets=sockets).routes())
     app.on_shutdown.append(shutdown)
     app.cleanup_ctx.append(runtime_lifetime)

@@ -23,6 +23,7 @@ from .events import (
 from .repositories import SessionRepository
 from .value_objects import (
     CallOrigin,
+    ContentBlock,
     ModelResponseMetadata,
     ModelSettings,
     ModelToolCall,
@@ -37,6 +38,7 @@ __all__ = [
     "CallReportTransformedEvent",
     "CallRetryScheduledEvent",
     "CallStartedEvent",
+    "ContentBlock",
     "ContributedEvent",
     "Event",
     "ExternalInputEvent",

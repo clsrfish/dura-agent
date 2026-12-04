@@ -17,6 +17,7 @@ from typing import Any, Unpack, cast, get_args
 
 from duraagent.harness.codec import decode_event, encode_event
 from duraagent.harness.domain import (
+    ContentBlock,
     ExternalInputEvent,
     ResumeRequestedEvent,
     ToolResponse,
@@ -39,6 +40,7 @@ from duraagent.harness.runtime import (
 from duraagent.harness.runtime import SessionSummary as HarnessSessionSummary
 from duraagent.services.protocol.contracts import (
     CancelSessionResult,
+    ContentBlockInput,
     DeleteTriggerResult,
     EphemeralUpdateItem,
     HistoryItem,
@@ -417,11 +419,23 @@ class RuntimeEndpoint:
         session_id: str,
         content: str,
         input_id: str | None = None,
+        content_blocks: list[ContentBlockInput] | None = None,
     ) -> InputReceipt:
         with _request_values():
+            blocks = tuple(
+                ContentBlock(
+                    type=block["type"],
+                    text=block.get("text"),
+                    media_type=block.get("media_type"),
+                    data=block.get("data"),
+                    name=block.get("name"),
+                )
+                for block in (content_blocks or ())
+            )
             message = UserInputEvent(
                 session_id=session_id,
                 content=content,
+                content_blocks=blocks,
                 event_id=new_id() if input_id is None else input_id,
             )
         receipt = await self._admit(message)

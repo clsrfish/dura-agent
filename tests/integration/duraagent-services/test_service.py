@@ -859,6 +859,73 @@ async def test_websocket_authenticates_before_disclosing_session_existence(make_
         assert "unknown" not in json.dumps(frame)
 
 
+@pytest.mark.requirement("SVC-001", "SVC-002")
+async def test_send_message_accepts_optional_content_blocks_and_validates_payload(
+    make_runtime, serve
+):
+    """Given content_blocks on POST /messages, persist them in history and reject invalid blocks."""
+    provider = MockModelProvider([response("Received")])
+    runtime, _ = await make_runtime(provider)
+    url = await serve(runtime)
+    connection = client(url)
+    await connection.create(session_id="attach-s1", model="mock/vendor/model")
+
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    async with ClientSession() as http:
+        # Invalid block (image with non-image media_type) -> 400
+        async with http.post(
+            url + "/v1/sessions/attach-s1/messages",
+            headers=headers,
+            json={
+                "content": "bad",
+                "content_blocks": [
+                    {"type": "image", "media_type": "text/plain", "data": "AAAA"}
+                ],
+            },
+        ) as bad_reply:
+            assert bad_reply.status == 400
+
+        # Valid attachment-only message (empty content + file & image blocks) -> 200
+        async with http.post(
+            url + "/v1/sessions/attach-s1/messages",
+            headers=headers,
+            json={
+                "content": "",
+                "content_blocks": [
+                    {
+                        "type": "file",
+                        "name": "log.txt",
+                        "media_type": "text/plain",
+                        "text": "hello log",
+                    },
+                    {
+                        "type": "image",
+                        "name": "pic.png",
+                        "media_type": "image/png",
+                        "data": "AAAA",
+                    },
+                ],
+            },
+        ) as ok_reply:
+            assert ok_reply.status == 200
+            receipt = await ok_reply.json()
+            assert receipt["created"] is True
+
+    await asyncio.wait_for(runtime.wait_idle(session_id="attach-s1"), timeout=5)
+    history = await connection.history(session_id="attach-s1")
+    user_events = [
+        item["event"]["record"]["fields"]
+        for item in history
+        if item["event"]["record"]["type"] == "UserInputEvent"
+    ]
+    assert len(user_events) == 1
+    encoded_blocks = user_events[0]["content_blocks"]["tuple"]
+    assert len(encoded_blocks) == 2
+    assert encoded_blocks[0]["fields"]["name"] == "log.txt"
+    assert encoded_blocks[1]["fields"]["media_type"] == "image/png"
+
+
+
 @pytest.mark.requirement("SVC-005")
 @pytest.mark.diagram("services/protocol/session-interaction.sequence:authentication")
 async def test_websocket_redirect_cannot_forward_host_authority():

@@ -14,6 +14,7 @@ import {
 } from "../api/client";
 import {
   deriveSessionTitle,
+  findOwningForegroundSessionId,
   getDescendantBackgroundSessionIds,
   getSessionTitle,
   getSubagentMeta,
@@ -21,8 +22,16 @@ import {
   isBackgroundSession,
   matchesSessionQuery,
 } from "./sessionTree";
+import {
+  getNotificationPermission,
+  type NotificationPermissionState,
+  notifySessionTransition,
+  requestNotificationPermission,
+} from "./notifications";
+import { extractModelDeltaChannels } from "./reasoning";
 import type {
   CreationDraftState,
+  DraftAttachment,
   EphemeralDisplayEntry,
   HistoryItem,
   InquiryEntry,
@@ -126,6 +135,8 @@ export interface WebClientViewState {
   inquiryActive: boolean;
   inquiryRefreshing: boolean;
   bubbledInquiries: BubbledInquiryItem[];
+  notificationsEnabled: boolean;
+  notificationPermission: NotificationPermissionState;
 }
 
 export class WebClientStore {
@@ -179,7 +190,10 @@ export class WebClientStore {
 
   private creations = new Map<string, CreationDraftState>();
   private createValidationErrors = new Map<string, string>();
-  private pendingFirstMessages = new WeakMap<WriteAttempt, string>();
+  private pendingFirstMessages = new WeakMap<
+    WriteAttempt,
+    { prompt: string; attachments: DraftAttachment[] }
+  >();
   private pendingAutoTitles = new Map<string, string>();
   private inputs = new Map<string, InputDraftState>();
   private inquiries = new Map<string, InquiryGroupState>();
@@ -188,6 +202,8 @@ export class WebClientStore {
   private refreshingInquiryGroup: InquiryGroupState | null = null;
   private configUpdating = false;
   private configError = "";
+  private notificationsEnabled = false;
+  private notificationPermission: NotificationPermissionState = getNotificationPermission();
 
   private cachedSnapshot: WebClientViewState | null = null;
 
@@ -240,6 +256,7 @@ export class WebClientStore {
       creation: creation
         ? {
             ...creation,
+            attachments: [...creation.attachments],
             models: [...creation.models],
             modelResources: [...creation.modelResources],
           }
@@ -247,7 +264,7 @@ export class WebClientStore {
       createValidationError: connected
         ? (this.createValidationErrors.get(this.serviceKey()) ?? "")
         : "",
-      input: input ? { ...input } : null,
+      input: input ? { ...input, attachments: [...input.attachments] } : null,
       cancelling: this.sessionId !== null && this.cancellingSessionId === this.sessionId,
       configUpdating: this.configUpdating,
       configError: this.configError,
@@ -255,6 +272,8 @@ export class WebClientStore {
       inquiryActive: Boolean(group && this.activeInquiryGroup === group),
       inquiryRefreshing: Boolean(group && this.refreshingInquiryGroup === group),
       bubbledInquiries: this.collectBubbledInquiries(),
+      notificationsEnabled: this.notificationsEnabled,
+      notificationPermission: this.notificationPermission,
     };
     return this.cachedSnapshot;
   };
@@ -275,6 +294,7 @@ export class WebClientStore {
         session_id: "",
         title: "",
         prompt: "",
+        attachments: [],
         model: null,
         reasoning_effort: null,
         context_window_tokens: null,
@@ -292,7 +312,7 @@ export class WebClientStore {
     const key = this.sessionKey(session);
     let state = this.inputs.get(key);
     if (!state) {
-      state = { draft: "", attempt: null, warning: false };
+      state = { draft: "", attachments: [], attempt: null, warning: false };
       this.inputs.set(key, state);
     }
     return state;
@@ -617,6 +637,17 @@ export class WebClientStore {
             this.subscription?.scheduleResource?.();
           }
           this.syncBubbledInquiries();
+          notifySessionTransition(previous, summary, {
+            enabled: this.notificationsEnabled,
+            onFocusSession: (targetId) => {
+              const target = this.sessions.find((item) => item.session_id === targetId);
+              const owner =
+                target && isBackgroundSession(target)
+                  ? findOwningForegroundSessionId(targetId, this.sessions)
+                  : null;
+              this.selectSession(owner ?? targetId);
+            },
+          });
           this.emit();
           return;
         }
@@ -961,14 +992,29 @@ export class WebClientStore {
     if (!this.connected) return;
     const state = this.creationState();
     const prompt = state.prompt;
-    if (!prompt.trim()) return;
+    const attachments = [...state.attachments];
+    if (!prompt.trim() && attachments.length === 0) return;
     const body = this.buildCreationBody(state, { allowAutoSessionId: true });
     if (body === null) return;
     this.createValidationErrors.delete(this.serviceKey());
     const attempt = this.createAttempt("create", {}, body);
-    this.pendingFirstMessages.set(attempt, prompt);
+    this.pendingFirstMessages.set(attempt, { prompt, attachments });
     state.attempt = attempt;
     void this.submit(state, attempt);
+  }
+
+  addCreationAttachments(items: DraftAttachment[]): void {
+    if (!this.connected || items.length === 0) return;
+    const state = this.creationState();
+    state.attachments = [...state.attachments, ...items];
+    this.emit();
+  }
+
+  removeCreationAttachment(id: string): void {
+    if (!this.connected) return;
+    const state = this.creationState();
+    state.attachments = state.attachments.filter((item) => item.id !== id);
+    this.emit();
   }
 
   setInputDraft(value: string): void {
@@ -977,12 +1023,44 @@ export class WebClientStore {
     this.emit();
   }
 
+  addInputAttachments(items: DraftAttachment[]): void {
+    if (!this.connected || this.sessionId === null || items.length === 0) return;
+    const state = this.inputState(this.sessionId);
+    state.attachments = [...state.attachments, ...items];
+    this.emit();
+  }
+
+  removeInputAttachment(id: string): void {
+    if (!this.connected || this.sessionId === null) return;
+    const state = this.inputState(this.sessionId);
+    state.attachments = state.attachments.filter((item) => item.id !== id);
+    this.emit();
+  }
+
+  async toggleNotifications(): Promise<void> {
+    if (this.notificationsEnabled) {
+      this.notificationsEnabled = false;
+      this.notificationPermission = getNotificationPermission();
+      this.emit();
+      return;
+    }
+    const permission = await requestNotificationPermission();
+    this.notificationPermission = permission;
+    this.notificationsEnabled = permission === "granted";
+    this.emit();
+  }
+
   submitNewInput(operation: "send" | "resume"): void {
     if (!this.connected || this.sessionId === null) return;
     const state = this.inputState(this.sessionId);
     if (state.attempt && state.attempt.state !== "accepted") return;
     const payload: Record<string, unknown> = { input_id: crypto.randomUUID() };
-    if (operation === "send") payload.content = state.draft;
+    if (operation === "send") {
+      payload.content = state.draft;
+      if (state.attachments.length > 0) {
+        payload.content_blocks = state.attachments.map((item) => item.block);
+      }
+    }
     state.attempt = this.createAttempt(
       operation,
       { session: this.sessionId },
@@ -1249,6 +1327,15 @@ export class WebClientStore {
         }
         if (operation === "send" && "draft" in entry) {
           entry.draft = "";
+          if ("attachments" in entry && Array.isArray(entry.attachments)) {
+            entry.attachments = [];
+          }
+        }
+        if (operation === "create" && "prompt" in entry) {
+          entry.prompt = "";
+          if ("attachments" in entry && Array.isArray(entry.attachments)) {
+            entry.attachments = [];
+          }
         }
       }
     } catch (error) {
@@ -1310,13 +1397,15 @@ export class WebClientStore {
       }
       this.emit();
       if (firstMessage) {
-        if (!getSessionTitle(createdResource?.metadata)) {
-          const derived = deriveSessionTitle(firstMessage);
+        if (!getSessionTitle(createdResource?.metadata) && firstMessage.prompt.trim()) {
+          const derived = deriveSessionTitle(firstMessage.prompt);
           if (derived) {
             this.pendingAutoTitles.set(createdId, derived);
           }
         }
-        this.inputState(createdId).draft = firstMessage;
+        const targetInput = this.inputState(createdId);
+        targetInput.draft = firstMessage.prompt;
+        targetInput.attachments = [...firstMessage.attachments];
         this.submitNewInput("send");
       }
     }
@@ -2237,11 +2326,18 @@ export class WebClientStore {
             if (!committed) {
               const existing = this.ephemeral.get(ephemeralItem.call_id);
               if (ephemeralItem.kind === "model_delta") {
-                const prev = existing && existing.kind === "model_delta" ? existing.text : "";
+                const prevText = existing && existing.kind === "model_delta" ? existing.text : "";
+                const prevReasoning =
+                  existing && existing.kind === "model_delta" ? existing.reasoning : "";
+                const channels = extractModelDeltaChannels(
+                  ephemeralItem.text,
+                  ephemeralItem.data,
+                );
                 this.ephemeral.set(ephemeralItem.call_id, {
                   call_id: ephemeralItem.call_id,
                   kind: "model_delta",
-                  text: prev + (ephemeralItem.text ?? ""),
+                  text: prevText + channels.contentDelta,
+                  reasoning: prevReasoning + channels.reasoningDelta,
                   data: ephemeralItem.data,
                   timestamp: ephemeralItem.timestamp,
                 });
@@ -2250,6 +2346,7 @@ export class WebClientStore {
                   call_id: ephemeralItem.call_id,
                   kind: "tool_progress",
                   text: ephemeralItem.text ?? "",
+                  reasoning: "",
                   data: ephemeralItem.data,
                   timestamp: ephemeralItem.timestamp,
                 });

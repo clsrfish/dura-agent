@@ -11,6 +11,7 @@ from uuid import uuid4
 from ._validation import Json, aware_time, finite_json, nonblank, revalidated, valid_session_mode
 from .value_objects import (
     CallOrigin,
+    ContentBlock,
     ModelResponse,
     ModelResponseMetadata,
     ModelSettings,
@@ -107,11 +108,20 @@ class SessionConfigUpdatedEvent(Event):
 @dataclass(frozen=True, kw_only=True)
 class UserInputEvent(Event):
     content: str
+    content_blocks: tuple[ContentBlock, ...] = ()
 
     def __post_init__(self):
         super().__post_init__()
         if not isinstance(self.content, str):
             raise ValueError("User input must be text")
+        if not isinstance(self.content_blocks, tuple | list):
+            raise ValueError("User content_blocks must be a sequence of ContentBlock")
+        blocks: list[ContentBlock] = []
+        for block in self.content_blocks:
+            if not isinstance(block, ContentBlock):
+                raise ValueError("User content_blocks items must be ContentBlock instances")
+            blocks.append(revalidated(block))
+        object.__setattr__(self, "content_blocks", tuple(blocks))
 
 
 @dataclass(frozen=True, kw_only=True)

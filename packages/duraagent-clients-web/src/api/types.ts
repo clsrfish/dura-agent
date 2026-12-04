@@ -122,8 +122,23 @@ export interface EphemeralDisplayEntry {
   call_id: string;
   kind: EphemeralKind;
   text: string;
+  reasoning: string;
   data: JsonValue;
   timestamp: string;
+}
+
+export interface ContentBlockInput {
+  type: "text" | "image" | "file";
+  text?: string | null;
+  media_type?: string | null;
+  data?: string | null;
+  name?: string | null;
+}
+
+export interface DraftAttachment {
+  id: string;
+  block: ContentBlockInput;
+  sizeBytes: number;
 }
 
 export interface RuntimeObservationItem {
@@ -165,6 +180,7 @@ export interface CreationDraftState {
   session_id: string;
   title: string;
   prompt: string;
+  attachments: DraftAttachment[];
   model: string | null;
   reasoning_effort: string | null;
   context_window_tokens: number | null;
@@ -176,6 +192,7 @@ export interface CreationDraftState {
 
 export interface InputDraftState {
   draft: string;
+  attachments: DraftAttachment[];
   attempt: WriteAttempt | null;
   warning: boolean;
 }

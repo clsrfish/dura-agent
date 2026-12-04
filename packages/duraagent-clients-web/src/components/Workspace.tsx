@@ -7,16 +7,28 @@ import {
   GitBranch,
   Network,
   PanelRight,
+  Paperclip,
   Play,
   Sparkles,
   Square,
   Wrench,
 } from "lucide-react";
-import { type FormEvent, type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ChangeEvent,
+  type FormEvent,
+  type KeyboardEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { formatRequestDescriptor } from "../api/client";
 import { formatModelSelector, groupModelsByProvider } from "../api/modelFormat";
 import type { EphemeralDisplayEntry } from "../api/types";
+import { readFilesAsAttachments } from "../state/attachments";
 import { buildConversationItems } from "../state/conversation";
+import { splitReasoningContent } from "../state/reasoning";
 import {
   findOwningForegroundSessionId,
   getForkSourceMeta,
@@ -27,9 +39,11 @@ import {
 } from "../state/sessionTree";
 import type { WebClientStore, WebClientViewState } from "../state/WebClientStore";
 import { AgentView } from "./AgentView";
+import { ComposerAttachmentChips, MessageAttachments } from "./AttachmentList";
 import { InquiryPanel } from "./InquiryPanel";
 import { MarkdownContent } from "./MarkdownContent";
 import { ModelPicker } from "./ModelPicker";
+import { ReasoningBlock } from "./ReasoningBlock";
 import { ToolCallRow } from "./ToolCallRow";
 
 interface WorkspaceProps {
@@ -55,8 +69,15 @@ export function Workspace({
 }: WorkspaceProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [serviceUrlDraft, setServiceUrlDraft] = useState(state.serviceUrl);
   const [tokenDraft, setTokenDraft] = useState("");
+  const [attachmentError, setAttachmentError] = useState("");
+  const [expandedReasoning, setExpandedReasoning] = useState<Record<string, boolean>>({});
+
+  const toggleReasoning = useCallback((callId: string) => {
+    setExpandedReasoning((prev) => ({ ...prev, [callId]: !prev[callId] }));
+  }, []);
 
   const isNewSessionPage = state.connected && state.sessionId === null;
   const creation = state.creation;
@@ -184,8 +205,36 @@ export function Workspace({
     }
   }, [conversationItems.length, state.ephemeral]);
 
+  const draftAttachments = isNewSessionPage
+    ? (creation?.attachments ?? [])
+    : (input?.attachments ?? []);
+
+  const handleFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
+    const files = event.target.files;
+    if (!files || files.length === 0) return;
+    setAttachmentError("");
+    try {
+      const { added, error } = await readFilesAsAttachments(files, draftAttachments);
+      if (added.length > 0) {
+        if (isNewSessionPage) {
+          store.addCreationAttachments(added);
+        } else {
+          store.addInputAttachments(added);
+        }
+      }
+      if (error) {
+        setAttachmentError(error);
+      }
+    } catch (error) {
+      setAttachmentError(error instanceof Error ? error.message : "Failed to attach file.");
+    } finally {
+      event.target.value = "";
+    }
+  };
+
   const handleMessageSubmit = (event: FormEvent) => {
     event.preventDefault();
+    setAttachmentError("");
     if (isNewSessionPage) {
       store.submitCreationWithPrompt();
     } else {
@@ -209,11 +258,16 @@ export function Workspace({
           !createLocked &&
           creation &&
           creation.models.length > 0 &&
-          creation.prompt.trim().length > 0
+          (creation.prompt.trim().length > 0 || creation.attachments.length > 0)
         ) {
+          setAttachmentError("");
           store.submitCreationWithPrompt();
         }
-      } else if (!inputLocked && (input?.draft ?? "").trim().length > 0) {
+      } else if (
+        !inputLocked &&
+        ((input?.draft ?? "").trim().length > 0 || (input?.attachments.length ?? 0) > 0)
+      ) {
+        setAttachmentError("");
         store.submitNewInput("send");
       }
     }
@@ -550,7 +604,10 @@ export function Workspace({
                     return (
                       <div key={item.id} className="flex flex-col items-end gap-1">
                         <div className="max-w-[85%] rounded-2xl border border-neutral-200/80 bg-neutral-100/90 px-4 py-2.5 shadow-2xs">
-                          <MarkdownContent content={item.content} />
+                          {item.content.trim().length > 0 && (
+                            <MarkdownContent content={item.content} />
+                          )}
+                          <MessageAttachments blocks={item.attachments} />
                         </div>
                         {item.disposition !== null && (
                           <span
@@ -596,7 +653,15 @@ export function Workspace({
                         key={item.id}
                         className="assistant-message group rounded-2xl border border-neutral-200/70 bg-white px-4 py-3 shadow-2xs"
                       >
-                        <MarkdownContent content={item.content} />
+                        {item.reasoning.length > 0 && (
+                          <ReasoningBlock
+                            callId={item.callId}
+                            reasoning={item.reasoning}
+                            expanded={Boolean(expandedReasoning[item.callId])}
+                            onToggle={toggleReasoning}
+                          />
+                        )}
+                        {item.content.length > 0 && <MarkdownContent content={item.content} />}
                         {item.canForkHere && state.sessionId !== null && !activeIsBg && (
                           <div className="mt-2 flex items-center justify-end border-t border-neutral-100 pt-1.5">
                             <button
@@ -736,6 +801,7 @@ export function Workspace({
               <ol id="ephemeral" className="space-y-2.5">
                 {state.ephemeral.map((entry) => {
                   if (entry.kind === "model_delta") {
+                    const split = splitReasoningContent(entry.text, entry.reasoning);
                     return (
                       <li
                         key={entry.call_id}
@@ -747,8 +813,17 @@ export function Workspace({
                           <Sparkles className="h-3 w-3 animate-pulse text-amber-500" />
                           <span>Streaming…</span>
                         </div>
+                        {split.reasoning.length > 0 && (
+                          <ReasoningBlock
+                            callId={entry.call_id}
+                            reasoning={split.reasoning}
+                            streaming={split.isStreamingReasoning || split.content.length === 0}
+                            expanded={Boolean(expandedReasoning[entry.call_id])}
+                            onToggle={toggleReasoning}
+                          />
+                        )}
                         <div className="ephemeral-text">
-                          <MarkdownContent content={entry.text} />
+                          <MarkdownContent content={split.content} />
                         </div>
                       </li>
                     );
@@ -817,6 +892,36 @@ export function Workspace({
                 isNewSessionPage ? "shadow-sm" : "shadow-xs"
               }`}
             >
+              <ComposerAttachmentChips
+                attachments={draftAttachments}
+                disabled={isNewSessionPage ? createLocked || !creation : inputLocked}
+                onRemove={(id) => {
+                  setAttachmentError("");
+                  if (isNewSessionPage) {
+                    store.removeCreationAttachment(id);
+                  } else {
+                    store.removeInputAttachment(id);
+                  }
+                }}
+              />
+              {attachmentError && (
+                <p
+                  role="alert"
+                  data-attachment-error="true"
+                  className="mb-2 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs text-red-800"
+                >
+                  {attachmentError}
+                </p>
+              )}
+              <input
+                ref={fileInputRef}
+                id="attachment-input"
+                type="file"
+                multiple
+                accept="image/png,image/jpeg,image/gif,image/webp,text/*,.md,.json,.py,.ts,.tsx,.js,.jsx,.css,.html,.yml,.yaml,.toml,.csv,.txt,.log,.diff,.patch"
+                onChange={(event) => void handleFileChange(event)}
+                className="sr-only"
+              />
               <label htmlFor="message" className="sr-only">
                 User message
               </label>
@@ -832,7 +937,7 @@ export function Workspace({
                   ref={composerRef}
                   id="message"
                   rows={isNewSessionPage ? 2 : 1}
-                  required
+                  required={draftAttachments.length === 0}
                   disabled={isNewSessionPage ? createLocked || !creation : inputLocked}
                   value={isNewSessionPage ? (creation?.prompt ?? "") : (input?.draft ?? "")}
                   onChange={(e) => {
@@ -914,6 +1019,17 @@ export function Workspace({
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    id="attach-files"
+                    type="button"
+                    aria-label="Attach files"
+                    title="Attach text, code, or image files"
+                    disabled={isNewSessionPage ? createLocked || !creation : inputLocked}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-neutral-200 bg-white text-neutral-600 hover:bg-neutral-50 hover:text-neutral-900 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Paperclip className="h-3.5 w-3.5" />
+                  </button>
                   {showStop && (
                     <button
                       id="cancel"
@@ -949,8 +1065,10 @@ export function Workspace({
                           !creation ||
                           !creation.model ||
                           !creation.models.includes(creation.model) ||
-                          creation.prompt.trim().length === 0
-                        : inputLocked || (input?.draft ?? "").trim().length === 0
+                          (creation.prompt.trim().length === 0 && creation.attachments.length === 0)
+                        : inputLocked ||
+                          ((input?.draft ?? "").trim().length === 0 &&
+                            (input?.attachments.length ?? 0) === 0)
                     }
                     className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-neutral-900 px-3 text-xs font-medium text-white hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-40"
                   >

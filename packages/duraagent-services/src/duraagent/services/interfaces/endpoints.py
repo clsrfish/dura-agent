@@ -123,7 +123,27 @@ _REQUEST_SCHEMAS = {
     "rename": _object({"title": _TEXT, "event_id": _NULLABLE_TEXT}, ["title"]),
     "archive": _object({"event_id": _NULLABLE_TEXT}, []),
     "unarchive": _object({"event_id": _NULLABLE_TEXT}, []),
-    "send": _object({"content": _TEXT, "input_id": _NULLABLE_TEXT}, ["content"]),
+    "send": _object(
+        {
+            "content": _TEXT,
+            "input_id": _NULLABLE_TEXT,
+            "content_blocks": {
+                "type": "array",
+                "maxItems": 16,
+                "items": _object(
+                    {
+                        "type": {"type": "string", "enum": ["text", "image", "file"]},
+                        "text": _NULLABLE_TEXT,
+                        "media_type": _NULLABLE_TEXT,
+                        "data": _NULLABLE_TEXT,
+                        "name": _NULLABLE_TEXT,
+                    },
+                    ["type"],
+                ),
+            },
+        },
+        ["content"],
+    ),
     "resume": _object({"input_id": _NULLABLE_TEXT}, []),
     "cancel": _object({"reason": _NULLABLE_TEXT}, []),
     "submit_event": _object({"event": {"type": "object"}}),

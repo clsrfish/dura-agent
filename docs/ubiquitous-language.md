@@ -1762,6 +1762,7 @@ not production contracts. Concrete store selection belongs to
 | duraagent.harness.domain.SessionCreatedEvent | Creation Event with choices, binding and metadata | harness/domain/records.class:events |
 | duraagent.harness.domain.SessionMetadataUpdatedEvent | Durable shallow-merge metadata update Event for an existing Session | harness/domain/records.class:events |
 | duraagent.harness.domain.UserInputEvent | User-provided conversation Event | harness/domain/records.class:events |
+| duraagent.harness.domain.ContentBlock | Structured text, file, or image attachment block carried by `UserInputEvent` | harness/domain/records.class:events |
 | duraagent.harness.domain.ResumeRequestedEvent | Input event requesting a new processing turn without adding a prompt | harness/runtime/session-activation.sequence:limit |
 | duraagent.harness.domain.TurnLimitReachedEvent | Persisted user-facing notification of an exhausted turn, never a self-activation input | harness/runtime/session-activation.sequence:limit |
 | duraagent.harness.domain.ExternalInputEvent | Source-named external notification admitted through the owning Session's Agent Inbox | harness/runtime/session-activation.sequence:admission |

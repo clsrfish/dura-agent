@@ -120,7 +120,27 @@ def _build_messages(value: ModelInput, *, provider_name: str) -> list[Json]:
     for event in value.events:
         if isinstance(event, UserInputEvent):
             target = deferred if pending_tools else messages
-            target.append({"role": "user", "content": event.content})
+            if not event.content_blocks:
+                target.append({"role": "user", "content": event.content})
+            else:
+                parts: list[Json] = []
+                if event.content:
+                    parts.append({"type": "text", "text": event.content})
+                for block in event.content_blocks:
+                    if block.type == "text" and block.text:
+                        parts.append({"type": "text", "text": block.text})
+                    elif block.type == "image" and block.media_type and block.data:
+                        data_url = f"data:{block.media_type};base64,{block.data}"
+                        parts.append({"type": "image_url", "image_url": {"url": data_url}})
+                    elif block.type == "file":
+                        header = f"[Attachment: {block.name} ({block.media_type})]"
+                        body = (
+                            block.text
+                            if block.text is not None
+                            else f"(base64 {len(block.data or '')} chars)"
+                        )
+                        parts.append({"type": "text", "text": f"{header}\n{body}"})
+                target.append({"role": "user", "content": parts if parts else event.content})
         elif isinstance(event, ExternalInputEvent):
             target = deferred if pending_tools else messages
             target.append(

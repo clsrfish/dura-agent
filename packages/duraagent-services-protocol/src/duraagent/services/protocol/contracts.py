@@ -1,6 +1,6 @@
 """Transport-independent Service inputs, outputs and request errors."""
 
-from typing import Literal, NotRequired, TypedDict
+from typing import Literal, NotRequired, Required, TypedDict
 
 type Json = bool | int | float | str | list[Json] | dict[str, Json] | None
 type Outcome = Literal["succeeded", "failed"]
@@ -100,9 +100,18 @@ class UnarchiveSessionInput(SessionInput):
     event_id: NotRequired[str | None]
 
 
+class ContentBlockInput(TypedDict, total=False):
+    type: Required[Literal["text", "image", "file"]]
+    text: str | None
+    media_type: str | None
+    data: str | None
+    name: str | None
+
+
 class SendMessageInput(SessionInput):
     content: str
     input_id: NotRequired[str | None]
+    content_blocks: NotRequired[list[ContentBlockInput]]
 
 
 class ResumeSessionInput(SessionInput):

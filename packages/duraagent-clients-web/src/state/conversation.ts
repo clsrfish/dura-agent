@@ -1,5 +1,6 @@
 import type {
   CallResource,
+  ContentBlockInput,
   HistoryItem,
   InboxDisposition,
   JsonObject,
@@ -7,6 +8,8 @@ import type {
   SessionResource,
 } from "../api/types";
 import { isObject, isString } from "../api/validators";
+import { decodeHistoryContentBlocks } from "./attachments";
+import { splitReasoningContent } from "./reasoning";
 
 export type ToolCallStatus = "running" | "waiting" | "succeeded" | "failed";
 
@@ -16,6 +19,7 @@ export type ConversationItem =
       id: string;
       eventId: string;
       content: string;
+      attachments: ContentBlockInput[];
       disposition: InboxDisposition | null;
       recordedAt: string;
     }
@@ -24,6 +28,7 @@ export type ConversationItem =
       id: string;
       callId: string;
       content: string;
+      reasoning: string;
       outcome: "succeeded" | "failed";
       error: string | null;
       historyIndex: number;
@@ -131,6 +136,7 @@ export function buildConversationItems(
         id: `user-${eventId}`,
         eventId,
         content: fields.content,
+        attachments: decodeHistoryContentBlocks(fields.content_blocks),
         disposition: pendingByEventId.get(eventId) ?? null,
         recordedAt: entry.recorded_at,
       });
@@ -139,18 +145,21 @@ export function buildConversationItems(
 
     if (type === "ModelResultEvent" && isString(fields.call_id)) {
       const outcome = fields.outcome === "failed" ? "failed" : "succeeded";
-      const content = isString(fields.content) ? fields.content : "";
+      const rawContent = isString(fields.content) ? fields.content : "";
+      const explicitReasoning = isString(fields.reasoning) ? fields.reasoning : null;
+      const split = splitReasoningContent(rawContent, explicitReasoning);
       const error = isString(fields.error) ? fields.error : null;
       const toolCalls = Array.isArray(fields.tool_calls) ? fields.tool_calls : [];
       // Omit empty successful model responses that only triggered tool calls.
-      if (outcome === "succeeded" && content.trim() === "") {
+      if (outcome === "succeeded" && split.content.trim() === "" && split.reasoning.trim() === "") {
         continue;
       }
       items.push({
         kind: "assistant",
         id: `assistant-${eventId}`,
         callId: fields.call_id,
-        content,
+        content: split.content,
+        reasoning: split.reasoning,
         outcome,
         error,
         historyIndex: entry.index,

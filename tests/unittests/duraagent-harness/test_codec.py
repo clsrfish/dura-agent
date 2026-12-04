@@ -133,3 +133,37 @@ def test_metadata_survives_report_codec_final_result_and_session_replay(make_ses
     payload["record"]["fields"]["metadata"]["fields"]["output_tokens"] = True
     with pytest.raises(ValueError):
         decode_report(json.dumps(payload))
+
+
+@pytest.mark.contract
+@pytest.mark.requirement("EVT-001")
+def test_user_input_content_blocks_roundtrip_and_backwards_compatibility():
+    """Given UserInputEvent content blocks, preserve blocks and legacy decode compatibility."""
+    from duraagent.harness.domain import ContentBlock
+
+    blocks = (
+        ContentBlock(type="file", name="notes.txt", media_type="text/plain", text="hello"),
+        ContentBlock(type="image", name="shot.png", media_type="image/png", data="AAAA"),
+    )
+    event = UserInputEvent(
+        session_id="s", event_id="m1", content="See attached", content_blocks=blocks
+    )
+    restored = decode_event(encode_event(event))
+    assert restored == event
+    assert isinstance(restored, UserInputEvent)
+    assert restored.content_blocks == blocks
+
+    # Legacy UserInputEvent JSON without content_blocks still decodes cleanly.
+    plain_event = UserInputEvent(session_id="s", event_id="m0", content="plain")
+    legacy = json.loads(encode_event(plain_event))
+    legacy["record"]["fields"].pop("content_blocks", None)
+    decoded_legacy = decode_event(json.dumps(legacy))
+    assert isinstance(decoded_legacy, UserInputEvent)
+    assert decoded_legacy.content == "plain"
+    assert decoded_legacy.content_blocks == ()
+
+    with pytest.raises(ValueError, match="image/\\*"):
+        ContentBlock(type="image", media_type="text/plain", data="AAAA")
+    with pytest.raises(ValueError, match="requires text or base64 data"):
+        ContentBlock(type="file", name="empty.txt", media_type="text/plain")
+

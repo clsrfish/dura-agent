@@ -241,3 +241,56 @@ async def test_openai_rejects_mismatched_selector_and_unavailable_model():
     )
     with pytest.raises(ValueError, match="not available"):
         await provider.complete(missing_model, session_id="s1", call_id="m1")
+
+
+@pytest.mark.requirement("MOD-001")
+async def test_openai_complete_translates_user_content_blocks():
+    from duraagent.harness.domain import ContentBlock
+
+    captured: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-attach",
+                "model": "gpt-4o",
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "Got it."},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    provider = OpenAIProvider(
+        OpenAIConfig(api_key="sk-test", models=["gpt-4o"]),
+        transport=httpx.MockTransport(handler),
+    )
+    model_input = ModelInput(
+        model=ModelSettings(name="openai/openai/gpt-4o"),
+        events=(
+            UserInputEvent(
+                session_id="s1",
+                content="Inspect these",
+                content_blocks=(
+                    ContentBlock(type="file", name="a.txt", media_type="text/plain", text="line 1"),
+                    ContentBlock(type="image", name="b.png", media_type="image/png", data="AAAA"),
+                ),
+            ),
+        ),
+    )
+    result = await provider.complete(model_input, session_id="s1", call_id="m1")
+    assert result.content == "Got it."
+    user_msg = captured[0]["messages"][0]
+    assert user_msg["role"] == "user"
+    assert isinstance(user_msg["content"], list)
+    assert user_msg["content"][0] == {"type": "text", "text": "Inspect these"}
+    assert "a.txt" in user_msg["content"][1]["text"]
+    assert user_msg["content"][2] == {
+        "type": "image_url",
+        "image_url": {"url": "data:image/png;base64,AAAA"},
+    }
+
