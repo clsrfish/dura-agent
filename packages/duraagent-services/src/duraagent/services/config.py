@@ -43,6 +43,7 @@ _TOP_LEVEL_KEYS = frozenset(
         "providers",
         "mcp",
         "extensions",
+        "bridge",
     }
 )
 _PROFILE_KEYS = frozenset(
@@ -869,7 +870,13 @@ def parse_toml_config(
         raise ConfigError("Top-level TOML document must be a table")
 
     _check_unknown_keys(raw_data, _TOP_LEVEL_KEYS, path="")
-    expanded = _expand_env_tree(raw_data, effective_env, path="")
+    if "bridge" in raw_data:
+        _require_table(raw_data["bridge"], path="bridge")
+    expanded = _expand_env_tree(
+        {k: v for k, v in raw_data.items() if k != "bridge"},
+        effective_env,
+        path="",
+    )
 
     service_raw = expanded.get("service", {})
     service = _parse_service_settings(_require_table(service_raw, path="service"))

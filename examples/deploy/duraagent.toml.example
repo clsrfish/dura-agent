@@ -66,3 +66,24 @@ keep_recent_events = 4
 #
 # [profiles.work.storage]
 # data_dir = "~/.local/share/dura-agent/work"
+
+# Optional external channel bridge (run via: dura-agent bridge serve --config duraagent.toml)
+# [bridge]
+# host = "127.0.0.1"
+# port = 8766
+# state_path = "~/.local/share/dura-agent/bridge-state.json"
+#
+# [bridge.webhooks.ops]
+# namespace = "default"
+# signing_secret_env = "DURA_BRIDGE_WEBHOOK_SECRET"
+# outbound_url = "https://hooks.example.com/duraagent"
+# allowed_senders = ["ops-bot"]
+#
+# [bridge.telegram.personal]
+# namespace = "default"
+# bot_token_env = "TELEGRAM_BOT_TOKEN"
+# webhook_secret_env = "TELEGRAM_WEBHOOK_SECRET"
+# allowed_user_ids = [123456789]
+# allowed_chat_ids = [123456789]
+# polling_enabled = true
+

@@ -7,12 +7,14 @@ import asyncio
 import json
 import logging
 import os
+import sys
 import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager
+from pathlib import Path
 from typing import cast
 
-from aiohttp import ClientError
+from aiohttp import ClientError, web
 from jsonschema import ValidationError
 
 from duraagent.services.protocol import (
@@ -32,6 +34,13 @@ from ._format import (
     format_session_tree,
 )
 from ._wire import load_json
+from .bridge import (
+    BridgeConfigError,
+    ChannelBridge,
+    InMemoryBridgeStore,
+    JsonFileBridgeStore,
+    load_bridge_config,
+)
 from .transport import Connection, HttpConnection, ServiceError
 
 logger = logging.getLogger(__name__)
@@ -501,6 +510,52 @@ def parser() -> argparse.ArgumentParser:
     trigger_delete.add_argument("trigger_id", type=_nonblank("Trigger ID"))
     trigger_delete.add_argument("--namespace", default=None, type=_nonblank("Namespace"))
 
+    bridge_parser = resources.add_parser(
+        "bridge",
+        help="Run or validate the external Webhook / Telegram channel bridge",
+    )
+    bridge_actions = bridge_parser.add_subparsers(dest="action", required=True)
+
+    bridge_validate = bridge_actions.add_parser(
+        "validate",
+        help="Validate [bridge] configuration in duraagent.toml",
+    )
+    bridge_validate.add_argument(
+        "--config",
+        required=True,
+        type=Path,
+        help="Path to duraagent.toml or standalone bridge TOML configuration",
+    )
+    bridge_validate.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Emit machine-readable JSON output",
+    )
+
+    bridge_serve = bridge_actions.add_parser(
+        "serve",
+        help="Start the external channel bridge HTTP server and Runtime watcher",
+    )
+    bridge_serve.add_argument(
+        "--config",
+        required=True,
+        type=Path,
+        help="Path to duraagent.toml or standalone bridge TOML configuration",
+    )
+    bridge_serve.add_argument(
+        "--host",
+        default=None,
+        type=_nonblank("Host"),
+        help="Bind host override for the bridge HTTP server",
+    )
+    bridge_serve.add_argument(
+        "--port",
+        default=None,
+        type=int,
+        help="Bind TCP port override for the bridge HTTP server",
+    )
+
     return root
 
 
@@ -868,14 +923,79 @@ async def execute(args: argparse.Namespace, connection: Connection) -> int:
     )
 
 
+async def _run_bridge_command(args: argparse.Namespace) -> int:
+    action = getattr(args, "action", None)
+    if action == "validate":
+        try:
+            config = load_bridge_config(args.config)
+        except (BridgeConfigError, ValueError, OSError) as error:
+            message = str(error) or type(error).__name__
+            if getattr(args, "json_output", False):
+                print(json.dumps({"ok": False, "error": message}))
+            else:
+                print(f"error: {message}", file=sys.stderr)
+            return 1
+        if getattr(args, "json_output", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "service_url": config.service_url,
+                        "host": config.host,
+                        "port": config.port,
+                        "state_path": str(config.state_path) if config.state_path else None,
+                        "webhooks": [item.channel_id for item in config.webhooks],
+                        "telegram": [item.account_id for item in config.telegram],
+                    }
+                )
+            )
+        return 0
+
+    if action == "serve":
+        config = load_bridge_config(args.config)
+        service_url = args.url if args.url != "http://127.0.0.1:8765" else config.service_url
+        host = args.host if args.host is not None else config.host
+        port = args.port if args.port is not None else config.port
+        token = config.resolve_service_token(os.environ)
+        connection = HttpConnection(service_url, token=token)
+        store = (
+            JsonFileBridgeStore(config.state_path)
+            if config.state_path is not None
+            else InMemoryBridgeStore()
+        )
+        bridge = ChannelBridge(connection=connection, config=config, store=store)
+        app = bridge.create_web_app(start_background_tasks=True)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, host=host, port=port)
+        await site.start()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await runner.cleanup()
+        return 0
+
+    raise RequestError(code="invalid_request", message=f"Unsupported bridge command: {action}")
+
+
 async def run(args: argparse.Namespace) -> int:
     try:
+        if getattr(args, "resource", None) == "bridge":
+            return await _run_bridge_command(args)
         connection = HttpConnection(
             args.url,
             token=os.environ.get("DURA_AGENT_TOKEN", ""),
         )
         return await execute(args, connection)
-    except (RequestError, ServiceError, ClientError, ValueError, ValidationError, OSError) as error:
+    except (
+        BridgeConfigError,
+        RequestError,
+        ServiceError,
+        ClientError,
+        ValueError,
+        ValidationError,
+        OSError,
+    ) as error:
         logger.error("error: %s", str(error) or type(error).__name__)
         return 1
 
