@@ -36,12 +36,14 @@ from duraagent.harness.domain.events import CallRequestEvent, Event, FinalResult
 from duraagent.harness.domain.repositories import HistoryEntry
 from duraagent.harness.runtime._contracts import (
     Admission,
+    ForkResult,
     InputRejectedError,
     ModelResponse,
     ReceiptPendingError,
     Report,
     ResponseAdmission,
     RunLeaseLostError,
+    SessionAlreadyExistsError,
     SessionNotFoundError,
     SessionSnapshot,
     SessionVersionConflictError,
@@ -49,6 +51,7 @@ from duraagent.harness.runtime._contracts import (
     ToolExecution,
     TurnState,
 )
+from duraagent.harness.runtime._fork import prepare_fork_history
 
 
 @dataclass(frozen=True)
@@ -161,9 +164,26 @@ def _migrate_v2_inflight_calls(connection: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v3_fork_requests(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS fork_requests (
+            request_id TEXT PRIMARY KEY,
+            source_session_id TEXT NOT NULL,
+            target_session_id TEXT NOT NULL REFERENCES sessions(session_id),
+            fork_sequence INTEGER NOT NULL,
+            requested_sequence INTEGER,
+            metadata TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+
+
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(version=1, name="baseline", apply=_migrate_v1_baseline),
     SchemaMigration(version=2, name="inflight_calls", apply=_migrate_v2_inflight_calls),
+    SchemaMigration(version=3, name="fork_requests", apply=_migrate_v3_fork_requests),
 )
 
 CURRENT_SCHEMA_VERSION: int = MIGRATIONS[-1].version
@@ -466,6 +486,113 @@ class SqliteStore:
                 ),
             )
             return True
+
+    async def fork_session(
+        self,
+        *,
+        source_session_id: str,
+        target_session_id: str | None = None,
+        up_to_sequence: int | None = None,
+        metadata: dict[str, Json] | None = None,
+        request_id: str | None = None,
+    ) -> ForkResult:
+        nonblank(source_session_id, "source session identity")
+        if target_session_id is not None:
+            nonblank(target_session_id, "target session identity")
+        if request_id is not None:
+            nonblank(request_id, "request identity")
+        requested_metadata: dict[str, Json] = {} if metadata is None else metadata
+        if not isinstance(requested_metadata, dict):
+            raise ValueError("Fork target metadata must be a JSON object")
+        finite_json(requested_metadata)
+
+        with self._transaction() as connection:
+            if request_id is not None:
+                existing = connection.execute(
+                    "SELECT source_session_id, target_session_id, fork_sequence, "
+                    "requested_sequence, metadata FROM fork_requests WHERE request_id=?",
+                    (request_id,),
+                ).fetchone()
+                if existing is not None:
+                    same_source = existing["source_session_id"] == source_session_id
+                    same_target = (
+                        target_session_id is None
+                        or existing["target_session_id"] == target_session_id
+                    )
+                    same_seq = existing["requested_sequence"] == up_to_sequence
+                    same_meta = json_equal(json.loads(existing["metadata"]), requested_metadata)
+                    if same_source and same_target and same_seq and same_meta:
+                        return ForkResult(
+                            session_id=existing["target_session_id"],
+                            created=False,
+                            fork_sequence=int(existing["fork_sequence"]),
+                        )
+                    raise InputRejectedError(
+                        f"Fork request_id {request_id!r} was already used with different parameters"
+                    )
+
+            source_history = self._history(connection, source_session_id)
+            if not source_history:
+                raise SessionNotFoundError(f"Unknown Session: {source_session_id}")
+
+            resolved_target_id = new_id() if target_session_id is None else target_session_id
+            if connection.execute(
+                "SELECT 1 FROM sessions WHERE session_id=?", (resolved_target_id,)
+            ).fetchone():
+                raise SessionAlreadyExistsError(f"Session already exists: {resolved_target_id}")
+
+            existing_event_ids = {entry.event.event_id for entry in source_history}
+            fork_event_id = (
+                f"fork:{request_id}"
+                if request_id is not None and f"fork:{request_id}" not in existing_event_ids
+                else new_id()
+            )
+            now = self.now()
+            resolved_sequence, forked_entries = prepare_fork_history(
+                source_history=source_history,
+                source_session_id=source_session_id,
+                target_session_id=resolved_target_id,
+                up_to_sequence=up_to_sequence,
+                metadata=metadata,
+                recorded_at=now,
+                fork_event_id=fork_event_id,
+            )
+
+            connection.execute("INSERT INTO sessions(session_id) VALUES (?)", (resolved_target_id,))
+            connection.executemany(
+                "INSERT INTO history VALUES (?, ?, ?, ?, ?)",
+                [
+                    (
+                        resolved_target_id,
+                        entry.index,
+                        entry.event.event_id,
+                        encode_event(entry.event),
+                        entry.recorded_at.isoformat(),
+                    )
+                    for entry in forked_entries
+                ],
+            )
+            if request_id is not None:
+                connection.execute(
+                    "INSERT INTO fork_requests("
+                    "request_id, source_session_id, target_session_id, "
+                    "fork_sequence, requested_sequence, metadata, created_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        request_id,
+                        source_session_id,
+                        resolved_target_id,
+                        resolved_sequence,
+                        up_to_sequence,
+                        json.dumps(requested_metadata, allow_nan=False, sort_keys=True),
+                        now.isoformat(),
+                    ),
+                )
+            return ForkResult(
+                session_id=resolved_target_id,
+                created=True,
+                fork_sequence=resolved_sequence,
+            )
 
     async def acquire_run(self, *, session_id: str, owner: str, lease_seconds: float) -> bool:
         nonblank(owner, "lease owner")

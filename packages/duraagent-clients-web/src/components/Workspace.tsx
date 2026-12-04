@@ -4,6 +4,7 @@ import {
   ArrowUp,
   Bell,
   Eye,
+  GitBranch,
   Network,
   PanelRight,
   Play,
@@ -18,6 +19,7 @@ import type { EphemeralDisplayEntry } from "../api/types";
 import { buildConversationItems } from "../state/conversation";
 import {
   findOwningForegroundSessionId,
+  getForkSourceMeta,
   getSessionTitle,
   getSubagentMeta,
   isBackgroundSession,
@@ -112,6 +114,8 @@ export function Workspace({
 
   const sessionTitle = getSessionTitle(state.snapshot?.metadata);
   const activeIsArchived = isSessionArchived(state.snapshot?.metadata);
+  const forkSource = getForkSourceMeta(state.snapshot?.metadata);
+  const forkBusy = state.sessionId !== null && state.lifecyclePendingIds.includes(state.sessionId);
 
   const activeSummary = useMemo(() => {
     if (state.sessionId === null) return null;
@@ -327,16 +331,48 @@ export function Workspace({
                     )}
                   </div>
                   {state.snapshot && (
-                    <p className="mt-0.5 truncate text-[11px] text-neutral-400">
-                      {formatModelSelector(state.snapshot.config.model.name, modelResources)}
-                      {sessionTitle ? ` · ${state.selectedLabel}` : ""}
-                    </p>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-neutral-400">
+                      <span className="truncate">
+                        {formatModelSelector(state.snapshot.config.model.name, modelResources)}
+                        {sessionTitle ? ` · ${state.selectedLabel}` : ""}
+                      </span>
+                      {forkSource && (
+                        <button
+                          type="button"
+                          data-fork-lineage={forkSource.parentSessionId}
+                          data-fork-sequence-meta={forkSource.forkSequence}
+                          onClick={() => onSelectSession(forkSource.parentSessionId)}
+                          className="inline-flex max-w-full items-center gap-1 truncate rounded bg-neutral-100 px-1.5 py-0.5 text-[10px] font-medium text-neutral-600 hover:bg-neutral-200/80 hover:text-neutral-900"
+                          title={`Forked from ${forkSource.parentSessionId} at sequence #${forkSource.forkSequence}`}
+                        >
+                          <GitBranch className="h-2.5 w-2.5 shrink-0" />
+                          <span className="truncate">
+                            {`Forked from ${forkSource.parentSessionId} @ #${forkSource.forkSequence}`}
+                          </span>
+                        </button>
+                      )}
+                    </div>
                   )}
                 </>
               )}
             </div>
 
             <div className="flex shrink-0 items-center gap-2">
+              {state.hasResource && state.sessionId !== null && !activeIsBg && !isRunning && (
+                <button
+                  id="fork-session"
+                  type="button"
+                  disabled={forkBusy}
+                  onClick={() => void store.forkSession(state.sessionId!)}
+                  aria-label="Fork session"
+                  title="Fork this session from the latest checkpoint"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-neutral-200/80 bg-white px-2 text-xs font-medium text-neutral-600 transition-colors hover:bg-neutral-50 hover:text-neutral-900 disabled:opacity-40"
+                >
+                  <GitBranch className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Fork</span>
+                </button>
+              )}
+
               {(state.streamState === "error" || state.streamState === "reconnecting") && (
                 <button
                   type="button"
@@ -551,9 +587,29 @@ export function Workspace({
                     return (
                       <article
                         key={item.id}
-                        className="assistant-message rounded-2xl border border-neutral-200/70 bg-white px-4 py-3 shadow-2xs"
+                        className="assistant-message group rounded-2xl border border-neutral-200/70 bg-white px-4 py-3 shadow-2xs"
                       >
                         <MarkdownContent content={item.content} />
+                        {item.canForkHere && state.sessionId !== null && !activeIsBg && (
+                          <div className="mt-2 flex items-center justify-end border-t border-neutral-100 pt-1.5">
+                            <button
+                              type="button"
+                              disabled={forkBusy}
+                              data-fork-from-sequence={item.historyIndex}
+                              onClick={() =>
+                                void store.forkSession(state.sessionId!, {
+                                  upToSequence: item.historyIndex,
+                                })
+                              }
+                              aria-label={`Fork from sequence ${item.historyIndex}`}
+                              title={`Fork a new session from checkpoint #${item.historyIndex}`}
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-neutral-500 transition-colors hover:bg-neutral-100 hover:text-neutral-900 disabled:opacity-40"
+                            >
+                              <GitBranch className="h-3 w-3" />
+                              <span>Fork from here</span>
+                            </button>
+                          </div>
+                        )}
                       </article>
                     );
                   }

@@ -137,6 +137,23 @@ class _ToolRuntimeHandle:
             exist_ok=exist_ok,
         )
 
+    async def fork_session(
+        self,
+        source_session_id: str,
+        *,
+        up_to_sequence: int | None = None,
+        target_session_id: str | None = None,
+        metadata: dict[str, Json] | None = None,
+        request_id: str | None = None,
+    ) -> Session:
+        return await self._runtime.fork_session(
+            source_session_id,
+            up_to_sequence=up_to_sequence,
+            target_session_id=target_session_id,
+            metadata=metadata,
+            request_id=request_id,
+        )
+
     async def submit_message(
         self,
         *,
@@ -672,6 +689,42 @@ class Runtime:
                     await self.summarize_session(session_id=session_id),
                 )
         return await self.restore(session_id=session_id)
+
+    async def fork_session(
+        self,
+        source_session_id: str,
+        *,
+        up_to_sequence: int | None = None,
+        target_session_id: str | None = None,
+        metadata: dict[str, Json] | None = None,
+        request_id: str | None = None,
+    ) -> Session:
+        """Fork a new independent Session from source_session_id up to up_to_sequence."""
+        nonblank(source_session_id, "source session identity")
+        if target_session_id is not None:
+            nonblank(target_session_id, "target session identity")
+        if request_id is not None:
+            nonblank(request_id, "request identity")
+        if metadata is not None:
+            if not isinstance(metadata, dict):
+                raise SessionConfigurationError("Fork target metadata must be a JSON object")
+            try:
+                finite_json(metadata)
+            except ValueError as error:
+                raise SessionConfigurationError(str(error)) from error
+        result = await self.store.fork_session(
+            source_session_id=source_session_id,
+            target_session_id=target_session_id,
+            up_to_sequence=up_to_sequence,
+            metadata=metadata,
+            request_id=request_id,
+        )
+        if result.created and self._runtime_hub.has_subscribers():
+            self._emit_runtime_notification(
+                "session_created",
+                await self.summarize_session(session_id=result.session_id),
+            )
+        return await self.restore(session_id=result.session_id)
 
     async def update_session_metadata(
         self,

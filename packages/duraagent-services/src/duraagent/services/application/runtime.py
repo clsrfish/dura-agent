@@ -27,6 +27,7 @@ from duraagent.harness.domain.events import Event, new_id
 from duraagent.harness.runtime import (
     EphemeralUpdate,
     InputRejectedError,
+    InvalidForkBoundaryError,
     RunLeaseLostError,
     Runtime,
     RuntimeNotification,
@@ -90,6 +91,10 @@ def _operation[**P, R](
         except SessionBindingError as error:
             raise RequestError(code="binding_mismatch", message=str(error)) from error
         except SessionConfigurationError as error:
+            raise RequestError(code="invalid_request", message=str(error)) from error
+        except InvalidForkBoundaryError as error:
+            raise RequestError(code="invalid_request", message=str(error)) from error
+        except InputRejectedError as error:
             raise RequestError(code="invalid_request", message=str(error)) from error
         except RunLeaseLostError as error:
             raise RequestError(code="execution_conflict", message=str(error)) from error
@@ -244,6 +249,39 @@ class RuntimeEndpoint:
             exist_ok=False,
         )
         return await self._snapshot(session_id)
+
+    @_operation
+    async def fork(
+        self,
+        *,
+        session_id: str,
+        target_session_id: str | None = None,
+        up_to_sequence: int | None = None,
+        metadata: dict[str, Json] | None = None,
+        request_id: str | None = None,
+    ) -> SessionResource:
+        with _request_values():
+            nonblank(session_id, "session_id")
+            if target_session_id is not None:
+                nonblank(target_session_id, "target_session_id")
+            if request_id is not None:
+                nonblank(request_id, "request_id")
+            if up_to_sequence is not None and (
+                type(up_to_sequence) is not int or up_to_sequence < 0
+            ):
+                raise ValueError("up_to_sequence must be a nonnegative integer")
+            if metadata is not None:
+                if not isinstance(metadata, dict):
+                    raise ValueError("Session metadata must be a JSON object")
+                finite_json(metadata)
+        forked = await self._runtime.fork_session(
+            session_id,
+            up_to_sequence=up_to_sequence,
+            target_session_id=target_session_id,
+            metadata=metadata,
+            request_id=request_id,
+        )
+        return await self._snapshot(forked.session_id)
 
     @_operation
     async def update_metadata(

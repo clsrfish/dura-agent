@@ -267,6 +267,49 @@ def parser() -> argparse.ArgumentParser:
         help="Emit structured JSON instead of plain text",
     )
 
+    session_fork = session_actions.add_parser(
+        "fork",
+        help="Fork a new independent Session from a historical sequence checkpoint",
+        allow_abbrev=False,
+    )
+    session_fork.add_argument("session", help="Source Session ID to fork from")
+    session_fork.add_argument(
+        "--target-session-id",
+        default=None,
+        type=_nonblank("Target Session ID"),
+        help="Optional target Session ID (defaults to a server-generated ID)",
+    )
+    session_fork.add_argument(
+        "--up-to-sequence",
+        default=None,
+        type=int,
+        help="Optional inclusive history sequence index to fork at (defaults to latest)",
+    )
+    session_fork.add_argument(
+        "--title",
+        default=argparse.SUPPRESS,
+        type=_nonblank("Title"),
+        help="Optional title for the forked Session (stored in metadata.title)",
+    )
+    session_fork.add_argument(
+        "--metadata",
+        default=argparse.SUPPRESS,
+        type=_json_object,
+        help='Optional target metadata as JSON object, e.g. {"branch":"alt"}',
+    )
+    session_fork.add_argument(
+        "--request-id",
+        default=None,
+        type=_nonblank("Request ID"),
+        help="Optional stable client request ID for idempotent retries",
+    )
+    session_fork.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Emit structured JSON instead of plain text",
+    )
+
     session_status = session_actions.add_parser(
         "status", help="View Session configuration, Calls and pending inputs"
     )
@@ -563,6 +606,29 @@ async def execute(args: argparse.Namespace, connection: Connection) -> int:
                 _print(report)
             else:
                 print(format_session_summary(report))
+            return 0
+
+        if action == "fork":
+            metadata = _merge_metadata(args)
+            request_id = args.request_id if args.request_id is not None else str(uuid.uuid4())
+            report = await connection.fork(
+                session_id=args.session,
+                target_session_id=args.target_session_id,
+                up_to_sequence=args.up_to_sequence,
+                metadata=metadata,
+                request_id=request_id,
+            )
+            if getattr(args, "json_output", False):
+                _print(report)
+            else:
+                fork_meta = report.get("metadata", {}).get("fork_source")
+                seq_part = (
+                    f" seq={fork_meta['fork_sequence']}"
+                    if isinstance(fork_meta, dict)
+                    and isinstance(fork_meta.get("fork_sequence"), int)
+                    else ""
+                )
+                print(f"{report['session_id']} parent={args.session}{seq_part}")
             return 0
 
         if action == "status":

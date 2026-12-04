@@ -93,6 +93,15 @@ _REQUEST_SCHEMAS = {
         {"metadata": {"type": "object"}, "event_id": _NULLABLE_TEXT},
         ["metadata"],
     ),
+    "fork": _object(
+        {
+            "target_session_id": _NULLABLE_TEXT,
+            "up_to_sequence": {"type": ["integer", "null"], "minimum": 0},
+            "metadata": {"type": "object"},
+            "request_id": _NULLABLE_TEXT,
+        },
+        [],
+    ),
     "rename": _object({"title": _TEXT, "event_id": _NULLABLE_TEXT}, ["title"]),
     "archive": _object({"event_id": _NULLABLE_TEXT}, []),
     "unarchive": _object({"event_id": _NULLABLE_TEXT}, []),
@@ -164,6 +173,7 @@ class Endpoints:
             web.get(PREFIX, self.operate, name="sessions"),
             web.post(PREFIX, self.operate, name="create"),
             web.get(PREFIX + "/{session_id}", self.operate, name="status"),
+            web.post(PREFIX + "/{session_id}/fork", self.operate, name="fork"),
             web.patch(PREFIX + "/{session_id}/metadata", self.operate, name="update_metadata"),
             web.patch(PREFIX + "/{session_id}/title", self.operate, name="rename"),
             web.post(PREFIX + "/{session_id}/archive", self.operate, name="archive"),
@@ -243,7 +253,7 @@ class Endpoints:
         result = await getattr(self._target, operation)(**arguments)
         return web.json_response(
             result,
-            status=201 if operation in {"create", "create_trigger"} else 200,
+            status=201 if operation in {"create", "create_trigger", "fork"} else 200,
             dumps=lambda value: json.dumps(value, allow_nan=False),
         )
 

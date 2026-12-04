@@ -9,6 +9,7 @@ from duraagent.harness.domain.events import CallRequestEvent, Event, SessionMeta
 
 from ._contracts import (
     Admission,
+    ForkResult,
     Report,
     ResponseAdmission,
     SessionSnapshot,
@@ -37,6 +38,18 @@ class RuntimeStore(SessionRepository, Protocol):
 
     async def update_metadata(self, *, session_id: str, event: SessionMetadataUpdatedEvent) -> bool:
         """Append a SessionMetadataUpdatedEvent atomically; return False on idempotent replay."""
+        ...
+
+    async def fork_session(
+        self,
+        *,
+        source_session_id: str,
+        target_session_id: str | None = None,
+        up_to_sequence: int | None = None,
+        metadata: dict[str, Json] | None = None,
+        request_id: str | None = None,
+    ) -> ForkResult:
+        """Atomically fork prefix history into a new Session, idempotent by request_id."""
         ...
 
     async def enqueue(self, *, session_id: str, item: Event) -> Admission:

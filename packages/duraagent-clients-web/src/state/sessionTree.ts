@@ -10,6 +10,32 @@ export interface SubagentMeta {
   name: string | null;
 }
 
+export interface ForkSourceMeta {
+  parentSessionId: string;
+  forkSequence: number;
+}
+
+export function getForkSourceMeta(metadata?: JsonObject): ForkSourceMeta | null {
+  if (!metadata) return null;
+  const raw = metadata.fork_source;
+  if (!isObject(raw)) return null;
+  const parent = raw.parent_session_id;
+  const seq = raw.fork_sequence;
+  if (
+    !isString(parent) ||
+    parent.trim().length === 0 ||
+    typeof seq !== "number" ||
+    !Number.isInteger(seq) ||
+    seq < 0
+  ) {
+    return null;
+  }
+  return {
+    parentSessionId: parent.trim(),
+    forkSequence: seq,
+  };
+}
+
 export interface SessionTreeNode {
   session: SessionSummary;
   subagent: SubagentMeta | null;

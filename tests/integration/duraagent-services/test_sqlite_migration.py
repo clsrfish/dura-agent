@@ -261,7 +261,7 @@ async def test_migrating_legacy_v1_snapshot_replays_and_resumes_sessions_cleanly
         applied = conn.execute(
             "SELECT version, name FROM schema_migrations ORDER BY version"
         ).fetchall()
-        assert applied == [(1, "baseline"), (2, "inflight_calls")]
+        assert applied == [(1, "baseline"), (2, "inflight_calls"), (3, "fork_requests")]
 
     # 1. Completed session replays cleanly with full history intact.
     completed = await runtime.restore(session_id="completed-session")

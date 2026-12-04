@@ -26,6 +26,8 @@ export type ConversationItem =
       content: string;
       outcome: "succeeded" | "failed";
       error: string | null;
+      historyIndex: number;
+      canForkHere: boolean;
       recordedAt: string;
     }
   | {
@@ -130,6 +132,7 @@ export function buildConversationItems(
       const outcome = fields.outcome === "failed" ? "failed" : "succeeded";
       const content = isString(fields.content) ? fields.content : "";
       const error = isString(fields.error) ? fields.error : null;
+      const toolCalls = Array.isArray(fields.tool_calls) ? fields.tool_calls : [];
       // Omit empty successful model responses that only triggered tool calls.
       if (outcome === "succeeded" && content.trim() === "") {
         continue;
@@ -141,6 +144,8 @@ export function buildConversationItems(
         content,
         outcome,
         error,
+        historyIndex: entry.index,
+        canForkHere: toolCalls.length === 0,
         recordedAt: entry.recorded_at,
       });
       continue;

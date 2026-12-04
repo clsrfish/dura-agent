@@ -98,6 +98,8 @@ export function buildWriteUrl(
       return `${origin}/v1/sessions/${requireParam(parameters, "session")}/archive`;
     case "unarchive":
       return `${origin}/v1/sessions/${requireParam(parameters, "session")}/unarchive`;
+    case "fork":
+      return `${origin}/v1/sessions/${requireParam(parameters, "session")}/fork`;
   }
 }
 

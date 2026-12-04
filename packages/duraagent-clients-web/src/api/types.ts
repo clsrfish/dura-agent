@@ -140,7 +140,8 @@ export type WriteOperation =
   | "answer"
   | "rename"
   | "archive"
-  | "unarchive";
+  | "unarchive"
+  | "fork";
 
 export interface WriteRequestDescriptor {
   readonly operation: WriteOperation;

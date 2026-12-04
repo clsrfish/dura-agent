@@ -68,6 +68,16 @@ class Connection(Protocol):
         **overrides: Unpack[SessionOverrides],
     ) -> SessionResource: ...
 
+    async def fork(
+        self,
+        *,
+        session_id: str,
+        target_session_id: str | None = None,
+        up_to_sequence: int | None = None,
+        metadata: dict[str, Json] | None = None,
+        request_id: str | None = None,
+    ) -> SessionResource: ...
+
     async def update_metadata(
         self,
         *,
@@ -277,6 +287,29 @@ class HttpConnection:
         if len({item["session_id"] for item in result}) != len(result):
             raise ValidationError("Session directory contains duplicate session_id entries")
         return result
+
+    async def fork(
+        self,
+        *,
+        session_id: str,
+        target_session_id: str | None = None,
+        up_to_sequence: int | None = None,
+        metadata: dict[str, Json] | None = None,
+        request_id: str | None = None,
+    ) -> SessionResource:
+        body: dict[str, object] = {}
+        if target_session_id is not None:
+            body["target_session_id"] = target_session_id
+        if up_to_sequence is not None:
+            body["up_to_sequence"] = up_to_sequence
+        if metadata is not None:
+            body["metadata"] = metadata
+        if request_id is not None:
+            body["request_id"] = request_id
+        return cast(
+            SessionResource,
+            await self._request("POST", self.session_url(session_id) + "/fork", body=body),
+        )
 
     async def _request(self, method: str, url: str, *, body=None, schema=SESSION_SCHEMA):
         headers = {"Authorization": f"Bearer {self._token}"} if self._token else {}

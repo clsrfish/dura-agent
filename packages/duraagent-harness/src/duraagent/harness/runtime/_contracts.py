@@ -340,6 +340,20 @@ class ToolExecution:
     received_at: datetime | None = None
 
 
+@dataclass(frozen=True, kw_only=True)
+class ForkResult:
+    session_id: str
+    created: bool
+    fork_sequence: int
+
+    def __post_init__(self) -> None:
+        nonblank(self.session_id, "session identity")
+        if type(self.created) is not bool:
+            raise ValueError("created must be a boolean")
+        if type(self.fork_sequence) is not int or self.fork_sequence < 0:
+            raise ValueError("fork_sequence must be a nonnegative integer")
+
+
 class SessionNotFoundError(KeyError):
     """The requested Session has no accepted history."""
 
@@ -349,6 +363,10 @@ class SessionNotFoundError(KeyError):
 
 class SessionAlreadyExistsError(ValueError):
     """Strict creation found an existing Session instead of creating a new one."""
+
+
+class InvalidForkBoundaryError(ValueError):
+    """The requested fork sequence is out of range or not a consistent Call boundary."""
 
 
 class SessionBindingError(ValueError):

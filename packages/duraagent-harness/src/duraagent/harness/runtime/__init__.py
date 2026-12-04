@@ -9,8 +9,10 @@ from ._contracts import (
     EphemeralSubscriber,
     EphemeralUpdate,
     ExecutionPoint,
+    ForkResult,
     InboxDisposition,
     InputRejectedError,
+    InvalidForkBoundaryError,
     InvocationContext,
     InvocationResult,
     ModelDescriptor,
@@ -36,6 +38,7 @@ from ._contracts import (
     parse_model_selector,
 )
 from ._ephemeral import emit_ephemeral, has_ephemeral_subscribers
+from ._fork import FORK_SOURCE_METADATA_KEY, ForkSource, prepare_fork_history, session_fork_source
 from ._lifecycle import (
     ARCHIVED_AT_METADATA_KEY,
     ARCHIVED_METADATA_KEY,
@@ -65,6 +68,7 @@ __all__ = [
     "ARCHIVED_AT_METADATA_KEY",
     "ARCHIVED_METADATA_KEY",
     "DEFAULT_AUTO_TITLE_MAX_LENGTH",
+    "FORK_SOURCE_METADATA_KEY",
     "TITLE_METADATA_KEY",
     "Await",
     "CancellationResult",
@@ -75,8 +79,11 @@ __all__ = [
     "EphemeralSubscriber",
     "EphemeralUpdate",
     "ExecutionPoint",
+    "ForkResult",
+    "ForkSource",
     "InboxDisposition",
     "InputRejectedError",
+    "InvalidForkBoundaryError",
     "InvocationContext",
     "InvocationResult",
     "ModelDescriptor",
@@ -113,7 +120,9 @@ __all__ = [
     "is_session_archived",
     "matches_session_query",
     "parse_model_selector",
+    "prepare_fork_history",
     "prepare_model_input",
     "session_archived_at",
+    "session_fork_source",
     "session_title",
 ]

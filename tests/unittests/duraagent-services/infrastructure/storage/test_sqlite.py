@@ -212,7 +212,7 @@ async def test_sqlite_store_initialize_backfills_legacy_inflight_call_id(tmp_pat
         versions = [
             row[0] for row in conn.execute("SELECT version FROM schema_migrations ORDER BY version")
         ]
-        assert versions == [1, 2]
+        assert versions == [1, 2, 3]
 
     turn_before = await upgraded.read_turn(session_id="session")
     assert turn_before is not None

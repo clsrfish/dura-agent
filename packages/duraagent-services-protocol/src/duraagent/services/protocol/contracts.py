@@ -61,6 +61,13 @@ class CreateSessionInput(SessionInput, SessionOverrides):
     model: str
 
 
+class ForkSessionInput(SessionInput):
+    target_session_id: NotRequired[str | None]
+    up_to_sequence: NotRequired[int | None]
+    metadata: NotRequired[dict[str, Json]]
+    request_id: NotRequired[str | None]
+
+
 class UpdateSessionMetadataInput(SessionInput):
     metadata: dict[str, Json]
     event_id: NotRequired[str | None]

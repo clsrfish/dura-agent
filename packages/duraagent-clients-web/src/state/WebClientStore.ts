@@ -1529,6 +1529,66 @@ export class WebClientStore {
     return this.mutateSessionLifecycle(sessionId, "unarchive", JSON.stringify({}));
   }
 
+  async forkSession(
+    sessionId: string,
+    options?: { upToSequence?: number; title?: string },
+  ): Promise<string | null> {
+    if (!this.connected || this.lifecyclePending.has(sessionId)) return null;
+    const serviceUrl = this.serviceUrl;
+    const token = this.token;
+    const connectionId = this.connectionId;
+    this.lifecyclePending.add(sessionId);
+    this.emit();
+
+    const payload: Record<string, unknown> = {
+      request_id: crypto.randomUUID(),
+    };
+    if (options?.upToSequence !== undefined) {
+      payload.up_to_sequence = options.upToSequence;
+    }
+    if (options?.title?.trim()) {
+      payload.metadata = { title: options.title.trim() };
+    }
+
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), 20000);
+    const descriptor = makeWriteDescriptor(
+      "fork",
+      { session: sessionId },
+      JSON.stringify(payload),
+    );
+    try {
+      const response = await sendWriteRequest(serviceUrl, descriptor, token, controller.signal);
+      const value: unknown = await response.json().catch(() => null);
+      if (this.connectionId !== connectionId || !this.connected) return null;
+      if (response.status === 401) {
+        this.disconnect("Unauthorized: check your service token.", "unauthorized");
+        return null;
+      }
+      if (!response.ok || !isObject(value) || typeof value.session_id !== "string") {
+        const errObj = isObject(value) && isObject(value.error) ? value.error : null;
+        const msg =
+          errObj && typeof errObj.message === "string"
+            ? errObj.message
+            : `Fork failed (HTTP ${response.status})`;
+        this.setStatus("error", msg);
+        return null;
+      }
+      const forkedId = value.session_id;
+      await this.reloadSessionsList();
+      if (this.connectionId === connectionId && this.connected) {
+        this.selectSession(forkedId);
+      }
+      return forkedId;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(deadline);
+      this.lifecyclePending.delete(sessionId);
+      this.emit();
+    }
+  }
+
   private async mutateSessionLifecycle(
     sessionId: string,
     operation: "rename" | "archive" | "unarchive",
