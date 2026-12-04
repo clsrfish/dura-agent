@@ -188,7 +188,7 @@ def test_lease_competition_reports_pending_admission(invoke, store, provider):
     assert code == 0 and report == {"session_id": "demo", "event_id": "queued", "created": True}
     assert requests == []
     assert invoke("session", "status", "demo")[1]["pending_inputs"] == [
-        {"event_id": "queued", "type": "UserInputEvent"}
+        {"event_id": "queued", "type": "UserInputEvent", "disposition": "pending"}
     ]
     asyncio.run(store.release_run(session_id="demo", owner="other"))
     responses.append({"content": "done"})

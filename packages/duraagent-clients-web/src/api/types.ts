@@ -10,6 +10,7 @@ export type JsonObject = { [key: string]: JsonValue };
 
 export type EphemeralKind = "model_delta" | "tool_progress";
 export type SessionExecutionState = "running" | "waiting" | "idle";
+export type InboxDisposition = "queued" | "pending";
 export type RuntimeObservationKind =
   | "session_created"
   | "session_metadata_updated"
@@ -63,6 +64,7 @@ export interface SessionConfiguration {
 export interface InputReference {
   event_id: string;
   type: string;
+  disposition: InboxDisposition;
 }
 
 export interface CallResource {

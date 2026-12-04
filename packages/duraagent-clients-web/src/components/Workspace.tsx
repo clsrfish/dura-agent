@@ -123,7 +123,11 @@ export function Workspace({
   }, [state.sessionId, state.sessions, state.snapshot]);
 
   const activeIsBg = activeSummary ? isBackgroundSession(activeSummary) : false;
-  const showStop = !isNewSessionPage && activeSummary?.execution_state === "running";
+  const isRunning = !isNewSessionPage && activeSummary?.execution_state === "running";
+  const showStop = isRunning;
+  const queuedCount = !isNewSessionPage
+    ? (state.snapshot?.pending_inputs.filter((item) => item.disposition === "queued").length ?? 0)
+    : 0;
   const showResume =
     !isNewSessionPage &&
     (activeSummary?.can_resume === true || inputAttempt?.request.operation === "resume");
@@ -483,10 +487,28 @@ export function Workspace({
                 conversationItems.map((item) => {
                   if (item.kind === "user") {
                     return (
-                      <div key={item.id} className="flex justify-end">
+                      <div key={item.id} className="flex flex-col items-end gap-1">
                         <div className="max-w-[85%] rounded-2xl border border-neutral-200/80 bg-neutral-100/90 px-4 py-2.5 shadow-2xs">
                           <MarkdownContent content={item.content} />
                         </div>
+                        {item.disposition !== null && (
+                          <span
+                            data-inbox-disposition={item.disposition}
+                            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                              item.disposition === "queued"
+                                ? "border-amber-200 bg-amber-50 text-amber-800"
+                                : "border-neutral-200 bg-neutral-50 text-neutral-600"
+                            }`}
+                          >
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full ${
+                                item.disposition === "queued" ? "bg-amber-500" : "bg-neutral-400"
+                              }`}
+                              aria-hidden="true"
+                            />
+                            {item.disposition === "queued" ? "Queued for next step" : "Pending"}
+                          </span>
+                        )}
                       </div>
                     );
                   }
@@ -708,7 +730,9 @@ export function Workspace({
                   placeholder={
                     isNewSessionPage
                       ? "What would you like to work on? (Enter to start, Shift+Enter for newline)"
-                      : "Message this Session… (Enter to send, Shift+Enter for newline)"
+                      : isRunning
+                        ? "Send a follow-up to steer or queue… (Enter to send, Shift+Enter for newline)"
+                        : "Message this Session… (Enter to send, Shift+Enter for newline)"
                   }
                   className={`max-h-44 w-full bg-transparent px-2 py-1 text-sm leading-relaxed text-neutral-900 placeholder:text-neutral-400 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 ${
                     isNewSessionPage ? "min-h-[3.25rem]" : "min-h-[2.5rem]"
@@ -732,6 +756,17 @@ export function Workspace({
                       onSelectReasoning={(effort) => store.setCreationReasoning(effort)}
                       onSelectContextWindow={(tokens) => store.setCreationContextWindow(tokens)}
                     />
+                  )}
+                  {queuedCount > 0 && (
+                    <span
+                      data-queued-count={queuedCount}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-800"
+                    >
+                      <span className="h-1.5 w-1.5 rounded-full bg-amber-500" aria-hidden="true" />
+                      {queuedCount === 1
+                        ? "1 follow-up queued"
+                        : `${queuedCount} follow-ups queued`}
+                    </span>
                   )}
                 </div>
 

@@ -63,6 +63,7 @@ interface ActiveSubscription {
   resourceTimer: ReturnType<typeof setTimeout> | null;
   resourceBusy: boolean;
   resourceDirty: boolean;
+  scheduleResource?: () => void;
   initial: number | null;
   cursor: number | null;
   checkpoint: number | null;
@@ -565,6 +566,7 @@ export class WebClientStore {
         if (frame.type === "observation" && validateRuntimeObservationItem(frame.item)) {
           const summary = frame.item.summary;
           const idx = this.sessions.findIndex((s) => s.session_id === summary.session_id);
+          const previous = idx >= 0 ? this.sessions[idx] : undefined;
           if (idx >= 0) {
             const next = [...this.sessions];
             next[idx] = summary;
@@ -579,6 +581,13 @@ export class WebClientStore {
           ) {
             this.snapshot = { ...this.snapshot, metadata: summary.metadata };
             this.snapshotText = JSON.stringify(this.snapshot, null, 2);
+          }
+          if (
+            summary.session_id === this.sessionId &&
+            (previous?.pending_input_count !== summary.pending_input_count ||
+              previous?.execution_state !== summary.execution_state)
+          ) {
+            this.subscription?.scheduleResource?.();
           }
           this.syncBubbledInquiries();
           this.emit();
@@ -1674,6 +1683,7 @@ export class WebClientStore {
         current.resourceTimer = setTimeout(() => void refreshResource(), 100);
       }
     };
+    current.scheduleResource = scheduleResource;
 
     const refreshResource = async () => {
       current.resourceTimer = null;

@@ -60,7 +60,9 @@ async def test_status_does_not_mix_old_history_with_a_newly_consumed_inbox(tmp_p
                 read_started.set()
                 advancing.result(timeout=10)
     assert report["version"] == 2
-    assert report["pending_inputs"] == [{"event_id": "input", "type": "UserInputEvent"}]
+    assert report["pending_inputs"] == [
+        {"event_id": "input", "type": "UserInputEvent", "disposition": "pending"}
+    ]
     assert report["calls"] == []
     refreshed = await RuntimeEndpoint(reader).status(session_id="session")
     assert refreshed["version"] == 5

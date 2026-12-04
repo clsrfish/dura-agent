@@ -15,6 +15,7 @@ from duraagent.harness.domain.events import (
     ModelResultEvent,
     ToolCallRequestEvent,
     ToolResultEvent,
+    TurnCancelledEvent,
     UserInputEvent,
 )
 from duraagent.harness.domain.value_objects import ModelSettings, ModelToolCall, ToolDefinition
@@ -187,14 +188,44 @@ def prepare_model_input(
         if not request.prompt or not request.prompt.strip():
             raise ValueError("A processing-local model requires an explicit prompt")
     else:
+        open_model_call_id: str | None = None
+        deferred_inputs: list[UserInputEvent | ExternalInputEvent] = []
         for event in session.history:
             if event.event_id == request.event_id:
                 break
-            if isinstance(event, UserInputEvent | ExternalInputEvent) or (
+            if (
+                isinstance(event, ModelCallRequestEvent)
+                and session.call_recipient(event.call_id) is None
+            ):
+                if deferred_inputs:
+                    events.extend(deferred_inputs)
+                    deferred_inputs.clear()
+                open_model_call_id = event.call_id
+                continue
+            if isinstance(event, TurnCancelledEvent):
+                open_model_call_id = None
+                if deferred_inputs:
+                    events.extend(deferred_inputs)
+                    deferred_inputs.clear()
+                continue
+            if isinstance(event, UserInputEvent | ExternalInputEvent):
+                if open_model_call_id is not None:
+                    deferred_inputs.append(event)
+                else:
+                    events.append(event)
+                continue
+            if (
                 isinstance(event, ModelResultEvent | ToolCallRequestEvent | ToolResultEvent)
                 and session.call_recipient(event.call_id) is None
             ):
                 events.append(event)
+                if isinstance(event, ModelResultEvent) and event.call_id == open_model_call_id:
+                    open_model_call_id = None
+                    if deferred_inputs:
+                        events.extend(deferred_inputs)
+                        deferred_inputs.clear()
+        if deferred_inputs:
+            events.extend(deferred_inputs)
     effective_model = (
         call.start.model
         if call.start is not None and call.start.model is not None

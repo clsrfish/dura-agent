@@ -421,6 +421,7 @@ class RuntimeEndpoint:
 
     async def _snapshot(self, session_id: str) -> SessionResource:
         session, pending = await self._runtime.inspect_state(session_id=session_id)
+        disposition = self._runtime.inbox_disposition(session_id=session_id)
         config = session.config
         return {
             "session_id": session.session_id,
@@ -438,7 +439,12 @@ class RuntimeEndpoint:
             },
             "metadata": session.metadata,
             "pending_inputs": [
-                {"event_id": event.event_id, "type": type(event).__name__} for event in pending
+                {
+                    "event_id": event.event_id,
+                    "type": type(event).__name__,
+                    "disposition": disposition,
+                }
+                for event in pending
             ],
             "calls": [
                 {

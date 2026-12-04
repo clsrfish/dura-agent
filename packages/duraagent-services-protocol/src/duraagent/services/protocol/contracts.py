@@ -118,9 +118,13 @@ class SessionConfiguration(TypedDict):
     extension_config: dict[str, dict[str, Json]]
 
 
+type InboxDisposition = Literal["queued", "pending"]
+
+
 class InputReference(TypedDict):
     event_id: str
     type: str
+    disposition: InboxDisposition
 
 
 class CallResource(TypedDict):

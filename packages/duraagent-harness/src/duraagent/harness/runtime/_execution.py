@@ -187,6 +187,7 @@ class SessionExecution:
         observation_context: ObservationContext,
         tool_runtime: ToolRuntimeHandle | None = None,
         ephemeral_emit: Callable[[EphemeralUpdate], None] | None = None,
+        on_inputs_consumed: Callable[[], Awaitable[None]] | None = None,
     ):
         self.store = store
         self.tool_executions = tool_executions
@@ -196,6 +197,7 @@ class SessionExecution:
         self.observation_context = observation_context
         self._tool_runtime = tool_runtime
         self._ephemeral_emit = ephemeral_emit
+        self._on_inputs_consumed = on_inputs_consumed
         self._commit_lock = asyncio.Lock()
 
     @staticmethod
@@ -436,7 +438,27 @@ class SessionExecution:
             if request is None:
                 break
             if request.call_id not in session.calls:
-                session = await self._commit(session, (request,), owner)
+                consume_inputs: tuple[str, ...] = ()
+                if isinstance(request, ModelCallRequestEvent) and request.origin is None:
+                    pending_inputs = (
+                        await self.store.read_snapshot(session_id=session_id)
+                    ).pending_inputs
+                    accepted_ids = {event.event_id for event in session.history}
+                    consume_inputs = tuple(
+                        event.event_id
+                        for event in pending_inputs
+                        if isinstance(
+                            event,
+                            UserInputEvent | ResumeRequestedEvent | ExternalInputEvent,
+                        )
+                        and event.event_id in accepted_ids
+                    )
+                session = await self._commit(
+                    session,
+                    (request,),
+                    owner,
+                    consume_inputs=consume_inputs,
+                )
             call = session.calls[request.call_id]
             if call.waiting:
                 break
@@ -1761,6 +1783,8 @@ class SessionExecution:
         history = await self.store.read_history(session_id=session.session_id)
         for entry in history[session.version : prepared.version]:
             await self._observe(entry)
+        if consume_inputs and self._on_inputs_consumed is not None:
+            await self._on_inputs_consumed()
         return await self._restore()
 
     async def _observe(self, entry: HistoryEntry) -> None:

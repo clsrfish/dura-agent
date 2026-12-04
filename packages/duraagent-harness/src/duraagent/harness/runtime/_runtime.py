@@ -49,6 +49,7 @@ from ._contracts import (
     Admission,
     CancellationResult,
     EphemeralSubscriber,
+    InboxDisposition,
     ModelDescriptor,
     ObservationContext,
     Report,
@@ -749,10 +750,26 @@ class Runtime:
             ),
         )
 
+    def inbox_disposition(self, *, session_id: str) -> InboxDisposition:
+        """Return whether unconsumed inbox entries are queued behind an active run or pending."""
+        activation = self._instances.get(session_id)
+        if (
+            (activation is not None and activation.state == "active")
+            or session_id in self._active_executions
+        ):
+            return "queued"
+        return "pending"
+
     async def submit_event(self, event: Event) -> Admission:
         session = await self.inspect(session_id=event.session_id)
         composition = self._session_composition(session)
+        disposition = self.inbox_disposition(session_id=event.session_id)
         admission = await self.store.enqueue(session_id=event.session_id, item=event)
+        admission = Admission(
+            created=admission.created,
+            item=admission.item,
+            disposition=disposition,
+        )
         if admission.created:
             history = await self.store.read_history(session_id=event.session_id)
             await _observe_event(
@@ -962,6 +979,9 @@ class Runtime:
             async def restore() -> Session:
                 return await self.inspect(session_id=session_id)
 
+            async def on_inputs_consumed() -> None:
+                await self._notify_session_state(session_id)
+
             async def execute(context: object) -> None:
                 execution = SessionExecution(
                     store=self.store,
@@ -972,6 +992,7 @@ class Runtime:
                     observation_context=self._observation_context,
                     tool_runtime=self._tool_runtime,
                     ephemeral_emit=self._ephemeral_hub.emit,
+                    on_inputs_consumed=on_inputs_consumed,
                 )
                 await execution.run(session_id, owner)
 

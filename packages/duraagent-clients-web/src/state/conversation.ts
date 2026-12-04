@@ -1,6 +1,7 @@
 import type {
   CallResource,
   HistoryItem,
+  InboxDisposition,
   JsonObject,
   JsonValue,
   SessionResource,
@@ -13,7 +14,9 @@ export type ConversationItem =
   | {
       kind: "user";
       id: string;
+      eventId: string;
       content: string;
+      disposition: InboxDisposition | null;
       recordedAt: string;
     }
   | {
@@ -101,6 +104,9 @@ export function buildConversationItems(
   const callsById = new Map<string, CallResource>(
     (snapshot?.calls ?? []).map((call) => [call.call_id, call]),
   );
+  const pendingByEventId = new Map<string, InboxDisposition>(
+    (snapshot?.pending_inputs ?? []).map((ref) => [ref.event_id, ref.disposition]),
+  );
 
   for (const entry of history) {
     const parsed = extractEvent(entry);
@@ -112,7 +118,9 @@ export function buildConversationItems(
       items.push({
         kind: "user",
         id: `user-${eventId}`,
+        eventId,
         content: fields.content,
+        disposition: pendingByEventId.get(eventId) ?? null,
         recordedAt: entry.recorded_at,
       });
       continue;

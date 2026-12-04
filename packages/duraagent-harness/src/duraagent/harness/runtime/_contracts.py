@@ -32,6 +32,7 @@ type Report = ModelResponse | ToolResponse
 type EphemeralKind = Literal["model_delta", "tool_progress"]
 type EphemeralSubscriber = Callable[[EphemeralUpdate], None]
 type SessionExecutionState = Literal["running", "waiting", "idle"]
+type InboxDisposition = Literal["queued", "pending"]
 type RuntimeNotificationKind = Literal[
     "session_created",
     "session_metadata_updated",
@@ -286,6 +287,11 @@ class SessionSnapshot:
 class Admission:
     created: bool
     item: Event
+    disposition: InboxDisposition = "pending"
+
+    def __post_init__(self) -> None:
+        if self.disposition not in ("queued", "pending"):
+            raise ValueError("Inbox disposition must be 'queued' or 'pending'")
 
 
 @dataclass(frozen=True, kw_only=True)

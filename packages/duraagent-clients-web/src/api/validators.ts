@@ -89,7 +89,10 @@ export function decodedJSON(value: unknown): JsonValue {
 }
 
 const isReference = (value: unknown): value is InputReference =>
-  isObject(value) && isString(value.event_id) && isString(value.type);
+  isObject(value) &&
+  isString(value.event_id) &&
+  isString(value.type) &&
+  (value.disposition === "queued" || value.disposition === "pending");
 
 const isCall = (value: unknown): value is CallResource =>
   isObject(value) &&

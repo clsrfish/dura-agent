@@ -109,7 +109,13 @@ SESSION_SCHEMA = object_schema(
         "metadata": {"type": "object"},
         "pending_inputs": {
             "type": "array",
-            "items": object_schema({"event_id": TEXT, "type": TEXT}),
+            "items": object_schema(
+                {
+                    "event_id": TEXT,
+                    "type": TEXT,
+                    "disposition": {"enum": ["queued", "pending"]},
+                }
+            ),
         },
         "calls": {
             "type": "array",

@@ -403,3 +403,74 @@ async def test_stop_button_cancels_running_turn_renders_interrupt_and_allows_fol
         await expect(page.locator("#conversation")).to_contain_text(
             "Recovered response after Stop."
         )
+
+
+@pytest.mark.requirement("WEB-001", "WEB-003")
+async def test_web_mid_run_steering_queues_and_clears_live(make_runtime, serve, browser_page):
+    """Sending a follow-up while a turn is running shows a live queued indicator that clears
+    when consumed, preserves strict CSP, and keeps zero overflow on desktop and mobile."""
+
+    class GatedSteeringWebProvider(MockModelProvider):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.first_started = asyncio.Event()
+            self.release_first = asyncio.Event()
+            self.calls = 0
+
+        async def complete(self, model_input, *, session_id: str, call_id: str) -> ModelResponse:
+            self.calls += 1
+            if self.calls == 1:
+                self.first_started.set()
+                await self.release_first.wait()
+                return ModelResponse(
+                    session_id=session_id,
+                    call_id=call_id,
+                    content="First turn finished.",
+                )
+            return ModelResponse(
+                session_id=session_id,
+                call_id=call_id,
+                content="Steered follow-up finished.",
+            )
+
+    provider = GatedSteeringWebProvider()
+    runtime, _ = await make_runtime(provider)
+    await runtime.create_session(session_id="saved")
+
+    page = browser_page
+    async with running_web() as address:
+        url = await serve(runtime, allowed_origins=(address,))
+        await _select(page, address, url)
+
+        # Start gated turn 1.
+        await page.locator("#message").fill("Start first turn")
+        await page.locator("#send").click()
+        await asyncio.wait_for(provider.first_started.wait(), timeout=5.0)
+
+        # Composer stays unlocked while running and accepts a follow-up message.
+        await expect(page.locator("#cancel")).to_be_visible()
+        await expect(page.locator("#message")).to_be_enabled()
+        await page.locator("#message").fill("Please steer next step")
+        await page.locator("#send").click()
+
+        # Live queued badge appears on the message and in the composer bar.
+        queued_badge = page.locator('[data-inbox-disposition="queued"]')
+        await expect(queued_badge).to_be_visible()
+        await expect(queued_badge).to_contain_text("Queued for next step")
+        await expect(page.locator('[data-queued-count="1"]')).to_be_visible()
+
+        # Strict CSP (zero inline styles) & zero overflow on desktop (1280x800) / mobile (390x844).
+        assert await page.locator("[style]").count() == 0
+        assert await page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        await page.set_viewport_size({"width": 390, "height": 844})
+        assert await page.locator("[style]").count() == 0
+        assert await page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        await page.set_viewport_size({"width": 1280, "height": 800})
+
+        # Release turn 1: queued indicator clears live over WS and both responses render in order.
+        provider.release_first.set()
+        await expect(page.locator("#conversation")).to_contain_text("First turn finished.")
+        await expect(page.locator("#conversation")).to_contain_text("Steered follow-up finished.")
+        await expect(queued_badge).to_have_count(0)
+        await expect(page.locator('[data-queued-count]')).to_have_count(0)
+
