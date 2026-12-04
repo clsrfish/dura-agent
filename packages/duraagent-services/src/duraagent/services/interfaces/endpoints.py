@@ -186,6 +186,8 @@ class Endpoints:
 
     def routes(self) -> list[web.RouteDef]:
         return [
+            web.get("/healthz", self.healthz, name="healthz"),
+            web.get("/readyz", self.readyz, name="readyz"),
             web.get("/v1/models", self.operate, name="models"),
             web.get("/v1/events", self.runtime_events, name="runtime_events"),
             web.get(PREFIX, self.operate, name="sessions"),
@@ -221,6 +223,25 @@ class Endpoints:
             web.delete("/v1/triggers/{trigger_id}", self.operate, name="delete_trigger"),
             web.post("/v1/webhooks/{trigger_id}", self.webhook, name="deliver_webhook"),
         ]
+
+    async def healthz(self, request: web.Request) -> web.Response:
+        if request.query:
+            raise RequestError(code="invalid_request", message="Unsupported query parameters")
+        return web.json_response(
+            self._target.health(),
+            status=200,
+            dumps=lambda value: json.dumps(value, allow_nan=False),
+        )
+
+    async def readyz(self, request: web.Request) -> web.Response:
+        if request.query:
+            raise RequestError(code="invalid_request", message="Unsupported query parameters")
+        is_ready, payload = self._target.ready()
+        return web.json_response(
+            payload,
+            status=200 if is_ready else 503,
+            dumps=lambda value: json.dumps(value, allow_nan=False),
+        )
 
     async def webhook(self, request: web.Request) -> web.Response:
         trigger_id = request.match_info["trigger_id"]

@@ -1,0 +1,147 @@
+"""Integration tests booting real aiohttp Service apps from declarative duraagent.toml files."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from aiohttp import ClientSession
+from aiohttp.test_utils import TestServer
+
+from duraagent.services.bootstrap import create_app_from_config
+from duraagent.services.config import load_toml_config
+
+TOKEN = "test-only-service-token-not-a-credential"
+ALLOWED_ORIGIN = "http://127.0.0.1:5173"
+
+
+async def test_boot_service_from_toml_config_with_healthz_auth_cors_and_provider(tmp_path: Path):
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+    config_file = tmp_path / "duraagent.toml"
+    config_file.write_text(
+        f"""
+[service]
+host = "127.0.0.1"
+port = 8765
+allowed_origins = ["{ALLOWED_ORIGIN}"]
+shutdown_timeout_seconds = 10.0
+
+[service.auth]
+token_env = "SERVICE_TOKEN"
+required = true
+
+[storage]
+data_dir = "${{STORE_BASE}}/sqlite-data"
+
+[session]
+system_prompt = "configured via toml"
+max_operations_per_run = 9
+
+[approval]
+require_approval = ["write_file"]
+
+[workspace]
+root = "./workspace"
+
+[providers.local]
+type = "openai-compatible"
+vendor = "ollama"
+base_url = "http://127.0.0.1:11434/v1"
+models = ["llama3.2"]
+
+[extensions.retry]
+max_attempts = 2
+""",
+        encoding="utf-8",
+    )
+    env = {"SERVICE_TOKEN": TOKEN, "STORE_BASE": str(tmp_path)}
+    service_config = load_toml_config(config_file, env=env)
+    app = await create_app_from_config(service_config, env=env)
+
+    async with TestServer(app) as server, ClientSession() as http:
+        base = str(server.make_url("/")).rstrip("/")
+
+        # /healthz and /readyz work without Bearer auth
+        async with http.get(f"{base}/healthz") as resp:
+            assert resp.status == 200
+            body = await resp.json()
+            assert body == {"status": "ok", "ready": True}
+
+        async with http.get(f"{base}/readyz") as resp:
+            assert resp.status == 200
+            assert await resp.json() == {"status": "ready"}
+
+        # /v1/models requires Bearer auth
+        async with http.get(f"{base}/v1/models") as resp:
+            assert resp.status == 401
+
+        auth_headers = {"Authorization": f"Bearer {TOKEN}"}
+        async with http.get(
+            f"{base}/v1/models",
+            headers={**auth_headers, "Origin": ALLOWED_ORIGIN},
+        ) as resp:
+            assert resp.status == 200
+            assert resp.headers["Access-Control-Allow-Origin"] == ALLOWED_ORIGIN
+            models = await resp.json()
+            assert [m["name"] for m in models] == ["local/ollama/llama3.2"]
+
+        # Creating a session inherits TOML session & extension defaults
+        async with http.post(
+            f"{base}/v1/sessions",
+            headers=auth_headers,
+            json={"session_id": "s1", "model": "local/ollama/llama3.2"},
+        ) as resp:
+            assert resp.status == 201
+            session = await resp.json()
+            assert session["config"]["system_prompt"] == "configured via toml"
+            assert session["config"]["max_operations_per_run"] == 9
+            assert session["config"]["extension_config"]["builtin"] == {
+                "require_approval": ["write_file"]
+            }
+            assert session["config"]["extension_config"]["workspace"]["root"] == str(
+                workspace_dir.resolve()
+            )
+            assert "builtin.retry" in session["config"]["extension_config"]
+
+    assert (tmp_path / "sqlite-data").is_dir()
+
+
+async def test_boot_named_profile_from_multi_profile_toml(tmp_path: Path):
+    config_file = tmp_path / "duraagent.toml"
+    config_file.write_text(
+        """
+[service]
+default_profile = "alpha"
+
+[profiles.alpha.storage]
+data_dir = "./alpha-store"
+
+[profiles.alpha.providers.alpha_llm]
+type = "openai-compatible"
+vendor = "vllm"
+base_url = "http://127.0.0.1:8000/v1"
+models = ["alpha-model"]
+
+[profiles.beta.storage]
+data_dir = "./beta-store"
+
+[profiles.beta.providers.beta_llm]
+type = "openai-compatible"
+vendor = "vllm"
+base_url = "http://127.0.0.1:8001/v1"
+models = ["beta-model"]
+""",
+        encoding="utf-8",
+    )
+    service_config = load_toml_config(config_file, env={})
+    app = await create_app_from_config(service_config, profile="beta", env={})
+
+    async with TestServer(app) as server, ClientSession() as http:
+        base = str(server.make_url("/")).rstrip("/")
+        async with http.get(f"{base}/v1/models") as resp:
+            assert resp.status == 200
+            models = await resp.json()
+            assert [m["name"] for m in models] == ["beta_llm/vllm/beta-model"]
+
+    assert (tmp_path / "beta-store").is_dir()
+    assert not (tmp_path / "alpha-store").exists()

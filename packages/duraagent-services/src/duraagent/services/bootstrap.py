@@ -7,13 +7,16 @@ import json
 import logging
 import os
 import sqlite3
-from collections.abc import Sequence
+import sys
+import urllib.error
+import urllib.request
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from aiohttp import web
-from yarl import URL
 
 from duraagent.harness.domain import ModelSettings, SessionChoices
 from duraagent.harness.domain._validation import Json, finite_json
@@ -28,6 +31,16 @@ from duraagent.services.protocol import RequestError, RequestErrorCode
 
 from .application.runtime import RuntimeEndpoint
 from .application.triggers import TriggerManager
+from .config import (
+    DEFAULT_HOST,
+    DEFAULT_PORT,
+    DEFAULT_SHUTDOWN_TIMEOUT_SECONDS,
+    ConfigError,
+    ServiceConfig,
+    load_toml_config,
+    normalize_allowed_origins,
+    normalize_origin,
+)
 from .infrastructure.storage.sqlite import SqliteStore
 from .interfaces.endpoints import Endpoints
 
@@ -47,39 +60,10 @@ _ERROR_STATUS: dict[RequestErrorCode, int] = {
 _CORS_ALLOW_METHODS = "GET, POST, PATCH, DELETE, OPTIONS"
 _CORS_ALLOW_HEADERS = "Authorization, Content-Type"
 _CORS_MAX_AGE = "600"
+_PUBLIC_ROUTES = frozenset({"events", "runtime_events", "deliver_webhook", "healthz", "readyz"})
 
-
-def _normalize_origin(origin: str) -> str:
-    if (
-        not isinstance(origin, str)
-        or not origin
-        or "://" not in origin
-        or any(ch.isspace() for ch in origin)
-        or any(ch in origin for ch in ("*", "?", "#", "\\"))
-    ):
-        raise ValueError(f"Invalid allowed origin: {origin!r}")
-    parsed = URL(origin)
-    authority = origin.split("://", 1)[1]
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.host
-        or parsed.raw_user is not None
-        or parsed.raw_password is not None
-        or "@" in authority
-        or "/" in authority
-        or parsed.raw_path != "/"
-        or parsed.raw_query_string
-        or parsed.raw_fragment
-        or (parsed.port is not None and parsed.port <= 0)
-    ):
-        raise ValueError(f"Invalid allowed origin: {origin!r}")
-    return str(parsed.origin())
-
-
-def _normalize_allowed_origins(origins: Sequence[str]) -> frozenset[str]:
-    if isinstance(origins, str):
-        raise ValueError("allowed_origins must be a sequence of origin strings")
-    return frozenset(_normalize_origin(origin) for origin in origins)
+_normalize_origin = normalize_origin
+_normalize_allowed_origins = normalize_allowed_origins
 
 
 def _apply_cors_headers(response: web.StreamResponse, origin: str | None) -> web.StreamResponse:
@@ -152,11 +136,7 @@ def create_app(
                             "Vary": "Origin",
                         },
                     )
-            if token is not None and request.match_info.route.name not in {
-                "events",
-                "runtime_events",
-                "deliver_webhook",
-            }:
+            if token is not None and request.match_info.route.name not in _PUBLIC_ROUTES:
                 supplied = request.headers.get("Authorization", "")
                 if not supplied.startswith("Bearer ") or not authorized(supplied[7:]):
                     raise RequestError(
@@ -193,14 +173,17 @@ def create_app(
             )
 
     async def shutdown(app: web.Application) -> None:
+        target.mark_draining()
         for ws in tuple(sockets):
             await ws.close(code=1001, message=b"Service shutting down")
 
     async def runtime_lifetime(app: web.Application):
         await runtime.start()
+        target.mark_ready()
         try:
             yield
         finally:
+            target.mark_draining()
             await runtime.close()
 
     app = web.Application(middlewares=[boundary], client_max_size=1024 * 1024)
@@ -244,7 +227,7 @@ def _configuration(path: Path | None) -> tuple[SessionChoices, dict[str, dict[st
 
 
 def _extensions(
-    specifications: list[str],
+    specifications: Sequence[str],
     configuration: dict[str, dict[str, Json]] | None = None,
 ) -> tuple[ExtensionRegistry, tuple[ExtensionSpec, ...]]:
     registry = ExtensionRegistry()
@@ -290,20 +273,337 @@ async def create_service_runtime(
     return runtime
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+async def create_app_from_config(
+    config: ServiceConfig,
+    *,
+    profile: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> web.Application:
+    """Build an aiohttp Application directly from a validated ServiceConfig."""
+    effective_env = os.environ if env is None else env
+    selected = config.select_profile(profile)
+    token = config.service.auth.resolve_token(effective_env, host=config.service.host)
+    registry, declarations = _extensions(selected.extensions, selected.extension_config)
+    runtime = await create_service_runtime(
+        selected.data_dir,
+        extension_specs=declarations,
+        extension_registry=registry,
+        default_session_config=selected.session,
+    )
+    return create_app(
+        runtime,
+        token=token,
+        allowed_origins=config.service.allowed_origins,
+    )
+
+
+def _is_toml_config(path: Path | None) -> bool:
+    if path is None:
+        return False
+    return path.suffix.lower() != ".json"
+
+
+def _resolve_launch_plan(
+    args: argparse.Namespace,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    effective_env = os.environ if env is None else env
+    if args.config is not None and _is_toml_config(args.config):
+        service_config = load_toml_config(args.config, env=effective_env)
+        selected = service_config.select_profile(args.profile)
+        host = args.host if args.host is not None else service_config.service.host
+        port = args.port if args.port is not None else service_config.service.port
+        data_dir = (
+            args.data_dir.expanduser() if args.data_dir is not None else selected.data_dir
+        )
+        cli_origins = tuple(_normalize_origin(origin) for origin in args.allow_origin)
+        allowed_origins = tuple(
+            dict.fromkeys((*service_config.service.allowed_origins, *cli_origins))
+        )
+        token = service_config.service.auth.resolve_token(effective_env, host=host)
+        extensions = tuple(dict.fromkeys((*selected.extensions, *args.extension)))
+        registry, declarations = _extensions(extensions, selected.extension_config)
+        return {
+            "mode": "toml",
+            "profile": selected.name,
+            "host": host,
+            "port": port,
+            "data_dir": data_dir,
+            "allowed_origins": allowed_origins,
+            "token": token,
+            "shutdown_timeout": service_config.service.shutdown_timeout_seconds,
+            "log_level": service_config.service.log_level,
+            "session_defaults": selected.session,
+            "registry": registry,
+            "declarations": declarations,
+            "extension_specs": extensions,
+            "extension_config": selected.extension_config,
+            "referenced_env_vars": selected.referenced_env_vars,
+            "auth_token_env": service_config.service.auth.token_env,
+        }
+
+    if args.profile is not None:
+        raise ConfigError(
+            "--profile requires a TOML configuration file",
+            hint="Pass --config duraagent.toml along with --profile",
+        )
+    raw_token = effective_env.get("DURA_AGENT_TOKEN", "")
+    token: str | None
+    if not raw_token:
+        token = None
+    elif len(raw_token) < 32:
+        raise ValueError("Set DURA_AGENT_TOKEN to a random secret of at least 32 characters")
+    else:
+        token = raw_token
+    host = args.host if args.host is not None else DEFAULT_HOST
+    port = args.port if args.port is not None else DEFAULT_PORT
+    data_dir = (
+        args.data_dir.expanduser()
+        if args.data_dir is not None
+        else Path.home() / ".local" / "share" / "dura-agent"
+    )
+    allowed_origins = tuple(_normalize_origin(origin) for origin in args.allow_origin)
+    defaults, extension_config = _configuration(args.config)
+    registry, declarations = _extensions(args.extension, extension_config)
+    return {
+        "mode": "json" if args.config is not None else "flags",
+        "profile": "default",
+        "host": host,
+        "port": port,
+        "data_dir": data_dir,
+        "allowed_origins": allowed_origins,
+        "token": token,
+        "shutdown_timeout": DEFAULT_SHUTDOWN_TIMEOUT_SECONDS,
+        "log_level": "INFO",
+        "session_defaults": defaults,
+        "registry": registry,
+        "declarations": declarations,
+        "extension_specs": tuple(args.extension),
+        "extension_config": extension_config,
+        "referenced_env_vars": (),
+        "auth_token_env": "DURA_AGENT_TOKEN",
+    }
+
+
+def _run_validate(args: argparse.Namespace) -> int:
+    if args.config is None:
+        message = "error: validate requires --config PATH"
+        if args.json:
+            print(json.dumps({"ok": False, "error": message}))
+        else:
+            print(message, file=sys.stderr)
+        return 1
+    try:
+        plan = _resolve_launch_plan(args)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "profile": plan["profile"],
+                        "host": plan["host"],
+                        "port": plan["port"],
+                        "data_dir": str(plan["data_dir"]),
+                        "auth_enabled": plan["token"] is not None,
+                        "extensions": [spec.id for spec in plan["declarations"]],
+                    }
+                )
+            )
+        return 0
+    except (ModuleNotFoundError, ValueError, LookupError, OSError) as error:
+        message = str(error) or type(error).__name__
+        if args.json:
+            print(json.dumps({"ok": False, "error": message}))
+        else:
+            print(f"error: {message}", file=sys.stderr)
+        return 1
+
+
+def _run_doctor(args: argparse.Namespace) -> int:
+    checks: list[dict[str, Any]] = []
+    ok = True
+    try:
+        plan = _resolve_launch_plan(args)
+        checks.append({"check": "config", "status": "ok", "detail": f"profile={plan['profile']}"})
+        checks.append(
+            {
+                "check": "auth",
+                "status": "ok",
+                "detail": "enabled" if plan["token"] is not None else "disabled (loopback)",
+            }
+        )
+        checks.append(
+            {
+                "check": "extensions",
+                "status": "ok",
+                "detail": ", ".join(spec.id for spec in plan["declarations"]) or "none",
+            }
+        )
+        data_dir: Path = plan["data_dir"]
+        if data_dir.exists() and not data_dir.is_dir():
+            ok = False
+            checks.append(
+                {
+                    "check": "storage",
+                    "status": "fail",
+                    "detail": f"storage path exists and is not a directory: {data_dir}",
+                }
+            )
+        else:
+            checks.append({"check": "storage", "status": "ok", "detail": str(data_dir)})
+
+        ws_cfg = plan["extension_config"].get("workspace")
+        if isinstance(ws_cfg, dict) and isinstance(ws_cfg.get("root"), str):
+            ws_root = Path(ws_cfg["root"])
+            if ws_root.is_dir():
+                checks.append({"check": "workspace", "status": "ok", "detail": str(ws_root)})
+            else:
+                ok = False
+                checks.append(
+                    {
+                        "check": "workspace",
+                        "status": "fail",
+                        "detail": f"workspace root does not exist: {ws_root}",
+                    }
+                )
+
+        missing_envs = [
+            name for name in plan["referenced_env_vars"] if not os.environ.get(name, "")
+        ]
+        if missing_envs:
+            checks.append(
+                {
+                    "check": "provider_env",
+                    "status": "warn",
+                    "detail": f"unset env vars: {', '.join(missing_envs)}",
+                }
+            )
+        elif plan["referenced_env_vars"]:
+            checks.append(
+                {
+                    "check": "provider_env",
+                    "status": "ok",
+                    "detail": f"set: {', '.join(plan['referenced_env_vars'])}",
+                }
+            )
+    except (ModuleNotFoundError, ValueError, LookupError, OSError) as error:
+        ok = False
+        checks.append(
+            {
+                "check": "config",
+                "status": "fail",
+                "detail": str(error) or type(error).__name__,
+            }
+        )
+
+    if args.json:
+        print(json.dumps({"ok": ok, "checks": checks}))
+    else:
+        for item in checks:
+            print(f"{item['status'].upper()} {item['check']}: {item['detail']}")
+    return 0 if ok else 1
+
+
+def _probe_json_endpoint(url: str, *, timeout: float) -> tuple[int, dict[str, Any]]:
+    request = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = json.loads(response.read().decode("utf-8"))
+            return response.status, body if isinstance(body, dict) else {"body": body}
+    except urllib.error.HTTPError as error:
+        raw = error.read().decode("utf-8", errors="replace")
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            body = {"message": raw}
+        return error.code, body if isinstance(body, dict) else {"body": body}
+
+
+def _run_status(args: argparse.Namespace) -> int:
+    try:
+        if args.url:
+            base_url = args.url.rstrip("/")
+        elif args.config is not None and _is_toml_config(args.config):
+            service_config = load_toml_config(args.config)
+            host = args.host if args.host is not None else service_config.service.host
+            port = args.port if args.port is not None else service_config.service.port
+            base_url = f"http://{host}:{port}"
+        else:
+            host = args.host if args.host is not None else DEFAULT_HOST
+            port = args.port if args.port is not None else DEFAULT_PORT
+            base_url = f"http://{host}:{port}"
+    except (ValueError, OSError) as error:
+        message = str(error) or type(error).__name__
+        if args.json:
+            print(json.dumps({"ok": False, "error": message}))
+        else:
+            print(f"error: {message}", file=sys.stderr)
+        return 1
+
+    try:
+        health_status, health_body = _probe_json_endpoint(
+            f"{base_url}/healthz", timeout=args.timeout
+        )
+        ready_status, ready_body = _probe_json_endpoint(
+            f"{base_url}/readyz", timeout=args.timeout
+        )
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        message = f"Unable to reach service at {base_url}: {error}"
+        if args.json:
+            print(json.dumps({"ok": False, "url": base_url, "error": message}))
+        else:
+            print(f"error: {message}", file=sys.stderr)
+        return 1
+
+    ok = health_status == 200 and ready_status == 200
+    payload = {
+        "ok": ok,
+        "url": base_url,
+        "healthz": {"http_status": health_status, **health_body},
+        "readyz": {"http_status": ready_status, **ready_body},
+    }
+    if args.json:
+        print(json.dumps(payload))
+    else:
+        health_label = health_body.get("status", "unknown")
+        ready_label = ready_body.get("status", "unknown")
+        print(
+            f"url={base_url} health={health_label}({health_status}) "
+            f"ready={ready_label}({ready_status})"
+        )
+    return 0 if ok else 1
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="dura-agent-service",
+        description="Daemon-ready DuraAgent HTTP/WebSocket Service host.",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        help="Path to declarative duraagent.toml (or legacy JSON) configuration file",
+    )
+    parser.add_argument(
+        "--profile",
+        type=str,
+        default=None,
+        help="Named runtime profile to boot from [profiles.<name>] in duraagent.toml",
+    )
     parser.add_argument(
         "--data-dir",
         type=Path,
         default=None,
         metavar="STORE_DIRECTORY",
-        help="Directory for persisted Runtime state (defaults to ~/.local/share/dura-agent)",
+        help="Directory for persisted Runtime state (overrides storage.data_dir)",
     )
-    parser.add_argument("--extension", action="append", default=[], metavar="MODULE:REGISTER")
     parser.add_argument(
-        "--config",
-        type=Path,
-        help="Explicit global JSON configuration file; omitted means schema defaults",
+        "--extension",
+        action="append",
+        default=[],
+        metavar="MODULE:REGISTER",
+        help="Explicitly register an additional extension (repeatable)",
     )
     parser.add_argument(
         "--allow-origin",
@@ -312,45 +612,92 @@ def main(argv: list[str] | None = None) -> int:
         metavar="ORIGIN",
         help="Explicitly allow a cross-origin browser origin (repeatable)",
     )
-    parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("command", choices=("serve",))
-    args = parser.parse_args(argv)
-    try:
-        raw_token = os.environ.get("DURA_AGENT_TOKEN", "")
-        token: str | None
-        if not raw_token:
-            token = None
-        elif len(raw_token) < 32:
-            raise ValueError("Set DURA_AGENT_TOKEN to a random secret of at least 32 characters")
-        else:
-            token = raw_token
-        location = (
-            args.data_dir.expanduser()
-            if args.data_dir is not None
-            else Path.home() / ".local" / "share" / "dura-agent"
-        )
-        allowed_origins = tuple(_normalize_origin(origin) for origin in args.allow_origin)
-        defaults, extension_config = _configuration(args.config)
-        registry, declarations = _extensions(args.extension, extension_config)
+    parser.add_argument(
+        "--host",
+        type=str,
+        default=None,
+        help="Bind host address (overrides service.host; default 127.0.0.1)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Bind TCP port (overrides service.port; default 8765)",
+    )
+    parser.add_argument(
+        "--url",
+        type=str,
+        default=None,
+        help="Target service URL for 'status' (e.g. http://127.0.0.1:8765)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=5.0,
+        help="HTTP probe timeout in seconds for 'status' (default 5.0)",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output for validate, doctor, and status",
+    )
+    parser.add_argument(
+        "command",
+        nargs="?",
+        default="serve",
+        choices=("serve", "validate", "doctor", "status"),
+        help="Lifecycle command (default: serve)",
+    )
+    return parser
 
-        async def application():
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "validate":
+        return _run_validate(args)
+    if args.command == "doctor":
+        return _run_doctor(args)
+    if args.command == "status":
+        return _run_status(args)
+
+    try:
+        plan = _resolve_launch_plan(args)
+
+        async def application() -> web.Application:
+            if not logging.getLogger().handlers:
+                logging.basicConfig(
+                    level=getattr(logging, plan["log_level"], logging.INFO),
+                    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+                )
+            logger.info(
+                "starting dura-agent-service profile=%s host=%s port=%d "
+                "data_dir=%s auth=%s extensions=%d",
+                plan["profile"],
+                plan["host"],
+                plan["port"],
+                plan["data_dir"],
+                "enabled" if plan["token"] is not None else "disabled",
+                len(plan["declarations"]),
+            )
             return create_app(
                 await create_service_runtime(
-                    location,
-                    extension_specs=declarations,
-                    extension_registry=registry,
-                    default_session_config=defaults,
+                    plan["data_dir"],
+                    extension_specs=plan["declarations"],
+                    extension_registry=plan["registry"],
+                    default_session_config=plan["session_defaults"],
                 ),
-                token=token,
-                allowed_origins=allowed_origins,
+                token=plan["token"],
+                allowed_origins=plan["allowed_origins"],
             )
 
         web.run_app(
             application(),
-            host="127.0.0.1",
-            port=args.port,
+            host=plan["host"],
+            port=plan["port"],
             handler_cancellation=False,
-            shutdown_timeout=30,
+            shutdown_timeout=plan["shutdown_timeout"],
+            print=None,
         )
         return 0
     except (ModuleNotFoundError, ValueError, LookupError, OSError, sqlite3.Error) as error:

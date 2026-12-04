@@ -1,0 +1,19 @@
+services:
+  dura-agent:
+    build:
+      context: ../../..
+      dockerfile: examples/deploy/docker/Dockerfile
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 35s
+    ports:
+      - "127.0.0.1:8765:8765"
+    environment:
+      DURA_AGENT_TOKEN: "${DURA_AGENT_TOKEN:?Set DURA_AGENT_TOKEN (>= 32 chars)}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+    volumes:
+      - ./duraagent.toml:/etc/dura-agent/duraagent.toml:ro
+      - dura-agent-data:/var/lib/dura-agent
+
+volumes:
+  dura-agent-data:

@@ -1,0 +1,17 @@
+[Unit]
+Description=DuraAgent Personal Daemon Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Store DURA_AGENT_TOKEN and provider API keys in a mode-0600 file:
+EnvironmentFile=%h/.config/dura-agent/env
+ExecStart=%h/.local/bin/dura-agent-service --config %h/.config/dura-agent/duraagent.toml
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=35
+
+[Install]
+WantedBy=default.target

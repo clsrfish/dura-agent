@@ -1,0 +1,68 @@
+# Example declarative DuraAgent Service configuration.
+# Secrets stay in environment variables—never write API keys or auth tokens here.
+
+[service]
+host = "127.0.0.1"
+port = 8765
+allowed_origins = ["http://127.0.0.1:5173", "http://localhost:5173"]
+shutdown_timeout_seconds = 30.0
+log_level = "INFO"
+
+[service.auth]
+token_env = "DURA_AGENT_TOKEN"
+required = true
+
+[storage]
+data_dir = "${DURA_AGENT_DATA_DIR:-~/.local/share/dura-agent}"
+
+[session]
+max_operations_per_run = 16
+
+[session.model]
+reasoning_effort = "medium"
+
+[approval]
+require_approval = ["write_file", "edit_file", "run_shell"]
+
+[workspace]
+root = "${DURA_AGENT_WORKSPACE:-.}"
+default_timeout_seconds = 30.0
+max_timeout_seconds = 300.0
+max_output_chars = 32000
+
+[providers.openai]
+type = "openai"
+api_key_env = "OPENAI_API_KEY"
+models = ["gpt-4o"]
+
+[providers.ollama]
+type = "openai-compatible"
+vendor = "ollama"
+base_url = "http://127.0.0.1:11434/v1"
+models = ["llama3.2"]
+
+# [[mcp.servers]]
+# name = "docs"
+# transport = "stdio"
+# command = "python"
+# args = ["-m", "my_mcp_server"]
+# request_timeout_seconds = 30.0
+
+[extensions.retry]
+max_attempts = 3
+initial_delay_seconds = 1.0
+max_delay_seconds = 60.0
+
+[extensions.compaction]
+trigger_ratio = 0.8
+keep_recent_events = 4
+
+# Multi-profile layout (alternative to top-level runtime sections):
+# [service]
+# default_profile = "personal"
+#
+# [profiles.personal.storage]
+# data_dir = "~/.local/share/dura-agent/personal"
+#
+# [profiles.work.storage]
+# data_dir = "~/.local/share/dura-agent/work"

@@ -35,31 +35,47 @@ dura-agent-service \
   serve
 ```
 
-## Configuration
+## Configuration (`duraagent.toml`)
 
-Pass `--config /absolute/path/config.json` before `serve` to supply global Session
-and extension defaults. No configuration file is auto-discovered.
+Pass `--config /path/to/duraagent.toml` to boot a complete Runtime declaratively
+without custom Python bootstrap code (`serve` is the default command):
 
-```json
-{
-  "session": {"max_operations_per_run": 16},
-  "extensions": {"builtin": {"require_approval": []}}
-}
+```bash
+export DURA_AGENT_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+dura-agent-service --config duraagent.toml
 ```
 
-Only trusted host code selects extensions through `--extension MODULE:REGISTER`.
-See the extension READMEs for registration and configuration:
-[builtin](../duraagent-harness-extensions-builtin/README.md),
-[workspace](../duraagent-harness-extensions-workspace/README.md),
-[providers](../duraagent-harness-extensions-providers/README.md),
-[MCP](../duraagent-harness-extensions-mcp/README.md), and
-[GitHub Copilot](../duraagent-harness-extensions-github-copilot/README.md).
-Keep credentials out of configuration: accepted settings are saved with Sessions.
-Run `dura-agent-service --help` for all host options.
+See [examples/deploy/duraagent.toml.example](../../examples/deploy/duraagent.toml.example)
+for a complete annotated configuration covering `[service]`, `[service.auth]`,
+`[storage]`, `[session]`, `[approval]`, `[workspace]`, `[providers.*]`,
+`[[mcp.servers]]`, `[extensions.*]`, and multi-profile `[profiles.<name>]` layouts.
 
-SQLite stores apply automatic forward schema migrations on startup. Stop with
-Ctrl-C. Restart with the same absolute store path and compatible
-extension/provider bindings; do not run competing hosts against one store.
+- Use `${VAR}` or `${VAR:-default}` for environment variable expansion (`$$` for literal `$`).
+- Keep credentials out of TOML files: reference secrets by environment variable name
+  (`token_env`, `api_key_env`, `header_env`, `env_vars`). Plaintext secret fields are rejected.
+- Legacy JSON configuration files (`--config /path/to/config.json`) remain supported.
+
+## Daemon Lifecycle & Health Checks
+
+- `dura-agent-service validate --config duraagent.toml` validates TOML syntax, env expansion,
+  auth settings, and extension schemas (exits 0 silently on success; add `--json` for JSON).
+- `dura-agent-service doctor --config duraagent.toml [--json]` checks config, extensions,
+  storage path, workspace root, and referenced provider env vars.
+- `dura-agent-service status [--config duraagent.toml | --url http://127.0.0.1:8765] [--json]`
+  probes `GET /healthz` and `GET /readyz`.
+- `GET /healthz` (200 OK) and `GET /readyz` (200 OK when ready, 503 during startup or drain)
+  do not require Bearer authentication.
+- `SIGINT` and `SIGTERM` mark the service as draining, close active WebSockets, drain
+  in-flight HTTP requests up to `shutdown_timeout_seconds`, close the Runtime, and exit 0.
+
+Deployment templates are provided under `examples/deploy/`:
+- [systemd unit](../../examples/deploy/systemd/dura-agent.service)
+- [macOS launchd plist](../../examples/deploy/launchd/io.duraagent.service.plist)
+- [Docker](../../examples/deploy/docker/Dockerfile) and [Docker Compose](../../examples/deploy/docker/docker-compose.yml)
+
+SQLite stores apply automatic forward schema migrations on startup. Restart with the
+same absolute store path and compatible extension/provider bindings; do not run
+competing hosts against one store. Run `dura-agent-service --help` for all options.
 
 ## Further reading
 

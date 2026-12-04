@@ -140,6 +140,29 @@ class RuntimeEndpoint:
     def __init__(self, runtime: Runtime, *, triggers: TriggerManager | None = None):
         self._runtime = runtime
         self._triggers = triggers
+        self._ready = False
+        self._draining = False
+
+    def mark_ready(self) -> None:
+        self._ready = True
+        self._draining = False
+
+    def mark_draining(self) -> None:
+        self._draining = True
+        self._ready = False
+
+    def health(self) -> dict[str, Json]:
+        return {
+            "status": "ok",
+            "ready": self._ready and not self._draining,
+        }
+
+    def ready(self) -> tuple[bool, dict[str, Json]]:
+        if self._draining:
+            return False, {"status": "not_ready", "reason": "draining"}
+        if not self._ready:
+            return False, {"status": "not_ready", "reason": "starting"}
+        return True, {"status": "ready"}
 
     def _require_triggers(self) -> TriggerManager:
         if self._triggers is None:
