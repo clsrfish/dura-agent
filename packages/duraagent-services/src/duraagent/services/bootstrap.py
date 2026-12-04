@@ -27,6 +27,7 @@ from duraagent.harness.runtime import Runtime, create_runtime
 from duraagent.services.protocol import RequestError, RequestErrorCode
 
 from .application.runtime import RuntimeEndpoint
+from .application.triggers import TriggerManager
 from .infrastructure.storage.sqlite import SqliteStore
 from .interfaces.endpoints import Endpoints
 
@@ -39,8 +40,11 @@ _ERROR_STATUS: dict[RequestErrorCode, int] = {
     "session_exists": 409,
     "binding_mismatch": 409,
     "execution_conflict": 409,
+    "trigger_not_found": 404,
+    "trigger_exists": 409,
+    "trigger_paused": 409,
 }
-_CORS_ALLOW_METHODS = "GET, POST, PATCH, OPTIONS"
+_CORS_ALLOW_METHODS = "GET, POST, PATCH, DELETE, OPTIONS"
 _CORS_ALLOW_HEADERS = "Authorization, Content-Type"
 _CORS_MAX_AGE = "600"
 
@@ -90,17 +94,31 @@ def _apply_cors_headers(response: web.StreamResponse, origin: str | None) -> web
     return response
 
 
+def _discover_trigger_manager(runtime: Runtime) -> TriggerManager | None:
+    composition = getattr(runtime, "composition", None)
+    extensions = getattr(composition, "extensions", None)
+    if not isinstance(extensions, (tuple, list)):
+        return None
+    for extension in extensions:
+        owner = getattr(getattr(extension, "start", None), "__self__", None)
+        if isinstance(owner, TriggerManager):
+            return owner
+    return None
+
+
 def create_app(
     runtime: Runtime,
     *,
     token: str | None = None,
     allowed_origins: Sequence[str] = (),
+    triggers: TriggerManager | None = None,
 ) -> web.Application:
     """Compose the HTTP host and manage the lifetime of the initialized Runtime."""
     if token is not None and (not isinstance(token, str) or len(token) < 32):
         raise ValueError("Service token must contain at least 32 characters")
     permitted_origins = _normalize_allowed_origins(allowed_origins)
-    target = RuntimeEndpoint(runtime)
+    resolved_triggers = triggers if triggers is not None else _discover_trigger_manager(runtime)
+    target = RuntimeEndpoint(runtime, triggers=resolved_triggers)
     sockets: set[web.WebSocketResponse] = set()
 
     def authorized(candidate: str) -> bool:
@@ -137,6 +155,7 @@ def create_app(
             if token is not None and request.match_info.route.name not in {
                 "events",
                 "runtime_events",
+                "deliver_webhook",
             }:
                 supplied = request.headers.get("Authorization", "")
                 if not supplied.startswith("Bearer ") or not authorized(supplied[7:]):

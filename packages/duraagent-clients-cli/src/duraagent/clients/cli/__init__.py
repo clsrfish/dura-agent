@@ -286,6 +286,72 @@ def parser() -> argparse.ArgumentParser:
     )
     session_chat.add_argument("session")
 
+    trigger_parser = resources.add_parser(
+        "trigger", help="Register, list, pause, resume, and delete durable triggers"
+    )
+    trigger_actions = trigger_parser.add_subparsers(dest="action", required=True)
+
+    trigger_list = trigger_actions.add_parser(
+        "list", help="List persisted durable triggers"
+    )
+    trigger_list.add_argument("--namespace", default=None, type=_nonblank("Namespace"))
+    trigger_list.add_argument("--session", default=None, type=_nonblank("Session ID"))
+    trigger_list.add_argument(
+        "--kind", default=None, choices=("cron", "interval", "once", "webhook")
+    )
+    trigger_list.add_argument(
+        "--status", default=None, choices=("active", "paused", "completed")
+    )
+    trigger_list.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Emit structured JSON instead of plain text",
+    )
+
+    trigger_create = trigger_actions.add_parser(
+        "create", help="Register a durable cron, interval, one-shot, or webhook trigger"
+    )
+    trigger_create.add_argument("session", type=_nonblank("Session ID"))
+    trigger_create.add_argument(
+        "--kind", required=True, choices=("cron", "interval", "once", "webhook")
+    )
+    trigger_create.add_argument("--name", required=True, type=_nonblank("Trigger name"))
+    trigger_create.add_argument("--trigger-id", default=None, type=_nonblank("Trigger ID"))
+    trigger_create.add_argument("--namespace", default=None, type=_nonblank("Namespace"))
+    trigger_create.add_argument("--event-name", default=None, type=_nonblank("Event name"))
+    trigger_create.add_argument("--payload", default=None, type=_json_value)
+    trigger_create.add_argument("--cron", default=None, type=_nonblank("Cron expression"))
+    trigger_create.add_argument("--timezone", default="UTC", type=_nonblank("Timezone"))
+    trigger_create.add_argument("--interval", dest="interval_seconds", default=None, type=float)
+    trigger_create.add_argument("--run-at", default=None, type=_nonblank("Run-at ISO timestamp"))
+    trigger_create.add_argument(
+        "--misfire",
+        dest="misfire_policy",
+        default="fire_once",
+        choices=("skip", "fire_once", "catch_up"),
+    )
+    trigger_create.add_argument("--secret", dest="webhook_secret", default=None)
+    trigger_create.add_argument(
+        "--signature-header", default="X-DuraAgent-Signature", type=_nonblank("Signature header")
+    )
+
+    trigger_get = trigger_actions.add_parser("get", help="Inspect a durable trigger")
+    trigger_get.add_argument("trigger_id", type=_nonblank("Trigger ID"))
+    trigger_get.add_argument("--namespace", default=None, type=_nonblank("Namespace"))
+
+    trigger_pause = trigger_actions.add_parser("pause", help="Pause a durable trigger")
+    trigger_pause.add_argument("trigger_id", type=_nonblank("Trigger ID"))
+    trigger_pause.add_argument("--namespace", default=None, type=_nonblank("Namespace"))
+
+    trigger_resume = trigger_actions.add_parser("resume", help="Resume a paused durable trigger")
+    trigger_resume.add_argument("trigger_id", type=_nonblank("Trigger ID"))
+    trigger_resume.add_argument("--namespace", default=None, type=_nonblank("Namespace"))
+
+    trigger_delete = trigger_actions.add_parser("delete", help="Delete a durable trigger")
+    trigger_delete.add_argument("trigger_id", type=_nonblank("Trigger ID"))
+    trigger_delete.add_argument("--namespace", default=None, type=_nonblank("Namespace"))
+
     return root
 
 
@@ -465,6 +531,80 @@ async def execute(args: argparse.Namespace, connection: Connection) -> int:
 
         if action == "chat":
             return await run_chat(connection, session_id=args.session)
+
+    if resource == "trigger":
+        if action == "list":
+            items = await connection.list_triggers(
+                namespace=args.namespace,
+                session_id=args.session,
+                kind=args.kind,
+                status=args.status,
+            )
+            if getattr(args, "json_output", False):
+                _print(items)
+            else:
+                for item in items:
+                    print(
+                        f"{item['trigger_id']}\t{item['namespace']}\t{item['kind']}\t"
+                        f"{item['status']}\t{item['session_id']}\t{item['name']}"
+                    )
+            return 0
+
+        if action == "create":
+            report = await connection.create_trigger(
+                session_id=args.session,
+                kind=args.kind,
+                name=args.name,
+                trigger_id=args.trigger_id,
+                namespace=args.namespace,
+                event_name=args.event_name,
+                payload=args.payload,
+                cron=args.cron,
+                timezone=args.timezone,
+                interval_seconds=args.interval_seconds,
+                run_at=args.run_at,
+                misfire_policy=args.misfire_policy,
+                webhook_secret=args.webhook_secret,
+                signature_header=args.signature_header,
+            )
+            _print(report)
+            return 0
+
+        if action == "get":
+            _print(
+                await connection.get_trigger(
+                    trigger_id=args.trigger_id,
+                    namespace=args.namespace,
+                )
+            )
+            return 0
+
+        if action == "pause":
+            _print(
+                await connection.pause_trigger(
+                    trigger_id=args.trigger_id,
+                    namespace=args.namespace,
+                )
+            )
+            return 0
+
+        if action == "resume":
+            _print(
+                await connection.resume_trigger(
+                    trigger_id=args.trigger_id,
+                    namespace=args.namespace,
+                )
+            )
+            return 0
+
+        if action == "delete":
+            _print(
+                await connection.delete_trigger(
+                    trigger_id=args.trigger_id,
+                    namespace=args.namespace,
+                )
+            )
+            return 0
 
     command_label = f"{resource} {action}".strip() if resource or action else str(args)
     raise RequestError(

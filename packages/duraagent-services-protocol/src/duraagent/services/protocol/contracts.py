@@ -18,7 +18,13 @@ type RequestErrorCode = Literal[
     "session_exists",
     "binding_mismatch",
     "execution_conflict",
+    "trigger_not_found",
+    "trigger_exists",
+    "trigger_paused",
 ]
+type TriggerKind = Literal["cron", "interval", "once", "webhook"]
+type TriggerStatus = Literal["active", "paused", "completed"]
+type MisfirePolicy = Literal["skip", "fire_once", "catch_up"]
 
 
 class RequestErrorData(TypedDict):
@@ -198,4 +204,61 @@ class RuntimeObservationItem(TypedDict):
     kind: RuntimeObservationKind
     session_id: str
     summary: SessionSummary
+    timestamp: str
+
+
+class CreateTriggerInput(TypedDict):
+    session_id: str
+    kind: TriggerKind
+    name: str
+    trigger_id: NotRequired[str | None]
+    namespace: NotRequired[str | None]
+    event_name: NotRequired[str | None]
+    payload: NotRequired[Json]
+    cron: NotRequired[str | None]
+    timezone: NotRequired[str]
+    interval_seconds: NotRequired[float | None]
+    run_at: NotRequired[str | None]
+    misfire_policy: NotRequired[MisfirePolicy]
+    webhook_secret: NotRequired[str | None]
+    signature_header: NotRequired[str]
+
+
+class TriggerResource(TypedDict):
+    trigger_id: str
+    namespace: str
+    session_id: str
+    kind: TriggerKind
+    name: str
+    status: TriggerStatus
+    event_name: str
+    payload: Json
+    timezone: str
+    misfire_policy: MisfirePolicy
+    has_webhook_secret: bool
+    signature_header: str
+    fire_count: int
+    created_at: str
+    updated_at: str
+    cron: str | None
+    interval_seconds: float | None
+    run_at: str | None
+    next_fire_at: str | None
+    last_fired_at: str | None
+
+
+class DeleteTriggerResult(TypedDict):
+    trigger_id: str
+    deleted: bool
+
+
+class WebhookDeliveryResult(TypedDict):
+    trigger_id: str
+    namespace: str
+    session_id: str
+    event_id: str
+    idempotency_key: str
+    created: bool
+    deduplicated: bool
+    source: str
     timestamp: str

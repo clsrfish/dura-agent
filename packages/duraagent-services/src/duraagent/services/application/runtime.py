@@ -6,13 +6,13 @@ import asyncio
 import json
 import threading
 from collections import deque
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import aclosing, asynccontextmanager, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import replace
 from functools import wraps
 from types import CoroutineType
-from typing import Any, Unpack
+from typing import Any, Unpack, cast, get_args
 
 from duraagent.harness.codec import decode_event, encode_event
 from duraagent.harness.domain import (
@@ -37,18 +37,27 @@ from duraagent.harness.runtime import (
 from duraagent.harness.runtime import SessionSummary as HarnessSessionSummary
 from duraagent.services.protocol.contracts import (
     CancelSessionResult,
+    DeleteTriggerResult,
     EphemeralUpdateItem,
     HistoryItem,
     InputReceipt,
     Json,
+    MisfirePolicy,
     ModelResource,
     Outcome,
     RequestError,
+    RequestErrorCode,
     RuntimeObservationItem,
     SessionOverrides,
     SessionResource,
     SessionSummary,
+    TriggerKind,
+    TriggerResource,
+    TriggerStatus,
+    WebhookDeliveryResult,
 )
+
+from .triggers import TriggerManager
 
 _RUNTIME_OBSERVATION_BUFFER_MAX = 256
 
@@ -108,8 +117,31 @@ def _summary(summary: HarnessSessionSummary) -> SessionSummary:
 class RuntimeEndpoint:
     """Expose a host-owned Runtime without exposing its objects to clients."""
 
-    def __init__(self, runtime: Runtime):
+    def __init__(self, runtime: Runtime, *, triggers: TriggerManager | None = None):
         self._runtime = runtime
+        self._triggers = triggers
+
+    def _require_triggers(self) -> TriggerManager:
+        if self._triggers is None:
+            raise RequestError(
+                code="invalid_request",
+                message="Trigger extension is not enabled on this Service",
+            )
+        return self._triggers
+
+    @contextmanager
+    def _trigger_errors(self) -> Iterator[None]:
+        try:
+            yield
+        except RequestError:
+            raise
+        except Exception as error:
+            code = getattr(error, "trigger_error_code", None)
+            if isinstance(code, str) and code in get_args(RequestErrorCode.__value__):
+                raise RequestError(
+                    code=cast(RequestErrorCode, code), message=str(error)
+                ) from error
+            raise
 
     @_operation
     async def sessions(self) -> list[SessionSummary]:
@@ -336,6 +368,135 @@ class RuntimeEndpoint:
             "execution_state": result.execution_state,
             "event_id": result.event_id,
         }
+
+    @_operation
+    async def list_triggers(
+        self,
+        *,
+        namespace: str | None = None,
+        session_id: str | None = None,
+        kind: TriggerKind | None = None,
+        status: TriggerStatus | None = None,
+    ) -> list[TriggerResource]:
+        manager = self._require_triggers()
+        with self._trigger_errors(), _request_values():
+            items = manager.list_triggers(
+                namespace=namespace,
+                session_id=session_id,
+                kind=kind,
+                status=status,
+            )
+        return cast(list[TriggerResource], items)
+
+    @_operation
+    async def create_trigger(
+        self,
+        *,
+        session_id: str,
+        kind: TriggerKind,
+        name: str,
+        trigger_id: str | None = None,
+        namespace: str | None = None,
+        event_name: str | None = None,
+        payload: Json = None,
+        cron: str | None = None,
+        timezone: str = "UTC",
+        interval_seconds: float | None = None,
+        run_at: str | None = None,
+        misfire_policy: MisfirePolicy = "fire_once",
+        webhook_secret: str | None = None,
+        signature_header: str = "X-DuraAgent-Signature",
+    ) -> TriggerResource:
+        manager = self._require_triggers()
+        with self._trigger_errors(), _request_values():
+            resource = manager.register_trigger(
+                session_id=session_id,
+                kind=kind,
+                name=name,
+                trigger_id=trigger_id,
+                namespace=namespace,
+                event_name=event_name,
+                payload=payload,
+                cron=cron,
+                timezone=timezone,
+                interval_seconds=interval_seconds,
+                run_at=run_at,
+                misfire_policy=misfire_policy,
+                webhook_secret=webhook_secret,
+                signature_header=signature_header,
+            )
+        return cast(TriggerResource, resource)
+
+    @_operation
+    async def get_trigger(
+        self,
+        *,
+        trigger_id: str,
+        namespace: str | None = None,
+    ) -> TriggerResource:
+        manager = self._require_triggers()
+        with self._trigger_errors(), _request_values():
+            resource = manager.get_trigger(trigger_id=trigger_id, namespace=namespace)
+        return cast(TriggerResource, resource)
+
+    @_operation
+    async def pause_trigger(
+        self,
+        *,
+        trigger_id: str,
+        namespace: str | None = None,
+    ) -> TriggerResource:
+        manager = self._require_triggers()
+        with self._trigger_errors(), _request_values():
+            resource = manager.pause_trigger(trigger_id=trigger_id, namespace=namespace)
+        return cast(TriggerResource, resource)
+
+    @_operation
+    async def resume_trigger(
+        self,
+        *,
+        trigger_id: str,
+        namespace: str | None = None,
+    ) -> TriggerResource:
+        manager = self._require_triggers()
+        with self._trigger_errors(), _request_values():
+            resource = manager.resume_trigger(trigger_id=trigger_id, namespace=namespace)
+        return cast(TriggerResource, resource)
+
+    @_operation
+    async def delete_trigger(
+        self,
+        *,
+        trigger_id: str,
+        namespace: str | None = None,
+    ) -> DeleteTriggerResult:
+        manager = self._require_triggers()
+        with self._trigger_errors(), _request_values():
+            deleted = manager.delete_trigger(trigger_id=trigger_id, namespace=namespace)
+        if not deleted:
+            raise RequestError(code="trigger_not_found", message=f"Unknown trigger: {trigger_id}")
+        return {"trigger_id": trigger_id, "deleted": True}
+
+    @_operation
+    async def deliver_webhook(
+        self,
+        *,
+        trigger_id: str,
+        raw_body: bytes,
+        headers: Mapping[str, str],
+        idempotency_key: str | None = None,
+        namespace: str | None = None,
+    ) -> WebhookDeliveryResult:
+        manager = self._require_triggers()
+        with self._trigger_errors(), _request_values():
+            result = await manager.deliver_webhook(
+                trigger_id=trigger_id,
+                raw_body=raw_body,
+                headers=headers,
+                idempotency_key=idempotency_key,
+                namespace=namespace,
+            )
+        return cast(WebhookDeliveryResult, result)
 
     def subscribe_ephemeral(
         self,

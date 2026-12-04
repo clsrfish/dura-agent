@@ -111,6 +111,33 @@ _REQUEST_SCHEMAS = {
     "submit_tool_result": _object(
         {"outcome": {"enum": ["succeeded", "failed"]}, "result": {}}, ["result"]
     ),
+    "create_trigger": _object(
+        {
+            "session_id": _TEXT,
+            "kind": {"enum": ["cron", "interval", "once", "webhook"]},
+            "name": _TEXT,
+            "trigger_id": _NULLABLE_TEXT,
+            "namespace": _NULLABLE_TEXT,
+            "event_name": _NULLABLE_TEXT,
+            "payload": {},
+            "cron": _NULLABLE_TEXT,
+            "timezone": _TEXT,
+            "interval_seconds": {"type": ["number", "null"], "exclusiveMinimum": 0},
+            "run_at": _NULLABLE_TEXT,
+            "misfire_policy": {"enum": ["skip", "fire_once", "catch_up"]},
+            "webhook_secret": _NULLABLE_TEXT,
+            "signature_header": _TEXT,
+        },
+        ["session_id", "kind", "name"],
+    ),
+    "pause_trigger": _object({"namespace": _NULLABLE_TEXT}, []),
+    "resume_trigger": _object({"namespace": _NULLABLE_TEXT}, []),
+}
+
+_QUERY_KEYS: dict[str, frozenset[str]] = {
+    "list_triggers": frozenset({"namespace", "session_id", "kind", "status"}),
+    "get_trigger": frozenset({"namespace"}),
+    "delete_trigger": frozenset({"namespace"}),
 }
 
 
@@ -150,13 +177,51 @@ class Endpoints:
                 name="submit_tool_result",
             ),
             web.get(PREFIX + "/{session_id}/events", self.events, name="events"),
+            web.get("/v1/triggers", self.operate, name="list_triggers"),
+            web.post("/v1/triggers", self.operate, name="create_trigger"),
+            web.get("/v1/triggers/{trigger_id}", self.operate, name="get_trigger"),
+            web.post("/v1/triggers/{trigger_id}/pause", self.operate, name="pause_trigger"),
+            web.post("/v1/triggers/{trigger_id}/resume", self.operate, name="resume_trigger"),
+            web.delete("/v1/triggers/{trigger_id}", self.operate, name="delete_trigger"),
+            web.post("/v1/webhooks/{trigger_id}", self.webhook, name="deliver_webhook"),
         ]
+
+    async def webhook(self, request: web.Request) -> web.Response:
+        trigger_id = request.match_info["trigger_id"]
+        allowed_query = frozenset({"namespace", "idempotency_key"})
+        unknown = set(request.query) - allowed_query
+        if unknown:
+            raise RequestError(
+                code="invalid_request",
+                message=f"Unknown query parameters: {', '.join(sorted(unknown))}",
+            )
+        raw_body = await request.read()
+        result = await self._target.deliver_webhook(
+            trigger_id=trigger_id,
+            raw_body=raw_body,
+            headers=dict(request.headers),
+            idempotency_key=request.query.get("idempotency_key"),
+            namespace=request.query.get("namespace"),
+        )
+        return web.json_response(
+            result,
+            status=200,
+            dumps=lambda value: json.dumps(value, allow_nan=False),
+        )
 
     async def operate(self, request: web.Request) -> web.Response:
         operation = request.match_info.route.name
         if operation is None:
             raise RuntimeError("Operation route has no name")
         arguments: dict[str, Any] = dict(request.match_info.items())
+        allowed_query = _QUERY_KEYS.get(operation)
+        if request.query:
+            if allowed_query is None or not set(request.query) <= allowed_query:
+                raise RequestError(
+                    code="invalid_request",
+                    message="Unsupported query parameters",
+                )
+            arguments.update(request.query)
         if request.method in {"POST", "PATCH"}:
             if request.content_type != "application/json":
                 raise RequestError(code="invalid_request", message="Expected application/json")
@@ -171,7 +236,7 @@ class Endpoints:
         result = await getattr(self._target, operation)(**arguments)
         return web.json_response(
             result,
-            status=201 if operation == "create" else 200,
+            status=201 if operation in {"create", "create_trigger"} else 200,
             dumps=lambda value: json.dumps(value, allow_nan=False),
         )
 

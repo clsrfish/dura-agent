@@ -159,3 +159,34 @@ RUNTIME_OBSERVATION_ITEM_SCHEMA = object_schema(
         "timestamp": {"type": "string", "minLength": 1},
     }
 )
+TRIGGER_SCHEMA = object_schema(
+    {
+        "trigger_id": {"type": "string", "minLength": 1},
+        "namespace": {"type": "string", "minLength": 1},
+        "session_id": {"type": "string", "minLength": 1},
+        "kind": {"enum": ["cron", "interval", "once", "webhook"]},
+        "name": {"type": "string", "minLength": 1},
+        "status": {"enum": ["active", "paused", "completed"]},
+        "event_name": {"type": "string", "minLength": 1},
+        "payload": {},
+        "timezone": {"type": "string", "minLength": 1},
+        "misfire_policy": {"enum": ["skip", "fire_once", "catch_up"]},
+        "has_webhook_secret": {"type": "boolean"},
+        "signature_header": {"type": "string", "minLength": 1},
+        "fire_count": {"type": "integer", "minimum": 0},
+        "created_at": {"type": "string", "minLength": 1},
+        "updated_at": {"type": "string", "minLength": 1},
+        "cron": NULLABLE_TEXT,
+        "interval_seconds": {"type": ["number", "null"]},
+        "run_at": NULLABLE_TEXT,
+        "next_fire_at": NULLABLE_TEXT,
+        "last_fired_at": NULLABLE_TEXT,
+    }
+)
+TRIGGERS_SCHEMA = {"type": "array", "items": TRIGGER_SCHEMA}
+DELETE_TRIGGER_SCHEMA = object_schema(
+    {
+        "trigger_id": {"type": "string", "minLength": 1},
+        "deleted": {"type": "boolean"},
+    }
+)

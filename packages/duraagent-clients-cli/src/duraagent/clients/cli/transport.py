@@ -3,7 +3,7 @@
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager
 from typing import NoReturn, Protocol, Unpack, cast, get_args
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from aiohttp import ClientSession, ClientTimeout, TraceConfig, WSMessage, WSMsgType
 from jsonschema import Draft202012Validator, ValidationError
@@ -11,10 +11,12 @@ from yarl import URL
 
 from duraagent.services.protocol import (
     CancelSessionResult,
+    DeleteTriggerResult,
     EphemeralUpdateItem,
     HistoryItem,
     InputReceipt,
     Json,
+    MisfirePolicy,
     ModelResource,
     Outcome,
     RequestError,
@@ -23,10 +25,14 @@ from duraagent.services.protocol import (
     SessionOverrides,
     SessionResource,
     SessionSummary,
+    TriggerKind,
+    TriggerResource,
+    TriggerStatus,
 )
 
 from ._wire import (
     CANCEL_SESSION_RESULT_SCHEMA,
+    DELETE_TRIGGER_SCHEMA,
     EPHEMERAL_UPDATE_SCHEMA,
     HISTORY_ITEM_SCHEMA,
     HISTORY_SCHEMA,
@@ -36,6 +42,8 @@ from ._wire import (
     SESSION_SCHEMA,
     SESSION_SUMMARY_SCHEMA,
     SESSIONS_SCHEMA,
+    TRIGGER_SCHEMA,
+    TRIGGERS_SCHEMA,
     load_json,
 )
 
@@ -114,6 +122,62 @@ class Connection(Protocol):
     def runtime_events(
         self,
     ) -> AbstractAsyncContextManager[AsyncIterator[RuntimeObservationItem]]: ...
+
+    async def list_triggers(
+        self,
+        *,
+        namespace: str | None = None,
+        session_id: str | None = None,
+        kind: TriggerKind | None = None,
+        status: TriggerStatus | None = None,
+    ) -> list[TriggerResource]: ...
+
+    async def create_trigger(
+        self,
+        *,
+        session_id: str,
+        kind: TriggerKind,
+        name: str,
+        trigger_id: str | None = None,
+        namespace: str | None = None,
+        event_name: str | None = None,
+        payload: Json = None,
+        cron: str | None = None,
+        timezone: str = "UTC",
+        interval_seconds: float | None = None,
+        run_at: str | None = None,
+        misfire_policy: MisfirePolicy = "fire_once",
+        webhook_secret: str | None = None,
+        signature_header: str = "X-DuraAgent-Signature",
+    ) -> TriggerResource: ...
+
+    async def get_trigger(
+        self,
+        *,
+        trigger_id: str,
+        namespace: str | None = None,
+    ) -> TriggerResource: ...
+
+    async def pause_trigger(
+        self,
+        *,
+        trigger_id: str,
+        namespace: str | None = None,
+    ) -> TriggerResource: ...
+
+    async def resume_trigger(
+        self,
+        *,
+        trigger_id: str,
+        namespace: str | None = None,
+    ) -> TriggerResource: ...
+
+    async def delete_trigger(
+        self,
+        *,
+        trigger_id: str,
+        namespace: str | None = None,
+    ) -> DeleteTriggerResult: ...
 
 
 class ServiceError(RuntimeError):
@@ -437,5 +501,148 @@ class HttpConnection:
                 self.session_url(session_id) + f"/calls/{_segment(call_id)}/receipts",
                 body={"outcome": outcome, "result": result},
                 schema=INPUT_RECEIPT_SCHEMA,
+            ),
+        )
+
+    def _trigger_url(
+        self, trigger_id: str | None = None, *, query: dict[str, str] | None = None
+    ) -> str:
+        base = f"{self._api_url}/triggers"
+        if trigger_id is not None:
+            base = f"{base}/{_segment(trigger_id)}"
+        if query:
+            return f"{base}?{urlencode(query)}"
+        return base
+
+    async def list_triggers(
+        self,
+        *,
+        namespace: str | None = None,
+        session_id: str | None = None,
+        kind: TriggerKind | None = None,
+        status: TriggerStatus | None = None,
+    ) -> list[TriggerResource]:
+        query: dict[str, str] = {}
+        if namespace is not None:
+            query["namespace"] = namespace
+        if session_id is not None:
+            query["session_id"] = session_id
+        if kind is not None:
+            query["kind"] = kind
+        if status is not None:
+            query["status"] = status
+        return cast(
+            list[TriggerResource],
+            await self._request("GET", self._trigger_url(query=query), schema=TRIGGERS_SCHEMA),
+        )
+
+    async def create_trigger(
+        self,
+        *,
+        session_id: str,
+        kind: TriggerKind,
+        name: str,
+        trigger_id: str | None = None,
+        namespace: str | None = None,
+        event_name: str | None = None,
+        payload: Json = None,
+        cron: str | None = None,
+        timezone: str = "UTC",
+        interval_seconds: float | None = None,
+        run_at: str | None = None,
+        misfire_policy: MisfirePolicy = "fire_once",
+        webhook_secret: str | None = None,
+        signature_header: str = "X-DuraAgent-Signature",
+    ) -> TriggerResource:
+        body: dict[str, Json] = {
+            "session_id": session_id,
+            "kind": kind,
+            "name": name,
+            "timezone": timezone,
+            "misfire_policy": misfire_policy,
+            "signature_header": signature_header,
+        }
+        if trigger_id is not None:
+            body["trigger_id"] = trigger_id
+        if namespace is not None:
+            body["namespace"] = namespace
+        if event_name is not None:
+            body["event_name"] = event_name
+        if payload is not None:
+            body["payload"] = payload
+        if cron is not None:
+            body["cron"] = cron
+        if interval_seconds is not None:
+            body["interval_seconds"] = interval_seconds
+        if run_at is not None:
+            body["run_at"] = run_at
+        if webhook_secret is not None:
+            body["webhook_secret"] = webhook_secret
+        return cast(
+            TriggerResource,
+            await self._request("POST", self._trigger_url(), body=body, schema=TRIGGER_SCHEMA),
+        )
+
+    async def get_trigger(
+        self,
+        *,
+        trigger_id: str,
+        namespace: str | None = None,
+    ) -> TriggerResource:
+        query = {"namespace": namespace} if namespace is not None else None
+        return cast(
+            TriggerResource,
+            await self._request(
+                "GET", self._trigger_url(trigger_id, query=query), schema=TRIGGER_SCHEMA
+            ),
+        )
+
+    async def pause_trigger(
+        self,
+        *,
+        trigger_id: str,
+        namespace: str | None = None,
+    ) -> TriggerResource:
+        body: dict[str, Json] = {} if namespace is None else {"namespace": namespace}
+        return cast(
+            TriggerResource,
+            await self._request(
+                "POST",
+                self._trigger_url(trigger_id) + "/pause",
+                body=body,
+                schema=TRIGGER_SCHEMA,
+            ),
+        )
+
+    async def resume_trigger(
+        self,
+        *,
+        trigger_id: str,
+        namespace: str | None = None,
+    ) -> TriggerResource:
+        body: dict[str, Json] = {} if namespace is None else {"namespace": namespace}
+        return cast(
+            TriggerResource,
+            await self._request(
+                "POST",
+                self._trigger_url(trigger_id) + "/resume",
+                body=body,
+                schema=TRIGGER_SCHEMA,
+            ),
+        )
+
+    async def delete_trigger(
+        self,
+        *,
+        trigger_id: str,
+        namespace: str | None = None,
+    ) -> DeleteTriggerResult:
+        query = {"namespace": namespace} if namespace is not None else None
+        return cast(
+            DeleteTriggerResult,
+            await self._request(
+                "DELETE",
+                self._trigger_url(trigger_id, query=query),
+                schema=DELETE_TRIGGER_SCHEMA,
             ),
         )
