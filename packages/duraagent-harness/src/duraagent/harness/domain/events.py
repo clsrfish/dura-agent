@@ -306,6 +306,22 @@ class TurnLimitReachedEvent(Event):
 
 
 @dataclass(frozen=True, kw_only=True)
+class TurnCancelledEvent(Event):
+    reason: str = "Cancelled by user"
+    cancelled_call_ids: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        super().__post_init__()
+        nonblank(self.reason, "cancellation reason")
+        ids = tuple(self.cancelled_call_ids)
+        for call_id in ids:
+            nonblank(call_id, "cancelled call identity")
+        if len(set(ids)) != len(ids):
+            raise ValueError("Duplicate cancelled call identity")
+        object.__setattr__(self, "cancelled_call_ids", ids)
+
+
+@dataclass(frozen=True, kw_only=True)
 class ExternalInputEvent(Event):
     source: str
     name: str

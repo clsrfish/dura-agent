@@ -15,6 +15,7 @@ from .events import (
     SessionMetadataUpdatedEvent,
     ToolCallRequestEvent,
     ToolResultEvent,
+    TurnCancelledEvent,
     TurnLimitReachedEvent,
     UserInputEvent,
 )
@@ -55,6 +56,7 @@ __all__ = [
     "ToolCallRequestEvent",
     "ToolResponse",
     "ToolResultEvent",
+    "TurnCancelledEvent",
     "TurnLimitReachedEvent",
     "UserInputEvent",
 ]

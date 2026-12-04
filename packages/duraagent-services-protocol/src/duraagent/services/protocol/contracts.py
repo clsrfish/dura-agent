@@ -69,6 +69,10 @@ class ResumeSessionInput(SessionInput):
     input_id: NotRequired[str | None]
 
 
+class CancelSessionInput(SessionInput):
+    reason: NotRequired[str | None]
+
+
 class SubmitEventInput(SessionInput):
     event: dict[str, Json]
 
@@ -135,6 +139,13 @@ class InputReceipt(TypedDict):
     session_id: str
     created: bool
     event_id: str
+
+
+class CancelSessionResult(TypedDict):
+    session_id: str
+    cancelled: bool
+    execution_state: SessionExecutionState
+    event_id: str | None
 
 
 class SessionIdentity(TypedDict):

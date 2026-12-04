@@ -120,3 +120,34 @@ def test_stream_renderer_json_outputs_ndjson_and_watch_subcommand_parses():
     assert lines[0]["item"]["text"] == "hi"
     assert lines[1]["type"] == "event"
     assert lines[1]["item"]["index"] == 0
+
+
+def test_stream_renderer_plain_text_renders_turn_cancelled_and_cancel_subcommand_parses():
+    args = parser().parse_args(["session", "cancel", "s1", "--reason", "User requested stop"])
+    assert args.resource == "session"
+    assert args.action == "cancel"
+    assert args.session == "s1"
+    assert args.reason == "User requested stop"
+
+    out = io.StringIO()
+    renderer = StreamRenderer(out=out, json_output=False)
+    renderer.handle_event(
+        HistoryItem(
+            index=3,
+            recorded_at="2026-01-01T00:00:03+00:00",
+            event={
+                "version": 1,
+                "record": {
+                    "type": "TurnCancelledEvent",
+                    "fields": {
+                        "session_id": "s1",
+                        "reason": "User requested stop",
+                        "cancelled_call_ids": {"tuple": ["c1"]},
+                    },
+                },
+            },
+        )
+    )
+    text = out.getvalue()
+    assert "\x1b[" not in text
+    assert text == "[cancelled] User requested stop\n"

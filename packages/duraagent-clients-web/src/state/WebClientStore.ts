@@ -112,6 +112,7 @@ export interface WebClientViewState {
   creation: CreationDraftState | null;
   createValidationError: string;
   input: InputDraftState | null;
+  cancelling: boolean;
   inquiryGroup: InquiryGroupState | null;
   inquiryActive: boolean;
   inquiryRefreshing: boolean;
@@ -143,6 +144,7 @@ export class WebClientStore {
   private bubbledGeneration = 0;
   private bubbledControllers = new Map<string, AbortController>();
   private bubbledSessions = new Set<string>();
+  private cancellingSessionId: string | null = null;
   private bubbledSignatures = new Map<string, string>();
 
   private sessions: SessionSummary[] = [];
@@ -225,6 +227,7 @@ export class WebClientStore {
         ? (this.createValidationErrors.get(this.serviceKey()) ?? "")
         : "",
       input: input ? { ...input } : null,
+      cancelling: this.sessionId !== null && this.cancellingSessionId === this.sessionId,
       inquiryGroup: group,
       inquiryActive: Boolean(group && this.activeInquiryGroup === group),
       inquiryRefreshing: Boolean(group && this.refreshingInquiryGroup === group),
@@ -704,6 +707,7 @@ export class WebClientStore {
     this.connectionId += 1;
     this.token = "";
     this.sessionId = null;
+    this.cancellingSessionId = null;
     this.observation = null;
     this.sessions = [];
     this.sessionsPlaceholder = "Select a Session";
@@ -950,6 +954,47 @@ export class WebClientStore {
     if (state?.attempt && (state.attempt.state === "unknown" || state.attempt.state === "rejected")) {
       void this.submit(state, state.attempt);
     }
+  }
+
+  cancelActiveSession(reason?: string): void {
+    if (!this.connected || this.sessionId === null) return;
+    const targetSessionId = this.sessionId;
+    if (this.cancellingSessionId === targetSessionId) return;
+    const serviceUrl = this.serviceUrl;
+    const token = this.token;
+    const connectionId = this.connectionId;
+    this.cancellingSessionId = targetSessionId;
+    this.emit();
+
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), 20000);
+    const descriptor = makeWriteDescriptor(
+      "cancel",
+      { session: targetSessionId },
+      JSON.stringify(reason ? { reason } : {}),
+    );
+    void (async () => {
+      try {
+        const response = await sendWriteRequest(serviceUrl, descriptor, token, controller.signal);
+        await response.json().catch(() => null);
+        if (this.connectionId !== connectionId) return;
+        if (response.status === 401) {
+          this.disconnect("Unauthorized: check your service token.", "unauthorized");
+          return;
+        }
+        if (this.sessionId === targetSessionId) {
+          this.ephemeral.clear();
+        }
+      } catch {
+        // Keep UI responsive; live stream / refresh reconciles final state.
+      } finally {
+        clearTimeout(deadline);
+        if (this.cancellingSessionId === targetSessionId) {
+          this.cancellingSessionId = null;
+          this.emit();
+        }
+      }
+    })();
   }
 
   editWrite(prefix: "create" | "input"): void {
@@ -1359,6 +1404,10 @@ export class WebClientStore {
       const modelFields = eventFields(item.event, "ModelResultEvent");
       if (modelFields?.session_id === this.sessionId && isNonBlank(modelFields.call_id)) {
         this.ephemeral.delete(modelFields.call_id);
+      }
+      const cancelFields = eventFields(item.event, "TurnCancelledEvent");
+      if (cancelFields?.session_id === this.sessionId) {
+        this.ephemeral.clear();
       }
     }
     this.history = [...events];

@@ -10,6 +10,7 @@ from jsonschema import Draft202012Validator, ValidationError
 from yarl import URL
 
 from duraagent.services.protocol import (
+    CancelSessionResult,
     EphemeralUpdateItem,
     HistoryItem,
     InputReceipt,
@@ -25,6 +26,7 @@ from duraagent.services.protocol import (
 )
 
 from ._wire import (
+    CANCEL_SESSION_RESULT_SCHEMA,
     EPHEMERAL_UPDATE_SCHEMA,
     HISTORY_ITEM_SCHEMA,
     HISTORY_SCHEMA,
@@ -70,6 +72,10 @@ class Connection(Protocol):
     ) -> InputReceipt: ...
 
     async def resume(self, *, session_id: str, input_id: str | None = None) -> InputReceipt: ...
+
+    async def cancel(
+        self, *, session_id: str, reason: str | None = None
+    ) -> CancelSessionResult: ...
 
     async def status(self, *, session_id: str) -> SessionResource: ...
 
@@ -348,6 +354,19 @@ class HttpConnection:
                 self.session_url(session_id) + "/continuations",
                 body={} if input_id is None else {"input_id": input_id},
                 schema=INPUT_RECEIPT_SCHEMA,
+            ),
+        )
+
+    async def cancel(
+        self, *, session_id: str, reason: str | None = None
+    ) -> CancelSessionResult:
+        return cast(
+            CancelSessionResult,
+            await self._request(
+                "POST",
+                self.session_url(session_id) + "/cancel",
+                body={} if reason is None else {"reason": reason},
+                schema=CANCEL_SESSION_RESULT_SCHEMA,
             ),
         )
 

@@ -20,6 +20,7 @@ from duraagent.harness.domain import (
     ToolCall,
     ToolCallRequestEvent,
     ToolResponse,
+    TurnCancelledEvent,
     TurnLimitReachedEvent,
     UserInputEvent,
 )
@@ -1008,8 +1009,9 @@ class SqliteStore:
                     or not self._matches_report(finals[0], expected_report)
                 ):
                     raise ValueError("Final commitment disagrees with the staged report")
+            cancelled = any(isinstance(event, TurnCancelledEvent) for event in events)
             for offset, event in enumerate(events):
-                if isinstance(event, FinalResultEvent):
+                if isinstance(event, FinalResultEvent) and not cancelled:
                     staged = self._staged(connection, session_id, event.call_id)
                     if staged is None and self._has_pending_receipt(
                         connection, session_id, event.call_id
@@ -1033,6 +1035,21 @@ class SqliteStore:
                 connection.execute(
                     "UPDATE inbox SET state='consumed' WHERE session_id=? AND identity=?",
                     (session_id, consumed.result_id),
+                )
+            if cancelled:
+                connection.execute(
+                    "UPDATE inbox SET state='consumed' "
+                    "WHERE session_id=? AND call_id IS NOT NULL AND state IN ('pending', 'staged')",
+                    (session_id,),
+                )
+                connection.execute(
+                    "DELETE FROM inflight_calls WHERE session_id=?",
+                    (session_id,),
+                )
+                self._sync_inflight_head(connection, session_id)
+                connection.execute(
+                    "UPDATE sessions SET exhausted=0 WHERE session_id=?",
+                    (session_id,),
                 )
             turn = self._turn(connection, session_id)
             if turn is not None:
@@ -1079,7 +1096,8 @@ class SqliteStore:
             self._ready(
                 connection,
                 session_id,
-                not exhausted or bool(self._pending_inputs(connection, session_id)),
+                (not exhausted and not cancelled)
+                or bool(self._pending_inputs(connection, session_id)),
             )
 
     @staticmethod

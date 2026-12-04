@@ -47,6 +47,13 @@ export type ConversationItem =
       recordedAt: string;
     }
   | {
+      kind: "cancelled";
+      id: string;
+      reason: string;
+      cancelledCallIds: string[];
+      recordedAt: string;
+    }
+  | {
       kind: "external";
       id: string;
       source: string;
@@ -218,6 +225,24 @@ export function buildConversationItems(
         id: `turn-limit-${eventId}`,
         limit: typeof fields.limit === "number" ? fields.limit : null,
         operations: typeof fields.operations === "number" ? fields.operations : null,
+        recordedAt: entry.recorded_at,
+      });
+      continue;
+    }
+
+    if (type === "TurnCancelledEvent") {
+      const rawIds = fields.cancelled_call_ids;
+      const ids =
+        isObject(rawIds) && Array.isArray(rawIds.tuple)
+          ? rawIds.tuple.filter((item): item is string => isString(item))
+          : Array.isArray(rawIds)
+            ? rawIds.filter((item): item is string => isString(item))
+            : [];
+      items.push({
+        kind: "cancelled",
+        id: `cancelled-${eventId}`,
+        reason: isString(fields.reason) ? fields.reason : "Cancelled by user",
+        cancelledCallIds: ids,
         recordedAt: entry.recorded_at,
       });
       continue;

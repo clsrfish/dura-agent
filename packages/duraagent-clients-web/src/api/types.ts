@@ -130,7 +130,7 @@ export interface RuntimeObservationItem {
   timestamp: string;
 }
 
-export type WriteOperation = "create" | "send" | "resume" | "answer";
+export type WriteOperation = "create" | "send" | "resume" | "cancel" | "answer";
 
 export interface WriteRequestDescriptor {
   readonly operation: WriteOperation;

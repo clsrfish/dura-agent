@@ -79,6 +79,8 @@ export function buildWriteUrl(
       return `${origin}/v1/sessions/${requireParam(parameters, "session")}/messages`;
     case "resume":
       return `${origin}/v1/sessions/${requireParam(parameters, "session")}/continuations`;
+    case "cancel":
+      return `${origin}/v1/sessions/${requireParam(parameters, "session")}/cancel`;
     case "answer":
       return `${origin}/v1/sessions/${requireParam(parameters, "session")}/calls/${requireParam(parameters, "call")}/receipts`;
   }

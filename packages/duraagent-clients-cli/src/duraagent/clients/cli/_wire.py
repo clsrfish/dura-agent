@@ -76,6 +76,14 @@ HISTORY_SCHEMA = {"type": "array", "items": HISTORY_ITEM_SCHEMA}
 INPUT_RECEIPT_SCHEMA = object_schema(
     {"session_id": TEXT, "created": {"type": "boolean"}, "event_id": TEXT}
 )
+CANCEL_SESSION_RESULT_SCHEMA = object_schema(
+    {
+        "session_id": TEXT,
+        "cancelled": {"type": "boolean"},
+        "execution_state": {"enum": ["running", "waiting", "idle"]},
+        "event_id": NULLABLE_TEXT,
+    }
+)
 SESSION_SCHEMA = object_schema(
     {
         "session_id": TEXT,

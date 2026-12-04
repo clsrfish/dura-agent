@@ -23,6 +23,7 @@ from duraagent.harness.domain import (
     ToolCall,
     ToolCallRequestEvent,
     ToolResponse,
+    TurnCancelledEvent,
     TurnLimitReachedEvent,
     UserInputEvent,
 )
@@ -30,6 +31,7 @@ from duraagent.harness.domain._validation import (
     DEFAULT_SESSION_MODE,
     Json,
     finite_json,
+    nonblank,
     revalidated,
 )
 from duraagent.harness.domain.events import Event, new_id
@@ -45,6 +47,7 @@ from duraagent.harness.extensions.api._composition import Composition, Compositi
 from ._contracts import (
     Activation,
     Admission,
+    CancellationResult,
     EphemeralSubscriber,
     ModelDescriptor,
     ObservationContext,
@@ -61,6 +64,7 @@ from ._contracts import (
     SessionNotFoundError,
     SessionSnapshot,
     SessionSummary,
+    SessionVersionConflictError,
 )
 from ._ephemeral import _bind_ephemeral_hub, _EphemeralHub
 from ._execution import SessionExecution, _invoke, _observe_event
@@ -92,7 +96,8 @@ def _paused_at_turn_limit(history: tuple[Event, ...]) -> bool:
             | ExternalInputEvent
             | ResumeRequestedEvent
             | ModelCallRequestEvent
-            | ToolCallRequestEvent,
+            | ToolCallRequestEvent
+            | TurnCancelledEvent,
         ):
             return False
     return False
@@ -240,6 +245,10 @@ class Runtime:
         self._tool_runtime = _ToolRuntimeHandle(self)
         self._ephemeral_hub = _EphemeralHub()
         self._runtime_hub = _RuntimeObservationHub()
+        self._active_executions: dict[str, tuple[asyncio.Task[None], asyncio.Event]] = {}
+        self._cancel_reasons: dict[str, str] = {}
+        self._cancel_locks: dict[str, asyncio.Lock] = {}
+        self._cancel_results: dict[str, CancellationResult] = {}
 
     def subscribe_ephemeral(
         self, session_id: str, callback: EphemeralSubscriber
@@ -793,6 +802,148 @@ class Runtime:
             response_id=response_id,
         )
 
+    async def cancel_session(
+        self,
+        *,
+        session_id: str,
+        reason: str = "Cancelled by user",
+        timeout: float = 5.0,
+    ) -> CancellationResult:
+        """Gracefully cancel an active or waiting Session turn, idempotently."""
+        nonblank(reason, "cancellation reason")
+        if not isfinite(timeout) or timeout <= 0:
+            raise ValueError("Cancellation timeout must be positive")
+        await self.inspect(session_id=session_id)
+        lock = self._cancel_locks.setdefault(session_id, asyncio.Lock())
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        async with lock:
+            while True:
+                active = self._active_executions.get(session_id)
+                if active is not None:
+                    execution_task, done_event = active
+                    if not execution_task.done() or not done_event.is_set():
+                        self._cancel_results.pop(session_id, None)
+                        self._cancel_reasons[session_id] = reason
+                        if not execution_task.done():
+                            execution_task.cancel()
+                        remaining = max(0.05, deadline - loop.time())
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(done_event.wait(), timeout=remaining)
+                        worker = self._workers.get(session_id)
+                        if worker is not None and not worker.done():
+                            remaining = max(0.05, deadline - loop.time())
+                            with suppress(asyncio.CancelledError, TimeoutError):
+                                await asyncio.wait_for(asyncio.shield(worker), timeout=remaining)
+                        recorded = self._cancel_results.pop(session_id, None)
+                        if recorded is not None:
+                            return recorded
+                        if loop.time() >= deadline:
+                            summary = await self.summarize_session(session_id=session_id)
+                            return CancellationResult(
+                                session_id=session_id,
+                                cancelled=False,
+                                execution_state=summary.execution_state,
+                                event_id=None,
+                            )
+                        continue
+
+                snapshot = await self.store.read_snapshot(session_id=session_id)
+                if not snapshot.history:
+                    raise SessionNotFoundError(f"Unknown Session: {session_id}")
+                session = Session.replay(entry.event for entry in snapshot.history)
+                if session.quiescent and not snapshot.pending_inputs:
+                    return CancellationResult(
+                        session_id=session_id,
+                        cancelled=False,
+                        execution_state="idle",
+                        event_id=None,
+                    )
+
+                owner = new_id()
+                if not await self.store.acquire_run(
+                    session_id=session_id, owner=owner, lease_seconds=self.lease_seconds
+                ):
+                    if loop.time() >= deadline:
+                        summary = await self.summarize_session(session_id=session_id)
+                        return CancellationResult(
+                            session_id=session_id,
+                            cancelled=False,
+                            execution_state=summary.execution_state,
+                            event_id=None,
+                        )
+                    await asyncio.sleep(0.01)
+                    continue
+
+                try:
+                    composition = self._session_composition(session)
+                    result = await self._commit_cancellation(
+                        session_id=session_id,
+                        owner=owner,
+                        reason=reason,
+                        composition=composition,
+                    )
+                finally:
+                    await self.store.release_run(session_id=session_id, owner=owner)
+                await self._notify_session_state(session_id)
+                return result
+
+    async def _commit_cancellation(
+        self,
+        *,
+        session_id: str,
+        owner: str,
+        reason: str,
+        composition: Composition,
+    ) -> CancellationResult:
+        for _ in range(5):
+            snapshot = await self.store.read_snapshot(session_id=session_id)
+            if not snapshot.history:
+                raise SessionNotFoundError(f"Unknown Session: {session_id}")
+            session = Session.replay(entry.event for entry in snapshot.history)
+            if session.quiescent and not snapshot.pending_inputs:
+                await self.store.mark_idle(session_id=session_id, owner=owner)
+                return CancellationResult(
+                    session_id=session_id,
+                    cancelled=False,
+                    execution_state="idle",
+                    event_id=None,
+                )
+            events = session.cancellation_events(reason=reason)
+            consume_inputs = tuple(
+                item.event_id
+                for item in snapshot.pending_inputs
+                if isinstance(item, UserInputEvent | ResumeRequestedEvent | ExternalInputEvent)
+            )
+            try:
+                await self.store.append(
+                    session_id=session_id,
+                    owner=owner,
+                    lease_seconds=self.lease_seconds,
+                    expected_next_index=session.version,
+                    events=events,
+                    consume_inputs=consume_inputs,
+                )
+            except SessionVersionConflictError:
+                continue
+            await self.store.mark_idle(session_id=session_id, owner=owner)
+            history = await self.store.read_history(session_id=session_id)
+            by_id = {entry.event.event_id: entry for entry in history}
+            for event in events:
+                entry = by_id.get(event.event_id)
+                if entry is not None:
+                    await _observe_event(composition, entry, context=self._observation_context)
+            cancel_event = next(
+                event for event in events if isinstance(event, TurnCancelledEvent)
+            )
+            return CancellationResult(
+                session_id=session_id,
+                cancelled=True,
+                execution_state="idle",
+                event_id=cancel_event.event_id,
+            )
+        raise SessionVersionConflictError("Could not commit turn cancellation after retries")
+
     async def run(self, *, session_id: str) -> None:
         await self._run_session(session_id=session_id, emit_state=True)
 
@@ -804,6 +955,8 @@ class Runtime:
             session_id=session_id, owner=owner, lease_seconds=self.lease_seconds
         ):
             return
+        done_event = asyncio.Event()
+        execution_task: asyncio.Task[None] | None = None
         try:
 
             async def restore() -> Session:
@@ -822,19 +975,41 @@ class Runtime:
                 )
                 await execution.run(session_id, owner)
 
-            with (
-                _bind_observation_context(self._observation_context),
-                _bind_ephemeral_hub(self._ephemeral_hub),
-            ):
-                await _invoke(
-                    RunContext(session_id=session_id),
-                    composition.wrappers["run"],
-                    execute,
+            async def run_wrapped() -> None:
+                with (
+                    _bind_observation_context(self._observation_context),
+                    _bind_ephemeral_hub(self._ephemeral_hub),
+                ):
+                    await _invoke(
+                        RunContext(session_id=session_id),
+                        composition.wrappers["run"],
+                        execute,
+                    )
+
+            execution_task = asyncio.create_task(run_wrapped())
+            self._active_executions[session_id] = (execution_task, done_event)
+            try:
+                await execution_task
+            except asyncio.CancelledError:
+                reason = self._cancel_reasons.pop(session_id, None)
+                if reason is None:
+                    raise
+                self._cancel_results[session_id] = await self._commit_cancellation(
+                    session_id=session_id,
+                    owner=owner,
+                    reason=reason,
+                    composition=composition,
                 )
         finally:
+            if (
+                execution_task is not None
+                and self._active_executions.get(session_id) == (execution_task, done_event)
+            ):
+                self._active_executions.pop(session_id, None)
             await self.store.release_run(session_id=session_id, owner=owner)
             if emit_state:
                 await self._notify_session_state(session_id)
+            done_event.set()
 
 
 def create_runtime(

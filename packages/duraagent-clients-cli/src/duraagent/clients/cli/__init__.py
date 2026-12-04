@@ -251,6 +251,17 @@ def parser() -> argparse.ArgumentParser:
         help="Stable identity for idempotent resume",
     )
 
+    session_cancel = session_actions.add_parser(
+        "cancel", help="Gracefully cancel an active or waiting turn in a Session"
+    )
+    session_cancel.add_argument("session")
+    session_cancel.add_argument(
+        "--reason",
+        default=None,
+        type=_nonblank("Cancellation reason"),
+        help="Optional human-readable cancellation reason",
+    )
+
     session_watch = session_actions.add_parser(
         "watch", help="Stream live ephemeral progress and committed Events for a Session"
     )
@@ -415,6 +426,11 @@ async def execute(args: argparse.Namespace, connection: Connection) -> int:
 
         if action == "resume":
             report = await connection.resume(session_id=args.session, input_id=args.event_id)
+            _print(report)
+            return 0
+
+        if action == "cancel":
+            report = await connection.cancel(session_id=args.session, reason=args.reason)
             _print(report)
             return 0
 

@@ -2,6 +2,8 @@
 
 from .contracts import (
     CallResource,
+    CancelSessionInput,
+    CancelSessionResult,
     CreateSessionInput,
     EphemeralKind,
     EphemeralUpdateItem,
@@ -34,6 +36,8 @@ from .contracts import (
 
 __all__ = [
     "CallResource",
+    "CancelSessionInput",
+    "CancelSessionResult",
     "CreateSessionInput",
     "EphemeralKind",
     "EphemeralUpdateItem",

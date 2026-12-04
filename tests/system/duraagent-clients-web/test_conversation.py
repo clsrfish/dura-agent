@@ -1,5 +1,6 @@
 """Conversation view acceptance: safe Markdown, IME composer, quick sessions, tools & approvals."""
 
+import asyncio
 import re
 from dataclasses import dataclass
 
@@ -338,3 +339,67 @@ async def test_collapsible_tool_timeline_and_inline_approval_card(
         await expect(tool_row).to_contain_text("succeeded")
         assert executed == ["hello approval"]
         await screenshot(page, "web-conversation-tools-approval.png")
+
+
+@pytest.mark.requirement("WEB-004")
+async def test_stop_button_cancels_running_turn_renders_interrupt_and_allows_followup(
+    make_runtime, serve, browser_page
+):
+    """Stop button cancels a running turn, renders TurnCancelledEvent, and stays CSP-clean."""
+
+    class GatedWebProvider(MockModelProvider):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.started = asyncio.Event()
+            self.calls = 0
+
+        async def complete(self, model_input, *, session_id: str, call_id: str) -> ModelResponse:
+            self.calls += 1
+            if self.calls == 1:
+                self.started.set()
+                await asyncio.Future()
+            return ModelResponse(
+                session_id=session_id,
+                call_id=call_id,
+                content="Recovered response after Stop.",
+            )
+
+    provider = GatedWebProvider()
+    runtime, _ = await make_runtime(provider)
+    await runtime.create_session(session_id="saved")
+
+    page = browser_page
+    async with running_web() as address:
+        url = await serve(runtime, allowed_origins=(address,))
+        await _select(page, address, url)
+
+        # Send a message that blocks in the provider.
+        await page.locator("#message").fill("Start long running task")
+        await page.locator("#send").click()
+        await asyncio.wait_for(provider.started.wait(), timeout=5.0)
+
+        # Stop button is visible while running; zero inline [style] attributes & no overflow.
+        stop_btn = page.locator("#cancel")
+        await expect(stop_btn).to_be_visible()
+        assert await page.locator("[style]").count() == 0
+        assert await page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+
+        # Click Stop and confirm durable TurnCancelledEvent renders in timeline.
+        await stop_btn.click()
+        cancel_banner = page.locator('[data-turn-cancelled="true"]')
+        await expect(cancel_banner).to_be_visible()
+        await expect(cancel_banner).to_contain_text("Turn cancelled")
+        await expect(stop_btn).to_have_count(0)
+
+        # Verify mobile viewport (390x844) has zero horizontal overflow and zero inline styles.
+        await page.set_viewport_size({"width": 390, "height": 844})
+        assert await page.locator("[style]").count() == 0
+        assert await page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        await page.set_viewport_size({"width": 1280, "height": 800})
+
+        # Follow-up message works cleanly after cancellation.
+        await page.locator("#message").fill("Follow up after stop")
+        await page.locator("#send").click()
+        await expect(page.locator("#conversation")).to_contain_text(
+            "Recovered response after Stop."
+        )

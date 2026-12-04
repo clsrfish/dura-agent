@@ -85,6 +85,23 @@ class SessionSummary:
 
 
 @dataclass(frozen=True, kw_only=True)
+class CancellationResult:
+    session_id: str
+    cancelled: bool
+    execution_state: SessionExecutionState
+    event_id: str | None = None
+
+    def __post_init__(self):
+        nonblank(self.session_id, "session identity")
+        if type(self.cancelled) is not bool:
+            raise ValueError("cancelled must be a boolean")
+        if self.execution_state not in ("running", "waiting", "idle"):
+            raise ValueError("Session execution state must be 'running', 'waiting', or 'idle'")
+        if self.event_id is not None:
+            nonblank(self.event_id, "cancellation event identity")
+
+
+@dataclass(frozen=True, kw_only=True)
 class RuntimeNotification:
     kind: RuntimeNotificationKind
     session_id: str

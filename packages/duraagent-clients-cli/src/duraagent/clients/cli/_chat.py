@@ -128,6 +128,9 @@ async def run_chat(
             if isinstance(call_id, str):
                 pending_inquiries.pop(call_id, None)
                 known_inquiry_prompts.pop(call_id, None)
+        elif event_type == "TurnCancelledEvent":
+            pending_inquiries.clear()
+            known_inquiry_prompts.clear()
 
     def current_prompt() -> str:
         if pending_inquiries:
@@ -169,6 +172,10 @@ async def run_chat(
                         return 0
                     if text == "/resume":
                         await connection.resume(session_id=session_id, input_id=str(uuid.uuid4()))
+                        continue
+                    if text == "/cancel" or text.startswith("/cancel "):
+                        reason = text[len("/cancel") :].strip() or None
+                        await connection.cancel(session_id=session_id, reason=reason)
                         continue
                     if text == "/status":
                         snapshot = await connection.status(session_id=session_id)

@@ -8,6 +8,7 @@ import {
   PanelRight,
   Play,
   Sparkles,
+  Square,
   Wrench,
 } from "lucide-react";
 import { type FormEvent, type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
@@ -122,6 +123,7 @@ export function Workspace({
   }, [state.sessionId, state.sessions, state.snapshot]);
 
   const activeIsBg = activeSummary ? isBackgroundSession(activeSummary) : false;
+  const showStop = !isNewSessionPage && activeSummary?.execution_state === "running";
   const showResume =
     !isNewSessionPage &&
     (activeSummary?.can_resume === true || inputAttempt?.request.operation === "resume");
@@ -555,6 +557,20 @@ export function Workspace({
                     );
                   }
 
+                  if (item.kind === "cancelled") {
+                    return (
+                      <div
+                        key={item.id}
+                        data-turn-cancelled="true"
+                        className="flex flex-wrap items-center gap-2 rounded-xl border border-neutral-200 bg-neutral-100/80 px-3.5 py-2 text-xs text-neutral-700"
+                      >
+                        <Square className="h-3 w-3 shrink-0 fill-neutral-500 text-neutral-500" />
+                        <span className="font-medium text-neutral-800">Turn cancelled</span>
+                        <span className="break-words text-neutral-600">{item.reason}</span>
+                      </div>
+                    );
+                  }
+
                   if (item.kind === "external") {
                     return (
                       <div
@@ -720,6 +736,19 @@ export function Workspace({
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1.5">
+                  {showStop && (
+                    <button
+                      id="cancel"
+                      type="button"
+                      aria-label="Stop running turn"
+                      disabled={state.cancelling}
+                      onClick={() => store.cancelActiveSession()}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-2.5 text-xs font-medium text-red-700 hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      <Square className="h-3 w-3 fill-current" />
+                      {state.cancelling ? "Stopping…" : "Stop"}
+                    </button>
+                  )}
                   {showResume && (
                     <button
                       id="resume"

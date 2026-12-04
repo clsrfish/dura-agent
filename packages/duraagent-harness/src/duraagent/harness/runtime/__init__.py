@@ -2,6 +2,7 @@ from duraagent.harness.domain.value_objects import ToolResultSpec
 
 from ._contracts import (
     Await,
+    CancellationResult,
     Continue,
     Decision,
     EphemeralKind,
@@ -50,6 +51,7 @@ from ._runtime import (
 
 __all__ = [
     "Await",
+    "CancellationResult",
     "Continue",
     "ConversationEvent",
     "Decision",

@@ -26,6 +26,7 @@ from .events import (
     SessionMetadataUpdatedEvent,
     ToolCallRequestEvent,
     ToolResultEvent,
+    TurnCancelledEvent,
     TurnLimitReachedEvent,
     UserInputEvent,
 )
@@ -45,6 +46,7 @@ _RECORDS = (
     ResumeRequestedEvent,
     ExternalInputEvent,
     TurnLimitReachedEvent,
+    TurnCancelledEvent,
     ModelCallRequestEvent,
     ToolCallRequestEvent,
     CallStartedEvent,
@@ -256,7 +258,8 @@ class Session:
             (
                 index
                 for index, event in enumerate(self._history)
-                if isinstance(event, ModelCallRequestEvent) and event.origin is None
+                if (isinstance(event, ModelCallRequestEvent) and event.origin is None)
+                or isinstance(event, TurnCancelledEvent)
             ),
             default=-1,
         )
@@ -349,6 +352,13 @@ class Session:
                 for prior in self._history
             ):
                 raise ValueError("The exhausted turn already has its notification")
+            elif isinstance(event, TurnCancelledEvent) and (
+                any(not call.finished for call in self._calls.values())
+                or any(self._unaccepted_tool_calls(call) for call in self._calls.values())
+            ):
+                raise ValueError(
+                    "Turn cancellation requires all active calls to be settled first"
+                )
         self._events[event.event_id] = event
         if isinstance(event, SessionCreatedEvent):
             self._metadata = deepcopy(event.metadata)
@@ -376,6 +386,8 @@ class Session:
                 self._calls[event.call_id] = replace(call, _attempt_failure=event, _retry=None)
             elif isinstance(event, CallRetryScheduledEvent):
                 self._calls[event.call_id] = replace(call, _retry=event)
+        elif isinstance(event, TurnCancelledEvent):
+            self._calls.clear()
         self._history += (event,)
         if self.quiescent:
             self._calls.clear()
@@ -417,6 +429,77 @@ class Session:
                 )
             results[call.request.call_id] = result
         return tuple(results.values())
+
+    def cancellation_events(self, reason: str = "Cancelled by user") -> tuple[Event, ...]:
+        """Build the atomic event batch settling active work and recording turn cancellation."""
+        nonblank(reason, "cancellation reason")
+        events: list[Event] = []
+        cancelled_call_ids: list[str] = []
+        for call in self.calls.values():
+            for tool in self._unaccepted_tool_calls(call):
+                request = call.derive(
+                    ToolCallRequestEvent(
+                        session_id=self.session_id,
+                        name=tool.name,
+                        arguments=tool.arguments,
+                    ),
+                    point="result",
+                    key=tool.tool_call_id,
+                )
+                events.append(request)
+                events.append(
+                    ToolResultEvent(
+                        session_id=self.session_id,
+                        call_id=request.call_id,
+                        outcome="failed",
+                        result=reason,
+                        causation_id=request.event_id,
+                    )
+                )
+                cancelled_call_ids.append(request.call_id)
+
+        def _depth(call_id: str) -> int:
+            depth = 0
+            current: str | None = call_id
+            while current is not None:
+                recipient = self.call_recipient(current)
+                if recipient is None:
+                    break
+                depth += 1
+                current = recipient[0]
+            return depth
+
+        unfinished = [call for call in self._calls.values() if not call.finished]
+        unfinished.sort(key=lambda item: _depth(item.request.call_id), reverse=True)
+        for call in unfinished:
+            if isinstance(call, ModelCall):
+                events.append(
+                    ModelResultEvent(
+                        session_id=self.session_id,
+                        call_id=call.request.call_id,
+                        outcome="failed",
+                        error=reason,
+                    )
+                )
+            else:
+                events.append(
+                    ToolResultEvent(
+                        session_id=self.session_id,
+                        call_id=call.request.call_id,
+                        outcome="failed",
+                        result=reason,
+                    )
+                )
+            cancelled_call_ids.append(call.request.call_id)
+
+        events.append(
+            TurnCancelledEvent(
+                session_id=self.session_id,
+                reason=reason,
+                cancelled_call_ids=tuple(cancelled_call_ids),
+            )
+        )
+        return tuple(events)
 
     def _check_request(self, request: CallRequestEvent) -> None:
         if request.call_id in self._requests:

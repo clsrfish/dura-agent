@@ -304,3 +304,10 @@ class StreamRenderer:
                 "[turn_limit] Turn limit reached; run resume or send a new message to continue.\n"
             )
             self._out.flush()
+        elif event_type == "TurnCancelledEvent":
+            self._finish_open_line()
+            self._streamed_model_text.clear()
+            reason = fields.get("reason")
+            text = reason if isinstance(reason, str) and reason.strip() else "Cancelled by user"
+            self._out.write(f"[cancelled] {text}\n")
+            self._out.flush()

@@ -722,8 +722,8 @@ class SessionExecution:
                         raise
                     handler_task.cancel()
                     try:
-                        await handler_task
-                    except asyncio.CancelledError:
+                        await asyncio.wait_for(handler_task, timeout=2.0)
+                    except (asyncio.CancelledError, TimeoutError):
                         pass
                     except Exception:
                         logger.exception("Tool handler cleanup failed after cancellation")
@@ -1508,8 +1508,8 @@ class SessionExecution:
                         raise
                     handler_task.cancel()
                     try:
-                        await handler_task
-                    except asyncio.CancelledError:
+                        await asyncio.wait_for(handler_task, timeout=2.0)
+                    except (asyncio.CancelledError, TimeoutError):
                         pass
                     except Exception:
                         logger.exception("Tool handler cleanup failed after cancellation")

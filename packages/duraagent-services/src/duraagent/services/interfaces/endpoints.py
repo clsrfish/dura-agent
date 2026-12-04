@@ -95,6 +95,7 @@ _REQUEST_SCHEMAS = {
     ),
     "send": _object({"content": _TEXT, "input_id": _NULLABLE_TEXT}, ["content"]),
     "resume": _object({"input_id": _NULLABLE_TEXT}, []),
+    "cancel": _object({"reason": _NULLABLE_TEXT}, []),
     "submit_event": _object({"event": {"type": "object"}}),
     "submit_external_event": _object(
         {
@@ -136,6 +137,7 @@ class Endpoints:
             web.get(PREFIX + "/{session_id}/history", self.operate, name="history"),
             web.post(PREFIX + "/{session_id}/messages", self.operate, name="send"),
             web.post(PREFIX + "/{session_id}/continuations", self.operate, name="resume"),
+            web.post(PREFIX + "/{session_id}/cancel", self.operate, name="cancel"),
             web.post(PREFIX + "/{session_id}/events", self.operate, name="submit_event"),
             web.post(
                 PREFIX + "/{session_id}/events/external",

@@ -36,6 +36,7 @@ from duraagent.harness.runtime import (
 )
 from duraagent.harness.runtime import SessionSummary as HarnessSessionSummary
 from duraagent.services.protocol.contracts import (
+    CancelSessionResult,
     EphemeralUpdateItem,
     HistoryItem,
     InputReceipt,
@@ -315,6 +316,25 @@ class RuntimeEndpoint:
             "session_id": session_id,
             "created": admission.created,
             "event_id": admission.response_id,
+        }
+
+    @_operation
+    async def cancel(
+        self,
+        *,
+        session_id: str,
+        reason: str | None = None,
+    ) -> CancelSessionResult:
+        with _request_values():
+            result = await self._runtime.cancel_session(
+                session_id=session_id,
+                reason="Cancelled by user" if reason is None else reason,
+            )
+        return {
+            "session_id": result.session_id,
+            "cancelled": result.cancelled,
+            "execution_state": result.execution_state,
+            "event_id": result.event_id,
         }
 
     def subscribe_ephemeral(
