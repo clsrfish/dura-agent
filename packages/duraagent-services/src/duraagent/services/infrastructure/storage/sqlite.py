@@ -658,6 +658,18 @@ class SqliteStore:
                 (session_id, owner),
             )
 
+    def release_stale_leases(self) -> int:
+        """Clear execution leases left behind by a previously crashed local daemon process."""
+        if not self.path.exists():
+            return 0
+        with self._transaction() as connection:
+            if not self._table_exists(connection, "sessions"):
+                return 0
+            cursor = connection.execute(
+                "UPDATE sessions SET owner=NULL, lease_until=NULL WHERE owner IS NOT NULL"
+            )
+            return int(cursor.rowcount or 0)
+
     @staticmethod
     def _sibling_tool_source(session: Session, call_id: str) -> str | None:
         call = session.calls.get(call_id)

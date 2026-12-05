@@ -303,6 +303,9 @@ async def create_service_runtime(
     default_session_config: SessionChoices | None = None,
 ) -> Runtime:
     store = SqliteStore(location=location, now=lambda: datetime.now(UTC))
+    released = store.release_stale_leases()
+    if released:
+        logger.info("cleared %d stale session lease(s) from previous daemon process", released)
     runtime = create_runtime(
         store=store,
         tool_executions=store,
