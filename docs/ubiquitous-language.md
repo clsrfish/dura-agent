@@ -1288,6 +1288,13 @@ binding invariants** from **mutable runtime capabilities**:
   - Adding, removing, reordering or modifying any bound interceptor (`version`, `phases`
     or `config`).
 
+When a settled Session (with no unfinished Calls or unaccepted model tool calls) needs
+to adopt breaking capability or extension-configuration changes, callers MAY append an
+explicit `SessionBindingUpdatedEvent` via `Runtime.update_session_binding()`. Historical
+events prior to that boundary continue to replay against the binding active when they
+were recorded (`Session.binding_at()`), while subsequent execution binds to the updated
+capabilities.
+
 Each recorded extension requirement includes its effective configuration and a
 `required` flag. Optional observation records retain accepted settings but are
 excluded from execution compatibility and domain execution points. Extension

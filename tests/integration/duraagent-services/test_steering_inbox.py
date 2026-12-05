@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime
 
+from aiohttp import ClientSession
 from aiohttp.test_utils import TestServer
 
 from duraagent.clients.cli.transport import HttpConnection
@@ -169,3 +170,90 @@ async def test_durable_sqlite_queued_followup_replays_after_restart(tmp_path):
         assert len(model_results) == 1
     finally:
         await runtime2.close()
+
+
+async def test_service_http_patch_and_delete_pending_inbox_entries(tmp_path):
+    """PATCH and DELETE /v1/sessions/{id}/inbox/{event_id} mutate unconsumed entries and return
+    409 Conflict once consumed or 404 Not Found when absent."""
+    provider = GatedSteeringProvider()
+    store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
+    await store.initialize()
+    runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        extensions=(provider.extension(),),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
+    )
+    app = create_app(runtime, token=TOKEN)
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    async with TestServer(app) as server, ClientSession() as http:
+        base = str(server.make_url(""))
+        conn = HttpConnection(base, token=TOKEN)
+        await runtime.create_session(session_id="http-inbox")
+
+        await conn.send(session_id="http-inbox", content="First turn", input_id="m1")
+        await asyncio.wait_for(provider.first_started.wait(), timeout=5.0)
+
+        await conn.send(session_id="http-inbox", content="Draft steer", input_id="m2")
+        await conn.send(session_id="http-inbox", content="Drop steer", input_id="m3")
+
+        async with http.patch(
+            f"{base}/v1/sessions/http-inbox/inbox/m2",
+            headers=headers,
+            json={"content": "Edited steer"},
+        ) as resp:
+            assert resp.status == 200
+            body = await resp.json()
+            assert body == {
+                "session_id": "http-inbox",
+                "event_id": "m2",
+                "content": "Edited steer",
+            }
+
+        async with http.delete(
+            f"{base}/v1/sessions/http-inbox/inbox/m3",
+            headers=headers,
+        ) as resp:
+            assert resp.status == 200
+            body = await resp.json()
+            assert body == {"session_id": "http-inbox", "event_id": "m3", "deleted": True}
+
+        async with http.delete(
+            f"{base}/v1/sessions/http-inbox/inbox/m3",
+            headers=headers,
+        ) as resp:
+            assert resp.status == 404
+            err = await resp.json()
+            assert err["error"]["code"] == "pending_input_not_found"
+
+        # History positions remain contiguous after deletion.
+        history = await conn.history(session_id="http-inbox")
+        assert [item["index"] for item in history] == list(range(len(history)))
+
+        provider.release_first.set()
+        await runtime.wait_idle(session_id="http-inbox")
+
+        assert provider.calls == 2
+        second_events = provider.recorded_inputs[1]
+        assert [e.content for e in second_events if isinstance(e, UserInputEvent)] == [
+            "First turn",
+            "Edited steer",
+        ]
+
+        # After consumption, PATCH and DELETE both return 409 input_already_consumed.
+        async with http.patch(
+            f"{base}/v1/sessions/http-inbox/inbox/m2",
+            headers=headers,
+            json={"content": "Too late"},
+        ) as resp:
+            assert resp.status == 409
+            err = await resp.json()
+            assert err["error"]["code"] == "input_already_consumed"
+
+        async with http.delete(
+            f"{base}/v1/sessions/http-inbox/inbox/m2",
+            headers=headers,
+        ) as resp:
+            assert resp.status == 409
+            err = await resp.json()
+            assert err["error"]["code"] == "input_already_consumed"

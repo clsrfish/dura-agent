@@ -1,7 +1,7 @@
 import type { StatusState, WriteOperation, WriteRequestDescriptor } from "./types";
 import { isObject, isString } from "./validators";
 
-export type ReadOperation = "models" | "sessions" | "session" | "history";
+export type ReadOperation = "models" | "sessions" | "session" | "history" | "extensions";
 
 export const DEFAULT_SERVICE_URL: string =
   (import.meta.env.VITE_SERVICE_URL as string | undefined)?.trim() || "http://127.0.0.1:8765";
@@ -72,6 +72,8 @@ export function buildReadUrl(
       return `${origin}/v1/sessions/${requireParam(parameters, "session")}`;
     case "history":
       return `${origin}/v1/sessions/${requireParam(parameters, "session")}/history`;
+    case "extensions":
+      return `${origin}/v1/extensions`;
   }
 }
 
@@ -102,6 +104,11 @@ export function buildWriteUrl(
       return `${origin}/v1/sessions/${requireParam(parameters, "session")}/fork`;
     case "update_config":
       return `${origin}/v1/sessions/${requireParam(parameters, "session")}/config`;
+    case "update_extension":
+      return `${origin}/v1/extensions/${requireParam(parameters, "extension")}`;
+    case "update_pending_input":
+    case "delete_pending_input":
+      return `${origin}/v1/sessions/${requireParam(parameters, "session")}/inbox/${requireParam(parameters, "event")}`;
   }
 }
 
@@ -181,20 +188,26 @@ export async function sendWriteRequest(
   token: string,
   signal: AbortSignal,
 ): Promise<Response> {
+  const isDelete = descriptor.operation === "delete_pending_input";
   const headers: Record<string, string> = {
     Accept: "application/json",
-    "Content-Type": "application/json",
+    ...(isDelete ? {} : { "Content-Type": "application/json" }),
   };
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
+  const method = isDelete
+    ? "DELETE"
+    : descriptor.operation === "rename" ||
+        descriptor.operation === "update_config" ||
+        descriptor.operation === "update_extension" ||
+        descriptor.operation === "update_pending_input"
+      ? "PATCH"
+      : "POST";
   return fetch(buildWriteUrl(serviceUrl, descriptor.operation, descriptor.parameters), {
-    method:
-      descriptor.operation === "rename" || descriptor.operation === "update_config"
-        ? "PATCH"
-        : "POST",
+    method,
     headers,
-    body: descriptor.body,
+    ...(isDelete ? {} : { body: descriptor.body }),
     signal,
     cache: "no-store",
     credentials: "omit",

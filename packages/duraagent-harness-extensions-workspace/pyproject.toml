@@ -7,6 +7,9 @@ dependencies = [
     "duraagent-harness>=0.1.0,<0.2",
 ]
 
+[project.entry-points."duraagent.extensions"]
+"workspace" = "duraagent.harness.extensions.workspace:register"
+
 [build-system]
 requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"

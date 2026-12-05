@@ -9,6 +9,9 @@ dependencies = [
     "litellm[mcp]>=1.108.2,<1.109",
 ]
 
+[project.entry-points."duraagent.extensions"]
+"github-copilot" = "duraagent.harness.extensions.github_copilot:register"
+
 [project.scripts]
 dura-agent-github-copilot = "duraagent.harness.extensions.github_copilot.auth:main"
 

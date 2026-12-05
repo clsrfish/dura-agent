@@ -7,6 +7,7 @@ import {
   PanelLeft,
   Pencil,
   Plus,
+  Puzzle,
   RefreshCw,
   X,
 } from "lucide-react";
@@ -32,6 +33,7 @@ interface TopBarProps {
   onDisconnectConnection: (id?: string) => void;
   onJumpToAttention: (connectionId: string, sessionId: string) => void;
   onToggleNotifications: () => void;
+  onOpenExtensions: () => void;
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
 }
@@ -202,6 +204,7 @@ export function TopBar({
   onDisconnectConnection,
   onJumpToAttention,
   onToggleNotifications,
+  onOpenExtensions,
   sidebarOpen,
   onToggleSidebar,
 }: TopBarProps) {
@@ -515,6 +518,18 @@ export function TopBar({
                   </section>
                 )}
               </div>
+
+              <button
+                id="extensions-button"
+                type="button"
+                aria-label="Extensions"
+                title="Manage Runtime extensions"
+                onClick={onOpenExtensions}
+                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-neutral-200/80 bg-white px-2 text-xs font-medium text-neutral-600 transition-colors hover:bg-neutral-50 hover:text-neutral-900"
+              >
+                <Puzzle className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden sm:inline">Extensions</span>
+              </button>
 
               <div ref={attentionRef} className="relative">
                 <button

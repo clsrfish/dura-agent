@@ -106,6 +106,17 @@ class SessionConfigUpdatedEvent(Event):
 
 
 @dataclass(frozen=True, kw_only=True)
+class SessionBindingUpdatedEvent(Event):
+    binding: SessionBinding
+
+    def __post_init__(self):
+        super().__post_init__()
+        if not isinstance(self.binding, SessionBinding):
+            raise ValueError("Session binding update must be a SessionBinding")
+        object.__setattr__(self, "binding", deepcopy(revalidated(self.binding)))
+
+
+@dataclass(frozen=True, kw_only=True)
 class UserInputEvent(Event):
     content: str
     content_blocks: tuple[ContentBlock, ...] = ()

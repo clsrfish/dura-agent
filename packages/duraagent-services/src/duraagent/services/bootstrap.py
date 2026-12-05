@@ -22,13 +22,22 @@ from duraagent.harness.domain import ModelSettings, SessionChoices
 from duraagent.harness.domain._validation import Json, finite_json
 from duraagent.harness.extensions.api import (
     Extension,
+    ExtensionConfigOverride,
     ExtensionRegistry,
     ExtensionSpec,
+    ReconciledExtension,
+    discover_installed_extensions,
+    reconcile_extensions,
     typed_value,
 )
 from duraagent.harness.runtime import Runtime, create_runtime
 from duraagent.services.protocol import RequestError, RequestErrorCode
 
+from .application.extensions import (
+    EXTENSIONS_STATE_FILENAME,
+    ExtensionCatalog,
+    load_persisted_overrides,
+)
 from .application.runtime import RuntimeEndpoint
 from .application.triggers import TriggerManager
 from .config import (
@@ -57,6 +66,9 @@ _ERROR_STATUS: dict[RequestErrorCode, int] = {
     "trigger_not_found": 404,
     "trigger_exists": 409,
     "trigger_paused": 409,
+    "extension_not_found": 404,
+    "pending_input_not_found": 404,
+    "input_already_consumed": 409,
 }
 _CORS_ALLOW_METHODS = "GET, POST, PATCH, DELETE, OPTIONS"
 _CORS_ALLOW_HEADERS = "Authorization, Content-Type"
@@ -135,6 +147,7 @@ def create_app(
     token: str | None = None,
     allowed_origins: Sequence[str] = (),
     triggers: TriggerManager | None = None,
+    extensions: ExtensionCatalog | None = None,
     web_dir: Path | None = None,
 ) -> web.Application:
     """Compose the HTTP host and manage the lifetime of the initialized Runtime."""
@@ -142,7 +155,7 @@ def create_app(
         raise ValueError("Service token must contain at least 32 characters")
     permitted_origins = _normalize_allowed_origins(allowed_origins)
     resolved_triggers = triggers if triggers is not None else _discover_trigger_manager(runtime)
-    target = RuntimeEndpoint(runtime, triggers=resolved_triggers)
+    target = RuntimeEndpoint(runtime, triggers=resolved_triggers, extensions=extensions)
     sockets: set[web.WebSocketResponse] = set()
 
     def authorized(candidate: str) -> bool:
@@ -318,6 +331,75 @@ async def create_service_runtime(
     return runtime
 
 
+def _build_extension_catalog(
+    registry: ExtensionRegistry,
+    declarations: tuple[ExtensionSpec, ...],
+    runtime: Runtime,
+    *,
+    data_dir: Path,
+    extra_records: tuple[ReconciledExtension, ...] = (),
+    persisted: Mapping[str, ExtensionConfigOverride] | None = None,
+) -> ExtensionCatalog:
+    overrides_path = data_dir / EXTENSIONS_STATE_FILENAME
+    overrides = load_persisted_overrides(overrides_path) if persisted is None else dict(persisted)
+    composition = getattr(runtime, "composition", None)
+    raw_extensions = getattr(composition, "extensions", ())
+    active_extensions: tuple[Extension, ...] = (
+        tuple(raw_extensions) if isinstance(raw_extensions, (list, tuple, set)) else ()
+    )
+    records_by_id: dict[str, ReconciledExtension] = {rec.id: rec for rec in extra_records}
+    for spec in declarations:
+        if spec.id in records_by_id:
+            continue
+        try:
+            schema = registry.schema(spec.id, spec.version)
+            defaults = registry.defaults(spec.id, spec.version)
+        except LookupError:
+            schema = {}
+            defaults = {}
+        records_by_id[spec.id] = ReconciledExtension(
+            id=spec.id,
+            version=spec.version,
+            status="active",
+            enabled=True,
+            config_schema=schema,
+            defaults=defaults,
+            config=spec.config,
+        )
+    for ext_id, override in overrides.items():
+        if ext_id in records_by_id or not override.enabled:
+            continue
+        warning = f"Extension '{ext_id}' is configured but not installed"
+        logger.warning("%s; skipping.", warning)
+        records_by_id[ext_id] = ReconciledExtension(
+            id=ext_id,
+            version=None,
+            status="missing",
+            enabled=True,
+            warning=warning,
+            config=override.config,
+        )
+    return ExtensionCatalog(
+        registry=registry,
+        records=tuple(records_by_id.values()),
+        overrides=overrides,
+        active_extensions=active_extensions,
+        overrides_path=overrides_path,
+    )
+
+
+def reconcile_service_extensions(
+    data_dir: Path,
+    *,
+    overrides: Mapping[str, ExtensionConfigOverride] | None = None,
+) -> tuple[ExtensionRegistry, tuple[ExtensionSpec, ...], tuple[ReconciledExtension, ...]]:
+    """Discover installed entry-point extensions and reconcile with persisted overrides."""
+    merged = load_persisted_overrides(data_dir / EXTENSIONS_STATE_FILENAME)
+    if overrides is not None:
+        merged.update(overrides)
+    return reconcile_extensions(discover_installed_extensions(), merged)
+
+
 async def create_app_from_config(
     config: ServiceConfig,
     *,
@@ -328,17 +410,53 @@ async def create_app_from_config(
     effective_env = os.environ if env is None else env
     selected = config.select_profile(profile)
     token = config.service.auth.resolve_token(effective_env, host=config.service.host)
-    registry, declarations = _extensions(selected.extensions, selected.extension_config)
+    persisted = load_persisted_overrides(selected.data_dir / EXTENSIONS_STATE_FILENAME)
+    merged_config = {
+        **selected.extension_config,
+        **{
+            ext_id: {**selected.extension_config.get(ext_id, {}), **ov.config}
+            for ext_id, ov in persisted.items()
+            if ov.enabled and ext_id in selected.extension_config
+        },
+    }
+    registry, declarations = _extensions(selected.extensions, merged_config)
+    active_declarations = tuple(
+        spec
+        for spec in declarations
+        if not (spec.id in persisted and not persisted[spec.id].enabled)
+    )
+    disabled_records = tuple(
+        ReconciledExtension(
+            id=spec.id,
+            version=spec.version,
+            status="disabled",
+            enabled=False,
+            config_schema=registry.schema(spec.id, spec.version),
+            defaults=registry.defaults(spec.id, spec.version),
+            config={**spec.config, **persisted[spec.id].config},
+        )
+        for spec in declarations
+        if spec.id in persisted and not persisted[spec.id].enabled
+    )
     runtime = await create_service_runtime(
         selected.data_dir,
-        extension_specs=declarations,
+        extension_specs=active_declarations,
         extension_registry=registry,
         default_session_config=selected.session,
+    )
+    catalog = _build_extension_catalog(
+        registry,
+        active_declarations,
+        runtime,
+        data_dir=selected.data_dir,
+        extra_records=disabled_records,
+        persisted=persisted,
     )
     return create_app(
         runtime,
         token=token,
         allowed_origins=config.service.allowed_origins,
+        extensions=catalog,
         web_dir=config.service.web_dir,
     )
 
@@ -828,15 +946,23 @@ def main(argv: list[str] | None = None) -> int:
                 len(plan["declarations"]),
                 str(plan["web_dir"]) if plan["web_dir"] is not None else "none",
             )
+            runtime = await create_service_runtime(
+                plan["data_dir"],
+                extension_specs=plan["declarations"],
+                extension_registry=plan["registry"],
+                default_session_config=plan["session_defaults"],
+            )
+            catalog = _build_extension_catalog(
+                plan["registry"],
+                plan["declarations"],
+                runtime,
+                data_dir=plan["data_dir"],
+            )
             app = create_app(
-                await create_service_runtime(
-                    plan["data_dir"],
-                    extension_specs=plan["declarations"],
-                    extension_registry=plan["registry"],
-                    default_session_config=plan["session_defaults"],
-                ),
+                runtime,
                 token=plan["token"],
                 allowed_origins=plan["allowed_origins"],
+                extensions=catalog,
                 web_dir=plan["web_dir"],
             )
             summary = f"listening url={base_url} health={base_url}/healthz"

@@ -13,6 +13,10 @@ import {
   sendWriteRequest,
 } from "../api/client";
 import {
+  fetchExtensionsList,
+  updateExtensionConfig,
+} from "./extensions";
+import {
   deriveSessionTitle,
   findOwningForegroundSessionId,
   getDescendantBackgroundSessionIds,
@@ -1635,6 +1639,94 @@ export class WebClientStore {
 
   async unarchiveSession(sessionId: string): Promise<boolean> {
     return this.mutateSessionLifecycle(sessionId, "unarchive", JSON.stringify({}));
+  }
+
+  async updatePendingInput(
+    sessionId: string,
+    eventId: string,
+    content: string,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const trimmed = content.trim();
+    if (!trimmed) return { ok: false, error: "Message content cannot be empty." };
+    return this.mutatePendingInput(
+      sessionId,
+      eventId,
+      "update_pending_input",
+      JSON.stringify({ content: trimmed }),
+    );
+  }
+
+  async deletePendingInput(
+    sessionId: string,
+    eventId: string,
+  ): Promise<{ ok: boolean; error?: string }> {
+    return this.mutatePendingInput(sessionId, eventId, "delete_pending_input", "");
+  }
+
+  private async mutatePendingInput(
+    sessionId: string,
+    eventId: string,
+    operation: "update_pending_input" | "delete_pending_input",
+    body: string,
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!this.connected) return { ok: false, error: "Not connected to a Runtime." };
+    const connectionId = this.connectionId;
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), 15000);
+    const descriptor = makeWriteDescriptor(
+      operation,
+      { session: sessionId, event: eventId },
+      body,
+    );
+    try {
+      const response = await sendWriteRequest(
+        this.serviceUrl,
+        descriptor,
+        this.token,
+        controller.signal,
+      );
+      const value: unknown = await response.json().catch(() => null);
+      if (this.connectionId !== connectionId || !this.connected) {
+        return { ok: false, error: "Connection changed." };
+      }
+      if (response.status === 401) {
+        this.disconnect("Unauthorized: check your service token.", "unauthorized");
+        return { ok: false, error: "Unauthorized." };
+      }
+      if (response.ok) {
+        void this.run((req) => this.loadRuntime(req));
+        return { ok: true };
+      }
+      void this.run((req) => this.loadRuntime(req));
+      if (
+        isObject(value) &&
+        isObject(value.error) &&
+        typeof value.error.message === "string"
+      ) {
+        return { ok: false, error: value.error.message };
+      }
+      return { ok: false, error: `Request failed (HTTP ${response.status}).` };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    } finally {
+      clearTimeout(deadline);
+    }
+  }
+
+  async listExtensions(signal: AbortSignal) {
+    if (!this.connected) return [];
+    return fetchExtensionsList(this.serviceUrl, this.token, signal);
+  }
+
+  async updateExtension(
+    extensionId: string,
+    payload: { enabled?: boolean; config?: import("../api/types").JsonObject },
+    signal: AbortSignal,
+  ) {
+    if (!this.connected) {
+      throw new Error("Not connected to a Runtime.");
+    }
+    return updateExtensionConfig(this.serviceUrl, this.token, extensionId, payload, signal);
   }
 
   async updateSessionConfig(

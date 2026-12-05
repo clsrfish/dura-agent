@@ -224,7 +224,7 @@ async def test_cli_parses_repeatable_allow_origin(tmp_path, monkeypatch):
         captured["location"] = location
         return Mock()
 
-    def fake_create_app(runtime, *, token, allowed_origins=(), web_dir=None):
+    def fake_create_app(runtime, *, token, allowed_origins=(), web_dir=None, **_kwargs):
         captured["token"] = token
         captured["allowed_origins"] = allowed_origins
         captured["web_dir"] = web_dir

@@ -13,12 +13,14 @@ from datetime import datetime
 from math import isfinite
 
 from duraagent.harness.domain import (
+    ContentBlock,
     ExternalInputEvent,
     ModelCallRequestEvent,
     ModelSettings,
     Profile,
     ResumeRequestedEvent,
     Session,
+    SessionBindingUpdatedEvent,
     SessionChoices,
     SessionConfigUpdatedEvent,
     SessionCreatedEvent,
@@ -928,6 +930,46 @@ class Runtime:
             )
         return session
 
+    async def update_session_binding(
+        self,
+        *,
+        session_id: str,
+        extension_config: dict[str, dict[str, Json]] | None = None,
+        event_id: str | None = None,
+    ) -> Session:
+        """Durably rebind a settled Session to the Runtime's current capabilities."""
+        existing = await self.inspect(session_id=session_id)
+        composition = self._configured_composition(
+            {} if extension_config is None else extension_config
+        )
+        try:
+            self._validated_config(existing.config, composition)
+        except ValueError as error:
+            raise SessionConfigurationError(str(error)) from error
+        event = SessionBindingUpdatedEvent(
+            session_id=session_id,
+            binding=composition.binding,
+            event_id=new_id() if event_id is None else event_id,
+        )
+        created = await self.store.update_binding(session_id=session_id, event=event)
+        if type(created) is not bool:
+            raise TypeError("Binding update must report whether it recorded a new Event")
+        snapshot = await self.store.read_snapshot(session_id=session_id)
+        if not snapshot.history:
+            raise SessionNotFoundError(f"Unknown Session: {session_id}")
+        session = Session.replay(entry.event for entry in snapshot.history)
+        if created:
+            await _observe_event(
+                composition,
+                next(entry for entry in snapshot.history if entry.event.event_id == event.event_id),
+                context=self._observation_context,
+            )
+            self._emit_runtime_notification(
+                "session_config_updated",
+                self._build_summary(snapshot, session=session),
+            )
+        return session
+
     async def rename_session(
         self,
         *,
@@ -1122,6 +1164,33 @@ class Runtime:
             await self._notify_session_state(event.session_id)
         await self.activate(session_id=event.session_id)
         return admission
+
+    async def update_pending_input(
+        self,
+        *,
+        session_id: str,
+        event_id: str,
+        content: str,
+        content_blocks: tuple[ContentBlock, ...] | None = None,
+    ) -> Event:
+        await self.inspect(session_id=session_id)
+        updated = await self.store.update_pending_input(
+            session_id=session_id,
+            event_id=event_id,
+            content=content,
+            content_blocks=content_blocks,
+        )
+        await self._notify_session_state(session_id)
+        return updated
+
+    async def delete_pending_input(self, *, session_id: str, event_id: str) -> Event:
+        await self.inspect(session_id=session_id)
+        deleted = await self.store.delete_pending_input(
+            session_id=session_id,
+            event_id=event_id,
+        )
+        await self._notify_session_state(session_id)
+        return deleted
 
     async def submit_response(
         self,

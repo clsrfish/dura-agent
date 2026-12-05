@@ -12,9 +12,11 @@ from duraagent.harness.codec import decode_event, decode_report, encode_event, e
 from duraagent.harness.domain import (
     CallAttemptFailedEvent,
     CallReportTransformedEvent,
+    ContentBlock,
     ExternalInputEvent,
     ResumeRequestedEvent,
     Session,
+    SessionBindingUpdatedEvent,
     SessionConfigUpdatedEvent,
     SessionCreatedEvent,
     SessionMetadataUpdatedEvent,
@@ -38,8 +40,10 @@ from duraagent.harness.domain.repositories import HistoryEntry
 from duraagent.harness.runtime._contracts import (
     Admission,
     ForkResult,
+    InputAlreadyConsumedError,
     InputRejectedError,
     ModelResponse,
+    PendingInputNotFoundError,
     ReceiptPendingError,
     Report,
     ResponseAdmission,
@@ -530,6 +534,46 @@ class SqliteStore:
             )
             return True
 
+    async def update_binding(self, *, session_id: str, event: SessionBindingUpdatedEvent) -> bool:
+        event = revalidated(event)
+        if not isinstance(event, SessionBindingUpdatedEvent):
+            raise ValueError("Binding update requires a SessionBindingUpdatedEvent")
+        if event.session_id != session_id:
+            raise ValueError("Binding update belongs to another Session")
+        with self._transaction() as connection:
+            if not connection.execute(
+                "SELECT 1 FROM sessions WHERE session_id=?", (session_id,)
+            ).fetchone():
+                raise SessionNotFoundError(f"Unknown Session: {session_id}")
+            existing = connection.execute(
+                "SELECT data FROM history WHERE session_id=? AND event_id=?",
+                (session_id, event.event_id),
+            ).fetchone()
+            if existing is not None:
+                accepted = decode_event(existing["data"])
+                if isinstance(accepted, SessionBindingUpdatedEvent) and encode_event(
+                    accepted
+                ) == encode_event(event):
+                    return False
+                raise ValueError("Event identity is already used by a different Event")
+            session = self._session(connection, session_id)
+            session.accept(event)
+            position = connection.execute(
+                "SELECT COALESCE(MAX(position), -1)+1 FROM history WHERE session_id=?",
+                (session_id,),
+            ).fetchone()[0]
+            connection.execute(
+                "INSERT INTO history VALUES (?, ?, ?, ?, ?)",
+                (
+                    session_id,
+                    position,
+                    event.event_id,
+                    encode_event(event),
+                    self.now().isoformat(),
+                ),
+            )
+            return True
+
     async def fork_session(
         self,
         *,
@@ -968,6 +1012,100 @@ class SqliteStore:
                 raise InputRejectedError(str(error)) from error
             self._insert_input(connection, item)
             return Admission(created=True, item=item)
+
+    async def update_pending_input(
+        self,
+        *,
+        session_id: str,
+        event_id: str,
+        content: str,
+        content_blocks: tuple[ContentBlock, ...] | None = None,
+    ) -> Event:
+        with self._transaction() as connection:
+            self._session(connection, session_id)
+            row = connection.execute(
+                "SELECT state, call_id, data FROM inbox WHERE session_id=? AND identity=?",
+                (session_id, event_id),
+            ).fetchone()
+            if row is None:
+                raise PendingInputNotFoundError(f"Unknown inbox input: {event_id}")
+            if row["call_id"] is not None or row["state"] != "pending":
+                raise InputAlreadyConsumedError(
+                    "Input has already been consumed by the execution loop"
+                )
+            existing = decode_event(row["data"])
+            if not isinstance(existing, UserInputEvent):
+                raise InputRejectedError("Only UserInputEvent inbox entries can be updated")
+            try:
+                updated = revalidated(
+                    replace(
+                        existing,
+                        content=content,
+                        content_blocks=(
+                            existing.content_blocks if content_blocks is None else content_blocks
+                        ),
+                    )
+                )
+            except ValueError as error:
+                raise InputRejectedError(str(error)) from error
+            encoded = encode_event(updated)
+            connection.execute(
+                "UPDATE inbox SET data=? WHERE session_id=? AND identity=? AND state='pending'",
+                (encoded, session_id, event_id),
+            )
+            connection.execute(
+                "UPDATE history SET data=? WHERE session_id=? AND event_id=?",
+                (encoded, session_id, event_id),
+            )
+            return updated
+
+    async def delete_pending_input(self, *, session_id: str, event_id: str) -> Event:
+        with self._transaction() as connection:
+            self._session(connection, session_id)
+            row = connection.execute(
+                "SELECT state, call_id, data FROM inbox WHERE session_id=? AND identity=?",
+                (session_id, event_id),
+            ).fetchone()
+            if row is None:
+                raise PendingInputNotFoundError(f"Unknown inbox input: {event_id}")
+            if row["call_id"] is not None or row["state"] != "pending":
+                raise InputAlreadyConsumedError(
+                    "Input has already been consumed by the execution loop"
+                )
+            existing = decode_event(row["data"])
+            if not isinstance(existing, UserInputEvent):
+                raise InputRejectedError("Only UserInputEvent inbox entries can be deleted")
+            history_row = connection.execute(
+                "SELECT position FROM history WHERE session_id=? AND event_id=?",
+                (session_id, event_id),
+            ).fetchone()
+            connection.execute(
+                "DELETE FROM inbox WHERE session_id=? AND identity=? AND state='pending'",
+                (session_id, event_id),
+            )
+            if history_row is not None:
+                deleted_position = int(history_row["position"])
+                connection.execute(
+                    "DELETE FROM history WHERE session_id=? AND event_id=?",
+                    (session_id, event_id),
+                )
+                # Two-step compaction avoids transient UNIQUE(session_id, position) collisions.
+                connection.execute(
+                    "UPDATE history SET position = -(position - 1) "
+                    "WHERE session_id=? AND position > ?",
+                    (session_id, deleted_position),
+                )
+                connection.execute(
+                    "UPDATE history SET position = -position WHERE session_id=? AND position < 0",
+                    (session_id,),
+                )
+            session_after = self._session(connection, session_id)
+            self._ready(
+                connection,
+                session_id,
+                self._has_unconsumed_inbox(connection, session_id) or not session_after.quiescent,
+            )
+            return existing
 
     async def admit_response(
         self, *, session_id: str, response: Report, response_id: str | None = None

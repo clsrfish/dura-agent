@@ -161,6 +161,55 @@ export interface RuntimeObservationItem {
   timestamp: string;
 }
 
+export type ExtensionStatus = "active" | "disabled" | "missing";
+export type ExtensionReloadPolicy = "immediate" | "restart_required";
+
+export interface JsonSchemaProperty {
+  type?: string | string[];
+  title?: string;
+  description?: string;
+  default?: JsonValue;
+  enum?: JsonValue[];
+  items?: JsonSchemaProperty;
+  properties?: Record<string, JsonSchemaProperty>;
+  required?: string[];
+  additionalProperties?: boolean | JsonSchemaProperty;
+  minimum?: number;
+  maximum?: number;
+  "x-secret"?: boolean;
+  "x-widget"?: string;
+  "x-scope"?: string;
+}
+
+export interface ExtensionCapabilities {
+  tools?: string[];
+  providers?: string[];
+  interceptors?: string[];
+}
+
+export interface ExtensionResource {
+  id: string;
+  version: string | null;
+  status: ExtensionStatus;
+  enabled: boolean;
+  warning?: string | null;
+  config_schema: JsonSchemaProperty;
+  defaults: JsonObject;
+  config: JsonObject;
+  reload_policy: ExtensionReloadPolicy;
+  capabilities?: ExtensionCapabilities;
+}
+
+export interface ExtensionListResponse {
+  extensions: ExtensionResource[];
+}
+
+export interface UpdateExtensionResult {
+  extension: ExtensionResource | null;
+  removed: boolean;
+  restart_required: boolean;
+}
+
 export type WriteOperation =
   | "create"
   | "send"
@@ -171,7 +220,10 @@ export type WriteOperation =
   | "archive"
   | "unarchive"
   | "fork"
-  | "update_config";
+  | "update_config"
+  | "update_extension"
+  | "update_pending_input"
+  | "delete_pending_input";
 
 export interface WriteRequestDescriptor {
   readonly operation: WriteOperation;

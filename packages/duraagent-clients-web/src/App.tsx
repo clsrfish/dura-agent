@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { ExtensionsModal } from "./components/ExtensionsModal";
 import { InspectorDrawer } from "./components/InspectorDrawer";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
@@ -12,8 +13,15 @@ export function App() {
     typeof window !== "undefined" ? window.innerWidth > 900 : true,
   );
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [extensionsOpen, setExtensionsOpen] = useState(false);
 
   const canInspectSession = state.connected && state.sessionId !== null;
+
+  useEffect(() => {
+    if (!state.connected) {
+      setExtensionsOpen(false);
+    }
+  }, [state.connected]);
 
   useEffect(() => {
     if (!canInspectSession) {
@@ -25,6 +33,7 @@ export function App() {
   useEffect(() => {
     setAgentViewOpen(false);
     setInspectorOpen(false);
+    setExtensionsOpen(false);
   }, [managerState.activeConnectionId]);
 
   useEffect(() => {
@@ -93,6 +102,7 @@ export function App() {
         onDisconnectConnection={actions.disconnectConnection}
         onJumpToAttention={handleJumpToCrossRuntimeAttention}
         onToggleNotifications={actions.toggleNotifications}
+        onOpenExtensions={() => setExtensionsOpen(true)}
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
       />
@@ -131,6 +141,13 @@ export function App() {
           actions={actions.inspector}
           open={inspectorOpen}
           onClose={() => setInspectorOpen(false)}
+        />
+        <ExtensionsModal
+          open={extensionsOpen}
+          connected={state.connected}
+          onClose={() => setExtensionsOpen(false)}
+          onListExtensions={actions.listExtensions}
+          onUpdateExtension={actions.updateExtension}
         />
       </main>
     </div>

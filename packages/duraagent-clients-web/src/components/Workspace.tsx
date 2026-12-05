@@ -8,9 +8,11 @@ import {
   Network,
   PanelRight,
   Paperclip,
+  Pencil,
   Play,
   Sparkles,
   Square,
+  Trash2,
   Wrench,
 } from "lucide-react";
 import {
@@ -117,6 +119,20 @@ export function Workspace({
       composerRef.current?.focus();
     }
   }, [isNewSessionPage]);
+
+  const [editingInboxId, setEditingInboxId] = useState<string | null>(null);
+  const [editingInboxDraft, setEditingInboxDraft] = useState("");
+  const [inboxActionBusyId, setInboxActionBusyId] = useState<string | null>(null);
+  const [inboxActionError, setInboxActionError] = useState<{
+    eventId: string;
+    message: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setEditingInboxId(null);
+    setEditingInboxDraft("");
+    setInboxActionError(null);
+  }, [state.sessionId]);
 
   const conversationItems = useMemo(
     () => buildConversationItems(state.history, state.snapshot),
@@ -541,31 +557,153 @@ export function Workspace({
               ) : (
                 conversationItems.map((item) => {
                   if (item.kind === "user") {
+                    const isPending = item.disposition !== null;
+                    const isEditing = isPending && editingInboxId === item.eventId;
+                    const isBusy = inboxActionBusyId === item.eventId;
+                    const itemError =
+                      inboxActionError?.eventId === item.eventId
+                        ? inboxActionError.message
+                        : null;
+
+                    const handleSaveEdit = async () => {
+                      if (!state.sessionId || isBusy) return;
+                      setInboxActionBusyId(item.eventId);
+                      setInboxActionError(null);
+                      const result = await actions.updatePendingInput(
+                        state.sessionId,
+                        item.eventId,
+                        editingInboxDraft,
+                      );
+                      setInboxActionBusyId(null);
+                      if (result.ok) {
+                        setEditingInboxId(null);
+                        setEditingInboxDraft("");
+                      } else if (result.error) {
+                        setInboxActionError({ eventId: item.eventId, message: result.error });
+                      }
+                    };
+
+                    const handleDeletePending = async () => {
+                      if (!state.sessionId || isBusy) return;
+                      setInboxActionBusyId(item.eventId);
+                      setInboxActionError(null);
+                      const result = await actions.deletePendingInput(
+                        state.sessionId,
+                        item.eventId,
+                      );
+                      setInboxActionBusyId(null);
+                      if (!result.ok && result.error) {
+                        setInboxActionError({ eventId: item.eventId, message: result.error });
+                      }
+                    };
+
                     return (
                       <div key={item.id} className="flex flex-col items-end gap-1">
                         <div className="max-w-[85%] rounded-2xl border border-neutral-200/80 bg-neutral-100/90 px-4 py-2.5 shadow-2xs">
-                          {item.content.trim().length > 0 && (
-                            <MarkdownContent content={item.content} />
+                          {isEditing ? (
+                            <div className="w-[min(32rem,70vw)] space-y-2">
+                              <textarea
+                                value={editingInboxDraft}
+                                disabled={isBusy}
+                                rows={3}
+                                autoFocus
+                                aria-label="Edit queued message"
+                                onChange={(e) => setEditingInboxDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Escape") {
+                                    e.preventDefault();
+                                    setEditingInboxId(null);
+                                  } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                                    e.preventDefault();
+                                    void handleSaveEdit();
+                                  }
+                                }}
+                                className="w-full rounded-lg border border-neutral-300 bg-white px-2.5 py-2 text-xs text-neutral-900 focus:border-neutral-500 focus:outline-none"
+                              />
+                              <div className="flex items-center justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => setEditingInboxId(null)}
+                                  className="rounded-md border border-neutral-200 bg-white px-2.5 py-1 text-[11px] font-medium text-neutral-600 hover:bg-neutral-50"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy || editingInboxDraft.trim() === ""}
+                                  onClick={() => void handleSaveEdit()}
+                                  className="rounded-md bg-neutral-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-neutral-800 disabled:opacity-50"
+                                >
+                                  {isBusy ? "Saving…" : "Save"}
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <>
+                              {item.content.trim().length > 0 && (
+                                <MarkdownContent content={item.content} />
+                              )}
+                              <MessageAttachments blocks={item.attachments} />
+                            </>
                           )}
-                          <MessageAttachments blocks={item.attachments} />
                         </div>
-                        {item.disposition !== null && (
-                          <span
-                            data-inbox-disposition={item.disposition}
-                            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
-                              item.disposition === "queued"
-                                ? "border-amber-200 bg-amber-50 text-amber-800"
-                                : "border-neutral-200 bg-neutral-50 text-neutral-600"
-                            }`}
-                          >
+                        {isPending && (
+                          <div className="flex items-center gap-1.5">
                             <span
-                              className={`h-1.5 w-1.5 rounded-full ${
-                                item.disposition === "queued" ? "bg-amber-500" : "bg-neutral-400"
+                              data-inbox-disposition={item.disposition}
+                              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                                item.disposition === "queued"
+                                  ? "border-amber-200 bg-amber-50 text-amber-800"
+                                  : "border-neutral-200 bg-neutral-50 text-neutral-600"
                               }`}
-                              aria-hidden="true"
-                            />
-                            {item.disposition === "queued" ? "Queued for next step" : "Pending"}
-                          </span>
+                            >
+                              <span
+                                className={`h-1.5 w-1.5 rounded-full ${
+                                  item.disposition === "queued"
+                                    ? "bg-amber-500"
+                                    : "bg-neutral-400"
+                                }`}
+                                aria-hidden="true"
+                              />
+                              {item.disposition === "queued" ? "Queued for next step" : "Pending"}
+                            </span>
+                            {!isEditing && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  aria-label="Edit queued message"
+                                  title="Edit queued message"
+                                  onClick={() => {
+                                    setInboxActionError(null);
+                                    setEditingInboxId(item.eventId);
+                                    setEditingInboxDraft(item.content);
+                                  }}
+                                  className="inline-flex h-5 items-center gap-1 rounded border border-neutral-200 bg-white px-1.5 text-[11px] text-neutral-600 hover:bg-neutral-50 hover:text-neutral-900 disabled:opacity-50"
+                                >
+                                  <Pencil className="h-2.5 w-2.5" />
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  aria-label="Delete queued message"
+                                  title="Delete queued message"
+                                  onClick={() => void handleDeletePending()}
+                                  className="inline-flex h-5 items-center gap-1 rounded border border-neutral-200 bg-white px-1.5 text-[11px] text-neutral-600 hover:border-red-200 hover:bg-red-50 hover:text-red-700 disabled:opacity-50"
+                                >
+                                  <Trash2 className="h-2.5 w-2.5" />
+                                  Delete
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        )}
+                        {itemError && (
+                          <p role="alert" className="text-[11px] text-red-600">
+                            {itemError}
+                          </p>
                         )}
                       </div>
                     );

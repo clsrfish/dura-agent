@@ -379,6 +379,14 @@ class InputRejectedError(ValueError):
     """An input conflicts with the accepted execution contract."""
 
 
+class PendingInputNotFoundError(LookupError):
+    """No Agent Inbox entry matches the requested input identity."""
+
+
+class InputAlreadyConsumedError(RuntimeError):
+    """The Agent Inbox entry has already been consumed by the execution loop."""
+
+
 class RunLeaseLostError(RuntimeError):
     """Protected work no longer belongs to this execution attempt."""
 

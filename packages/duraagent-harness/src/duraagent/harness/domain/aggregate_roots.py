@@ -22,6 +22,7 @@ from .events import (
     ModelCallRequestEvent,
     ModelResultEvent,
     ResumeRequestedEvent,
+    SessionBindingUpdatedEvent,
     SessionConfigUpdatedEvent,
     SessionCreatedEvent,
     SessionMetadataUpdatedEvent,
@@ -44,6 +45,7 @@ _RECORDS = (
     SessionCreatedEvent,
     SessionMetadataUpdatedEvent,
     SessionConfigUpdatedEvent,
+    SessionBindingUpdatedEvent,
     UserInputEvent,
     ResumeRequestedEvent,
     ExternalInputEvent,
@@ -68,6 +70,7 @@ class Session:
         self._requests: dict[str, CallRequestEvent] = {}
         self._calls: dict[str, ModelCall | ToolCall] = {}
         self._config: SessionChoices | None = None
+        self._binding: SessionBinding | None = None
         self._metadata: dict[str, Json] = {}
         for candidate in history:
             if type(candidate) not in _RECORDS:
@@ -123,7 +126,21 @@ class Session:
 
     @property
     def binding(self) -> SessionBinding:
-        return deepcopy(self._creation.binding)
+        if self._binding is None:
+            raise ValueError("Missing Session creation")
+        return deepcopy(self._binding)
+
+    def binding_at(self, event_id: str) -> SessionBinding:
+        """Reconstruct the Session binding active at the point of event_id."""
+        if event_id not in self._events:
+            raise ValueError(f"Unknown Event: {event_id}")
+        current = deepcopy(self._creation.binding)
+        for item in self._history:
+            if item.event_id == event_id:
+                break
+            if isinstance(item, SessionBindingUpdatedEvent):
+                current = deepcopy(item.binding)
+        return current
 
     @property
     def metadata(self) -> dict[str, Json]:
@@ -377,6 +394,13 @@ class Session:
                 for prior in self._history
             ):
                 raise ValueError("The exhausted turn already has its notification")
+            elif isinstance(event, SessionBindingUpdatedEvent) and (
+                any(not call.finished for call in self._calls.values())
+                or any(self._unaccepted_tool_calls(call) for call in self._calls.values())
+            ):
+                raise ValueError(
+                    "Session binding update requires all active calls to be settled first"
+                )
             elif isinstance(event, TurnCancelledEvent) and (
                 any(not call.finished for call in self._calls.values())
                 or any(self._unaccepted_tool_calls(call) for call in self._calls.values())
@@ -385,7 +409,10 @@ class Session:
         self._events[event.event_id] = event
         if isinstance(event, SessionCreatedEvent):
             self._config = deepcopy(event.config)
+            self._binding = deepcopy(event.binding)
             self._metadata = deepcopy(event.metadata)
+        elif isinstance(event, SessionBindingUpdatedEvent):
+            self._binding = deepcopy(event.binding)
         elif isinstance(event, SessionConfigUpdatedEvent):
             assert self._config is not None
             self._config = replace(

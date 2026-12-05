@@ -22,7 +22,12 @@ type RequestErrorCode = Literal[
     "trigger_not_found",
     "trigger_exists",
     "trigger_paused",
+    "extension_not_found",
+    "pending_input_not_found",
+    "input_already_consumed",
 ]
+type ExtensionStatus = Literal["active", "disabled", "missing"]
+type ExtensionReloadPolicy = Literal["immediate", "restart_required"]
 type TriggerKind = Literal["cron", "interval", "once", "webhook"]
 type TriggerStatus = Literal["active", "paused", "completed"]
 type MisfirePolicy = Literal["skip", "fire_once", "catch_up"]
@@ -79,6 +84,11 @@ class UpdateSessionConfigInput(SessionInput):
     reasoning_effort: NotRequired[str | None]
     context_window_tokens: NotRequired[int | None]
     max_operations_per_run: NotRequired[int]
+    event_id: NotRequired[str | None]
+
+
+class UpdateSessionBindingInput(SessionInput):
+    extension_config: NotRequired[dict[str, dict[str, Json]]]
     event_id: NotRequired[str | None]
 
 
@@ -174,6 +184,18 @@ class InputReference(TypedDict):
     event_id: str
     type: str
     disposition: InboxDisposition
+
+
+class PendingInputUpdatedResult(TypedDict):
+    session_id: str
+    event_id: str
+    content: str
+
+
+class PendingInputDeletedResult(TypedDict):
+    session_id: str
+    event_id: str
+    deleted: bool
 
 
 class CallResource(TypedDict):
@@ -318,3 +340,33 @@ class WebhookDeliveryResult(TypedDict):
     deduplicated: bool
     source: str
     timestamp: str
+
+
+class ExtensionCapabilities(TypedDict, total=False):
+    tools: list[str]
+    providers: list[str]
+    interceptors: list[str]
+
+
+class ExtensionResource(TypedDict):
+    id: str
+    version: str | None
+    status: ExtensionStatus
+    enabled: bool
+    warning: NotRequired[str | None]
+    config_schema: dict[str, Json]
+    defaults: dict[str, Json]
+    config: dict[str, Json]
+    reload_policy: ExtensionReloadPolicy
+    capabilities: NotRequired[ExtensionCapabilities]
+
+
+class UpdateExtensionInput(TypedDict, total=False):
+    enabled: bool
+    config: dict[str, Json]
+
+
+class UpdateExtensionResult(TypedDict):
+    extension: ExtensionResource | None
+    removed: bool
+    restart_required: bool

@@ -1,4 +1,9 @@
-import type { DraftAttachment } from "../api/types";
+import type {
+  DraftAttachment,
+  ExtensionResource,
+  JsonObject,
+  UpdateExtensionResult,
+} from "../api/types";
 import type { ConnectionManager } from "./ConnectionManager";
 
 export interface SessionConfigPatch {
@@ -29,6 +34,15 @@ export interface WorkspaceActions {
   forkSession: (sessionId: string, options?: { upToSequence?: number }) => void;
   updateSessionConfig: (sessionId: string, patch: SessionConfigPatch) => void;
   cancelActiveSession: () => void;
+  updatePendingInput: (
+    sessionId: string,
+    eventId: string,
+    content: string,
+  ) => Promise<{ ok: boolean; error?: string }>;
+  deletePendingInput: (
+    sessionId: string,
+    eventId: string,
+  ) => Promise<{ ok: boolean; error?: string }>;
   submitCreationWithPrompt: () => void;
   submitInput: (kind: "send" | "resume") => void;
   retryWrite: (target: "create" | "input") => void;
@@ -60,6 +74,12 @@ export interface WebClientActions {
   renameSession: (sessionId: string, title: string) => Promise<boolean>;
   archiveSession: (sessionId: string) => Promise<boolean>;
   unarchiveSession: (sessionId: string) => Promise<boolean>;
+  listExtensions: (signal: AbortSignal) => Promise<ExtensionResource[]>;
+  updateExtension: (
+    extensionId: string,
+    payload: { enabled?: boolean; config?: JsonObject },
+    signal: AbortSignal,
+  ) => Promise<UpdateExtensionResult>;
   toggleNotifications: () => void;
   inspector: InspectorActions;
   workspace: WorkspaceActions;
@@ -106,6 +126,10 @@ export function createWebClientActions(manager: ConnectionManager): WebClientAct
       void active().updateSessionConfig(sessionId, patch);
     },
     cancelActiveSession: () => active().cancelActiveSession(),
+    updatePendingInput: (sessionId, eventId, content) =>
+      active().updatePendingInput(sessionId, eventId, content),
+    deletePendingInput: (sessionId, eventId) =>
+      active().deletePendingInput(sessionId, eventId),
     submitCreationWithPrompt: () => active().submitCreationWithPrompt(),
     submitInput: (kind) => active().submitNewInput(kind),
     retryWrite: (target) => active().retryWrite(target),
@@ -139,6 +163,9 @@ export function createWebClientActions(manager: ConnectionManager): WebClientAct
     renameSession: (sessionId, title) => active().renameSession(sessionId, title),
     archiveSession: (sessionId) => active().archiveSession(sessionId),
     unarchiveSession: (sessionId) => active().unarchiveSession(sessionId),
+    listExtensions: (signal) => active().listExtensions(signal),
+    updateExtension: (extensionId, payload, signal) =>
+      active().updateExtension(extensionId, payload, signal),
     toggleNotifications: () => {
       void active().toggleNotifications();
     },

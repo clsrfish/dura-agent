@@ -111,6 +111,29 @@ _REQUEST_SCHEMAS = {
             {"required": ["max_operations_per_run"]},
         ],
     },
+    "update_binding": _object(
+        {
+            "extension_config": {
+                "type": "object",
+                "additionalProperties": {"type": "object"},
+            },
+            "event_id": _NULLABLE_TEXT,
+        },
+        [],
+    ),
+    "update_extension": {
+        **_object(
+            {
+                "enabled": {"type": "boolean"},
+                "config": {"type": "object"},
+            },
+            [],
+        ),
+        "anyOf": [
+            {"required": ["enabled"]},
+            {"required": ["config"]},
+        ],
+    },
     "fork": _object(
         {
             "target_session_id": _NULLABLE_TEXT,
@@ -127,6 +150,26 @@ _REQUEST_SCHEMAS = {
         {
             "content": _TEXT,
             "input_id": _NULLABLE_TEXT,
+            "content_blocks": {
+                "type": "array",
+                "maxItems": 16,
+                "items": _object(
+                    {
+                        "type": {"type": "string", "enum": ["text", "image", "file"]},
+                        "text": _NULLABLE_TEXT,
+                        "media_type": _NULLABLE_TEXT,
+                        "data": _NULLABLE_TEXT,
+                        "name": _NULLABLE_TEXT,
+                    },
+                    ["type"],
+                ),
+            },
+        },
+        ["content"],
+    ),
+    "update_pending_input": _object(
+        {
+            "content": _TEXT,
             "content_blocks": {
                 "type": "array",
                 "maxItems": 16,
@@ -209,18 +252,35 @@ class Endpoints:
             web.get("/healthz", self.healthz, name="healthz"),
             web.get("/readyz", self.readyz, name="readyz"),
             web.get("/v1/models", self.operate, name="models"),
+            web.get("/v1/extensions", self.operate, name="list_extensions"),
+            web.patch(
+                "/v1/extensions/{extension_id}",
+                self.operate,
+                name="update_extension",
+            ),
             web.get("/v1/events", self.runtime_events, name="runtime_events"),
             web.get(PREFIX, self.operate, name="sessions"),
             web.post(PREFIX, self.operate, name="create"),
             web.get(PREFIX + "/{session_id}", self.operate, name="status"),
             web.post(PREFIX + "/{session_id}/fork", self.operate, name="fork"),
             web.patch(PREFIX + "/{session_id}/config", self.operate, name="update_config"),
+            web.patch(PREFIX + "/{session_id}/binding", self.operate, name="update_binding"),
             web.patch(PREFIX + "/{session_id}/metadata", self.operate, name="update_metadata"),
             web.patch(PREFIX + "/{session_id}/title", self.operate, name="rename"),
             web.post(PREFIX + "/{session_id}/archive", self.operate, name="archive"),
             web.post(PREFIX + "/{session_id}/unarchive", self.operate, name="unarchive"),
             web.get(PREFIX + "/{session_id}/history", self.operate, name="history"),
             web.post(PREFIX + "/{session_id}/messages", self.operate, name="send"),
+            web.patch(
+                PREFIX + "/{session_id}/inbox/{event_id}",
+                self.operate,
+                name="update_pending_input",
+            ),
+            web.delete(
+                PREFIX + "/{session_id}/inbox/{event_id}",
+                self.operate,
+                name="delete_pending_input",
+            ),
             web.post(PREFIX + "/{session_id}/continuations", self.operate, name="resume"),
             web.post(PREFIX + "/{session_id}/cancel", self.operate, name="cancel"),
             web.post(PREFIX + "/{session_id}/events", self.operate, name="submit_event"),

@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 
+import pytest
+
 from duraagent.harness.domain import (
     ModelResultEvent,
     ModelToolCall,
@@ -16,7 +18,11 @@ from duraagent.harness.domain import (
     UserInputEvent,
 )
 from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
-from duraagent.harness.runtime import ModelResponse
+from duraagent.harness.runtime import (
+    InputAlreadyConsumedError,
+    ModelResponse,
+    PendingInputNotFoundError,
+)
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 
 
@@ -226,5 +232,83 @@ async def test_turn_limit_preserves_queued_followup_for_next_turn(make_runtime):
             "First turn",
             "Wait for next turn",
         ]
+    finally:
+        await runtime.close()
+
+
+async def test_pending_inbox_inputs_can_be_updated_and_deleted_before_consumption(make_runtime):
+    """Unconsumed steering inputs can be amended or deleted before the loop consumes them;
+    once consumed, edits and deletions are rejected with InputAlreadyConsumedError."""
+    provider = GatedSteeringProvider()
+    runtime, _ = await make_runtime(provider)
+    await runtime.start()
+    try:
+        await runtime.create_session(session_id="s-edit-inbox")
+        await runtime.submit_message(session_id="s-edit-inbox", content="First turn", event_id="m1")
+        await asyncio.wait_for(provider.first_started.wait(), timeout=5.0)
+
+        await runtime.submit_message(session_id="s-edit-inbox", content="Typo steer", event_id="m2")
+        await runtime.submit_message(session_id="s-edit-inbox", content="Cancel me", event_id="m3")
+
+        # Update m2 and delete m3 while call 1 is still in-flight.
+        updated = await runtime.update_pending_input(
+            session_id="s-edit-inbox", event_id="m2", content="Corrected steer"
+        )
+        assert isinstance(updated, UserInputEvent)
+        assert updated.content == "Corrected steer"
+
+        deleted = await runtime.delete_pending_input(session_id="s-edit-inbox", event_id="m3")
+        assert deleted.event_id == "m3"
+
+        # Unknown id fails with PendingInputNotFoundError.
+        with pytest.raises(PendingInputNotFoundError):
+            await runtime.delete_pending_input(session_id="s-edit-inbox", event_id="m3")
+
+        _, pending = await runtime.inspect_state(session_id="s-edit-inbox")
+        assert [e.event_id for e in pending] == ["m2"]
+
+        # Release call 1; call 2 must receive only the updated m2, never m3.
+        provider.release_first.set()
+        await runtime.wait_idle(session_id="s-edit-inbox")
+
+        assert provider.calls == 2
+        second_events = provider.recorded_inputs[1]
+        assert [e.content for e in second_events if isinstance(e, UserInputEvent)] == [
+            "First turn",
+            "Corrected steer",
+        ]
+
+        # Once consumed, neither update nor delete is permitted.
+        with pytest.raises(InputAlreadyConsumedError):
+            await runtime.update_pending_input(
+                session_id="s-edit-inbox", event_id="m2", content="Too late"
+            )
+        with pytest.raises(InputAlreadyConsumedError):
+            await runtime.delete_pending_input(session_id="s-edit-inbox", event_id="m2")
+    finally:
+        await runtime.close()
+
+
+async def test_deleting_only_queued_followup_avoids_extra_model_call(make_runtime):
+    """Deleting the sole queued follow-up before turn 1 ends returns the session to idle
+    without triggering a second model call."""
+    provider = GatedSteeringProvider()
+    runtime, _ = await make_runtime(provider)
+    await runtime.start()
+    try:
+        await runtime.create_session(session_id="s-delete-only")
+        await runtime.submit_message(session_id="s-delete-only", content="First turn")
+        await asyncio.wait_for(provider.first_started.wait(), timeout=5.0)
+
+        await runtime.submit_message(session_id="s-delete-only", content="Nevermind", event_id="m2")
+        await runtime.delete_pending_input(session_id="s-delete-only", event_id="m2")
+
+        provider.release_first.set()
+        await runtime.wait_idle(session_id="s-delete-only")
+
+        assert provider.calls == 1
+        session, pending = await runtime.inspect_state(session_id="s-delete-only")
+        assert pending == ()
+        assert session.quiescent is True
     finally:
         await runtime.close()

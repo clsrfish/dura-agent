@@ -41,8 +41,10 @@ from duraagent.harness.domain.events import (
 )
 from duraagent.harness.runtime import (
     EphemeralUpdate,
+    InputAlreadyConsumedError,
     InputRejectedError,
     InvalidForkBoundaryError,
+    PendingInputNotFoundError,
     RunLeaseLostError,
     Runtime,
     RuntimeNotification,
@@ -57,12 +59,15 @@ from duraagent.services.protocol.contracts import (
     ContentBlockInput,
     DeleteTriggerResult,
     EphemeralUpdateItem,
+    ExtensionResource,
     HistoryItem,
     InputReceipt,
     Json,
     MisfirePolicy,
     ModelResource,
     Outcome,
+    PendingInputDeletedResult,
+    PendingInputUpdatedResult,
     RequestError,
     RequestErrorCode,
     RuntimeObservationItem,
@@ -73,9 +78,11 @@ from duraagent.services.protocol.contracts import (
     TriggerKind,
     TriggerResource,
     TriggerStatus,
+    UpdateExtensionResult,
     WebhookDeliveryResult,
 )
 
+from .extensions import ExtensionCatalog
 from .triggers import TriggerManager
 
 logger = logging.getLogger(__name__)
@@ -114,6 +121,10 @@ def _operation[**P, R](
             raise RequestError(code="invalid_request", message=str(error)) from error
         except InputRejectedError as error:
             raise RequestError(code="invalid_request", message=str(error)) from error
+        except PendingInputNotFoundError as error:
+            raise RequestError(code="pending_input_not_found", message=str(error)) from error
+        except InputAlreadyConsumedError as error:
+            raise RequestError(code="input_already_consumed", message=str(error)) from error
         except RunLeaseLostError as error:
             raise RequestError(code="execution_conflict", message=str(error)) from error
 
@@ -154,11 +165,23 @@ def _summary(summary: HarnessSessionSummary) -> SessionSummary:
 class RuntimeEndpoint:
     """Expose a host-owned Runtime without exposing its objects to clients."""
 
-    def __init__(self, runtime: Runtime, *, triggers: TriggerManager | None = None):
+    def __init__(
+        self,
+        runtime: Runtime,
+        *,
+        triggers: TriggerManager | None = None,
+        extensions: ExtensionCatalog | None = None,
+    ):
         self._runtime = runtime
         self._triggers = triggers
+        self._extensions = extensions
         self._ready = False
         self._draining = False
+
+    def _extension_catalog(self) -> ExtensionCatalog:
+        if self._extensions is None:
+            self._extensions = ExtensionCatalog.from_runtime(self._runtime)
+        return self._extensions
 
     def mark_ready(self) -> None:
         self._ready = True
@@ -241,6 +264,26 @@ class RuntimeEndpoint:
                 resource["max_output_tokens"] = model.max_output_tokens
             result.append(resource)
         return result
+
+    @_operation
+    async def list_extensions(self) -> dict[str, list[ExtensionResource]]:
+        return {"extensions": self._extension_catalog().list()}
+
+    @_operation
+    async def update_extension(
+        self,
+        *,
+        extension_id: str,
+        enabled: bool | None = None,
+        config: dict[str, Json] | None = None,
+    ) -> UpdateExtensionResult:
+        with _request_values():
+            nonblank(extension_id, "extension_id")
+        return self._extension_catalog().update(
+            extension_id,
+            enabled=enabled,
+            config=config,
+        )
 
     @_operation
     async def create(
@@ -347,6 +390,29 @@ class RuntimeEndpoint:
             if max_operations_per_run is not _UNSET:
                 kwargs["max_operations_per_run"] = max_operations_per_run
             await self._runtime.update_session_config(**kwargs)
+        return await self._snapshot(session_id)
+
+    @_operation
+    async def update_binding(
+        self,
+        *,
+        session_id: str,
+        extension_config: dict[str, dict[str, Json]] | None = None,
+        event_id: str | None = None,
+    ) -> SessionResource:
+        with _request_values():
+            nonblank(session_id, "session_id")
+            if event_id is not None:
+                nonblank(event_id, "event_id")
+            if extension_config is not None:
+                if not isinstance(extension_config, dict):
+                    raise ValueError("extension_config must be a JSON object")
+                finite_json(extension_config)
+            await self._runtime.update_session_binding(
+                session_id=session_id,
+                extension_config=extension_config,
+                event_id=event_id,
+            )
         return await self._snapshot(session_id)
 
     @_operation
@@ -458,6 +524,65 @@ class RuntimeEndpoint:
             except Exception:
                 logger.warning("Auto-title failed for Session %s", session_id, exc_info=True)
         return receipt
+
+    @_operation
+    async def update_pending_input(
+        self,
+        *,
+        session_id: str,
+        event_id: str,
+        content: str,
+        content_blocks: list[ContentBlockInput] | None = None,
+    ) -> PendingInputUpdatedResult:
+        with _request_values():
+            nonblank(session_id, "session_id")
+            nonblank(event_id, "event_id")
+            blocks = (
+                None
+                if content_blocks is None
+                else tuple(
+                    ContentBlock(
+                        type=block["type"],
+                        text=block.get("text"),
+                        media_type=block.get("media_type"),
+                        data=block.get("data"),
+                        name=block.get("name"),
+                    )
+                    for block in content_blocks
+                )
+            )
+        updated = await self._runtime.update_pending_input(
+            session_id=session_id,
+            event_id=event_id,
+            content=content,
+            content_blocks=blocks,
+        )
+        assert isinstance(updated, UserInputEvent)
+        return {
+            "session_id": session_id,
+            "event_id": updated.event_id,
+            "content": updated.content,
+        }
+
+    @_operation
+    async def delete_pending_input(
+        self,
+        *,
+        session_id: str,
+        event_id: str,
+    ) -> PendingInputDeletedResult:
+        with _request_values():
+            nonblank(session_id, "session_id")
+            nonblank(event_id, "event_id")
+        deleted = await self._runtime.delete_pending_input(
+            session_id=session_id,
+            event_id=event_id,
+        )
+        return {
+            "session_id": session_id,
+            "event_id": deleted.event_id,
+            "deleted": True,
+        }
 
     @_operation
     async def resume(self, *, session_id: str, input_id: str | None = None) -> InputReceipt:

@@ -22,22 +22,45 @@ from ._contracts import (
     ToolProvider,
     ToolRuntimeHandle,
 )
-from ._registry import ExtensionConfigurationError, ExtensionRegistry, typed_value
+from ._discovery import (
+    ENTRY_POINT_GROUP,
+    DiscoveredExtension,
+    ExtensionConfigOverride,
+    ExtensionRegistrar,
+    ExtensionReloadPolicy,
+    ExtensionStatus,
+    ReconciledExtension,
+    discover_installed_extensions,
+    reconcile_extensions,
+)
+from ._registry import (
+    ExtensionConfigurationError,
+    ExtensionRegistry,
+    dataclass_json_schema,
+    typed_value,
+)
 
 __all__ = [
+    "ENTRY_POINT_GROUP",
     "BoundProvider",
     "BoundTool",
     "CallContributions",
+    "DiscoveredExtension",
     "Extension",
+    "ExtensionConfigOverride",
     "ExtensionConfigurationError",
+    "ExtensionRegistrar",
     "ExtensionRegistry",
+    "ExtensionReloadPolicy",
     "ExtensionSpec",
+    "ExtensionStatus",
     "InterceptorBinding",
     "InvocationObserver",
     "Json",
     "LifecycleHook",
     "ModelInputProjector",
     "ProviderBinding",
+    "ReconciledExtension",
     "RetryPolicy",
     "SessionBinding",
     "TitleGenerator",
@@ -46,5 +69,8 @@ __all__ = [
     "ToolHandler",
     "ToolProvider",
     "ToolRuntimeHandle",
+    "dataclass_json_schema",
+    "discover_installed_extensions",
+    "reconcile_extensions",
     "typed_value",
 ]

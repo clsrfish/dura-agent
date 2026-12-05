@@ -8,9 +8,11 @@ from duraagent.harness.domain._validation import Json
 from duraagent.harness.domain.events import (
     CallRequestEvent,
     Event,
+    SessionBindingUpdatedEvent,
     SessionConfigUpdatedEvent,
     SessionMetadataUpdatedEvent,
 )
+from duraagent.harness.domain.value_objects import ContentBlock
 
 from ._contracts import (
     Admission,
@@ -49,6 +51,10 @@ class RuntimeStore(SessionRepository, Protocol):
         """Append a SessionConfigUpdatedEvent atomically; return False on idempotent replay."""
         ...
 
+    async def update_binding(self, *, session_id: str, event: SessionBindingUpdatedEvent) -> bool:
+        """Append a SessionBindingUpdatedEvent atomically; return False on idempotent replay."""
+        ...
+
     async def fork_session(
         self,
         *,
@@ -63,6 +69,21 @@ class RuntimeStore(SessionRepository, Protocol):
 
     async def enqueue(self, *, session_id: str, item: Event) -> Admission:
         """Admit to this Session's Agent Inbox, atomically with history and readiness."""
+        ...
+
+    async def update_pending_input(
+        self,
+        *,
+        session_id: str,
+        event_id: str,
+        content: str,
+        content_blocks: tuple[ContentBlock, ...] | None = None,
+    ) -> Event:
+        """Update an unconsumed UserInputEvent in this Session's Agent Inbox."""
+        ...
+
+    async def delete_pending_input(self, *, session_id: str, event_id: str) -> Event:
+        """Delete an unconsumed UserInputEvent from this Session's Agent Inbox."""
         ...
 
     async def pending_sessions(self) -> tuple[str, ...]: ...
