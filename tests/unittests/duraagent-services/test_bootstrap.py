@@ -34,7 +34,11 @@ def test_explicit_file_and_allowlisted_registration(tmp_path):
         ["duraagent.harness.extensions.builtin:register"],
         values,
     )
-    assert selected.resolve_all(declarations)[0].config == {"require_approval": ["add"]}
+    assert selected.resolve_all(declarations)[0].config == {
+        "require_approval": ["add"],
+        "default_action": "allow",
+        "rules": [],
+    }
     assert bootstrap._configuration(None) == (SessionChoices(), {})
     with pytest.raises(FileNotFoundError):
         bootstrap._configuration(tmp_path / "missing.json")
