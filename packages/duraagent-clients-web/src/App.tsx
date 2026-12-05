@@ -3,11 +3,10 @@ import { InspectorDrawer } from "./components/InspectorDrawer";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { Workspace } from "./components/Workspace";
-import { findOwningForegroundSessionId, isBackgroundSession } from "./state/sessionTree";
 import { useWebClient } from "./state/useWebClient";
 
 export function App() {
-  const { state, store } = useWebClient();
+  const { managerState, state, actions } = useWebClient();
   const [agentViewOpen, setAgentViewOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth > 900 : true,
@@ -22,6 +21,11 @@ export function App() {
       setInspectorOpen(false);
     }
   }, [canInspectSession]);
+
+  useEffect(() => {
+    setAgentViewOpen(false);
+    setInspectorOpen(false);
+  }, [managerState.activeConnectionId]);
 
   useEffect(() => {
     const mq = window.matchMedia("(max-width: 900px)");
@@ -56,31 +60,39 @@ export function App() {
   }, [canInspectSession, inspectorOpen, sidebarOpen]);
 
   const handleNewSession = () => {
-    store.startNewSession();
+    actions.startNewSession();
     setAgentViewOpen(false);
   };
 
   const handleOpenSession = (sessionId: string) => {
-    store.selectSession(sessionId);
+    actions.selectSession(sessionId);
     setAgentViewOpen(false);
   };
 
   const handleOpenAttentionSession = (sessionId: string) => {
-    const target = state.sessions.find((item) => item.session_id === sessionId);
-    const owningForeground =
-      target && isBackgroundSession(target)
-        ? findOwningForegroundSessionId(sessionId, state.sessions)
-        : null;
-    store.selectSession(owningForeground ?? sessionId);
+    actions.openActiveAttentionSession(sessionId);
+    setAgentViewOpen(false);
+  };
+
+  const handleJumpToCrossRuntimeAttention = (connectionId: string, sessionId: string) => {
+    actions.jumpToAttention(connectionId, sessionId);
     setAgentViewOpen(false);
   };
 
   return (
     <div className="flex h-dvh w-full max-w-full flex-col overflow-hidden bg-[#fafaf9] text-neutral-900">
       <TopBar
+        connections={managerState.connections}
+        activeConnectionId={managerState.activeConnectionId}
+        attentionItems={managerState.allAttentionItems}
         state={state}
-        store={store}
-        onJumpToSession={handleOpenAttentionSession}
+        onConnect={actions.connect}
+        onSwitchConnection={actions.switchConnection}
+        onRenameConnection={actions.renameConnection}
+        onRefreshConnection={actions.refreshConnection}
+        onDisconnectConnection={actions.disconnectConnection}
+        onJumpToAttention={handleJumpToCrossRuntimeAttention}
+        onToggleNotifications={actions.toggleNotifications}
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
       />
@@ -88,15 +100,17 @@ export function App() {
         {state.connected && (
           <Sidebar
             state={state}
+            connections={managerState.connections}
+            onSwitchConnection={actions.switchConnection}
             open={sidebarOpen}
             onNewSession={handleNewSession}
             onSelectSession={handleOpenSession}
             onSelectAttentionSession={handleOpenAttentionSession}
-            onSearchChange={(query) => store.setSearchQuery(query)}
-            onToggleArchived={(include) => store.setIncludeArchived(include)}
-            onRenameSession={(sessionId, title) => store.renameSession(sessionId, title)}
-            onArchiveSession={(sessionId) => store.archiveSession(sessionId)}
-            onUnarchiveSession={(sessionId) => store.unarchiveSession(sessionId)}
+            onSearchChange={actions.setSearchQuery}
+            onToggleArchived={actions.setIncludeArchived}
+            onRenameSession={actions.renameSession}
+            onArchiveSession={actions.archiveSession}
+            onUnarchiveSession={actions.unarchiveSession}
             onCloseMobile={() => {
               if (window.innerWidth <= 900) setSidebarOpen(false);
             }}
@@ -104,7 +118,7 @@ export function App() {
         )}
         <Workspace
           state={state}
-          store={store}
+          actions={actions.workspace}
           agentViewOpen={agentViewOpen}
           onToggleAgentView={() => setAgentViewOpen((prev) => !prev)}
           inspectorOpen={inspectorOpen}
@@ -114,7 +128,7 @@ export function App() {
         />
         <InspectorDrawer
           state={state}
-          store={store}
+          actions={actions.inspector}
           open={inspectorOpen}
           onClose={() => setInspectorOpen(false)}
         />

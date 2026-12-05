@@ -1,21 +1,30 @@
 import { useEffect, useSyncExternalStore } from "react";
-import { webClientStore, type WebClientViewState } from "./WebClientStore";
+import { createWebClientActions, type WebClientActions } from "./actions";
+import { connectionManager, type ConnectionManagerViewState } from "./ConnectionManager";
+import type { WebClientViewState } from "./WebClientStore";
+
+const webClientActions = createWebClientActions(connectionManager);
 
 export function useWebClient(): {
+  managerState: ConnectionManagerViewState;
   state: WebClientViewState;
-  store: typeof webClientStore;
+  actions: WebClientActions;
 } {
-  const state = useSyncExternalStore(
-    webClientStore.subscribe,
-    webClientStore.getSnapshot,
-    webClientStore.getSnapshot,
+  const managerState = useSyncExternalStore(
+    connectionManager.subscribe,
+    connectionManager.getSnapshot,
+    connectionManager.getSnapshot,
   );
 
   useEffect(() => {
-    const onPageHide = () => webClientStore.disconnect();
+    const onPageHide = () => connectionManager.disconnectAll();
     window.addEventListener("pagehide", onPageHide);
     return () => window.removeEventListener("pagehide", onPageHide);
   }, []);
 
-  return { state, store: webClientStore };
+  return {
+    managerState,
+    state: managerState.activeState,
+    actions: webClientActions,
+  };
 }

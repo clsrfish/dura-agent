@@ -4,11 +4,12 @@ import { formatRequestDescriptor } from "../api/client";
 import type { HistoryItem, StreamState } from "../api/types";
 import { isString } from "../api/validators";
 import { extractEvent } from "../state/conversation";
-import type { WebClientStore, WebClientViewState } from "../state/WebClientStore";
+import type { InspectorActions } from "../state/actions";
+import type { WebClientViewState } from "../state/WebClientStore";
 
 interface InspectorDrawerProps {
   state: WebClientViewState;
-  store: WebClientStore;
+  actions: InspectorActions;
   open: boolean;
   onClose: () => void;
 }
@@ -31,7 +32,7 @@ function summarizeHistoryItem(item: HistoryItem): { type: string; eventId: strin
   };
 }
 
-export function InspectorDrawer({ state, store, open, onClose }: InspectorDrawerProps) {
+export function InspectorDrawer({ state, actions, open, onClose }: InspectorDrawerProps) {
   const [tab, setTab] = useState<DebugTab>("events");
   const snapshot = state.snapshot;
   const inputAttempt = state.input?.attempt ?? null;
@@ -206,7 +207,7 @@ export function InspectorDrawer({ state, store, open, onClose }: InspectorDrawer
                   id="reconnect"
                   type="button"
                   disabled={!state.canReconnect}
-                  onClick={() => store.reconnectObservation()}
+                  onClick={actions.reconnectObservation}
                   className="flex-1 rounded-md border border-neutral-200 bg-white px-2.5 py-1.5 text-xs font-medium text-neutral-700 hover:bg-neutral-50 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   Reconnect observation
@@ -215,7 +216,7 @@ export function InspectorDrawer({ state, store, open, onClose }: InspectorDrawer
                   id="stop-stream"
                   type="button"
                   disabled={!state.canStopStream}
-                  onClick={() => store.stopObservation()}
+                  onClick={actions.stopObservation}
                   className="flex-1 rounded-md border border-neutral-200 bg-white px-2.5 py-1.5 text-xs font-medium text-neutral-700 hover:bg-neutral-50 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   Stop observation

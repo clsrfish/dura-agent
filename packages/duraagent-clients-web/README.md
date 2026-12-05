@@ -45,6 +45,11 @@ Static assets are emitted to `dist/` and can be served by any static HTTP server
 
 ## Key capabilities
 
+- **Multi-Runtime Connections**: connect simultaneously to multiple independent
+  `dura-agent-service` instances from the top-bar **Connection** popover,
+  switch active Runtimes from either the popover or the sidebar switcher,
+  disconnect individual Runtimes without affecting others, and jump directly to
+  any waiting Session via the cross-Runtime **Needs Attention** queue.
 - **Conversation View**: safe Markdown rendering with syntax highlighting, live
   streaming deltas, collapsible Tool Call rows, inline inquiry and approval
   cards, a slide-over Protocol Inspector, and an IME-safe composer (`Enter` to

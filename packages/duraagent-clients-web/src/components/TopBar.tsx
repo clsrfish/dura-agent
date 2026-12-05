@@ -1,21 +1,37 @@
 import {
   Bell,
   BellOff,
+  Check,
   ChevronDown,
   LogOut,
   PanelLeft,
+  Pencil,
+  Plus,
   RefreshCw,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 import type { StatusState } from "../api/types";
+import {
+  type ConnectionSummary,
+  type CrossRuntimeAttentionItem,
+  formatConnectionHost,
+} from "../state/ConnectionManager";
 import { getSessionTitle, getSubagentMeta, isBackgroundSession } from "../state/sessionTree";
-import type { WebClientStore, WebClientViewState } from "../state/WebClientStore";
+import type { WebClientViewState } from "../state/WebClientStore";
 
 interface TopBarProps {
+  connections: ConnectionSummary[];
+  activeConnectionId: string | null;
+  attentionItems: CrossRuntimeAttentionItem[];
   state: WebClientViewState;
-  store: WebClientStore;
-  onJumpToSession: (sessionId: string) => void;
+  onConnect: (token: string, serviceUrl: string, label?: string) => string | null;
+  onSwitchConnection: (id: string) => void;
+  onRenameConnection: (id: string, label: string) => void;
+  onRefreshConnection: (id?: string) => void;
+  onDisconnectConnection: (id?: string) => void;
+  onJumpToAttention: (connectionId: string, sessionId: string) => void;
+  onToggleNotifications: () => void;
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
 }
@@ -31,45 +47,198 @@ const STATUS_DOT: Record<StatusState, string> = {
   error: "bg-red-500",
 };
 
-function formatHost(url: string): string {
-  try {
-    return new URL(url).host;
-  } catch {
-    return url;
-  }
+interface RuntimeRenameFormProps {
+  initialLabel: string;
+  serviceUrl: string;
+  ariaLabel: string;
+  compact?: boolean;
+  inverted?: boolean;
+  onSave: (label: string) => void;
+  onCancel: () => void;
+}
+
+function RuntimeRenameForm({
+  initialLabel,
+  serviceUrl,
+  ariaLabel,
+  compact = false,
+  inverted = false,
+  onSave,
+  onCancel,
+}: RuntimeRenameFormProps) {
+  const defaultHost = formatConnectionHost(serviceUrl);
+  const [draft, setDraft] = useState(initialLabel === defaultHost ? "" : initialLabel);
+
+  const handleSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    onSave(draft);
+  };
+
+  return (
+    <form onSubmit={handleSubmit} className="flex min-w-0 flex-1 items-center gap-1">
+      <input
+        type="text"
+        autoFocus
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        placeholder={defaultHost}
+        aria-label={ariaLabel}
+        className={`${compact ? "h-6 rounded px-1.5" : "h-7 rounded-md px-2"} min-w-0 flex-1 border border-neutral-300 bg-white text-xs text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-500 focus:outline-none`}
+      />
+      <button
+        type="submit"
+        aria-label="Save runtime name"
+        className={`inline-flex ${compact ? "h-6 w-6 rounded hover:bg-neutral-700" : "h-7 w-7 rounded-md hover:bg-neutral-800"} shrink-0 items-center justify-center bg-neutral-900 text-white`}
+      >
+        <Check className={compact ? "h-3 w-3" : "h-3.5 w-3.5"} />
+      </button>
+      <button
+        type="button"
+        aria-label="Cancel rename"
+        onClick={onCancel}
+        className={`inline-flex ${compact ? "h-6 w-6 rounded" : "h-7 w-7 rounded-md border border-neutral-200"} shrink-0 items-center justify-center ${
+          inverted
+            ? "text-neutral-300 hover:bg-white/15 hover:text-white"
+            : "text-neutral-500 hover:bg-neutral-100 hover:text-neutral-800"
+        }`}
+      >
+        <X className={compact ? "h-3 w-3" : "h-3.5 w-3.5"} />
+      </button>
+    </form>
+  );
+}
+
+interface AddConnectionFormProps {
+  onConnect: (token: string, serviceUrl: string, label?: string) => string | null;
+  onSuccess: () => void;
+  onCancel: () => void;
+}
+
+function AddConnectionForm({ onConnect, onSuccess, onCancel }: AddConnectionFormProps) {
+  const [url, setUrl] = useState("");
+  const [label, setLabel] = useState("");
+  const [token, setToken] = useState("");
+  const [error, setError] = useState("");
+
+  const handleSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    const submittedToken = token;
+    setToken("");
+    const result = onConnect(submittedToken, url, label);
+    if (result) {
+      setError(result);
+      return;
+    }
+    onSuccess();
+  };
+
+  return (
+    <form id="add-connection-form" onSubmit={handleSubmit} className="space-y-2">
+      <div className="flex items-center justify-between">
+        <span className="text-[11px] font-semibold text-neutral-800">Add Runtime connection</span>
+        <button
+          type="button"
+          aria-label="Cancel adding connection"
+          onClick={onCancel}
+          className="inline-flex h-5 w-5 items-center justify-center rounded text-neutral-400 hover:bg-neutral-100 hover:text-neutral-700"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+      <input
+        id="add-service-url"
+        type="url"
+        required
+        value={url}
+        onChange={(e) => setUrl(e.target.value)}
+        placeholder="http://127.0.0.1:8001"
+        aria-label="Runtime Service URL"
+        className="font-mono-code h-8 w-full rounded-md border border-neutral-200 bg-white px-2 text-xs text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-400 focus:outline-none"
+      />
+      <input
+        id="add-connection-label"
+        type="text"
+        value={label}
+        onChange={(e) => setLabel(e.target.value)}
+        placeholder="Name (optional)"
+        aria-label="Runtime name (optional)"
+        className="h-8 w-full rounded-md border border-neutral-200 bg-white px-2 text-xs text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-400 focus:outline-none"
+      />
+      <input
+        id="add-token"
+        type="password"
+        autoComplete="off"
+        value={token}
+        onChange={(e) => setToken(e.target.value)}
+        placeholder="Bearer token (optional for local dev)"
+        aria-label="Runtime Bearer token"
+        className="font-mono-code h-8 w-full rounded-md border border-neutral-200 bg-white px-2 text-xs text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-400 focus:outline-none"
+      />
+      {error && (
+        <p role="alert" className="text-[11px] text-red-600 break-words">
+          {error}
+        </p>
+      )}
+      <button
+        id="add-connection-submit"
+        type="submit"
+        className="inline-flex h-8 w-full items-center justify-center rounded-md bg-neutral-900 px-2.5 text-xs font-medium text-white hover:bg-neutral-800"
+      >
+        Connect Runtime
+      </button>
+    </form>
+  );
 }
 
 export function TopBar({
+  connections,
+  activeConnectionId,
+  attentionItems,
   state,
-  store,
-  onJumpToSession,
+  onConnect,
+  onSwitchConnection,
+  onRenameConnection,
+  onRefreshConnection,
+  onDisconnectConnection,
+  onJumpToAttention,
+  onToggleNotifications,
   sidebarOpen,
   onToggleSidebar,
 }: TopBarProps) {
   const [attentionOpen, setAttentionOpen] = useState(false);
   const [connectionOpen, setConnectionOpen] = useState(false);
+  const [addingConnection, setAddingConnection] = useState(false);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
   const attentionRef = useRef<HTMLDivElement | null>(null);
   const connectionRef = useRef<HTMLDivElement | null>(null);
 
-  const attentionSessions = useMemo(
-    () => state.sessions.filter((item) => item.needs_attention === true),
-    [state.sessions],
-  );
+  const activeConnection =
+    connections.find((item) => item.id === activeConnectionId) ?? null;
+  const hasMultipleConnections = connections.length > 1;
+
+  const closeConnectionPopover = () => {
+    setConnectionOpen(false);
+    setAddingConnection(false);
+    setRenamingId(null);
+  };
 
   useEffect(() => {
     if (!attentionOpen && !connectionOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setAttentionOpen(false);
-        setConnectionOpen(false);
+      if (event.key !== "Escape") return;
+      if (renamingId !== null) {
+        setRenamingId(null);
+        return;
       }
+      setAttentionOpen(false);
+      closeConnectionPopover();
     };
     const onPointerDown = (event: MouseEvent) => {
       if (attentionRef.current && !attentionRef.current.contains(event.target as Node)) {
         setAttentionOpen(false);
       }
       if (connectionRef.current && !connectionRef.current.contains(event.target as Node)) {
-        setConnectionOpen(false);
+        closeConnectionPopover();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -78,19 +247,23 @@ export function TopBar({
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("mousedown", onPointerDown);
     };
-  }, [attentionOpen, connectionOpen]);
+  }, [attentionOpen, connectionOpen, renamingId]);
 
   useEffect(() => {
     if (!state.connected) {
       setAttentionOpen(false);
-      setConnectionOpen(false);
+      closeConnectionPopover();
     }
   }, [state.connected]);
+
+  const handleSaveRename = (id: string, label: string) => {
+    onRenameConnection(id, label);
+    setRenamingId(null);
+  };
 
   return (
     <header className="shrink-0 border-b border-neutral-200/80 bg-white">
       <div className="flex h-12 items-center justify-between gap-2 px-3">
-        {/* Left: Sidebar toggle + Brand */}
         <div className="flex min-w-0 items-center gap-2">
           {state.connected && (
             <button
@@ -113,7 +286,6 @@ export function TopBar({
           </h1>
         </div>
 
-        {/* Right: Connection pill + Attention */}
         <div className="flex shrink-0 items-center gap-1.5">
           {state.connected && (
             <>
@@ -124,27 +296,37 @@ export function TopBar({
                   aria-label="Connection"
                   aria-expanded={connectionOpen}
                   onClick={() => setConnectionOpen((prev) => !prev)}
-                  className="inline-flex h-8 max-w-[160px] items-center gap-1.5 rounded-md border border-neutral-200/80 bg-white px-2 text-xs text-neutral-700 hover:bg-neutral-50"
+                  className="inline-flex h-8 max-w-[190px] items-center gap-1.5 rounded-md border border-neutral-200/80 bg-white px-2 text-xs text-neutral-700 hover:bg-neutral-50"
                 >
                   <span
                     className={`h-2 w-2 shrink-0 rounded-full ${STATUS_DOT[state.statusState]}`}
                     aria-hidden="true"
                   />
                   <span className="hidden md:inline truncate font-mono-code text-[11px]">
-                    {formatHost(state.serviceUrl)}
+                    {activeConnection?.label || formatConnectionHost(state.serviceUrl)}
                   </span>
+                  {hasMultipleConnections && (
+                    <span
+                      id="connection-count"
+                      className="inline-flex min-w-[1.1rem] items-center justify-center rounded-full bg-neutral-100 px-1 py-0.5 text-[10px] font-semibold text-neutral-600"
+                    >
+                      {connections.length}
+                    </span>
+                  )}
                   <ChevronDown className="h-3 w-3 shrink-0 text-neutral-400" />
                 </button>
 
                 {connectionOpen && (
                   <section
                     aria-label="Connection"
-                    className="fixed right-3 top-14 z-50 w-72 rounded-xl border border-neutral-200 bg-white p-3 shadow-lg sm:absolute sm:right-0 sm:top-full sm:mt-1.5"
+                    className="fixed right-3 top-14 z-50 w-[min(20rem,calc(100vw-1.5rem))] rounded-xl border border-neutral-200 bg-white p-3 shadow-lg sm:absolute sm:right-0 sm:top-full sm:mt-1.5"
                   >
-                    <div className="space-y-2">
+                    <div className="space-y-2.5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-semibold text-neutral-900">
-                          Service connection
+                          {hasMultipleConnections
+                            ? `Connections (${connections.length})`
+                            : "Service connection"}
                         </span>
                         <span className="inline-flex items-center gap-1.5 text-[11px] text-neutral-500">
                           <span
@@ -153,6 +335,127 @@ export function TopBar({
                           {state.statusState}
                         </span>
                       </div>
+
+                      {hasMultipleConnections && (
+                        <ul
+                          aria-label="Connected Runtimes"
+                          className="max-h-44 space-y-1 overflow-y-auto border-b border-neutral-100 pb-2"
+                        >
+                          {connections.map((conn) => (
+                            <li
+                              key={conn.id}
+                              data-connection-item={conn.id}
+                              className={`flex items-center gap-1 rounded-lg border px-1.5 py-1 transition-colors ${
+                                conn.active
+                                  ? "border-neutral-900 bg-neutral-900 text-white"
+                                  : "border-neutral-200/80 bg-neutral-50/70 text-neutral-800 hover:bg-neutral-100"
+                              }`}
+                            >
+                              {renamingId === conn.id ? (
+                                <RuntimeRenameForm
+                                  initialLabel={conn.label}
+                                  serviceUrl={conn.serviceUrl}
+                                  ariaLabel={`Name for ${conn.label}`}
+                                  compact
+                                  inverted={conn.active}
+                                  onSave={(label) => handleSaveRename(conn.id, label)}
+                                  onCancel={() => setRenamingId(null)}
+                                />
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    data-switch-connection={conn.id}
+                                    aria-current={conn.active ? "true" : undefined}
+                                    onClick={() => {
+                                      onSwitchConnection(conn.id);
+                                      closeConnectionPopover();
+                                    }}
+                                    className="flex min-w-0 flex-1 items-center gap-2 px-1 py-0.5 text-left"
+                                  >
+                                    <span
+                                      className={`h-2 w-2 shrink-0 rounded-full ${STATUS_DOT[conn.statusState]}`}
+                                      aria-hidden="true"
+                                    />
+                                    <span className="min-w-0 flex-1">
+                                      <span className="block truncate text-xs font-medium">
+                                        {conn.label}
+                                      </span>
+                                      <span
+                                        className={`font-mono-code block truncate text-[10px] ${
+                                          conn.active ? "text-neutral-300" : "text-neutral-500"
+                                        }`}
+                                      >
+                                        {formatConnectionHost(conn.serviceUrl)} · {conn.sessionCount}
+                                      </span>
+                                    </span>
+                                    {conn.active && (
+                                      <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                                    )}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    data-rename-connection={conn.id}
+                                    aria-label={`Rename ${conn.label}`}
+                                    title={`Rename ${conn.label}`}
+                                    onClick={() => setRenamingId(conn.id)}
+                                    className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded transition-colors ${
+                                      conn.active
+                                        ? "text-neutral-300 hover:bg-white/15 hover:text-white"
+                                        : "text-neutral-400 hover:bg-neutral-200 hover:text-neutral-800"
+                                    }`}
+                                  >
+                                    <Pencil className="h-3 w-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    data-disconnect-connection={conn.id}
+                                    aria-label={`Disconnect ${conn.label}`}
+                                    title={`Disconnect ${conn.label}`}
+                                    onClick={() => onDisconnectConnection(conn.id)}
+                                    className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded transition-colors ${
+                                      conn.active
+                                        ? "text-neutral-300 hover:bg-white/15 hover:text-white"
+                                        : "text-neutral-400 hover:bg-neutral-200 hover:text-red-600"
+                                    }`}
+                                  >
+                                    <LogOut className="h-3 w-3" />
+                                  </button>
+                                </>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+
+                      {!hasMultipleConnections && activeConnection && (
+                        renamingId === activeConnection.id ? (
+                          <RuntimeRenameForm
+                            initialLabel={activeConnection.label}
+                            serviceUrl={activeConnection.serviceUrl}
+                            ariaLabel="Runtime name"
+                            onSave={(label) => handleSaveRename(activeConnection.id, label)}
+                            onCancel={() => setRenamingId(null)}
+                          />
+                        ) : (
+                          <div className="flex items-center justify-between gap-1.5 rounded-md border border-neutral-200/70 bg-neutral-50 px-2 py-1.5">
+                            <span className="truncate text-xs font-medium text-neutral-800">
+                              {activeConnection.label}
+                            </span>
+                            <button
+                              type="button"
+                              data-rename-connection={activeConnection.id}
+                              aria-label={`Rename ${activeConnection.label}`}
+                              title="Name this Runtime"
+                              onClick={() => setRenamingId(activeConnection.id)}
+                              className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-neutral-400 hover:bg-neutral-200/80 hover:text-neutral-800"
+                            >
+                              <Pencil className="h-3 w-3" />
+                            </button>
+                          </div>
+                        )
+                      )}
+
                       <p className="font-mono-code truncate rounded-md bg-neutral-50 px-2 py-1.5 text-[11px] text-neutral-700 border border-neutral-200/70">
                         {state.serviceUrl}
                       </p>
@@ -167,8 +470,8 @@ export function TopBar({
                           title="Refresh sessions"
                           disabled={!state.connected}
                           onClick={() => {
-                            setConnectionOpen(false);
-                            store.refresh();
+                            closeConnectionPopover();
+                            onRefreshConnection();
                           }}
                           className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-md border border-neutral-200 bg-white px-2.5 text-xs font-medium text-neutral-700 hover:bg-neutral-50 hover:text-neutral-900 disabled:cursor-not-allowed disabled:opacity-40"
                         >
@@ -179,14 +482,34 @@ export function TopBar({
                           id="disconnect"
                           type="button"
                           onClick={() => {
-                            setConnectionOpen(false);
-                            store.disconnect();
+                            closeConnectionPopover();
+                            onDisconnectConnection();
                           }}
                           className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-md border border-neutral-200 bg-white px-2.5 text-xs font-medium text-neutral-700 hover:bg-neutral-50 hover:text-red-600"
                         >
                           <LogOut className="h-3.5 w-3.5" />
                           Disconnect
                         </button>
+                      </div>
+
+                      <div className="border-t border-neutral-100 pt-2">
+                        {!addingConnection ? (
+                          <button
+                            id="add-connection-toggle"
+                            type="button"
+                            onClick={() => setAddingConnection(true)}
+                            className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-dashed border-neutral-300 bg-neutral-50/70 px-2.5 text-xs font-medium text-neutral-700 hover:border-neutral-400 hover:bg-neutral-100 hover:text-neutral-900"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                            Add connection
+                          </button>
+                        ) : (
+                          <AddConnectionForm
+                            onConnect={onConnect}
+                            onSuccess={closeConnectionPopover}
+                            onCancel={() => setAddingConnection(false)}
+                          />
+                        )}
                       </div>
                     </div>
                   </section>
@@ -201,7 +524,7 @@ export function TopBar({
                   aria-expanded={attentionOpen}
                   onClick={() => setAttentionOpen((prev) => !prev)}
                   className={`inline-flex h-8 items-center gap-1.5 rounded-md border px-2 text-xs font-medium transition-colors ${
-                    attentionSessions.length > 0
+                    attentionItems.length > 0
                       ? "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100/80"
                       : "border-neutral-200/80 bg-white text-neutral-600 hover:bg-neutral-50 hover:text-neutral-900"
                   }`}
@@ -210,12 +533,12 @@ export function TopBar({
                   <span
                     id="attention-count"
                     className={`inline-flex min-w-[1.15rem] items-center justify-center rounded-full px-1 py-0.5 text-[10px] font-semibold ${
-                      attentionSessions.length > 0
+                      attentionItems.length > 0
                         ? "bg-amber-600 text-white"
                         : "bg-neutral-100 text-neutral-500"
                     }`}
                   >
-                    {attentionSessions.length}
+                    {attentionItems.length}
                   </span>
                 </button>
 
@@ -227,7 +550,7 @@ export function TopBar({
                   >
                     <div className="mb-2 flex items-center justify-between gap-2 border-b border-neutral-100 pb-2">
                       <h2 className="text-xs font-semibold text-neutral-900">
-                        Needs Attention ({attentionSessions.length})
+                        Needs Attention ({attentionItems.length})
                       </h2>
                       <button
                         type="button"
@@ -263,7 +586,7 @@ export function TopBar({
                           state.notificationPermission === "unsupported" ||
                           state.notificationPermission === "denied"
                         }
-                        onClick={() => void store.toggleNotifications()}
+                        onClick={onToggleNotifications}
                         className={`shrink-0 rounded-md border px-2 py-0.5 text-[10px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                           state.notificationsEnabled
                             ? "border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
@@ -274,24 +597,24 @@ export function TopBar({
                       </button>
                     </div>
 
-                    {attentionSessions.length === 0 ? (
+                    {attentionItems.length === 0 ? (
                       <p className="py-3 text-center text-xs text-neutral-500">
                         All clear — no sessions currently need attention.
                       </p>
                     ) : (
                       <ul className="max-h-72 space-y-1.5 overflow-y-auto">
-                        {attentionSessions.map((item) => {
+                        {attentionItems.map(({ connectionId, connectionLabel, session: item }) => {
                           const title = getSessionTitle(item.metadata);
                           const subagent = getSubagentMeta(item.metadata);
                           const isBg = isBackgroundSession(item);
                           const waitingCount = item.waiting_call_count ?? 0;
                           return (
-                            <li key={item.session_id}>
+                            <li key={`${connectionId}:${item.session_id}`}>
                               <button
                                 type="button"
                                 onClick={() => {
                                   setAttentionOpen(false);
-                                  onJumpToSession(item.session_id);
+                                  onJumpToAttention(connectionId, item.session_id);
                                 }}
                                 className="flex w-full flex-col gap-1 rounded-lg border border-amber-200/80 bg-amber-50/40 px-2.5 py-2 text-left transition-colors hover:bg-amber-50"
                               >
@@ -309,6 +632,11 @@ export function TopBar({
                                   </span>
                                 )}
                                 <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-neutral-600">
+                                  {hasMultipleConnections && (
+                                    <span className="font-mono-code rounded bg-neutral-100 px-1.5 py-0.5 border border-neutral-200 text-neutral-700">
+                                      {connectionLabel}
+                                    </span>
+                                  )}
                                   <span className="rounded bg-white px-1.5 py-0.5 border border-neutral-200">
                                     {isBg ? "background" : "foreground"}
                                   </span>

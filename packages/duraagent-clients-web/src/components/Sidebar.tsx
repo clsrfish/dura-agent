@@ -10,7 +10,8 @@ import {
 } from "lucide-react";
 import { type FormEvent, useMemo, useState } from "react";
 import { formatModelSelector } from "../api/modelFormat";
-import type { ModelResource, SessionExecutionState, SessionSummary } from "../api/types";
+import type { ModelResource, SessionExecutionState, SessionSummary, StatusState } from "../api/types";
+import type { ConnectionSummary } from "../state/ConnectionManager";
 import {
   getSessionTitle,
   getSubagentMeta,
@@ -21,6 +22,8 @@ import type { WebClientViewState } from "../state/WebClientStore";
 
 interface SidebarProps {
   state: WebClientViewState;
+  connections: ConnectionSummary[];
+  onSwitchConnection: (id: string) => void;
   open: boolean;
   onNewSession: () => void;
   onSelectSession: (sessionId: string) => void;
@@ -32,6 +35,17 @@ interface SidebarProps {
   onUnarchiveSession: (sessionId: string) => Promise<boolean>;
   onCloseMobile: () => void;
 }
+
+const RUNTIME_DOT: Record<StatusState, string> = {
+  disconnected: "bg-neutral-400",
+  loading: "bg-amber-500 animate-pulse",
+  ready: "bg-emerald-500",
+  empty: "bg-neutral-400",
+  unauthorized: "bg-red-500",
+  unavailable: "bg-red-500",
+  "invalid-response": "bg-red-500",
+  error: "bg-red-500",
+};
 
 const EXEC_STATE_STYLE: Record<SessionExecutionState, string> = {
   running: "bg-emerald-50 text-emerald-700",
@@ -262,6 +276,8 @@ function SidebarSessionRow({
 
 export function Sidebar({
   state,
+  connections,
+  onSwitchConnection,
   open,
   onNewSession,
   onSelectSession,
@@ -311,6 +327,48 @@ export function Sidebar({
         </div>
 
         <div className="flex-1 space-y-3 overflow-y-auto p-3">
+          {connections.length > 1 && (
+            <div
+              id="sidebar-runtime-switcher"
+              role="tablist"
+              aria-label="Connected Runtimes"
+              className="flex flex-wrap gap-1 border-b border-neutral-200/80 pb-2.5"
+            >
+              {connections.map((conn) => (
+                <button
+                  key={conn.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={conn.active}
+                  data-sidebar-runtime={conn.id}
+                  onClick={() => onSwitchConnection(conn.id)}
+                  className={`inline-flex max-w-full items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
+                    conn.active
+                      ? "border-neutral-900 bg-neutral-900 text-white"
+                      : "border-neutral-200 bg-white text-neutral-700 hover:bg-neutral-100"
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${RUNTIME_DOT[conn.statusState]}`}
+                    aria-hidden="true"
+                  />
+                  <span className="truncate">{conn.label}</span>
+                  {conn.attentionCount > 0 && (
+                    <span
+                      className={`inline-flex min-w-[1rem] items-center justify-center rounded-full px-1 text-[9px] font-semibold ${
+                        conn.active
+                          ? "bg-amber-400 text-neutral-950"
+                          : "bg-amber-100 text-amber-900"
+                      }`}
+                    >
+                      {conn.attentionCount}
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
+
           {state.connected && (
             <div className="space-y-2">
               <button

@@ -37,9 +37,11 @@ import {
   isBackgroundSession,
   isSessionArchived,
 } from "../state/sessionTree";
-import type { WebClientStore, WebClientViewState } from "../state/WebClientStore";
+import type { WorkspaceActions } from "../state/actions";
+import type { WebClientViewState } from "../state/WebClientStore";
 import { AgentView } from "./AgentView";
 import { ComposerAttachmentChips, MessageAttachments } from "./AttachmentList";
+import { ConnectScreen } from "./ConnectScreen";
 import { InquiryPanel } from "./InquiryPanel";
 import { MarkdownContent } from "./MarkdownContent";
 import { ModelPicker } from "./ModelPicker";
@@ -48,7 +50,7 @@ import { ToolCallRow } from "./ToolCallRow";
 
 interface WorkspaceProps {
   state: WebClientViewState;
-  store: WebClientStore;
+  actions: WorkspaceActions;
   agentViewOpen: boolean;
   onToggleAgentView: () => void;
   inspectorOpen: boolean;
@@ -59,7 +61,7 @@ interface WorkspaceProps {
 
 export function Workspace({
   state,
-  store,
+  actions,
   agentViewOpen,
   onToggleAgentView,
   inspectorOpen,
@@ -70,8 +72,6 @@ export function Workspace({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [serviceUrlDraft, setServiceUrlDraft] = useState(state.serviceUrl);
-  const [tokenDraft, setTokenDraft] = useState("");
   const [attachmentError, setAttachmentError] = useState("");
   const [expandedReasoning, setExpandedReasoning] = useState<Record<string, boolean>>({});
 
@@ -117,13 +117,6 @@ export function Workspace({
       composerRef.current?.focus();
     }
   }, [isNewSessionPage]);
-
-  const handleConnect = (event: FormEvent) => {
-    event.preventDefault();
-    const submitted = tokenDraft;
-    setTokenDraft("");
-    store.connect(submitted, serviceUrlDraft);
-  };
 
   const conversationItems = useMemo(
     () => buildConversationItems(state.history, state.snapshot),
@@ -217,9 +210,9 @@ export function Workspace({
       const { added, error } = await readFilesAsAttachments(files, draftAttachments);
       if (added.length > 0) {
         if (isNewSessionPage) {
-          store.addCreationAttachments(added);
+          actions.addCreationAttachments(added);
         } else {
-          store.addInputAttachments(added);
+          actions.addInputAttachments(added);
         }
       }
       if (error) {
@@ -236,9 +229,9 @@ export function Workspace({
     event.preventDefault();
     setAttachmentError("");
     if (isNewSessionPage) {
-      store.submitCreationWithPrompt();
+      actions.submitCreationWithPrompt();
     } else {
-      store.submitNewInput("send");
+      actions.submitInput("send");
     }
   };
 
@@ -261,96 +254,26 @@ export function Workspace({
           (creation.prompt.trim().length > 0 || creation.attachments.length > 0)
         ) {
           setAttachmentError("");
-          store.submitCreationWithPrompt();
+          actions.submitCreationWithPrompt();
         }
       } else if (
         !inputLocked &&
         ((input?.draft ?? "").trim().length > 0 || (input?.attachments.length ?? 0) > 0)
       ) {
         setAttachmentError("");
-        store.submitNewInput("send");
+        actions.submitInput("send");
       }
     }
   };
 
   if (!state.connected) {
-    const isError =
-      state.statusState === "unauthorized" ||
-      state.statusState === "unavailable" ||
-      state.statusState === "invalid-response" ||
-      state.statusState === "error";
-
     return (
-      <section
-        id="content"
-        aria-label="Connect to DuraAgent"
-        className="flex min-w-0 flex-1 items-center justify-center overflow-y-auto bg-[#fafaf9] p-6"
-      >
-        <div className="w-full max-w-sm rounded-2xl border border-neutral-200/80 bg-white p-6 shadow-xs">
-          <div className="mb-5 space-y-1">
-            <h2 className="text-base font-semibold tracking-tight text-neutral-900">
-              Connect to DuraAgent
-            </h2>
-            <p className="text-xs leading-relaxed text-neutral-500">
-              Enter your DuraAgent Service URL to browse and continue Sessions. Leave token blank
-              for local unauthenticated services.
-            </p>
-          </div>
-
-          <form id="connect-form" onSubmit={handleConnect} className="space-y-3.5">
-            <div className="space-y-1">
-              <label htmlFor="service-url" className="block text-xs font-medium text-neutral-700">
-                Service URL
-              </label>
-              <input
-                id="service-url"
-                type="url"
-                autoComplete="off"
-                required
-                spellCheck={false}
-                value={serviceUrlDraft}
-                onChange={(e) => setServiceUrlDraft(e.target.value)}
-                placeholder="http://127.0.0.1:8765"
-                className="h-9 w-full rounded-lg border border-neutral-200 bg-neutral-50 px-3 text-xs text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-400 focus:bg-white focus:outline-none"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <label htmlFor="token" className="block text-xs font-medium text-neutral-700">
-                Service token
-              </label>
-              <input
-                id="token"
-                type="password"
-                autoComplete="off"
-                spellCheck={false}
-                value={tokenDraft}
-                onChange={(e) => setTokenDraft(e.target.value)}
-                placeholder="Optional for local service"
-                className="h-9 w-full rounded-lg border border-neutral-200 bg-neutral-50 px-3 text-xs text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-400 focus:bg-white focus:outline-none"
-              />
-            </div>
-
-            {isError && state.statusMessage && (
-              <p className="rounded-lg border border-red-200 bg-red-50/70 px-3 py-2 text-xs leading-relaxed text-red-800 break-words">
-                {state.statusMessage}
-              </p>
-            )}
-
-            <button
-              id="connect"
-              type="submit"
-              className="h-9 w-full rounded-lg bg-neutral-900 px-3 text-xs font-medium text-white hover:bg-neutral-800"
-            >
-              Connect
-            </button>
-          </form>
-
-          <p className="mt-4 text-[11px] leading-relaxed text-neutral-400">
-            Token stays in page memory only. Reloading clears token, drafts and retry details.
-          </p>
-        </div>
-      </section>
+      <ConnectScreen
+        initialServiceUrl={state.serviceUrl}
+        statusState={state.statusState}
+        statusMessage={state.statusMessage}
+        onConnect={actions.connect}
+      />
     );
   }
 
@@ -383,7 +306,7 @@ export function Workspace({
                         <button
                           id="restore-active-session"
                           type="button"
-                          onClick={() => void store.unarchiveSession(state.sessionId!)}
+                          onClick={() => actions.unarchiveSession(state.sessionId!)}
                           className="shrink-0 rounded-md border border-neutral-300 bg-white px-2 py-0.5 text-[11px] font-medium text-neutral-700 hover:bg-neutral-50 hover:text-neutral-900"
                         >
                           Restore
@@ -424,7 +347,7 @@ export function Workspace({
                   id="fork-session"
                   type="button"
                   disabled={forkBusy}
-                  onClick={() => void store.forkSession(state.sessionId!)}
+                  onClick={() => actions.forkSession(state.sessionId!)}
                   aria-label="Fork session"
                   title="Fork this session from the latest checkpoint"
                   className="inline-flex h-7 items-center gap-1.5 rounded-md border border-neutral-200/80 bg-white px-2 text-xs font-medium text-neutral-600 transition-colors hover:bg-neutral-50 hover:text-neutral-900 disabled:opacity-40"
@@ -498,7 +421,7 @@ export function Workspace({
           >
         {isNewSessionPage ? (
           <div className="mx-auto flex w-full max-w-2xl flex-1 flex-col justify-end pb-4">
-            <InquiryPanel state={state} store={store} onInspectSession={onSelectSession} />
+            <InquiryPanel state={state} actions={actions.inquiry} onInspectSession={onSelectSession} />
           </div>
         ) : (
           <div className="mx-auto max-w-3xl space-y-5">
@@ -669,7 +592,7 @@ export function Workspace({
                               disabled={forkBusy}
                               data-fork-from-sequence={item.historyIndex}
                               onClick={() =>
-                                void store.forkSession(state.sessionId!, {
+                                actions.forkSession(state.sessionId!, {
                                   upToSequence: item.historyIndex,
                                 })
                               }
@@ -714,7 +637,7 @@ export function Workspace({
                           <button
                             type="button"
                             disabled={inputLocked}
-                            onClick={() => store.submitNewInput("resume")}
+                            onClick={() => actions.submitInput("resume")}
                             className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-50 disabled:opacity-40"
                           >
                             <Play className="h-3 w-3" />
@@ -856,7 +779,7 @@ export function Workspace({
           </div>
 
           {/* Inline Inquiry & Tool-Approval Cards (mounted outside #resource to retain focus on refresh) */}
-          <InquiryPanel state={state} store={store} onInspectSession={onSelectSession} />
+          <InquiryPanel state={state} actions={actions.inquiry} onInspectSession={onSelectSession} />
           </div>
         )}
       </div>
@@ -898,9 +821,9 @@ export function Workspace({
                 onRemove={(id) => {
                   setAttachmentError("");
                   if (isNewSessionPage) {
-                    store.removeCreationAttachment(id);
+                    actions.removeCreationAttachment(id);
                   } else {
-                    store.removeInputAttachment(id);
+                    actions.removeInputAttachment(id);
                   }
                 }}
               />
@@ -942,9 +865,9 @@ export function Workspace({
                   value={isNewSessionPage ? (creation?.prompt ?? "") : (input?.draft ?? "")}
                   onChange={(e) => {
                     if (isNewSessionPage) {
-                      store.setCreationField("prompt", e.target.value);
+                      actions.setCreationPrompt(e.target.value);
                     } else {
-                      store.setInputDraft(e.target.value);
+                      actions.setInputDraft(e.target.value);
                     }
                   }}
                   onKeyDown={handleComposerKeyDown}
@@ -973,9 +896,9 @@ export function Workspace({
                         creation && creation.models.length === 0 ? creation.modelMessage : ""
                       }
                       disabled={createLocked || !creation || creation.models.length === 0}
-                      onSelectModel={(modelName) => store.setCreationModel(modelName)}
-                      onSelectReasoning={(effort) => store.setCreationReasoning(effort)}
-                      onSelectContextWindow={(tokens) => store.setCreationContextWindow(tokens)}
+                      onSelectModel={actions.setCreationModel}
+                      onSelectReasoning={actions.setCreationReasoning}
+                      onSelectContextWindow={actions.setCreationContextWindow}
                     />
                   ) : (
                     state.snapshot !== null &&
@@ -990,15 +913,15 @@ export function Workspace({
                         }
                         disabled={state.configUpdating || modelResources.length === 0}
                         onSelectModel={(modelName) =>
-                          void store.updateSessionConfig(state.sessionId!, { model: modelName })
+                          actions.updateSessionConfig(state.sessionId!, { model: modelName })
                         }
                         onSelectReasoning={(effort) =>
-                          void store.updateSessionConfig(state.sessionId!, {
+                          actions.updateSessionConfig(state.sessionId!, {
                             reasoning_effort: effort,
                           })
                         }
                         onSelectContextWindow={(tokens) =>
-                          void store.updateSessionConfig(state.sessionId!, {
+                          actions.updateSessionConfig(state.sessionId!, {
                             context_window_tokens: tokens,
                           })
                         }
@@ -1036,7 +959,7 @@ export function Workspace({
                       type="button"
                       aria-label="Stop running turn"
                       disabled={state.cancelling}
-                      onClick={() => store.cancelActiveSession()}
+                      onClick={actions.cancelActiveSession}
                       className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-2.5 text-xs font-medium text-red-700 hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       <Square className="h-3 w-3 fill-current" />
@@ -1048,7 +971,7 @@ export function Workspace({
                       id="resume"
                       type="button"
                       disabled={inputLocked}
-                      onClick={() => store.submitNewInput("resume")}
+                      onClick={() => actions.submitInput("resume")}
                       className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-neutral-200 bg-white px-2.5 text-xs font-medium text-neutral-600 hover:bg-neutral-50 hover:text-neutral-900 disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       <Play className="h-3 w-3" />
@@ -1097,7 +1020,7 @@ export function Workspace({
                 <button
                   id="retry-create"
                   type="button"
-                  onClick={() => store.retryWrite("create")}
+                  onClick={() => actions.retryWrite("create")}
                   className="rounded-lg bg-neutral-900 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-neutral-800"
                 >
                   Retry original creation
@@ -1105,7 +1028,7 @@ export function Workspace({
                 <button
                   id="edit-create"
                   type="button"
-                  onClick={() => store.editWrite("create")}
+                  onClick={() => actions.editWrite("create")}
                   className="rounded-lg border border-neutral-200 bg-white px-2.5 py-1.5 text-xs font-medium text-neutral-700 hover:bg-neutral-50"
                 >
                   Edit creation
@@ -1129,7 +1052,7 @@ export function Workspace({
                   <button
                     id="retry-input"
                     type="button"
-                    onClick={() => store.retryWrite("input")}
+                    onClick={() => actions.retryWrite("input")}
                     className="rounded-md bg-neutral-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-neutral-800"
                   >
                     Retry original input
@@ -1137,7 +1060,7 @@ export function Workspace({
                   <button
                     id="edit-input"
                     type="button"
-                    onClick={() => store.editWrite("input")}
+                    onClick={() => actions.editWrite("input")}
                     className="rounded-md border border-neutral-200 bg-white px-2.5 py-1 text-xs font-medium text-neutral-700 hover:bg-neutral-50"
                   >
                     Edit as new input

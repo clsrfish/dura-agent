@@ -2,17 +2,14 @@ import { Check, GitBranch, MessageSquareMore, ShieldAlert, X } from "lucide-reac
 import type { FormEvent } from "react";
 import { formatRequestDescriptor } from "../api/client";
 import type { InquiryEntry } from "../api/types";
-import type {
-  BubbledInquiryItem,
-  WebClientStore,
-  WebClientViewState,
-} from "../state/WebClientStore";
+import type { InquiryActions } from "../state/actions";
+import type { BubbledInquiryItem, WebClientViewState } from "../state/WebClientStore";
 
 interface InquiryCardProps {
   entry: InquiryEntry;
   available: boolean;
   active: boolean;
-  store: WebClientStore;
+  actions: InquiryActions;
   bubbled?: Pick<BubbledInquiryItem, "sessionId" | "sessionTitle" | "subagentName">;
   onInspectSession?: (sessionId: string) => void;
 }
@@ -21,7 +18,7 @@ function InquiryCard({
   entry,
   available,
   active,
-  store,
+  actions,
   bubbled,
   onInspectSession,
 }: InquiryCardProps) {
@@ -43,7 +40,7 @@ function InquiryCard({
 
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
-    store.submitInquiryAnswer(callId, targetSessionId);
+    actions.submitAnswer(callId, targetSessionId);
   };
 
   return (
@@ -122,7 +119,7 @@ function InquiryCard({
           <button
             type="button"
             disabled={!active}
-            onClick={() => store.submitInquiryBoolean(callId, true, targetSessionId)}
+            onClick={() => actions.submitBoolean(callId, true, targetSessionId)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <Check className="h-3.5 w-3.5" />
@@ -131,7 +128,7 @@ function InquiryCard({
           <button
             type="button"
             disabled={!active}
-            onClick={() => store.submitInquiryBoolean(callId, false, targetSessionId)}
+            onClick={() => actions.submitBoolean(callId, false, targetSessionId)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <X className="h-3.5 w-3.5" />
@@ -152,7 +149,7 @@ function InquiryCard({
               aria-label="Answer mode"
               value={entry.mode}
               onChange={(e) =>
-                store.setInquiryMode(callId, e.target.value as "text" | "json", targetSessionId)
+                actions.setMode(callId, e.target.value as "text" | "json", targetSessionId)
               }
               className="h-7 rounded-md border border-neutral-200 bg-neutral-50 px-2 text-xs text-neutral-900 focus:border-neutral-400 focus:bg-white focus:outline-none"
             >
@@ -163,14 +160,14 @@ function InquiryCard({
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              onClick={() => store.setInquiryBoolean(callId, true, targetSessionId)}
+              onClick={() => actions.setBoolean(callId, true, targetSessionId)}
               className="rounded-md border border-neutral-200 bg-white px-2 py-1 text-[11px] font-medium text-neutral-700 hover:bg-neutral-50"
             >
               Use boolean true
             </button>
             <button
               type="button"
-              onClick={() => store.setInquiryBoolean(callId, false, targetSessionId)}
+              onClick={() => actions.setBoolean(callId, false, targetSessionId)}
               className="rounded-md border border-neutral-200 bg-white px-2 py-1 text-[11px] font-medium text-neutral-700 hover:bg-neutral-50"
             >
               Use boolean false
@@ -184,7 +181,7 @@ function InquiryCard({
             aria-label="Answer"
             rows={2}
             value={entry.draft}
-            onChange={(e) => store.setInquiryDraft(callId, e.target.value, targetSessionId)}
+            onChange={(e) => actions.setDraft(callId, e.target.value, targetSessionId)}
             placeholder="Type an answer…"
             className="w-full rounded-lg border border-neutral-200 bg-neutral-50 px-2.5 py-1.5 text-xs text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-400 focus:bg-white focus:outline-none"
           />
@@ -223,7 +220,7 @@ function InquiryCard({
         <button
           type="button"
           hidden={!showRetry}
-          onClick={() => store.retryInquiryAnswer(callId, targetSessionId)}
+          onClick={() => actions.retryAnswer(callId, targetSessionId)}
           className="rounded-md bg-neutral-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-neutral-800"
         >
           Retry original answer
@@ -231,7 +228,7 @@ function InquiryCard({
         <button
           type="button"
           hidden={!showEdit}
-          onClick={() => store.editInquiryAnswer(callId, targetSessionId)}
+          onClick={() => actions.editAnswer(callId, targetSessionId)}
           className="rounded-md border border-neutral-200 bg-white px-2.5 py-1 text-xs font-medium text-neutral-700 hover:bg-neutral-50"
         >
           Edit rejected answer
@@ -252,11 +249,11 @@ function InquiryCard({
 
 interface InquiryPanelProps {
   state: WebClientViewState;
-  store: WebClientStore;
+  actions: InquiryActions;
   onInspectSession?: (sessionId: string) => void;
 }
 
-export function InquiryPanel({ state, store, onInspectSession }: InquiryPanelProps) {
+export function InquiryPanel({ state, actions, onInspectSession }: InquiryPanelProps) {
   const group = state.inquiryGroup;
   const entries = group ? Array.from(group.entries.values()) : [];
   const bubbled = state.bubbledInquiries;
@@ -284,7 +281,7 @@ export function InquiryPanel({ state, store, onInspectSession }: InquiryPanelPro
             entry={item.entry}
             available={item.available}
             active={state.connected}
-            store={store}
+            actions={actions}
             bubbled={{
               sessionId: item.sessionId,
               sessionTitle: item.sessionTitle,
@@ -305,7 +302,7 @@ export function InquiryPanel({ state, store, onInspectSession }: InquiryPanelPro
               entry={entry}
               available={available}
               active={state.inquiryActive}
-              store={store}
+              actions={actions}
             />
           );
         })}
