@@ -358,6 +358,7 @@ class ExtensionResource(TypedDict):
     defaults: dict[str, Json]
     config: dict[str, Json]
     reload_policy: ExtensionReloadPolicy
+    pending_restart: NotRequired[bool]
     capabilities: NotRequired[ExtensionCapabilities]
 
 

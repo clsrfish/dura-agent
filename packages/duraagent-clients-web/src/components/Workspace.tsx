@@ -843,6 +843,24 @@ export function Workspace({
                     );
                   }
 
+                  if (item.kind === "binding_updated") {
+                    return (
+                      <div
+                        key={item.id}
+                        data-binding-updated="true"
+                        className="flex flex-wrap items-center gap-2 rounded-lg border border-neutral-200/80 bg-neutral-50 px-3 py-1.5 text-xs text-neutral-600"
+                      >
+                        <Wrench className="h-3.5 w-3.5 shrink-0 text-neutral-400" />
+                        <span className="font-medium text-neutral-700">Binding updated</span>
+                        <span className="font-mono-code break-all text-[11px] text-neutral-500">
+                          {item.extensionIds.length > 0
+                            ? item.extensionIds.join(", ")
+                            : "Cleared extension overrides"}
+                        </span>
+                      </div>
+                    );
+                  }
+
                   if (item.kind === "external") {
                     return (
                       <div

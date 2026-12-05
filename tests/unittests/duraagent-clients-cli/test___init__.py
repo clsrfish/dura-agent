@@ -696,3 +696,144 @@ async def test_non_protocol_commands_cannot_trigger_execution(resource, action, 
         await cli.execute(argparse.Namespace(resource=resource, action=action), connection)
     assert connection.mock_calls == []
     assert capsys.readouterr().out == ""
+
+
+async def test_extension_list_and_update_commands(capsys):
+    connection = Mock(spec_set=Connection)
+    connection.list_extensions.return_value = [
+        {
+            "id": "policy",
+            "version": "1",
+            "status": "active",
+            "enabled": True,
+            "config_schema": {},
+            "defaults": {},
+            "config": {"mode": "strict"},
+            "reload_policy": "restart_required",
+            "pending_restart": True,
+        },
+        {
+            "id": "ghost",
+            "version": None,
+            "status": "missing",
+            "enabled": True,
+            "warning": "Extension not installed",
+            "config_schema": {},
+            "defaults": {},
+            "config": {},
+            "reload_policy": "restart_required",
+            "pending_restart": False,
+        },
+    ]
+    assert await cli.execute(cli.parser().parse_args(["extension", "list"]), connection) == 0
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert lines[0] == "policy status=active enabled=yes version=1 pending_restart=yes"
+    assert lines[1] == 'ghost status=missing enabled=yes warning="Extension not installed"'
+
+    connection.update_extension.return_value = {
+        "extension": {
+            "id": "policy",
+            "version": "1",
+            "status": "disabled",
+            "enabled": False,
+            "config_schema": {},
+            "defaults": {},
+            "config": {"mode": "relaxed"},
+            "reload_policy": "restart_required",
+            "pending_restart": True,
+        },
+        "removed": False,
+        "restart_required": True,
+    }
+    assert (
+        await cli.execute(
+            cli.parser().parse_args(
+                ["extension", "update", "policy", "--disable", "--config", '{"mode":"relaxed"}']
+            ),
+            connection,
+        )
+        == 0
+    )
+    assert (
+        capsys.readouterr().out.strip() == "policy status=disabled enabled=no restart_required=yes"
+    )
+    connection.update_extension.assert_awaited_once_with(
+        extension_id="policy",
+        enabled=False,
+        config={"mode": "relaxed"},
+    )
+
+    with pytest.raises(RequestError, match="Specify at least one"):
+        await cli.execute(
+            cli.parser().parse_args(["extension", "update", "policy"]),
+            connection,
+        )
+
+
+async def test_session_binding_and_inbox_commands(snapshot, capsys):
+    connection = Mock(spec_set=Connection)
+    updated = deepcopy(snapshot)
+    updated["version"] = 2
+    updated["config"]["extension_config"] = {"builtin": {"require_approval": []}}
+    connection.update_binding.return_value = updated
+
+    assert (
+        await cli.execute(
+            cli.parser().parse_args(
+                [
+                    "session",
+                    "binding",
+                    "demo",
+                    "--extension-config",
+                    '{"builtin":{"require_approval":[]}}',
+                    "--event-id",
+                    "bind-1",
+                ]
+            ),
+            connection,
+        )
+        == 0
+    )
+    assert capsys.readouterr().out.strip() == "session version=2 extensions=builtin"
+    connection.update_binding.assert_awaited_once_with(
+        session_id="demo",
+        extension_config={"builtin": {"require_approval": []}},
+        event_id="bind-1",
+    )
+
+    connection.update_pending_input.return_value = {
+        "session_id": "demo",
+        "event_id": "ev-1",
+        "content": "revised text",
+    }
+    assert (
+        await cli.execute(
+            cli.parser().parse_args(["session", "inbox-update", "demo", "ev-1", "revised text"]),
+            connection,
+        )
+        == 0
+    )
+    assert capsys.readouterr().out.strip() == 'demo event_id=ev-1 content="revised text"'
+    connection.update_pending_input.assert_awaited_once_with(
+        session_id="demo",
+        event_id="ev-1",
+        content="revised text",
+    )
+
+    connection.delete_pending_input.return_value = {
+        "session_id": "demo",
+        "event_id": "ev-1",
+        "deleted": True,
+    }
+    assert (
+        await cli.execute(
+            cli.parser().parse_args(["session", "inbox-delete", "demo", "ev-1"]),
+            connection,
+        )
+        == 0
+    )
+    assert capsys.readouterr().out.strip() == "demo event_id=ev-1 deleted=yes"
+    connection.delete_pending_input.assert_awaited_once_with(
+        session_id="demo",
+        event_id="ev-1",
+    )

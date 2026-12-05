@@ -104,6 +104,8 @@ export function buildWriteUrl(
       return `${origin}/v1/sessions/${requireParam(parameters, "session")}/fork`;
     case "update_config":
       return `${origin}/v1/sessions/${requireParam(parameters, "session")}/config`;
+    case "update_binding":
+      return `${origin}/v1/sessions/${requireParam(parameters, "session")}/binding`;
     case "update_extension":
       return `${origin}/v1/extensions/${requireParam(parameters, "extension")}`;
     case "update_pending_input":
@@ -200,6 +202,7 @@ export async function sendWriteRequest(
     ? "DELETE"
     : descriptor.operation === "rename" ||
         descriptor.operation === "update_config" ||
+        descriptor.operation === "update_binding" ||
         descriptor.operation === "update_extension" ||
         descriptor.operation === "update_pending_input"
       ? "PATCH"

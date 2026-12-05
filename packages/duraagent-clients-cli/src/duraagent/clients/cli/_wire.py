@@ -218,3 +218,56 @@ DELETE_TRIGGER_SCHEMA = object_schema(
         "deleted": {"type": "boolean"},
     }
 )
+EXTENSION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "version": NULLABLE_TEXT,
+        "status": {"enum": ["active", "disabled", "missing"]},
+        "enabled": {"type": "boolean"},
+        "warning": NULLABLE_TEXT,
+        "config_schema": {"type": "object"},
+        "defaults": {"type": "object"},
+        "config": {"type": "object"},
+        "reload_policy": {"enum": ["immediate", "restart_required"]},
+        "pending_restart": {"type": "boolean"},
+        "capabilities": {"type": "object"},
+    },
+    "required": [
+        "id",
+        "version",
+        "status",
+        "enabled",
+        "config_schema",
+        "defaults",
+        "config",
+        "reload_policy",
+    ],
+    "additionalProperties": False,
+}
+EXTENSIONS_SCHEMA = object_schema(
+    {
+        "extensions": {"type": "array", "items": EXTENSION_SCHEMA},
+    }
+)
+UPDATE_EXTENSION_RESULT_SCHEMA = object_schema(
+    {
+        "extension": {"oneOf": [EXTENSION_SCHEMA, {"type": "null"}]},
+        "removed": {"type": "boolean"},
+        "restart_required": {"type": "boolean"},
+    }
+)
+PENDING_INPUT_UPDATED_SCHEMA = object_schema(
+    {
+        "session_id": TEXT,
+        "event_id": TEXT,
+        "content": TEXT,
+    }
+)
+PENDING_INPUT_DELETED_SCHEMA = object_schema(
+    {
+        "session_id": TEXT,
+        "event_id": TEXT,
+        "deleted": {"type": "boolean"},
+    }
+)

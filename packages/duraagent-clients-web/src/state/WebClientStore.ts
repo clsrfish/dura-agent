@@ -1663,6 +1663,53 @@ export class WebClientStore {
     return this.mutatePendingInput(sessionId, eventId, "delete_pending_input", "");
   }
 
+  async updateSessionBinding(
+    sessionId: string,
+    extensionConfig: Record<string, JsonObject>,
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!this.connected) return { ok: false, error: "Not connected to a Runtime." };
+    const connectionId = this.connectionId;
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), 15000);
+    const descriptor = makeWriteDescriptor(
+      "update_binding",
+      { session: sessionId },
+      JSON.stringify({ extension_config: extensionConfig, event_id: crypto.randomUUID() }),
+    );
+    try {
+      const response = await sendWriteRequest(
+        this.serviceUrl,
+        descriptor,
+        this.token,
+        controller.signal,
+      );
+      const value: unknown = await response.json().catch(() => null);
+      if (this.connectionId !== connectionId || !this.connected) {
+        return { ok: false, error: "Connection changed." };
+      }
+      if (response.status === 401) {
+        this.disconnect("Unauthorized: check your service token.", "unauthorized");
+        return { ok: false, error: "Unauthorized." };
+      }
+      if (response.ok) {
+        void this.run((req) => this.loadRuntime(req));
+        return { ok: true };
+      }
+      if (
+        isObject(value) &&
+        isObject(value.error) &&
+        typeof value.error.message === "string"
+      ) {
+        return { ok: false, error: value.error.message };
+      }
+      return { ok: false, error: `Request failed (HTTP ${response.status}).` };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    } finally {
+      clearTimeout(deadline);
+    }
+  }
+
   private async mutatePendingInput(
     sessionId: string,
     eventId: string,

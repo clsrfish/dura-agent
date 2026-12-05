@@ -26,6 +26,10 @@ export interface InquiryActions {
 export interface InspectorActions {
   reconnectObservation: () => void;
   stopObservation: () => void;
+  updateSessionBinding: (
+    sessionId: string,
+    extensionConfig: Record<string, JsonObject>,
+  ) => Promise<{ ok: boolean; error?: string }>;
 }
 
 export interface WorkspaceActions {
@@ -110,6 +114,8 @@ export function createWebClientActions(manager: ConnectionManager): WebClientAct
   const inspector: InspectorActions = {
     reconnectObservation: () => active().reconnectObservation(),
     stopObservation: () => active().stopObservation(),
+    updateSessionBinding: (sessionId, extensionConfig) =>
+      active().updateSessionBinding(sessionId, extensionConfig),
   };
 
   const workspace: WorkspaceActions = {

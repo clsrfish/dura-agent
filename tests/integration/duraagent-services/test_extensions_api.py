@@ -100,6 +100,7 @@ async def test_extensions_http_api_lists_validates_persists_and_prunes_missing(
                         "relaxed",
                     ]
                     assert by_id["policy"]["config"] == {"mode": "strict", "max_retries": 3}
+                    assert by_id["policy"]["pending_restart"] is False
                     assert by_id["ghost-ext"]["status"] == "missing"
                     assert "not installed" in by_id["ghost-ext"]["warning"]
 
@@ -119,6 +120,7 @@ async def test_extensions_http_api_lists_validates_persists_and_prunes_missing(
                     result = await resp.json()
                     assert result["removed"] is False
                     assert result["restart_required"] is True
+                    assert result["extension"]["pending_restart"] is True
                     assert result["extension"]["config"] == {"mode": "relaxed", "max_retries": 5}
 
                 persisted = json.loads(overrides_path.read_text(encoding="utf-8"))

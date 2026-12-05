@@ -86,6 +86,12 @@ export type ConversationItem =
       contextWindowTokens: number | null;
       maxOperationsPerRun: number | null;
       recordedAt: string;
+    }
+  | {
+      kind: "binding_updated";
+      id: string;
+      extensionIds: string[];
+      recordedAt: string;
     };
 
 export function extractEvent(item: HistoryItem): { type: string; fields: JsonObject } | null {
@@ -300,6 +306,23 @@ export function buildConversationItems(
         reasoningEffort,
         contextWindowTokens,
         maxOperationsPerRun,
+        recordedAt: entry.recorded_at,
+      });
+      continue;
+    }
+
+    if (type === "SessionBindingUpdatedEvent") {
+      const rawCfg = fields.extension_config;
+      const cfgObj =
+        isObject(rawCfg) && isObject(rawCfg.object) && Object.keys(rawCfg).length === 1
+          ? rawCfg.object
+          : isObject(rawCfg)
+            ? rawCfg
+            : {};
+      items.push({
+        kind: "binding_updated",
+        id: `binding-${eventId}`,
+        extensionIds: Object.keys(cfgObj).sort(),
         recordedAt: entry.recorded_at,
       });
       continue;

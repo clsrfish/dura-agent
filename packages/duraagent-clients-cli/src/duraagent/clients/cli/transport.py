@@ -13,12 +13,15 @@ from duraagent.services.protocol import (
     CancelSessionResult,
     DeleteTriggerResult,
     EphemeralUpdateItem,
+    ExtensionResource,
     HistoryItem,
     InputReceipt,
     Json,
     MisfirePolicy,
     ModelResource,
     Outcome,
+    PendingInputDeletedResult,
+    PendingInputUpdatedResult,
     RequestError,
     RequestErrorCode,
     RuntimeObservationItem,
@@ -28,22 +31,27 @@ from duraagent.services.protocol import (
     TriggerKind,
     TriggerResource,
     TriggerStatus,
+    UpdateExtensionResult,
 )
 
 from ._wire import (
     CANCEL_SESSION_RESULT_SCHEMA,
     DELETE_TRIGGER_SCHEMA,
     EPHEMERAL_UPDATE_SCHEMA,
+    EXTENSIONS_SCHEMA,
     HISTORY_ITEM_SCHEMA,
     HISTORY_SCHEMA,
     INPUT_RECEIPT_SCHEMA,
     MODELS_SCHEMA,
+    PENDING_INPUT_DELETED_SCHEMA,
+    PENDING_INPUT_UPDATED_SCHEMA,
     RUNTIME_OBSERVATION_ITEM_SCHEMA,
     SESSION_SCHEMA,
     SESSION_SUMMARY_SCHEMA,
     SESSIONS_SCHEMA,
     TRIGGER_SCHEMA,
     TRIGGERS_SCHEMA,
+    UPDATE_EXTENSION_RESULT_SCHEMA,
     load_json,
 )
 
@@ -54,6 +62,16 @@ class Connection(Protocol):
     """Client-side access to Service operations using transport-independent input/output data."""
 
     async def models(self) -> list[ModelResource]: ...
+
+    async def list_extensions(self) -> list[ExtensionResource]: ...
+
+    async def update_extension(
+        self,
+        *,
+        extension_id: str,
+        enabled: bool | None = None,
+        config: dict[str, Json] | None = None,
+    ) -> UpdateExtensionResult: ...
 
     async def sessions(
         self,
@@ -90,6 +108,29 @@ class Connection(Protocol):
         max_operations_per_run: int | object = _UNSET,
         event_id: str | None = None,
     ) -> SessionResource: ...
+
+    async def update_binding(
+        self,
+        *,
+        session_id: str,
+        extension_config: dict[str, dict[str, Json]],
+        event_id: str | None = None,
+    ) -> SessionResource: ...
+
+    async def update_pending_input(
+        self,
+        *,
+        session_id: str,
+        event_id: str,
+        content: str,
+    ) -> PendingInputUpdatedResult: ...
+
+    async def delete_pending_input(
+        self,
+        *,
+        session_id: str,
+        event_id: str,
+    ) -> PendingInputDeletedResult: ...
 
     async def update_metadata(
         self,
@@ -806,5 +847,86 @@ class HttpConnection:
                 "DELETE",
                 self._trigger_url(trigger_id, query=query),
                 schema=DELETE_TRIGGER_SCHEMA,
+            ),
+        )
+
+    async def list_extensions(self) -> list[ExtensionResource]:
+        payload = cast(
+            dict[str, list[ExtensionResource]],
+            await self._request("GET", f"{self._api_url}/extensions", schema=EXTENSIONS_SCHEMA),
+        )
+        return payload["extensions"]
+
+    async def update_extension(
+        self,
+        *,
+        extension_id: str,
+        enabled: bool | None = None,
+        config: dict[str, Json] | None = None,
+    ) -> UpdateExtensionResult:
+        body: dict[str, Json] = {}
+        if enabled is not None:
+            body["enabled"] = enabled
+        if config is not None:
+            body["config"] = config
+        return cast(
+            UpdateExtensionResult,
+            await self._request(
+                "PATCH",
+                f"{self._api_url}/extensions/{_segment(extension_id)}",
+                body=body,
+                schema=UPDATE_EXTENSION_RESULT_SCHEMA,
+            ),
+        )
+
+    async def update_binding(
+        self,
+        *,
+        session_id: str,
+        extension_config: dict[str, dict[str, Json]],
+        event_id: str | None = None,
+    ) -> SessionResource:
+        body: dict[str, Json] = {"extension_config": cast(dict[str, Json], extension_config)}
+        if event_id is not None:
+            body["event_id"] = event_id
+        return cast(
+            SessionResource,
+            await self._request(
+                "PATCH",
+                self.session_url(session_id) + "/binding",
+                body=body,
+                schema=SESSION_SCHEMA,
+            ),
+        )
+
+    async def update_pending_input(
+        self,
+        *,
+        session_id: str,
+        event_id: str,
+        content: str,
+    ) -> PendingInputUpdatedResult:
+        return cast(
+            PendingInputUpdatedResult,
+            await self._request(
+                "PATCH",
+                self.session_url(session_id) + f"/inbox/{_segment(event_id)}",
+                body={"content": content},
+                schema=PENDING_INPUT_UPDATED_SCHEMA,
+            ),
+        )
+
+    async def delete_pending_input(
+        self,
+        *,
+        session_id: str,
+        event_id: str,
+    ) -> PendingInputDeletedResult:
+        return cast(
+            PendingInputDeletedResult,
+            await self._request(
+                "DELETE",
+                self.session_url(session_id) + f"/inbox/{_segment(event_id)}",
+                schema=PENDING_INPUT_DELETED_SCHEMA,
             ),
         )

@@ -113,6 +113,9 @@ class ExtensionCatalog:
     ) -> None:
         self._registry = registry
         self._records: dict[str, ReconciledExtension] = {rec.id: rec for rec in records}
+        self._startup_state: dict[str, tuple[bool, dict[str, Json]]] = {
+            rec.id: (rec.enabled, deepcopy(rec.config)) for rec in records
+        }
         self._overrides: dict[str, ExtensionConfigOverride] = (
             {} if overrides is None else dict(overrides)
         )
@@ -162,6 +165,12 @@ class ExtensionCatalog:
         )
 
     def _to_resource(self, record: ReconciledExtension) -> ExtensionResource:
+        startup = self._startup_state.get(record.id)
+        pending_restart = (
+            record.reload_policy == "restart_required"
+            and startup is not None
+            and (record.enabled, record.config) != startup
+        )
         resource: ExtensionResource = {
             "id": record.id,
             "version": record.version,
@@ -171,6 +180,7 @@ class ExtensionCatalog:
             "defaults": deepcopy(record.defaults),
             "config": deepcopy(record.config),
             "reload_policy": record.reload_policy,
+            "pending_restart": pending_restart,
         }
         if record.warning is not None:
             resource["warning"] = record.warning

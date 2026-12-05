@@ -111,6 +111,43 @@ def parser() -> argparse.ArgumentParser:
         help="Emit JSON array instead of plain text lines",
     )
 
+    extension_parser = resources.add_parser(
+        "extension", help="Inspect and configure Runtime extensions"
+    )
+    extension_actions = extension_parser.add_subparsers(dest="action", required=True)
+    extension_list = extension_actions.add_parser(
+        "list", help="List discovered, active, disabled, and missing Runtime extensions"
+    )
+    extension_list.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Emit structured JSON instead of plain text",
+    )
+    extension_update = extension_actions.add_parser(
+        "update",
+        help="Enable, disable, or update persisted configuration for a Runtime extension",
+        allow_abbrev=False,
+    )
+    extension_update.add_argument("extension_id", type=_nonblank("Extension ID"))
+    ext_toggle = extension_update.add_mutually_exclusive_group()
+    ext_toggle.add_argument("--enable", action="store_true", help="Enable the extension")
+    ext_toggle.add_argument(
+        "--disable", action="store_true", help="Disable (or remove missing) extension"
+    )
+    extension_update.add_argument(
+        "--config",
+        default=None,
+        type=_json_object,
+        help="Extension configuration JSON object",
+    )
+    extension_update.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Emit structured JSON instead of plain text",
+    )
+
     session_parser = resources.add_parser(
         "session", help="Create, inspect, and interact with Sessions"
     )
@@ -362,6 +399,64 @@ def parser() -> argparse.ArgumentParser:
         help="Emit structured JSON instead of plain text",
     )
 
+    session_binding = session_actions.add_parser(
+        "binding",
+        help="Update a Session's extension configuration binding (event-sourced)",
+        allow_abbrev=False,
+    )
+    session_binding.add_argument("session", help="Session ID to update")
+    session_binding.add_argument(
+        "--extension-config",
+        required=True,
+        type=_json_object,
+        help='Extension config mapping as JSON, e.g. {"builtin":{"require_approval":[]}}',
+    )
+    session_binding.add_argument(
+        "--event-id",
+        default=None,
+        type=_nonblank("Event ID"),
+        help="Stable identity for idempotent binding update",
+    )
+    session_binding.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Emit structured JSON instead of plain text",
+    )
+
+    session_inbox_update = session_actions.add_parser(
+        "inbox-update",
+        help="Update an unconsumed pending user message in a Session's Agent Inbox",
+    )
+    session_inbox_update.add_argument("session", help="Session ID")
+    session_inbox_update.add_argument(
+        "event_id", type=_nonblank("Event ID"), help="Pending input Event ID"
+    )
+    session_inbox_update.add_argument(
+        "content", type=_nonblank("Message content"), help="Replacement message content"
+    )
+    session_inbox_update.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Emit structured JSON instead of plain text",
+    )
+
+    session_inbox_delete = session_actions.add_parser(
+        "inbox-delete",
+        help="Delete an unconsumed pending user message from a Session's Agent Inbox",
+    )
+    session_inbox_delete.add_argument("session", help="Session ID")
+    session_inbox_delete.add_argument(
+        "event_id", type=_nonblank("Event ID"), help="Pending input Event ID"
+    )
+    session_inbox_delete.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Emit structured JSON instead of plain text",
+    )
+
     session_status = session_actions.add_parser(
         "status", help="View Session configuration, Calls and pending inputs"
     )
@@ -601,6 +696,59 @@ async def execute(args: argparse.Namespace, connection: Connection) -> int:
                 print(model["name"])
         return 0
 
+    if resource == "extension":
+        if action == "list":
+            extensions = await connection.list_extensions()
+            if getattr(args, "json_output", False):
+                _print(extensions)
+            else:
+                for ext in extensions:
+                    parts = [
+                        ext["id"],
+                        f"status={ext['status']}",
+                        f"enabled={'yes' if ext['enabled'] else 'no'}",
+                    ]
+                    if ext["version"] is not None:
+                        parts.append(f"version={ext['version']}")
+                    if ext.get("pending_restart"):
+                        parts.append("pending_restart=yes")
+                    warning = ext.get("warning")
+                    if warning:
+                        parts.append(f"warning={json.dumps(warning, ensure_ascii=False)}")
+                    print(" ".join(parts))
+            return 0
+
+        if action == "update":
+            enabled: bool | None = None
+            if getattr(args, "enable", False):
+                enabled = True
+            elif getattr(args, "disable", False):
+                enabled = False
+            config = getattr(args, "config", None)
+            if enabled is None and config is None:
+                raise RequestError(
+                    code="invalid_request",
+                    message="Specify at least one of --enable, --disable, or --config",
+                )
+            result = await connection.update_extension(
+                extension_id=args.extension_id,
+                enabled=enabled,
+                config=config,
+            )
+            if getattr(args, "json_output", False):
+                _print(result)
+            elif result["removed"]:
+                print(f"{args.extension_id} removed=yes")
+            else:
+                ext = result["extension"]
+                assert ext is not None
+                restart = "yes" if result["restart_required"] else "no"
+                print(
+                    f"{ext['id']} status={ext['status']} "
+                    f"enabled={'yes' if ext['enabled'] else 'no'} restart_required={restart}"
+                )
+            return 0
+
     if resource == "session":
         if action == "list":
             include_archived = bool(getattr(args, "include_archived", False))
@@ -706,6 +854,54 @@ async def execute(args: argparse.Namespace, connection: Connection) -> int:
                 print(
                     f"{report['session_id']} model={m['name']} reasoning={effort} "
                     f"context={ctx} max_ops={cfg['max_operations_per_run']}"
+                )
+            return 0
+
+        if action == "binding":
+            ext_cfg = args.extension_config
+            if not all(isinstance(v, dict) for v in ext_cfg.values()):
+                raise RequestError(
+                    code="invalid_request",
+                    message="--extension-config values must be JSON objects keyed by extension id",
+                )
+            report = await connection.update_binding(
+                session_id=args.session,
+                extension_config=cast(dict[str, dict[str, Json]], ext_cfg),
+                event_id=args.event_id,
+            )
+            if getattr(args, "json_output", False):
+                _print(report)
+            else:
+                keys = ",".join(sorted(report["config"]["extension_config"])) or "-"
+                print(f"{report['session_id']} version={report['version']} extensions={keys}")
+            return 0
+
+        if action == "inbox-update":
+            report = await connection.update_pending_input(
+                session_id=args.session,
+                event_id=args.event_id,
+                content=args.content,
+            )
+            if getattr(args, "json_output", False):
+                _print(report)
+            else:
+                print(
+                    f"{report['session_id']} event_id={report['event_id']} "
+                    f"content={json.dumps(report['content'], ensure_ascii=False)}"
+                )
+            return 0
+
+        if action == "inbox-delete":
+            report = await connection.delete_pending_input(
+                session_id=args.session,
+                event_id=args.event_id,
+            )
+            if getattr(args, "json_output", False):
+                _print(report)
+            else:
+                print(
+                    f"{report['session_id']} event_id={report['event_id']} "
+                    f"deleted={'yes' if report['deleted'] else 'no'}"
                 )
             return 0
 

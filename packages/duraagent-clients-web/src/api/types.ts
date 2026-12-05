@@ -197,6 +197,7 @@ export interface ExtensionResource {
   defaults: JsonObject;
   config: JsonObject;
   reload_policy: ExtensionReloadPolicy;
+  pending_restart?: boolean;
   capabilities?: ExtensionCapabilities;
 }
 
@@ -221,6 +222,7 @@ export type WriteOperation =
   | "unarchive"
   | "fork"
   | "update_config"
+  | "update_binding"
   | "update_extension"
   | "update_pending_input"
   | "delete_pending_input";

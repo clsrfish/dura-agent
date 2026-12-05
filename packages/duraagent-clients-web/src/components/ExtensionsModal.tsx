@@ -173,6 +173,25 @@ export function ExtensionsModal({
           </div>
         </header>
 
+        {extensions.some((ext) => ext.pending_restart) && (
+          <div
+            role="status"
+            data-pending-restart-banner="true"
+            className="flex items-center gap-2 border-b border-amber-200/80 bg-amber-50 px-4 py-2 text-xs text-amber-900"
+          >
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+            <span>
+              Restart the Runtime to apply pending changes for:{" "}
+              <span className="font-mono-code font-medium">
+                {extensions
+                  .filter((ext) => ext.pending_restart)
+                  .map((ext) => ext.id)
+                  .join(", ")}
+              </span>
+            </span>
+          </div>
+        )}
+
         <div className="flex min-h-0 flex-1 overflow-hidden">
           <aside className="w-64 shrink-0 overflow-y-auto border-r border-neutral-200/80 bg-neutral-50/50 p-2">
             {loadError && (
@@ -221,7 +240,7 @@ export function ExtensionsModal({
                             : badge.className
                         }`}
                       >
-                        {badge.label}
+                        {ext.pending_restart ? "Restart needed" : badge.label}
                       </span>
                     </button>
                   </li>
@@ -247,6 +266,14 @@ export function ExtensionsModal({
                       >
                         {STATUS_BADGE[selected.status].label}
                       </span>
+                      {selected.pending_restart && (
+                        <span
+                          data-extension-pending-restart="true"
+                          className="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800"
+                        >
+                          Pending restart
+                        </span>
+                      )}
                     </div>
                     {selected.capabilities && (
                       <div className="mt-2 flex flex-wrap gap-1.5">
