@@ -56,7 +56,7 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 known-first-party = ["duraagent"]
 
 [tool.pyright]
-include = ["packages", "examples", "tools/test_projects.py"]
+include = ["packages", "examples", "tools", "tests/_support"]
 pythonVersion = "3.14"
 typeCheckingMode = "standard"
 venvPath = "."

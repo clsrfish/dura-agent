@@ -111,7 +111,7 @@ def create_static_app(
     index = dist / "index.html"
     if not index.is_file():
         raise RuntimeError(
-            "Web frontend build output is missing. Run `npm run build` in "
+            "Web frontend build output is missing. Run `pnpm run build` in "
             "packages/duraagent-clients-web first."
         )
 

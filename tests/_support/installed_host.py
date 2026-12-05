@@ -117,11 +117,15 @@ class SkillsProvider(DeliveryProvider):
         arguments = {"name": name}
         tool = "load_skill"
         if completed:
-            assert completed[0].result["instructions"] == f"installed-body-{name}\n"
+            first_result = completed[0].result
+            assert isinstance(first_result, dict)
+            assert first_result["instructions"] == f"installed-body-{name}\n"
             tool = "read_skill_resource"
             arguments["path"] = "note.txt"
         if len(completed) == 2:
-            assert completed[1].result["text"] == f"installed-resource-{name}\n"
+            second_result = completed[1].result
+            assert isinstance(second_result, dict)
+            assert second_result["text"] == f"installed-resource-{name}\n"
         return ModelResponse(
             session_id=session_id,
             call_id=call_id,
@@ -228,14 +232,19 @@ class CombinedProvider:
             assert "COMBINED_INSTRUCTIONS_" not in encoded
             assert "COMBINED_RESOURCE_" not in encoded
         else:
-            assert completed[0].result["instructions"] == (
+            first_result = completed[0].result
+            assert isinstance(first_result, dict)
+            assert first_result["instructions"] == (
                 f"COMBINED_INSTRUCTIONS_{name}: use scripts/\u53c2\u8003.py.\n"
             )
-            assert completed[0].result["metadata"] == {"\U0001f989": name}
+            assert first_result["metadata"] == {"\U0001f989": name}
             if len(completed) == 1:
                 assert "COMBINED_RESOURCE_" not in encoded
             else:
-                assert completed[1].result["text"].endswith(f"# COMBINED_RESOURCE_{name}\n")
+                second_result = completed[1].result
+                assert isinstance(second_result, dict)
+                text = second_result["text"]
+                assert isinstance(text, str) and text.endswith(f"# COMBINED_RESOURCE_{name}\n")
         tool = "load_skill" if not completed else "read_skill_resource"
         arguments = {"name": name}
         if completed:

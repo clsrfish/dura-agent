@@ -1,9 +1,12 @@
 """Workspace configuration checks, separate from installed-product acceptance."""
 
+import re
 import tomllib
+from typing import get_args
 
 import pytest
 
+from duraagent.services.protocol import contracts
 from tests._support.paths import ROOT
 
 
@@ -37,3 +40,81 @@ def test_workspace_is_virtual_and_resolves_independent_distribution_members():
         "duraagent-harness-extensions-providers",
         "duraagent-harness-extensions-workspace",
     }
+
+
+def _parse_ts_interfaces(source: str) -> dict[str, set[str]]:
+    interfaces: dict[str, set[str]] = {}
+    for match in re.finditer(r"export interface (\w+)\s*\{([^}]*)\}", source, re.MULTILINE):
+        name, body = match.group(1), match.group(2)
+        fields: set[str] = set()
+        for line in body.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("//"):
+                continue
+            field_match = re.match(r"(?:readonly\s+)?([A-Za-z_]\w*)\??\s*:", stripped)
+            if field_match:
+                fields.add(field_match.group(1))
+        interfaces[name] = fields
+    return interfaces
+
+
+def _parse_ts_string_unions(source: str) -> dict[str, set[str]]:
+    unions: dict[str, set[str]] = {}
+    for match in re.finditer(r"export type (\w+)\s*=\s*([^;]+);", source, re.MULTILINE):
+        name, rhs = match.group(1), match.group(2)
+        literals = re.findall(r'"([^"]+)"', rhs)
+        if literals:
+            unions[name] = set(literals)
+    return unions
+
+
+@pytest.mark.requirement("SVC-001")
+def test_web_client_types_match_services_protocol_contracts():
+    """Keep Web TypeScript resource interfaces and literal unions aligned with services-protocol."""
+    source = (ROOT / "packages" / "duraagent-clients-web" / "src" / "api" / "types.ts").read_text()
+    ts_interfaces = _parse_ts_interfaces(source)
+    ts_unions = _parse_ts_string_unions(source)
+
+    shared_interfaces = [
+        contracts.ModelResource,
+        contracts.ModelConfiguration,
+        contracts.SessionConfiguration,
+        contracts.InputReference,
+        contracts.CallResource,
+        contracts.SessionSummary,
+        contracts.SessionUsageMetrics,
+        contracts.SessionResource,
+        contracts.HistoryItem,
+        contracts.EphemeralUpdateItem,
+        contracts.RuntimeObservationItem,
+        contracts.ExtensionCapabilities,
+        contracts.ExtensionResource,
+        contracts.UpdateExtensionResult,
+    ]
+    for typed_dict in shared_interfaces:
+        name = typed_dict.__name__
+        assert name in ts_interfaces, f"Missing TypeScript interface {name} in types.ts"
+        expected = set(typed_dict.__annotations__)
+        actual = ts_interfaces[name]
+        assert actual == expected, (
+            f"Web types.ts interface {name} drifted from services-protocol: "
+            f"missing={expected - actual}, extra={actual - expected}"
+        )
+
+    shared_unions = [
+        contracts.EphemeralKind,
+        contracts.SessionExecutionState,
+        contracts.InboxDisposition,
+        contracts.RuntimeObservationKind,
+        contracts.ExtensionStatus,
+        contracts.ExtensionReloadPolicy,
+    ]
+    for alias in shared_unions:
+        name = alias.__name__
+        assert name in ts_unions, f"Missing TypeScript union {name} in types.ts"
+        expected = set(get_args(alias.__value__))
+        actual = ts_unions[name]
+        assert actual == expected, (
+            f"Web types.ts union {name} drifted from services-protocol: "
+            f"missing={expected - actual}, extra={actual - expected}"
+        )

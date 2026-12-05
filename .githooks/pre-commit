@@ -8,7 +8,7 @@ web_changed=0
 
 while IFS= read -r -d '' path; do
   case "$path" in
-    packages/*.py|tests/*.py|examples/*.py|tools/test_projects.py)
+    packages/*.py|tests/*.py|examples/*.py|tools/*.py)
       py_files+=("$path")
       ;;
   esac
@@ -25,5 +25,6 @@ if (( ${#py_files[@]} > 0 )); then
 fi
 
 if (( web_changed == 1 )); then
-  npm --prefix packages/duraagent-clients-web run typecheck
+  pnpm --dir packages/duraagent-clients-web run typecheck
+  pnpm --dir packages/duraagent-clients-web test
 fi

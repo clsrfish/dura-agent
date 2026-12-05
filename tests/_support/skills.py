@@ -19,7 +19,7 @@ INVALID_FRONTMATTER_CASES = (
 
 
 def invalid_frontmatter(case):
-    fields = {"name": "sample", "description": "Sample"}
+    fields: dict[str, object] = {"name": "sample", "description": "Sample"}
     if case.startswith("length-"):
         if case == "length-block":
             return "---\nname: sample\ndescription: |\n  " + "x" * 1024 + "\n---\n" + BODY

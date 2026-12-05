@@ -115,10 +115,8 @@ async def configured(store, *, config=None, registry=None, version="1", extensio
 
 
 def answer(session):
-    return json.loads(
-        next(
-            event.content
-            for event in reversed(session.history)
-            if isinstance(event, ModelResultEvent)
-        )
+    content = next(
+        event.content for event in reversed(session.history) if isinstance(event, ModelResultEvent)
     )
+    assert content is not None
+    return json.loads(content)

@@ -28,19 +28,23 @@ jobs:
         with:
           version: "0.9.21"
           enable-cache: true
+      - uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
+        with:
+          version: 12
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
-          cache: "npm"
-          cache-dependency-path: packages/duraagent-clients-web/package-lock.json
+          cache: "pnpm"
+          cache-dependency-path: packages/duraagent-clients-web/pnpm-lock.yaml
       - name: Install locked dependencies
         run: uv sync --locked --python "3.14"
-      - name: Build web frontend
+      - name: Build and test web frontend
         working-directory: packages/duraagent-clients-web
         run: |
-          npm ci
-          npm run typecheck
-          npm run build
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm test
+          pnpm run build
       - name: Cache Playwright browsers
         id: playwright-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -55,8 +59,8 @@ jobs:
         run: uv run --no-sync playwright install-deps chromium
       - name: Check formatting and lint
         run: |
-          uv run --no-sync ruff format --check packages tests examples tools/test_projects.py
-          uv run --no-sync ruff check packages tests examples tools/test_projects.py
+          uv run --no-sync ruff format --check packages tests examples tools
+          uv run --no-sync ruff check packages tests examples tools
       - name: Check types
         run: uv run --no-sync pyright
       - name: Run independent pytest projects at every test level

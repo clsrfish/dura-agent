@@ -4,5 +4,6 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 uv run --no-sync pyright
-(cd packages/duraagent-clients-web && ./node_modules/.bin/vite build)
+pnpm --dir packages/duraagent-clients-web run build
+pnpm --dir packages/duraagent-clients-web test
 uv run --no-sync python tools/test_projects.py --kind unittests -j 4

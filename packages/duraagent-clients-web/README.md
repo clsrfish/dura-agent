@@ -23,8 +23,8 @@ Then install dependencies and launch Vite in `packages/duraagent-clients-web`:
 
 ```bash
 cd packages/duraagent-clients-web
-npm ci
-npm run dev
+pnpm install --frozen-lockfile
+pnpm run dev
 ```
 
 Open **http://localhost:5173** (or **http://127.0.0.1:5173**), confirm the
@@ -35,13 +35,14 @@ Open **http://localhost:5173** (or **http://127.0.0.1:5173**), confirm the
 
 ```bash
 cd packages/duraagent-clients-web
-npm ci
-npm run typecheck
-npm run build
+pnpm install --frozen-lockfile
+pnpm run typecheck
+pnpm test
+pnpm run build
 ```
 
 Static assets are emitted to `dist/` and can be served by any static HTTP server
-(or `npm run preview`) whose origin is passed to `dura-agent-service --allow-origin`.
+(or `pnpm run preview`) whose origin is passed to `dura-agent-service --allow-origin`.
 
 ## Key capabilities
 

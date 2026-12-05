@@ -2077,13 +2077,21 @@ resume, returns the accepted identity; duplicate admission returns the original
 identity with `created=false`. The response MUST NOT wait for a processing turn,
 model invocation, tool execution or idle boundary.
 
+`GET /v1/extensions` returns `{"extensions": ExtensionResource[]}` describing
+discovered and configured extensions, their JSON Schema (`config_schema`),
+current `config`, `reload_policy`, and `pending_restart` state; `PATCH /v1/extensions/{extension_id}`
+persists enabled/config updates and reports `restart_required` or `removed`.
+
 | Method and suffix | Body | Result |
 | --- | --- | --- |
 | `GET` collection (no trailing slash) | None | 200, persisted `SessionIdentity[]` ordered by `session_id` (SVC-006) |
 | `POST` collection (no trailing slash) | `session_id`, `model`; optional `SessionOverrides` fields described below | 201, strict creation |
 | `GET /{session_id}` | None | 200, coherent state inspection |
 | `GET /{session_id}/history` | None | 200, all accepted Events with zero-based `index`, `recorded_at`, `event` |
+| `PATCH /{session_id}/binding` | Optional `extension_config`, `event_id` | 200, SessionResource after recording `SessionBindingUpdatedEvent` |
 | `POST /{session_id}/messages` | `content`; optional `input_id` | 200, InputReceipt |
+| `PATCH /{session_id}/inbox/{event_id}` | `content` | 200, PendingInputUpdatedResult (`session_id`, `event_id`, `content`); 409 if already processed |
+| `DELETE /{session_id}/inbox/{event_id}` | None | 200, PendingInputDeletedResult (`session_id`, `event_id`, `deleted`); 409 if already processed |
 | `POST /{session_id}/events` | `event` (versioned Input event encoding) | 200, InputReceipt; not arbitrary domain-event injection |
 | `POST /{session_id}/continuations` | Optional `input_id` | 200, InputReceipt for a ResumeRequestedEvent |
 | `POST /{session_id}/calls/{call_id}/receipts` | `outcome`, `result` | 200, InputReceipt for an ordinary Tool response |
@@ -2237,7 +2245,7 @@ stderr and exit 1 without success output. The CLI needs no Harness or local stor
 
 `duraagent-clients-web` is a standalone frontend SPA (Vite + React + TypeScript)
 built and served independently of the Harness, Service implementation and CLI.
-`npm run dev` starts the local Vite dev server and `npm run build` outputs static
+`pnpm run dev` starts the local Vite dev server and `pnpm run build` outputs static
 assets into `dist/`. The browser connects directly to a configurable HTTP(S)
 Service URL (default `http://127.0.0.1:8765`, overridable via `VITE_SERVICE_URL`
 or the connection bar). The Service MUST NOT import, mount or install this client.

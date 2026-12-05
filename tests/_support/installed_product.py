@@ -8,6 +8,7 @@ import sys
 from contextlib import asynccontextmanager
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
 from zipfile import ZipFile
 
 import pytest
@@ -23,7 +24,7 @@ def installed_product(wheels, tmp_path_factory):
     directory = tmp_path_factory.mktemp("installed-product")
     assert not directory.is_relative_to(ROOT)
     interpreters = {}
-    evidence = {"wheels": {}, "installations": {}}
+    evidence: dict[str, Any] = {"wheels": {}, "installations": {}}
     wheel_files = {}
     for name, path in wheels.items():
         evidence["wheels"][name] = {

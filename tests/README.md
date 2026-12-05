@@ -57,6 +57,10 @@ apply to ordinary module unit tests. Only create projects containing actual test
 From the repository root, using the existing locked development environment:
 
 ```bash
+# Unified check (ruff, pyright, web typecheck/Vitest, and pytest; silent on success).
+uv run --no-sync python tools/check.py          # fast (unittests + lint + web)
+uv run --no-sync python tools/check.py all      # full suite + web build
+
 # All projects, each in a separate pytest process.
 uv run --no-sync python tools/test_projects.py
 
