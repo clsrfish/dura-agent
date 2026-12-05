@@ -77,9 +77,7 @@ async def test_cancel_mid_model_call_records_durable_interrupt_and_allows_next_t
         assert cancel_events[0].reason == "User clicked Stop"
         assert len(cancel_events[0].cancelled_call_ids) == 1
         failed_models = [
-            e
-            for e in session.history
-            if isinstance(e, ModelResultEvent) and e.outcome == "failed"
+            e for e in session.history if isinstance(e, ModelResultEvent) and e.outcome == "failed"
         ]
         assert len(failed_models) == 1
         assert Session.replay(session.history).quiescent is True
@@ -88,9 +86,7 @@ async def test_cancel_mid_model_call_records_durable_interrupt_and_allows_next_t
         await runtime.wait_idle(session_id="s-model")
         after = await runtime.inspect(session_id="s-model")
         succeeded = [
-            e
-            for e in after.history
-            if isinstance(e, ModelResultEvent) and e.outcome == "succeeded"
+            e for e in after.history if isinstance(e, ModelResultEvent) and e.outcome == "succeeded"
         ]
         assert len(succeeded) == 1
         assert succeeded[0].content == "Recovered after cancel"

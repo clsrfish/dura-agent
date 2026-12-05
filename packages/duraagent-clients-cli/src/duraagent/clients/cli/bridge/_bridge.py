@@ -311,9 +311,12 @@ class ChannelBridge:
                         primary_channel_type = "webhook"
                         primary_account_id = cfg.channel_id
                         primary_chat_id = cfg.channel_id
-                    if self._store.get_binding(
-                        namespace, "webhook", cfg.channel_id, cfg.channel_id
-                    ) is None:
+                    if (
+                        self._store.get_binding(
+                            namespace, "webhook", cfg.channel_id, cfg.channel_id
+                        )
+                        is None
+                    ):
                         self._store.set_binding(
                             SessionBinding(
                                 namespace=namespace,
@@ -1075,7 +1078,7 @@ class ChannelBridge:
             )
         try:
             update = json.loads(raw_body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except UnicodeDecodeError, json.JSONDecodeError:
             return BridgeActionResult(
                 accepted=False,
                 status="invalid_payload",

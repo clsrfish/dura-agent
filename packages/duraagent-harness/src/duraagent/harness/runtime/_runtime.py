@@ -1097,9 +1097,8 @@ class Runtime:
         """Return whether unconsumed inbox entries are queued behind an active run or pending."""
         activation = self._instances.get(session_id)
         if (
-            (activation is not None and activation.state == "active")
-            or session_id in self._active_executions
-        ):
+            activation is not None and activation.state == "active"
+        ) or session_id in self._active_executions:
             return "queued"
         return "pending"
 
@@ -1293,9 +1292,7 @@ class Runtime:
                 entry = by_id.get(event.event_id)
                 if entry is not None:
                     await _observe_event(composition, entry, context=self._observation_context)
-            cancel_event = next(
-                event for event in events if isinstance(event, TurnCancelledEvent)
-            )
+            cancel_event = next(event for event in events if isinstance(event, TurnCancelledEvent))
             return CancellationResult(
                 session_id=session_id,
                 cancelled=True,
@@ -1365,9 +1362,9 @@ class Runtime:
                     composition=composition,
                 )
         finally:
-            if (
-                execution_task is not None
-                and self._active_executions.get(session_id) == (execution_task, done_event)
+            if execution_task is not None and self._active_executions.get(session_id) == (
+                execution_task,
+                done_event,
             ):
                 self._active_executions.pop(session_id, None)
             await self.store.release_run(session_id=session_id, owner=owner)

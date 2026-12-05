@@ -291,8 +291,7 @@ def _expand_env_tree(value: Any, env: Mapping[str, str], *, path: str) -> Any:
         return expand_env_string(value, env, path=path)
     if isinstance(value, list):
         return [
-            _expand_env_tree(item, env, path=f"{path}[{idx}]")
-            for idx, item in enumerate(value)
+            _expand_env_tree(item, env, path=f"{path}[{idx}]") for idx, item in enumerate(value)
         ]
     if isinstance(value, dict):
         return {
@@ -477,8 +476,7 @@ def _parse_service_settings(raw: dict[str, Any]) -> ServiceSettings:
                     str(error),
                     path=f"service.allowed_origins[{idx}]",
                     hint=(
-                        "Use explicit origins like 'http://127.0.0.1:5173' "
-                        "with no wildcard or path"
+                        "Use explicit origins like 'http://127.0.0.1:5173' with no wildcard or path"
                     ),
                 ) from error
         allowed_origins = tuple(normalized)
@@ -541,7 +539,7 @@ def _parse_service_settings(raw: dict[str, Any]) -> ServiceSettings:
             raise ConfigError(
                 "auth.required = true requires a non-empty token_env",
                 path="service.auth.token_env",
-                hint="Set token_env = \"DURA_AGENT_TOKEN\"",
+                hint='Set token_env = "DURA_AGENT_TOKEN"',
             )
         auth = AuthConfig(token_env=token_env, required=required)
 
@@ -590,9 +588,7 @@ def _parse_profile(
         storage_table = _require_table(raw["storage"], path=_p("storage"))
         _check_unknown_keys(storage_table, _STORAGE_KEYS, path=_p("storage"))
         if "data_dir" in storage_table:
-            raw_dir = _require_nonblank_str(
-                storage_table["data_dir"], path=_p("storage.data_dir")
-            )
+            raw_dir = _require_nonblank_str(storage_table["data_dir"], path=_p("storage.data_dir"))
             data_dir = _resolve_path(raw_dir, base_dir=base_dir)
 
     session = SessionChoices()
@@ -641,7 +637,7 @@ def _parse_profile(
             raise ConfigError(
                 "workspace.root is required when [workspace] is configured",
                 path=_p("workspace.root"),
-                hint="Set root = \"/absolute/path/to/workspace\"",
+                hint='Set root = "/absolute/path/to/workspace"',
             )
         ws_cfg: dict[str, Any] = dict(ws_table)
         ws_root = _require_nonblank_str(ws_cfg["root"], path=_p("workspace.root"))
@@ -664,7 +660,7 @@ def _parse_profile(
                 raise ConfigError(
                     f"Plaintext secret field '{forbidden}' is not allowed in provider config",
                     path=f"{prov_path}.{forbidden}",
-                    hint="Use api_key_env = \"ENV_VAR_NAME\" instead of embedding secrets in TOML",
+                    hint='Use api_key_env = "ENV_VAR_NAME" instead of embedding secrets in TOML',
                 )
             if "type" not in prov_table:
                 raise ConfigError(
@@ -786,9 +782,7 @@ def _parse_profile(
                 continue
 
             if "register" in ext_table:
-                reg_spec = _require_nonblank_str(
-                    ext_table["register"], path=f"{ext_path}.register"
-                )
+                reg_spec = _require_nonblank_str(ext_table["register"], path=f"{ext_path}.register")
                 ext_id = str(ext_table.get("id", ext_key))
                 if "config" in ext_table:
                     extra_keys = set(ext_table) - {"register", "enabled", "id", "config"}
@@ -832,7 +826,7 @@ def _parse_profile(
                     f"Unknown extension {ext_key!r}",
                     path=ext_path,
                     hint=(
-                        "Provide register = \"module:register\" for custom extensions, or use a "
+                        'Provide register = "module:register" for custom extensions, or use a '
                         f"built-in alias ({', '.join(sorted(_KNOWN_EXTENSION_ALIASES))})"
                     ),
                 )

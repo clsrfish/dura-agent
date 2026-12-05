@@ -56,12 +56,7 @@ def session_fork_source(metadata: Mapping[str, Json]) -> ForkSource | None:
         return None
     parent = raw.get("parent_session_id")
     seq = raw.get("fork_sequence")
-    if (
-        isinstance(parent, str)
-        and parent.strip()
-        and type(seq) is int
-        and seq >= 0
-    ):
+    if isinstance(parent, str) and parent.strip() and type(seq) is int and seq >= 0:
         return ForkSource(parent_session_id=parent.strip(), fork_sequence=seq)
     return None
 

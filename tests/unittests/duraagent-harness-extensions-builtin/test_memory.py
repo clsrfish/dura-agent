@@ -203,8 +203,7 @@ def test_store_expiry_and_purge():
     ]
     assert store.purge_expired(namespace="default") == 1
     assert (
-        store.get(namespace="default", memory_id=ephemeral.memory_id, include_expired=True)
-        is None
+        store.get(namespace="default", memory_id=ephemeral.memory_id, include_expired=True) is None
     )
     store.close()
 

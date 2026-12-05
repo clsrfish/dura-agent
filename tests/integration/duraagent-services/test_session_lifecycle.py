@@ -94,8 +94,7 @@ async def test_service_lifecycle_rename_archive_search_and_restart_persistence(
     # Search filters by title and session ID, scoped strictly to this Runtime's store
     assert [item["session_id"] for item in await conn.sessions(query="quarterly")] == []
     assert [
-        item["session_id"]
-        for item in await conn.sessions(include_archived=True, query="quarterly")
+        item["session_id"] for item in await conn.sessions(include_archived=True, query="quarterly")
     ] == ["s-alpha"]
     assert [item["session_id"] for item in await conn.sessions(query="BETA")] == ["s-beta"]
     assert [item["session_id"] for item in await other_conn.sessions(query="alpha")] == [
@@ -169,9 +168,7 @@ async def test_cli_lifecycle_subcommands_plain_text_and_json(make_runtime, serve
     assert code == 0 and err == ""
     assert [item["session_id"] for item in json.loads(out)] == ["s2"]
 
-    code, out, err = await _run_cli(
-        url, "session", "list", "--include-archived", "-q", "triage"
-    )
+    code, out, err = await _run_cli(url, "session", "list", "--include-archived", "-q", "triage")
     assert code == 0 and err == ""
     assert "\x1b[" not in out
     assert "s1" in out and "archived=yes" in out

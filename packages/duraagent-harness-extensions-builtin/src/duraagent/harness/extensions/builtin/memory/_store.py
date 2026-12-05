@@ -499,7 +499,7 @@ class SqliteMemoryStore:
                         SELECT m.*, bm25(memories_fts, 2.0, 1.5, 1.0) AS fts_rank
                         FROM memories_fts
                         JOIN memories m ON m.rowid = memories_fts.rowid
-                        WHERE {' AND '.join(clauses)}
+                        WHERE {" AND ".join(clauses)}
                         """,
                         params,
                     ).fetchall()
@@ -534,8 +534,10 @@ class SqliteMemoryStore:
                             float(row["fts_rank"]), entry.importance, entry.updated_at, now
                         )
                     else:
-                        score = 0.50 + 0.30 * entry.importance + 0.20 * _recency_factor(
-                            entry.updated_at, now
+                        score = (
+                            0.50
+                            + 0.30 * entry.importance
+                            + 0.20 * _recency_factor(entry.updated_at, now)
                         )
                     hits.append(MemorySearchHit(entry=entry, score=score))
             else:

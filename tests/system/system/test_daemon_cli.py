@@ -66,7 +66,7 @@ token_env = "DURA_AGENT_TOKEN"
 required = true
 
 [storage]
-data_dir = "{(tmp_path / 'store').as_posix()}"
+data_dir = "{(tmp_path / "store").as_posix()}"
 
 [approval]
 require_approval = ["write_file"]
@@ -145,7 +145,7 @@ def test_daemon_cli_fails_fast_on_invalid_toml_config(tmp_path: Path):
     bad_config.write_text(
         f"""
 [storage]
-data_dir = "{(tmp_path / 'should-not-exist').as_posix()}"
+data_dir = "{(tmp_path / "should-not-exist").as_posix()}"
 
 [providers.openai]
 type = "openai"

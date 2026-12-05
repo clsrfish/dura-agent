@@ -475,5 +475,4 @@ async def test_web_mid_run_steering_queues_and_clears_live(make_runtime, serve, 
         await expect(page.locator("#conversation")).to_contain_text("First turn finished.")
         await expect(page.locator("#conversation")).to_contain_text("Steered follow-up finished.")
         await expect(queued_badge).to_have_count(0)
-        await expect(page.locator('[data-queued-count]')).to_have_count(0)
-
+        await expect(page.locator("[data-queued-count]")).to_have_count(0)

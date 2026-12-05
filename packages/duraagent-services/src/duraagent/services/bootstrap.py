@@ -314,9 +314,7 @@ def _resolve_launch_plan(
         selected = service_config.select_profile(args.profile)
         host = args.host if args.host is not None else service_config.service.host
         port = args.port if args.port is not None else service_config.service.port
-        data_dir = (
-            args.data_dir.expanduser() if args.data_dir is not None else selected.data_dir
-        )
+        data_dir = args.data_dir.expanduser() if args.data_dir is not None else selected.data_dir
         cli_origins = tuple(_normalize_origin(origin) for origin in args.allow_origin)
         allowed_origins = tuple(
             dict.fromkeys((*service_config.service.allowed_origins, *cli_origins))
@@ -545,9 +543,7 @@ def _run_status(args: argparse.Namespace) -> int:
         health_status, health_body = _probe_json_endpoint(
             f"{base_url}/healthz", timeout=args.timeout
         )
-        ready_status, ready_body = _probe_json_endpoint(
-            f"{base_url}/readyz", timeout=args.timeout
-        )
+        ready_status, ready_body = _probe_json_endpoint(f"{base_url}/readyz", timeout=args.timeout)
     except (urllib.error.URLError, TimeoutError, OSError) as error:
         message = f"Unable to reach service at {base_url}: {error}"
         if args.json:

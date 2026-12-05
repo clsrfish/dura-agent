@@ -118,9 +118,10 @@ async def test_live_session_config_update_applies_to_next_turn_and_persists_acro
     received_runtime_obs = []
     received_session_events = []
 
-    async with client.runtime_events() as runtime_stream, client.events(
-        session_id="cfg-s1"
-    ) as session_stream:
+    async with (
+        client.runtime_events() as runtime_stream,
+        client.events(session_id="cfg-s1") as session_stream,
+    ):
         updated = await client.update_config(
             session_id="cfg-s1",
             model=MODEL_B,
@@ -307,6 +308,4 @@ async def test_live_session_config_cli_plain_text_and_json_and_turn_limit(make_r
     assert provider.requests[0].model.reasoning_effort is None
     history = await store.read_history(session_id="cfg-cli")
     # Lowered max_operations_per_run=1 triggers TurnLimitReachedEvent with limit=1
-    assert any(
-        isinstance(e.event, TurnLimitReachedEvent) and e.event.limit == 1 for e in history
-    )
+    assert any(isinstance(e.event, TurnLimitReachedEvent) and e.event.limit == 1 for e in history)

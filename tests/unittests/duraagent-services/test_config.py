@@ -237,7 +237,7 @@ token_env = "DURA_AGENT_TOKEN"
 required = true
 
 [storage]
-data_dir = "{(tmp_path / 'data').as_posix()}"
+data_dir = "{(tmp_path / "data").as_posix()}"
 
 [workspace]
 root = "{ws.as_posix()}"

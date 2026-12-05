@@ -133,9 +133,7 @@ async def test_cross_session_recall_and_prompt_injection_survive_full_restart(tm
     assert "eu-central-1" in injected_prompt
 
     # Explicit recall tool returned Session A's stored memory with source_session_id='session-a'.
-    tool_results = [
-        event for event in session_b.history if isinstance(event, ToolResultEvent)
-    ]
+    tool_results = [event for event in session_b.history if isinstance(event, ToolResultEvent)]
     assert len(tool_results) == 1
     payload = tool_results[0].result
     assert isinstance(payload, dict)

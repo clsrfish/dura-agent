@@ -585,9 +585,7 @@ class HttpConnection:
             ),
         )
 
-    async def cancel(
-        self, *, session_id: str, reason: str | None = None
-    ) -> CancelSessionResult:
+    async def cancel(self, *, session_id: str, reason: str | None = None) -> CancelSessionResult:
         return cast(
             CancelSessionResult,
             await self._request(

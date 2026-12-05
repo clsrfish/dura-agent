@@ -293,4 +293,3 @@ async def test_openai_complete_translates_user_content_blocks():
         "type": "image_url",
         "image_url": {"url": "data:image/png;base64,AAAA"},
     }
-

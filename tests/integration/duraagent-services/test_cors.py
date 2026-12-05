@@ -68,8 +68,7 @@ async def test_preflight_options_allows_allowlisted_origin_without_bearer(make_r
             assert reply.status == 204
             assert reply.headers["Access-Control-Allow-Origin"] == "http://localhost:5173"
             assert (
-                reply.headers["Access-Control-Allow-Methods"]
-                == "GET, POST, PATCH, DELETE, OPTIONS"
+                reply.headers["Access-Control-Allow-Methods"] == "GET, POST, PATCH, DELETE, OPTIONS"
             )
             assert reply.headers["Access-Control-Allow-Headers"] == "Authorization, Content-Type"
             assert reply.headers["Access-Control-Max-Age"] == "600"

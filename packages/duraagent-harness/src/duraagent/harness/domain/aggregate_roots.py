@@ -381,9 +381,7 @@ class Session:
                 any(not call.finished for call in self._calls.values())
                 or any(self._unaccepted_tool_calls(call) for call in self._calls.values())
             ):
-                raise ValueError(
-                    "Turn cancellation requires all active calls to be settled first"
-                )
+                raise ValueError("Turn cancellation requires all active calls to be settled first")
         self._events[event.event_id] = event
         if isinstance(event, SessionCreatedEvent):
             self._config = deepcopy(event.config)

@@ -495,4 +495,3 @@ async def test_session_lifecycle_rename_archive_search_and_auto_title_hook(make_
     after_restart = await restarted.list_session_summaries(include_archived=False)
     assert [s.session_id for s in after_restart] == ["alpha", "beta"]
     assert after_restart[0].metadata["title"] == "Billing Investigation"
-

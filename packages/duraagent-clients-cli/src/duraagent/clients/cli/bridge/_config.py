@@ -152,8 +152,7 @@ def _expand_env_tree(value: Any, env: Mapping[str, str], *, path: str) -> Any:
         return expand_env_string(value, env, path=path)
     if isinstance(value, list):
         return [
-            _expand_env_tree(item, env, path=f"{path}[{idx}]")
-            for idx, item in enumerate(value)
+            _expand_env_tree(item, env, path=f"{path}[{idx}]") for idx, item in enumerate(value)
         ]
     if isinstance(value, dict):
         return {
@@ -388,9 +387,7 @@ def _parse_webhook(
         if raw_skew == 0:
             max_skew = None
         else:
-            max_skew = _require_positive_float(
-                raw_skew, path=f"{path}.max_timestamp_skew_seconds"
-            )
+            max_skew = _require_positive_float(raw_skew, path=f"{path}.max_timestamp_skew_seconds")
     forward_replies = (
         _require_bool(raw["forward_replies"], path=f"{path}.forward_replies")
         if "forward_replies" in raw

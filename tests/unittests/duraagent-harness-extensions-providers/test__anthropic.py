@@ -287,4 +287,3 @@ async def test_anthropic_complete_translates_user_content_blocks():
         "type": "image",
         "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"},
     }
-

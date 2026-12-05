@@ -78,15 +78,21 @@ async def test_service_and_cli_trigger_crud_webhook_and_namespace_isolation(tmp_
         assert created_cron["namespace"] == "tenant-1"
 
         # 2. Pause & resume via CLI
-        assert await execute(
-            cli.parse_args(["trigger", "pause", "cron-1", "--namespace", "tenant-1"]), conn
-        ) == 0
+        assert (
+            await execute(
+                cli.parse_args(["trigger", "pause", "cron-1", "--namespace", "tenant-1"]), conn
+            )
+            == 0
+        )
         paused = json.loads(capsys.readouterr().out)
         assert paused["status"] == "paused"
 
-        assert await execute(
-            cli.parse_args(["trigger", "resume", "cron-1", "--namespace", "tenant-1"]), conn
-        ) == 0
+        assert (
+            await execute(
+                cli.parse_args(["trigger", "resume", "cron-1", "--namespace", "tenant-1"]), conn
+            )
+            == 0
+        )
         resumed = json.loads(capsys.readouterr().out)
         assert resumed["status"] == "active"
 
@@ -151,8 +157,11 @@ async def test_service_and_cli_trigger_crud_webhook_and_namespace_isolation(tmp_
         assert ext_events[0].name == "ci_failed"
 
         # 6. Delete via CLI
-        assert await execute(
-            cli.parse_args(["trigger", "delete", "cron-1", "--namespace", "tenant-1"]), conn
-        ) == 0
+        assert (
+            await execute(
+                cli.parse_args(["trigger", "delete", "cron-1", "--namespace", "tenant-1"]), conn
+            )
+            == 0
+        )
         deleted = json.loads(capsys.readouterr().out)
         assert deleted == {"trigger_id": "cron-1", "deleted": True}

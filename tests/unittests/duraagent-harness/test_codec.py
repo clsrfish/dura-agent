@@ -166,4 +166,3 @@ def test_user_input_content_blocks_roundtrip_and_backwards_compatibility():
         ContentBlock(type="image", media_type="text/plain", data="AAAA")
     with pytest.raises(ValueError, match="requires text or base64 data"):
         ContentBlock(type="file", name="empty.txt", media_type="text/plain")
-

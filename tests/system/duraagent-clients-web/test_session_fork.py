@@ -63,9 +63,7 @@ async def test_web_session_fork_from_turn_lineage_divergence_csp_and_overflow(
         await expect(lineage).to_have_attribute("data-fork-sequence-meta", str(turn_1_seq))
         await expect(lineage).to_contain_text(f"Forked from origin-session @ #{turn_1_seq}")
 
-        forked_id = (
-            await page.locator("#selected").get_attribute("data-session-id") or ""
-        ).strip()
+        forked_id = (await page.locator("#selected").get_attribute("data-session-id") or "").strip()
         assert forked_id and forked_id != "origin-session"
 
         # Forked session contains only Turn 1 (NOT Turn 2)

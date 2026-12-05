@@ -67,9 +67,7 @@ def memory(
     settings = MemoryConfig() if config is None else config
     settings.__post_init__()
     owns_store = store is None
-    active_store = (
-        SqliteMemoryStore(settings.db_path, now=now) if store is None else store
-    )
+    active_store = SqliteMemoryStore(settings.db_path, now=now) if store is None else store
 
     async def start() -> None:
         active_store.initialize()
@@ -80,9 +78,7 @@ def memory(
 
     tools = build_memory_tools(active_store, settings) if settings.expose_tools else ()
     model_input = (
-        (build_memory_projector(active_store, settings),)
-        if settings.inject_context
-        else ()
+        (build_memory_projector(active_store, settings),) if settings.inject_context else ()
     )
     return Extension(
         id="builtin.memory",

@@ -183,9 +183,7 @@ class RuntimeEndpoint:
         except Exception as error:
             code = getattr(error, "trigger_error_code", None)
             if isinstance(code, str) and code in get_args(RequestErrorCode.__value__):
-                raise RequestError(
-                    code=cast(RequestErrorCode, code), message=str(error)
-                ) from error
+                raise RequestError(code=cast(RequestErrorCode, code), message=str(error)) from error
             raise
 
     @_operation

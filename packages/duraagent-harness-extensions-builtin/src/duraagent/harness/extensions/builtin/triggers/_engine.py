@@ -235,9 +235,7 @@ class TriggerEngine:
             except Exception:
                 logger.exception("Trigger scheduler tick failed in namespace %s", self._namespace)
             with suppress(TimeoutError):
-                await asyncio.wait_for(
-                    self._stop_event.wait(), timeout=self._poll_interval_seconds
-                )
+                await asyncio.wait_for(self._stop_event.wait(), timeout=self._poll_interval_seconds)
 
     def register_trigger(
         self,

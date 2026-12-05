@@ -878,9 +878,7 @@ async def test_send_message_accepts_optional_content_blocks_and_validates_payloa
             headers=headers,
             json={
                 "content": "bad",
-                "content_blocks": [
-                    {"type": "image", "media_type": "text/plain", "data": "AAAA"}
-                ],
+                "content_blocks": [{"type": "image", "media_type": "text/plain", "data": "AAAA"}],
             },
         ) as bad_reply:
             assert bad_reply.status == 400
@@ -923,7 +921,6 @@ async def test_send_message_accepts_optional_content_blocks_and_validates_payloa
     assert len(encoded_blocks) == 2
     assert encoded_blocks[0]["fields"]["name"] == "log.txt"
     assert encoded_blocks[1]["fields"]["media_type"] == "image/png"
-
 
 
 @pytest.mark.requirement("SVC-005")

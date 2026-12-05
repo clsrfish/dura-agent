@@ -449,17 +449,13 @@ def parser() -> argparse.ArgumentParser:
     )
     trigger_actions = trigger_parser.add_subparsers(dest="action", required=True)
 
-    trigger_list = trigger_actions.add_parser(
-        "list", help="List persisted durable triggers"
-    )
+    trigger_list = trigger_actions.add_parser("list", help="List persisted durable triggers")
     trigger_list.add_argument("--namespace", default=None, type=_nonblank("Namespace"))
     trigger_list.add_argument("--session", default=None, type=_nonblank("Session ID"))
     trigger_list.add_argument(
         "--kind", default=None, choices=("cron", "interval", "once", "webhook")
     )
-    trigger_list.add_argument(
-        "--status", default=None, choices=("active", "paused", "completed")
-    )
+    trigger_list.add_argument("--status", default=None, choices=("active", "paused", "completed"))
     trigger_list.add_argument(
         "--json",
         action="store_true",

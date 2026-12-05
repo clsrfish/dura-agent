@@ -49,6 +49,7 @@ def _strict_csp(service_url: str) -> str:
         f"connect-src 'self' {service_url} {ws_url}"
     )
 
+
 # Valid 1x1 PNG bytes for attachment testing.
 _PNG_1X1 = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
@@ -241,9 +242,7 @@ async def test_reasoning_blocks_default_collapsed_and_preserve_toggle_across_str
         # Commit transitions to persisted history -> toggle state stays expanded.
         release_commit.set()
         await expect(browser_page.locator("#ephemeral-panel")).to_be_hidden(timeout=5000)
-        persisted_toggle = browser_page.locator(
-            '#conversation [data-reasoning-toggle="m-think"]'
-        )
+        persisted_toggle = browser_page.locator('#conversation [data-reasoning-toggle="m-think"]')
         await expect(persisted_toggle).to_be_visible()
         await expect(persisted_toggle).to_have_attribute("aria-expanded", "true")
         await expect(
@@ -366,10 +365,10 @@ async def test_tool_diff_and_shell_rendering_is_xss_safe_and_responsive(browser_
         await edit_row.locator("button").first.click()
         await expect(edit_row.locator('[data-tool-diff="true"]')).to_be_visible()
         await expect(edit_row.locator('[data-diff-line="removed"]').first).to_contain_text(
-            '<img src=x onerror=window.__xss=1>'
+            "<img src=x onerror=window.__xss=1>"
         )
         await expect(edit_row.locator('[data-diff-line="added"]').first).to_contain_text(
-            '<script>window.__xss=2</script>'
+            "<script>window.__xss=2</script>"
         )
 
         # Expand run_shell row and verify formatted terminal output.
@@ -403,9 +402,9 @@ async def test_composer_attachments_propagate_content_blocks_and_render_under_st
 
     browser_page.on(
         "console",
-        lambda msg: csp_violations.append(msg.text)
-        if "Content Security Policy" in msg.text
-        else None,
+        lambda msg: (
+            csp_violations.append(msg.text) if "Content Security Policy" in msg.text else None
+        ),
     )
 
     async def get_models(_request):
@@ -424,8 +423,7 @@ async def test_composer_attachments_propagate_content_blocks_and_render_under_st
         body = await request.json()
         received_messages.append(body)
         encoded_blocks = [
-            {"type": "ContentBlock", "fields": block}
-            for block in body.get("content_blocks", [])
+            {"type": "ContentBlock", "fields": block} for block in body.get("content_blocks", [])
         ]
         event = _history_event(
             len(history),

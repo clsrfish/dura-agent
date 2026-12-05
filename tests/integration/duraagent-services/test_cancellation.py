@@ -94,9 +94,7 @@ async def test_sqlite_replay_recovery_after_cancellation_and_subsequent_turn(tmp
         await runtime2.wait_idle(session_id="durable-cancel")
         after = await runtime2.inspect(session_id="durable-cancel")
         succeeded = [
-            e
-            for e in after.history
-            if isinstance(e, ModelResultEvent) and e.outcome == "succeeded"
+            e for e in after.history if isinstance(e, ModelResultEvent) and e.outcome == "succeeded"
         ]
         assert len(succeeded) == 1
         assert succeeded[0].content == "Replayed cleanly"

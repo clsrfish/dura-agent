@@ -54,9 +54,7 @@ async def test_web_session_lifecycle_auto_title_rename_archive_search_and_csp(
         await composer.fill("Investigate production latency spike")
         await composer.press("Enter")
         await expect(page.locator("#input-panel")).to_have_attribute("data-mode", "conversation")
-        await expect(page.locator("#selected")).to_have_text(
-            "Investigate production latency spike"
-        )
+        await expect(page.locator("#selected")).to_have_text("Investigate production latency spike")
         created_id = (
             await page.locator("#selected").get_attribute("data-session-id") or ""
         ).strip()

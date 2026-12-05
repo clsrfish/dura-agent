@@ -161,13 +161,9 @@ async def test_webhook_bridge_end_to_end_approval_and_replay_protection(
                 )
             )
             headers, raw_body, notice = next(
-                item
-                for item in received_webhooks
-                if item[2].get("event_type") == "needs_attention"
+                item for item in received_webhooks if item[2].get("event_type") == "needs_attention"
             )
-            assert verify_hmac_signature(
-                secret=secret, payload=raw_body, headers=headers
-            )
+            assert verify_hmac_signature(secret=secret, payload=raw_body, headers=headers)
             assert notice["session_id"] == "sess-wh"
             assert notice["kind"] == "approval"
             correlation_id = notice["correlation_id"]

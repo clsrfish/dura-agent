@@ -335,7 +335,7 @@ class WebhookAdapter:
 
         try:
             payload = json.loads(raw_body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except UnicodeDecodeError, json.JSONDecodeError:
             return None, "invalid_payload", 400
         if not isinstance(payload, dict):
             return None, "invalid_payload", 400

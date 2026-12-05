@@ -182,9 +182,7 @@ async def test_fork_http_endpoint_errors_idempotency_and_cli(make_runtime, make_
                 call_id="t",
                 content="",
                 tool_calls=(
-                    ModelToolCall(
-                        tool_call_id="tc-1", name="echo", arguments={"text": "ping"}
-                    ),
+                    ModelToolCall(tool_call_id="tc-1", name="echo", arguments={"text": "ping"}),
                 ),
             ),
             ModelResponse(session_id="t", call_id="t", content="Done with echo"),
