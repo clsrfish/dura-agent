@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -66,6 +67,7 @@ _SERVICE_KEYS = frozenset(
         "log_level",
         "default_profile",
         "auth",
+        "web_dir",
     }
 )
 _AUTH_KEYS = frozenset({"token_env", "required"})
@@ -404,6 +406,7 @@ class ServiceSettings:
     log_level: str = DEFAULT_LOG_LEVEL
     default_profile: str = DEFAULT_PROFILE_NAME
     auth: AuthConfig = field(default_factory=AuthConfig)
+    web_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -438,7 +441,7 @@ class ServiceConfig:
         return self.profiles[target]
 
 
-def _parse_service_settings(raw: dict[str, Any]) -> ServiceSettings:
+def _parse_service_settings(raw: dict[str, Any], *, base_dir: Path) -> ServiceSettings:
     if not raw:
         return ServiceSettings()
     _check_unknown_keys(raw, _SERVICE_KEYS, path="service")
@@ -543,6 +546,11 @@ def _parse_service_settings(raw: dict[str, Any]) -> ServiceSettings:
             )
         auth = AuthConfig(token_env=token_env, required=required)
 
+    web_dir: Path | None = None
+    if "web_dir" in raw:
+        raw_web_dir = _require_nonblank_str(raw["web_dir"], path="service.web_dir")
+        web_dir = _resolve_path(raw_web_dir, base_dir=base_dir)
+
     return ServiceSettings(
         host=host,
         port=port,
@@ -551,6 +559,7 @@ def _parse_service_settings(raw: dict[str, Any]) -> ServiceSettings:
         log_level=log_level,
         default_profile=default_profile,
         auth=auth,
+        web_dir=web_dir,
     )
 
 
@@ -873,7 +882,10 @@ def parse_toml_config(
     )
 
     service_raw = expanded.get("service", {})
-    service = _parse_service_settings(_require_table(service_raw, path="service"))
+    service = _parse_service_settings(
+        _require_table(service_raw, path="service"),
+        base_dir=base_dir,
+    )
 
     top_level_profile_data = {k: v for k, v in expanded.items() if k in _PROFILE_KEYS}
     profiles: dict[str, RuntimeProfileConfig] = {}
@@ -945,3 +957,102 @@ def load_toml_config(
         config_path=resolved,
         env=env,
     )
+
+
+def render_initial_toml(
+    *,
+    provider: str = "openai",
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    data_dir: str = "~/.local/share/dura-agent",
+    workspace_root: str | None = None,
+    web_dir: str | None = None,
+) -> str:
+    """Render a starter duraagent.toml document that passes validation out of the box."""
+    if provider not in _PROVIDER_SPECS:
+        supported = ", ".join(sorted(_PROVIDER_SPECS))
+        raise ConfigError(
+            f"Unknown provider type {provider!r}",
+            path="providers",
+            hint=f"Supported provider types: {supported}",
+        )
+    if not (1 <= port <= 65535):
+        raise ConfigError("port must be an integer between 1 and 65535", path="service.port")
+
+    lines = [
+        "[service]",
+        f"host = {json.dumps(host)}",
+        f"port = {port}",
+        'log_level = "INFO"',
+    ]
+    if web_dir is not None:
+        lines.append(f"web_dir = {json.dumps(web_dir)}")
+    lines.extend(
+        [
+            "",
+            "[service.auth]",
+            f"token_env = {json.dumps(DEFAULT_TOKEN_ENV)}",
+            "required = false",
+            "",
+            "[storage]",
+            f"data_dir = {json.dumps(data_dir)}",
+            "",
+            "[approval]",
+            'require_approval = ["run_shell", "write_file"]',
+            "",
+        ]
+    )
+    if workspace_root is not None:
+        lines.extend(
+            [
+                "[workspace]",
+                f"root = {json.dumps(workspace_root)}",
+                "",
+            ]
+        )
+
+    if provider == "openai":
+        lines.extend(
+            [
+                "[providers.openai]",
+                'type = "openai"',
+                'api_key_env = "OPENAI_API_KEY"',
+                "",
+            ]
+        )
+    elif provider == "anthropic":
+        lines.extend(
+            [
+                "[providers.anthropic]",
+                'type = "anthropic"',
+                'api_key_env = "ANTHROPIC_API_KEY"',
+                "",
+            ]
+        )
+    elif provider == "openai-compatible":
+        lines.extend(
+            [
+                "[providers.local]",
+                'type = "openai-compatible"',
+                'base_url = "http://127.0.0.1:11434/v1"',
+                'api_key_env = "OPENAI_API_KEY"',
+                "",
+            ]
+        )
+    elif provider == "github-copilot":
+        lines.extend(
+            [
+                "[providers.copilot]",
+                'type = "github-copilot"',
+                "",
+            ]
+        )
+
+    lines.extend(
+        [
+            "[extensions.builtin]",
+            "enabled = true",
+            "",
+        ]
+    )
+    return "\n".join(lines)

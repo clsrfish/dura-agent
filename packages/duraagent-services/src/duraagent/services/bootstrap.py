@@ -40,6 +40,7 @@ from .config import (
     load_toml_config,
     normalize_allowed_origins,
     normalize_origin,
+    render_initial_toml,
 )
 from .infrastructure.storage.sqlite import SqliteStore
 from .interfaces.endpoints import Endpoints
@@ -60,7 +61,17 @@ _ERROR_STATUS: dict[RequestErrorCode, int] = {
 _CORS_ALLOW_METHODS = "GET, POST, PATCH, DELETE, OPTIONS"
 _CORS_ALLOW_HEADERS = "Authorization, Content-Type"
 _CORS_MAX_AGE = "600"
-_PUBLIC_ROUTES = frozenset({"events", "runtime_events", "deliver_webhook", "healthz", "readyz"})
+_PUBLIC_ROUTES = frozenset(
+    {
+        "events",
+        "runtime_events",
+        "deliver_webhook",
+        "healthz",
+        "readyz",
+        "web_ui_root",
+        "web_ui_path",
+    }
+)
 
 _normalize_origin = normalize_origin
 _normalize_allowed_origins = normalize_allowed_origins
@@ -90,12 +101,41 @@ def _discover_trigger_manager(runtime: Runtime) -> TriggerManager | None:
     return None
 
 
+def _register_web_ui_routes(app: web.Application, web_dir: Path) -> None:
+    resolved_root = web_dir.expanduser().resolve(strict=False)
+    if not resolved_root.is_dir():
+        raise ValueError(f"Web UI directory does not exist: {resolved_root}")
+    index_file = resolved_root / "index.html"
+    if not index_file.is_file():
+        raise ValueError(f"Web UI directory must contain index.html: {resolved_root}")
+
+    async def web_ui_root(_request: web.Request) -> web.StreamResponse:
+        return web.FileResponse(index_file)
+
+    async def web_ui_path(request: web.Request) -> web.StreamResponse:
+        raw_path = request.match_info["path"]
+        if raw_path == "v1" or raw_path.startswith("v1/"):
+            raise web.HTTPNotFound()
+        candidate = (resolved_root / raw_path).resolve(strict=False)
+        if not candidate.is_relative_to(resolved_root):
+            raise web.HTTPNotFound()
+        if candidate.is_file():
+            return web.FileResponse(candidate)
+        if raw_path.startswith("assets/") or "." in Path(raw_path).name:
+            raise web.HTTPNotFound()
+        return web.FileResponse(index_file)
+
+    app.router.add_get("/", web_ui_root, name="web_ui_root")
+    app.router.add_get("/{path:.+}", web_ui_path, name="web_ui_path")
+
+
 def create_app(
     runtime: Runtime,
     *,
     token: str | None = None,
     allowed_origins: Sequence[str] = (),
     triggers: TriggerManager | None = None,
+    web_dir: Path | None = None,
 ) -> web.Application:
     """Compose the HTTP host and manage the lifetime of the initialized Runtime."""
     if token is not None and (not isinstance(token, str) or len(token) < 32):
@@ -188,6 +228,8 @@ def create_app(
 
     app = web.Application(middlewares=[boundary], client_max_size=8 * 1024 * 1024)
     app.add_routes(Endpoints(target, authorized=authorized, sockets=sockets).routes())
+    if web_dir is not None:
+        _register_web_ui_routes(app, web_dir)
     app.on_shutdown.append(shutdown)
     app.cleanup_ctx.append(runtime_lifetime)
     return app
@@ -294,6 +336,7 @@ async def create_app_from_config(
         runtime,
         token=token,
         allowed_origins=config.service.allowed_origins,
+        web_dir=config.service.web_dir,
     )
 
 
@@ -315,6 +358,11 @@ def _resolve_launch_plan(
         host = args.host if args.host is not None else service_config.service.host
         port = args.port if args.port is not None else service_config.service.port
         data_dir = args.data_dir.expanduser() if args.data_dir is not None else selected.data_dir
+        web_dir = (
+            args.web_dir.expanduser()
+            if getattr(args, "web_dir", None) is not None
+            else service_config.service.web_dir
+        )
         cli_origins = tuple(_normalize_origin(origin) for origin in args.allow_origin)
         allowed_origins = tuple(
             dict.fromkeys((*service_config.service.allowed_origins, *cli_origins))
@@ -328,6 +376,7 @@ def _resolve_launch_plan(
             "host": host,
             "port": port,
             "data_dir": data_dir,
+            "web_dir": web_dir,
             "allowed_origins": allowed_origins,
             "token": token,
             "shutdown_timeout": service_config.service.shutdown_timeout_seconds,
@@ -361,6 +410,7 @@ def _resolve_launch_plan(
         if args.data_dir is not None
         else Path.home() / ".local" / "share" / "dura-agent"
     )
+    web_dir = args.web_dir.expanduser() if getattr(args, "web_dir", None) is not None else None
     allowed_origins = tuple(_normalize_origin(origin) for origin in args.allow_origin)
     defaults, extension_config = _configuration(args.config)
     registry, declarations = _extensions(args.extension, extension_config)
@@ -370,6 +420,7 @@ def _resolve_launch_plan(
         "host": host,
         "port": port,
         "data_dir": data_dir,
+        "web_dir": web_dir,
         "allowed_origins": allowed_origins,
         "token": token,
         "shutdown_timeout": DEFAULT_SHUTDOWN_TIMEOUT_SECONDS,
@@ -403,6 +454,7 @@ def _run_validate(args: argparse.Namespace) -> int:
                         "host": plan["host"],
                         "port": plan["port"],
                         "data_dir": str(plan["data_dir"]),
+                        "web_dir": str(plan["web_dir"]) if plan["web_dir"] is not None else None,
                         "auth_enabled": plan["token"] is not None,
                         "extensions": [spec.id for spec in plan["declarations"]],
                     }
@@ -450,6 +502,21 @@ def _run_doctor(args: argparse.Namespace) -> int:
             )
         else:
             checks.append({"check": "storage", "status": "ok", "detail": str(data_dir)})
+
+        web_dir: Path | None = plan["web_dir"]
+        if web_dir is not None:
+            resolved_web = web_dir.expanduser().resolve(strict=False)
+            if resolved_web.is_dir() and (resolved_web / "index.html").is_file():
+                checks.append({"check": "web_ui", "status": "ok", "detail": str(resolved_web)})
+            else:
+                ok = False
+                checks.append(
+                    {
+                        "check": "web_ui",
+                        "status": "fail",
+                        "detail": f"web_dir missing index.html: {resolved_web}",
+                    }
+                )
 
         ws_cfg = plan["extension_config"].get("workspace")
         if isinstance(ws_cfg, dict) and isinstance(ws_cfg.get("root"), str):
@@ -571,6 +638,53 @@ def _run_status(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _run_init(args: argparse.Namespace) -> int:
+    output_path: Path = args.output.expanduser()
+    if output_path.exists() and not args.force:
+        message = f"Refusing to overwrite existing file: {output_path} (pass --force to overwrite)"
+        if args.json:
+            print(json.dumps({"ok": False, "error": message}))
+        else:
+            print(f"error: {message}", file=sys.stderr)
+        return 1
+    try:
+        content = render_initial_toml(
+            provider=args.provider,
+            host=args.host if args.host is not None else DEFAULT_HOST,
+            port=args.port if args.port is not None else DEFAULT_PORT,
+            data_dir=str(args.data_dir)
+            if args.data_dir is not None
+            else "~/.local/share/dura-agent",
+            workspace_root=str(args.workspace) if args.workspace is not None else None,
+            web_dir=str(args.web_dir) if args.web_dir is not None else None,
+        )
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(content, encoding="utf-8")
+    except (ValueError, OSError) as error:
+        message = str(error) or type(error).__name__
+        if args.json:
+            print(json.dumps({"ok": False, "error": message}))
+        else:
+            print(f"error: {message}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "path": str(output_path),
+                    "provider": args.provider,
+                }
+            )
+        )
+    else:
+        print(f"wrote {output_path}")
+        print(f"next: dura-agent-service validate --config {output_path}")
+        print(f"next: dura-agent-service serve --config {output_path}")
+    return 0
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dura-agent-service",
@@ -621,6 +735,37 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Bind TCP port (overrides service.port; default 8765)",
     )
     parser.add_argument(
+        "--web-dir",
+        type=Path,
+        default=None,
+        metavar="WEB_DIST_DIR",
+        help="Directory containing built Web UI static assets (overrides service.web_dir)",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("duraagent.toml"),
+        help="Output path for 'init' (default: ./duraagent.toml)",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing configuration file for 'init'",
+    )
+    parser.add_argument(
+        "--provider",
+        type=str,
+        default="openai",
+        choices=("openai", "anthropic", "openai-compatible", "github-copilot"),
+        help="Provider template to scaffold for 'init' (default: openai)",
+    )
+    parser.add_argument(
+        "--workspace",
+        type=Path,
+        default=None,
+        help="Optional workspace root directory to include in 'init' config",
+    )
+    parser.add_argument(
         "--url",
         type=str,
         default=None,
@@ -635,13 +780,13 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Emit machine-readable JSON output for validate, doctor, and status",
+        help="Emit machine-readable JSON output for init, validate, doctor, and status",
     )
     parser.add_argument(
         "command",
         nargs="?",
         default="serve",
-        choices=("serve", "validate", "doctor", "status"),
+        choices=("serve", "validate", "doctor", "status", "init"),
         help="Lifecycle command (default: serve)",
     )
     return parser
@@ -650,6 +795,8 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.command == "init":
+        return _run_init(args)
     if args.command == "validate":
         return _run_validate(args)
     if args.command == "doctor":
@@ -666,17 +813,19 @@ def main(argv: list[str] | None = None) -> int:
                     level=getattr(logging, plan["log_level"], logging.INFO),
                     format="%(asctime)s %(levelname)s %(name)s %(message)s",
                 )
+            base_url = f"http://{plan['host']}:{plan['port']}"
             logger.info(
                 "starting dura-agent-service profile=%s host=%s port=%d "
-                "data_dir=%s auth=%s extensions=%d",
+                "data_dir=%s auth=%s extensions=%d web_dir=%s",
                 plan["profile"],
                 plan["host"],
                 plan["port"],
                 plan["data_dir"],
                 "enabled" if plan["token"] is not None else "disabled",
                 len(plan["declarations"]),
+                str(plan["web_dir"]) if plan["web_dir"] is not None else "none",
             )
-            return create_app(
+            app = create_app(
                 await create_service_runtime(
                     plan["data_dir"],
                     extension_specs=plan["declarations"],
@@ -685,7 +834,13 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 token=plan["token"],
                 allowed_origins=plan["allowed_origins"],
+                web_dir=plan["web_dir"],
             )
+            summary = f"listening url={base_url} health={base_url}/healthz"
+            if plan["web_dir"] is not None:
+                summary += f" web_ui={base_url}/"
+            print(summary, flush=True)
+            return app
 
         web.run_app(
             application(),

@@ -13,6 +13,7 @@ from duraagent.services.config import (
     expand_env_string,
     load_toml_config,
     parse_toml_config,
+    render_initial_toml,
 )
 
 TOKEN = "test-only-service-token-not-a-credential"
@@ -324,3 +325,85 @@ def test_cli_status_command_reports_healthy_service(monkeypatch, capsys):
     assert payload["healthz"]["status"] == "ok"
     assert payload["readyz"]["status"] == "ready"
     assert not any(ch == "\x1b" for ch in out)
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic", "openai-compatible", "github-copilot"])
+def test_render_initial_toml_passes_validation_for_all_providers(tmp_path: Path, provider: str):
+    rendered = render_initial_toml(
+        provider=provider,
+        data_dir=(tmp_path / "data").as_posix(),
+        workspace_root=tmp_path.as_posix(),
+        web_dir=(tmp_path / "web").as_posix(),
+    )
+    parsed = parse_toml_config(rendered, base_dir=tmp_path, env={})
+    assert parsed.service.host == "127.0.0.1"
+    assert parsed.service.port == 8765
+    assert parsed.service.web_dir == (tmp_path / "web")
+    profile = parsed.select_profile()
+    assert profile.data_dir == (tmp_path / "data")
+    assert "workspace" in profile.extension_config
+
+
+def test_cli_init_scaffolds_valid_config_and_guards_overwrite(tmp_path: Path, capsys):
+    out_file = tmp_path / "duraagent.toml"
+    assert bootstrap.main(["init", "--output", str(out_file), "--provider", "openai"]) == 0
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert str(out_file) in out
+    assert out_file.is_file()
+
+    # Generated config immediately passes validate
+    assert bootstrap.main(["validate", "--config", str(out_file)]) == 0
+    assert capsys.readouterr() == ("", "")
+
+    # Refuses to overwrite without --force
+    assert bootstrap.main(["init", "--output", str(out_file)]) == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "--force" in err
+
+    # Overwrites cleanly with --force and --json
+    assert (
+        bootstrap.main(
+            [
+                "init",
+                "--output",
+                str(out_file),
+                "--provider",
+                "anthropic",
+                "--force",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    out, err = capsys.readouterr()
+    assert err == ""
+    payload = json.loads(out)
+    assert payload["ok"] is True
+    assert payload["provider"] == "anthropic"
+    assert "ANTHROPIC_API_KEY" in out_file.read_text(encoding="utf-8")
+
+
+def test_doctor_reports_web_dir_status(tmp_path: Path, capsys):
+    web_dir = tmp_path / "dist"
+    web_dir.mkdir()
+    config_file = tmp_path / "duraagent.toml"
+    config_file.write_text(
+        f'[service]\nweb_dir = "{web_dir.as_posix()}"\n'
+        f'[storage]\ndata_dir = "{(tmp_path / "data").as_posix()}"\n',
+        encoding="utf-8",
+    )
+
+    # Fails when index.html is missing
+    assert bootstrap.main(["doctor", "--config", str(config_file), "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is False
+    assert any(c["check"] == "web_ui" and c["status"] == "fail" for c in report["checks"])
+
+    # Passes once index.html exists
+    (web_dir / "index.html").write_text("<!doctype html><html></html>", encoding="utf-8")
+    assert bootstrap.main(["doctor", "--config", str(config_file), "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is True
+    assert any(c["check"] == "web_ui" and c["status"] == "ok" for c in report["checks"])

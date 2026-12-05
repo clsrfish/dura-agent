@@ -57,6 +57,11 @@ for a complete annotated configuration covering `[service]`, `[service.auth]`,
 
 ## Daemon Lifecycle & Health Checks
 
+- `dura-agent-service init [--output duraagent.toml] [--provider openai|anthropic|openai-compatible|github-copilot] [--workspace DIR] [--web-dir DIST] [--force]`
+  scaffolds a starter `duraagent.toml` that immediately passes `validate`.
+- `dura-agent-service serve --config duraagent.toml [--web-dir DIST]` starts the HTTP/WebSocket
+  API and, when `--web-dir` or `[service].web_dir` is set, serves the built Web SPA directly on
+  the same origin (`/` and SPA fallback routes are public; `/v1/*` enforces Bearer auth).
 - `dura-agent-service validate --config duraagent.toml` validates TOML syntax, env expansion,
   auth settings, and extension schemas (exits 0 silently on success; add `--json` for JSON).
 - `dura-agent-service doctor --config duraagent.toml [--json]` checks config, extensions,

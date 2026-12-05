@@ -164,3 +164,95 @@ api_key = "sk-plaintext-must-be-rejected"
     assert "Plaintext secret field 'api_key'" in result.stderr
     assert "sk-plaintext-must-be-rejected" not in result.stderr
     assert not (tmp_path / "should-not-exist").exists()
+
+
+def test_daemon_cli_serves_integrated_web_ui_with_spa_fallback_and_auth_boundary(tmp_path: Path):
+    port = _free_port()
+    web_dir = tmp_path / "web-dist"
+    (web_dir / "assets").mkdir(parents=True)
+    (web_dir / "index.html").write_text("<!doctype html><h1>DuraAgent SPA</h1>", encoding="utf-8")
+    (web_dir / "assets" / "app.js").write_text("console.log('ok');", encoding="utf-8")
+    (tmp_path / "secret.txt").write_text("outside-web-root", encoding="utf-8")
+
+    config_file = tmp_path / "duraagent.toml"
+    init_res = subprocess.run(
+        _service_cmd(
+            "init",
+            "--output",
+            str(config_file),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--data-dir",
+            (tmp_path / "store").as_posix(),
+            "--web-dir",
+            web_dir.as_posix(),
+        ),
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert init_res.returncode == 0, init_res.stderr
+
+    env = {**os.environ, "DURA_AGENT_TOKEN": TOKEN}
+    proc = subprocess.Popen(
+        _service_cmd("serve", "--config", str(config_file)),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    base_url = f"http://127.0.0.1:{port}"
+    try:
+        _wait_for_healthz(base_url, proc)
+
+        # Root and static assets are public even when Bearer auth is enabled
+        with urllib.request.urlopen(f"{base_url}/", timeout=5.0) as resp:
+            assert resp.status == 200
+            assert "DuraAgent SPA" in resp.read().decode("utf-8")
+
+        with urllib.request.urlopen(f"{base_url}/assets/app.js", timeout=5.0) as resp:
+            assert resp.status == 200
+            assert "console.log('ok');" in resp.read().decode("utf-8")
+
+        # Client-side SPA routes fall back to index.html
+        with urllib.request.urlopen(f"{base_url}/sessions/abc-123", timeout=5.0) as resp:
+            assert resp.status == 200
+            assert "DuraAgent SPA" in resp.read().decode("utf-8")
+
+        # Missing static assets return 404 rather than index.html
+        try:
+            urllib.request.urlopen(f"{base_url}/assets/missing.js", timeout=5.0)
+            raise AssertionError("Missing static asset should return 404")
+        except urllib.error.HTTPError as error:
+            assert error.code == 404
+
+        # API routes still enforce Bearer auth and never fall back to HTML
+        try:
+            urllib.request.urlopen(f"{base_url}/v1/models", timeout=5.0)
+            raise AssertionError("/v1/models should require Bearer auth")
+        except urllib.error.HTTPError as error:
+            assert error.code == 401
+
+        req = urllib.request.Request(
+            f"{base_url}/v1/does-not-exist",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+        try:
+            urllib.request.urlopen(req, timeout=5.0)
+            raise AssertionError("Unknown /v1/ route should return 404 JSON")
+        except urllib.error.HTTPError as error:
+            assert error.code == 404
+            body = json.loads(error.read().decode("utf-8"))
+            assert "error" in body
+
+        proc.send_signal(signal.SIGTERM)
+        stdout, stderr = proc.communicate(timeout=15)
+        assert proc.returncode == 0, stderr
+        assert f"web_ui={base_url}/" in stdout
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
