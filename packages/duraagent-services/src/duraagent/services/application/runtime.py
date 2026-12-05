@@ -7,7 +7,15 @@ import json
 import logging
 import threading
 from collections import deque
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextlib import aclosing, asynccontextmanager, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import replace
@@ -24,7 +32,13 @@ from duraagent.harness.domain import (
     UserInputEvent,
 )
 from duraagent.harness.domain._validation import finite_json, nonblank
-from duraagent.harness.domain.events import Event, new_id
+from duraagent.harness.domain.events import (
+    CallStartedEvent,
+    Event,
+    ModelResultEvent,
+    ToolResultEvent,
+    new_id,
+)
 from duraagent.harness.runtime import (
     EphemeralUpdate,
     InputRejectedError,
@@ -55,6 +69,7 @@ from duraagent.services.protocol.contracts import (
     SessionOverrides,
     SessionResource,
     SessionSummary,
+    SessionUsageMetrics,
     TriggerKind,
     TriggerResource,
     TriggerStatus,
@@ -772,8 +787,16 @@ class RuntimeEndpoint:
 
     async def _snapshot(self, session_id: str) -> SessionResource:
         session, pending = await self._runtime.inspect_state(session_id=session_id)
+        entries = await self._runtime.store.read_history(session_id=session_id)
         disposition = self._runtime.inbox_disposition(session_id=session_id)
         config = session.config
+        context_window_tokens = config.model.context_window_tokens
+        if context_window_tokens is None:
+            for model in await self._runtime.models():
+                if model.name == config.model.name:
+                    context_window_tokens = model.max_context_window_tokens
+                    break
+        usage = _compute_session_usage(entries, context_window_tokens=context_window_tokens)
         return {
             "session_id": session.session_id,
             "version": session.version,
@@ -813,4 +836,54 @@ class RuntimeEndpoint:
                 }
                 for call in session.calls.values()
             ],
+            "usage": usage,
         }
+
+
+def _compute_session_usage(
+    entries: Sequence[Any],
+    *,
+    context_window_tokens: int | None,
+) -> SessionUsageMetrics:
+    input_tokens = 0
+    output_tokens = 0
+    latest_input_tokens: int | None = None
+    model_call_count = 0
+    tool_call_count = 0
+    compaction_count = 0
+    call_started_at: dict[str, Any] = {}
+    tool_durations_ms: dict[str, int] = {}
+
+    for entry in entries:
+        event = entry.event
+        if isinstance(event, CallStartedEvent):
+            call_started_at[event.call_id] = entry.recorded_at
+        elif isinstance(event, ModelResultEvent):
+            model_call_count += 1
+            metadata = event.metadata
+            if metadata is not None:
+                if metadata.input_tokens is not None:
+                    input_tokens += metadata.input_tokens
+                    latest_input_tokens = metadata.input_tokens
+                if metadata.output_tokens is not None:
+                    output_tokens += metadata.output_tokens
+        elif isinstance(event, ToolResultEvent):
+            tool_call_count += 1
+            started_at = call_started_at.get(event.call_id)
+            if started_at is not None:
+                delta_ms = int((entry.recorded_at - started_at).total_seconds() * 1000)
+                tool_durations_ms[event.call_id] = max(0, delta_ms)
+        elif isinstance(event, ExternalInputEvent) and event.name == "context_compacted":
+            compaction_count += 1
+
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens,
+        "latest_input_tokens": latest_input_tokens,
+        "context_window_tokens": context_window_tokens,
+        "model_call_count": model_call_count,
+        "tool_call_count": tool_call_count,
+        "compaction_count": compaction_count,
+        "tool_durations_ms": tool_durations_ms,
+    }

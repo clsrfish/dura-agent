@@ -94,6 +94,18 @@ export interface SessionSummary {
   updated_at?: string;
 }
 
+export interface SessionUsageMetrics {
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  latest_input_tokens: number | null;
+  context_window_tokens: number | null;
+  model_call_count: number;
+  tool_call_count: number;
+  compaction_count: number;
+  tool_durations_ms: Record<string, number>;
+}
+
 export interface SessionResource {
   session_id: string;
   version: number;
@@ -101,6 +113,7 @@ export interface SessionResource {
   metadata: JsonObject;
   pending_inputs: InputReference[];
   calls: CallResource[];
+  usage?: SessionUsageMetrics;
 }
 
 export interface HistoryItem {

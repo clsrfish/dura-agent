@@ -397,6 +397,7 @@ async def test_rest_resources_preserve_harness_creation_admission_and_final_resu
         "metadata",
         "calls",
         "pending_inputs",
+        "usage",
     }
     assert created["version"] == 1 and created["calls"] == []
     with pytest.raises(RequestError) as rejected:

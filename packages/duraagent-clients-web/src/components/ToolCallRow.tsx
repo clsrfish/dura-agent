@@ -26,6 +26,12 @@ const STATUS_BADGE: Record<ToolCallStatus, string> = {
 interface ToolCallRowProps {
   item: ToolConversationItem;
   progress?: EphemeralDisplayEntry;
+  durationMs?: number;
+}
+
+function formatDurationMs(ms: number): string {
+  if (ms < 1000) return `${ms}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
 }
 
 function DiffLinesView({ lines }: { lines: DiffLine[] }) {
@@ -88,7 +94,7 @@ function DiffLinesView({ lines }: { lines: DiffLine[] }) {
   );
 }
 
-export function ToolCallRow({ item, progress }: ToolCallRowProps) {
+export function ToolCallRow({ item, progress, durationMs }: ToolCallRowProps) {
   const [expanded, setExpanded] = useState(false);
   const [showRaw, setShowRaw] = useState(false);
   const preview = formatArgPreview(item.arguments);
@@ -142,6 +148,14 @@ export function ToolCallRow({ item, progress }: ToolCallRowProps) {
           <span className="font-mono-code hidden shrink-0 items-center gap-1 text-[10px] sm:inline-flex">
             <span className="text-emerald-700">{`+${structured.additions}`}</span>
             <span className="text-red-700">{`-${structured.deletions}`}</span>
+          </span>
+        )}
+        {durationMs !== undefined && (
+          <span
+            data-tool-duration-ms={durationMs}
+            className="font-mono-code shrink-0 text-[10px] text-neutral-400"
+          >
+            {formatDurationMs(durationMs)}
           </span>
         )}
         <span

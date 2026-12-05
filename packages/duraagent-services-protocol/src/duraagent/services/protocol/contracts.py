@@ -219,6 +219,18 @@ class SessionSummary(TypedDict):
     updated_at: str
 
 
+class SessionUsageMetrics(TypedDict):
+    input_tokens: int
+    output_tokens: int
+    total_tokens: int
+    latest_input_tokens: int | None
+    context_window_tokens: int | None
+    model_call_count: int
+    tool_call_count: int
+    compaction_count: int
+    tool_durations_ms: dict[str, int]
+
+
 class SessionResource(TypedDict):
     session_id: str
     version: int
@@ -226,6 +238,7 @@ class SessionResource(TypedDict):
     metadata: dict[str, Json]
     pending_inputs: list[InputReference]
     calls: list[CallResource]
+    usage: NotRequired[SessionUsageMetrics]
 
 
 class HistoryItem(TypedDict):

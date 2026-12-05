@@ -1,6 +1,7 @@
 import { Radio, X } from "lucide-react";
 import { useState } from "react";
 import { formatRequestDescriptor } from "../api/client";
+import { formatTokenCount } from "../api/modelFormat";
 import type { HistoryItem, StreamState } from "../api/types";
 import { isString } from "../api/validators";
 import { extractEvent } from "../state/conversation";
@@ -170,6 +171,75 @@ export function InspectorDrawer({ state, actions, open, onClose }: InspectorDraw
                   <div className="font-mono-code font-medium text-neutral-900">
                     {snapshot.pending_inputs.length}
                   </div>
+                </div>
+              </div>
+            )}
+
+            {snapshot?.usage && (
+              <div
+                data-session-usage-panel="true"
+                className="space-y-2 rounded-lg border border-neutral-200/80 bg-neutral-50/80 p-3 text-xs"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-neutral-500">
+                    Usage &amp; Context
+                  </span>
+                  <span className="font-mono-code text-[11px] text-neutral-600">
+                    {`${formatTokenCount(snapshot.usage.total_tokens)} tok`}
+                  </span>
+                </div>
+                {snapshot.usage.latest_input_tokens !== null &&
+                  snapshot.usage.context_window_tokens !== null &&
+                  snapshot.usage.context_window_tokens > 0 && (() => {
+                    const pct = Math.min(
+                      100,
+                      Math.round(
+                        (snapshot.usage.latest_input_tokens /
+                          snapshot.usage.context_window_tokens) *
+                          100,
+                      ),
+                    );
+                    return (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px] text-neutral-600">
+                          <span>Context window</span>
+                          <span className="font-mono-code">
+                            {`${formatTokenCount(snapshot.usage.latest_input_tokens)} / ${formatTokenCount(snapshot.usage.context_window_tokens)} (${pct}%)`}
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-neutral-200">
+                          <div
+                            className={`h-full rounded-full transition-all ${
+                              pct >= 85 ? "bg-amber-500" : "bg-neutral-800"
+                            }`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })()}
+                <div className="grid grid-cols-3 gap-1.5 pt-0.5 text-[11px]">
+                  <div className="rounded bg-white px-2 py-1 ring-1 ring-neutral-200/70">
+                    <div className="text-[10px] text-neutral-400">Input</div>
+                    <div className="font-mono-code font-medium text-neutral-800">
+                      {formatTokenCount(snapshot.usage.input_tokens)}
+                    </div>
+                  </div>
+                  <div className="rounded bg-white px-2 py-1 ring-1 ring-neutral-200/70">
+                    <div className="text-[10px] text-neutral-400">Output</div>
+                    <div className="font-mono-code font-medium text-neutral-800">
+                      {formatTokenCount(snapshot.usage.output_tokens)}
+                    </div>
+                  </div>
+                  <div className="rounded bg-white px-2 py-1 ring-1 ring-neutral-200/70">
+                    <div className="text-[10px] text-neutral-400">Compactions</div>
+                    <div className="font-mono-code font-medium text-neutral-800">
+                      {snapshot.usage.compaction_count}
+                    </div>
+                  </div>
+                </div>
+                <div className="font-mono-code text-[10px] text-neutral-500">
+                  {`Model calls: ${snapshot.usage.model_call_count} · Tool calls: ${snapshot.usage.tool_call_count}`}
                 </div>
               </div>
             )}

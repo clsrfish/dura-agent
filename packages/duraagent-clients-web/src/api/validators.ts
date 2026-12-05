@@ -117,6 +117,18 @@ const SessionConfigurationSchema = v.looseObject({
   extension_config: v.record(v.string(), PlainObjectSchema),
 });
 
+const SessionUsageMetricsSchema = v.looseObject({
+  input_tokens: NonNegativeSafeIntSchema,
+  output_tokens: NonNegativeSafeIntSchema,
+  total_tokens: NonNegativeSafeIntSchema,
+  latest_input_tokens: v.nullable(NonNegativeSafeIntSchema),
+  context_window_tokens: v.nullable(NonNegativeSafeIntSchema),
+  model_call_count: NonNegativeSafeIntSchema,
+  tool_call_count: NonNegativeSafeIntSchema,
+  compaction_count: NonNegativeSafeIntSchema,
+  tool_durations_ms: v.record(v.string(), NonNegativeSafeIntSchema),
+});
+
 const SessionResourceSchema = v.looseObject({
   session_id: v.string(),
   version: NonNegativeSafeIntSchema,
@@ -124,6 +136,7 @@ const SessionResourceSchema = v.looseObject({
   metadata: PlainObjectSchema,
   pending_inputs: v.array(InputReferenceSchema),
   calls: v.array(CallResourceSchema),
+  usage: v.optional(SessionUsageMetricsSchema),
 });
 
 const HistoryItemSchema = v.looseObject({

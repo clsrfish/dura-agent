@@ -24,7 +24,7 @@ import {
   useState,
 } from "react";
 import { formatRequestDescriptor } from "../api/client";
-import { formatModelSelector, groupModelsByProvider } from "../api/modelFormat";
+import { formatModelSelector, formatTokenCount, groupModelsByProvider } from "../api/modelFormat";
 import type { EphemeralDisplayEntry } from "../api/types";
 import { readFilesAsAttachments } from "../state/attachments";
 import { buildConversationItems } from "../state/conversation";
@@ -320,6 +320,23 @@ export function Workspace({
                         {formatModelSelector(state.snapshot.config.model.name, modelResources)}
                         {sessionTitle ? ` · ${state.selectedLabel}` : ""}
                       </span>
+                      {state.snapshot.usage &&
+                        (state.snapshot.usage.total_tokens > 0 ||
+                          state.snapshot.usage.latest_input_tokens !== null) && (
+                          <button
+                            type="button"
+                            data-session-usage-badge="true"
+                            onClick={onOpenInspector}
+                            className="font-mono-code inline-flex items-center gap-1 rounded bg-neutral-100 px-1.5 py-0.5 text-[10px] text-neutral-600 hover:bg-neutral-200/80 hover:text-neutral-900"
+                            title={`Input: ${state.snapshot.usage.input_tokens}, Output: ${state.snapshot.usage.output_tokens}, Compactions: ${state.snapshot.usage.compaction_count}`}
+                          >
+                            {state.snapshot.usage.latest_input_tokens !== null &&
+                            state.snapshot.usage.context_window_tokens !== null &&
+                            state.snapshot.usage.context_window_tokens > 0
+                              ? `${formatTokenCount(state.snapshot.usage.latest_input_tokens)}/${formatTokenCount(state.snapshot.usage.context_window_tokens)} ctx`
+                              : `${formatTokenCount(state.snapshot.usage.total_tokens)} tok`}
+                          </button>
+                        )}
                       {forkSource && (
                         <button
                           type="button"
@@ -615,6 +632,7 @@ export function Workspace({
                         key={item.id}
                         item={item}
                         progress={toolProgressByCallId.get(item.callId)}
+                        durationMs={state.snapshot?.usage?.tool_durations_ms[item.callId]}
                       />
                     );
                   }

@@ -84,8 +84,25 @@ CANCEL_SESSION_RESULT_SCHEMA = object_schema(
         "event_id": NULLABLE_TEXT,
     }
 )
-SESSION_SCHEMA = object_schema(
+SESSION_USAGE_SCHEMA = object_schema(
     {
+        "input_tokens": {"type": "integer", "minimum": 0},
+        "output_tokens": {"type": "integer", "minimum": 0},
+        "total_tokens": {"type": "integer", "minimum": 0},
+        "latest_input_tokens": {"type": ["integer", "null"], "minimum": 0},
+        "context_window_tokens": {"type": ["integer", "null"], "minimum": 1},
+        "model_call_count": {"type": "integer", "minimum": 0},
+        "tool_call_count": {"type": "integer", "minimum": 0},
+        "compaction_count": {"type": "integer", "minimum": 0},
+        "tool_durations_ms": {
+            "type": "object",
+            "additionalProperties": {"type": "integer", "minimum": 0},
+        },
+    }
+)
+SESSION_SCHEMA = {
+    "type": "object",
+    "properties": {
         "session_id": TEXT,
         "version": {"type": "integer", "minimum": 1},
         "config": object_schema(
@@ -133,8 +150,18 @@ SESSION_SCHEMA = object_schema(
                 }
             ),
         },
-    }
-)
+        "usage": SESSION_USAGE_SCHEMA,
+    },
+    "required": [
+        "session_id",
+        "version",
+        "config",
+        "metadata",
+        "pending_inputs",
+        "calls",
+    ],
+    "additionalProperties": False,
+}
 EPHEMERAL_UPDATE_SCHEMA = object_schema(
     {
         "session_id": {"type": "string", "minLength": 1},
