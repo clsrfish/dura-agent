@@ -32,6 +32,12 @@ from ._correlation import (
     is_outcome_delivered,
     session_depth,
 )
+from ._isolation import (
+    VALID_ISOLATION_MODES,
+    IsolationMode,
+    cleanup_isolated_workspace,
+    prepare_isolated_workspace,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -46,11 +52,17 @@ class SpawnSubagentArguments:
     name: str | None = None
     system_prompt: str | None = None
     model: str | None = None
+    isolation: IsolationMode | None = None
     metadata: dict[str, Json] | None = None
 
 
 @dataclass(frozen=True)
 class GetSubagentStatusArguments:
+    child_session_id: str
+
+
+@dataclass(frozen=True)
+class CleanupSubagentWorkspaceArguments:
     child_session_id: str
 
 
@@ -223,6 +235,14 @@ class _SubagentManager:
                 )
             if status.status in ("completed", "failed"):
                 await self._deliver_outcome(handle, status)
+                if self._config.cleanup_on_complete and link.isolation is not None:
+                    try:
+                        await cleanup_isolated_workspace(link.isolation)
+                    except Exception:
+                        logger.exception(
+                            "Failed to clean up isolated workspace for subagent %s",
+                            child_session_id,
+                        )
                 return
             await asyncio.sleep(self._config.poll_interval_seconds)
 
@@ -279,6 +299,17 @@ class _SubagentManager:
             if not isinstance(arguments.metadata, dict):
                 raise ValueError("Subagent metadata must be a JSON object")
             finite_json(arguments.metadata)
+
+        if arguments.isolation is not None and arguments.isolation not in VALID_ISOLATION_MODES:
+            raise ValueError(
+                f"Subagent isolation must be one of none, worktree, tempdir; "
+                f"got {arguments.isolation!r}"
+            )
+        effective_isolation: IsolationMode = (
+            arguments.isolation
+            if arguments.isolation is not None
+            else self._config.default_isolation
+        )
 
         parent_depth = session_depth(context.session_metadata)
         child_depth = parent_depth + 1
@@ -355,6 +386,29 @@ class _SubagentManager:
                     max_operations_per_run=self._config.default_max_operations_per_run,
                 )
 
+            child_extension_config: dict[str, dict[str, Json]] | None = None
+            isolation_info = None
+            if effective_isolation != "none":
+                parent_session, _ = await handle.inspect_state(session_id=context.session_id)
+                parent_ws_cfg: dict[str, Json] = {}
+                for ext_req in parent_session.binding.extensions:
+                    if ext_req.id == "workspace" and isinstance(ext_req.config, dict):
+                        parent_ws_cfg = dict(ext_req.config)
+                        break
+                raw_source_root = parent_ws_cfg.get("root")
+                source_root = raw_source_root if isinstance(raw_source_root, str) else None
+                isolation_info = await prepare_isolated_workspace(
+                    mode=effective_isolation,
+                    child_session_id=child_session_id,
+                    source_root=source_root,
+                    base_dir=self._config.worktree_base_dir,
+                )
+                if isolation_info is not None:
+                    child_extension_config = {
+                        "workspace": {**parent_ws_cfg, "root": isolation_info.path}
+                    }
+                    link = replace(link, isolation=isolation_info)
+
             child_metadata: dict[str, Json] = (
                 dict(arguments.metadata) if arguments.metadata is not None else {}
             )
@@ -365,6 +419,7 @@ class _SubagentManager:
                 session_id=child_session_id,
                 metadata=child_metadata,
                 config=child_config,
+                extension_config=child_extension_config,
                 exist_ok=True,
             )
             await handle.submit_message(
@@ -408,6 +463,37 @@ class _SubagentManager:
             children = [child for child in children if child.status == arguments.status]
         return {"subagents": [child.to_json() for child in children]}
 
+    async def cleanup_subagent_workspace(
+        self,
+        arguments: CleanupSubagentWorkspaceArguments,
+        context: ToolContext,
+    ) -> Json:
+        handle = _require_runtime(context)
+        try:
+            session, pending = await handle.inspect_state(session_id=arguments.child_session_id)
+        except SessionNotFoundError as error:
+            raise ValueError(f"Unknown subagent session: {arguments.child_session_id}") from error
+        link = SubagentLink.from_session_metadata(session.metadata)
+        if link is None or link.parent_session_id != context.session_id:
+            raise ValueError(
+                f"Session {arguments.child_session_id} is not a child of {context.session_id}"
+            )
+        activation = await handle.inspect_activation(session_id=arguments.child_session_id)
+        status = classify_child_status(session, pending, activation, link=link)
+        if status.status not in ("completed", "failed", "idle"):
+            raise ValueError(
+                f"Cannot clean up workspace while subagent {arguments.child_session_id} is "
+                f"{status.status!r}"
+            )
+        if link.isolation is None:
+            return {"child_session_id": arguments.child_session_id, "cleaned": False}
+        cleaned = await cleanup_isolated_workspace(link.isolation)
+        return {
+            "child_session_id": arguments.child_session_id,
+            "cleaned": cleaned,
+            "isolation": link.isolation.to_json(),
+        }
+
     def tools(self) -> tuple[BoundTool[object], ...]:
         spawn_tool: BoundTool[SpawnSubagentArguments] = BoundTool(
             definition=ToolDefinition(
@@ -435,6 +521,15 @@ class _SubagentManager:
                         "model": {
                             "type": ["string", "null"],
                             "description": "Optional model selector for the child Session.",
+                        },
+                        "isolation": {
+                            "type": ["string", "null"],
+                            "enum": ["none", "worktree", "tempdir", None],
+                            "description": (
+                                "Optional workspace isolation mode: 'none' shares the parent "
+                                "workspace, 'worktree' creates an isolated git worktree branch, "
+                                "'tempdir' creates a clean temporary workspace directory."
+                            ),
                         },
                         "metadata": {
                             "type": ["object", "null"],
@@ -489,4 +584,28 @@ class _SubagentManager:
             arguments_type=ListSubagentsArguments,
             handler=self.list_subagents,
         )
-        return (spawn_tool, status_tool, list_tool)  # type: ignore[return-value]
+        cleanup_tool: BoundTool[CleanupSubagentWorkspaceArguments] = BoundTool(
+            definition=ToolDefinition(
+                name="cleanup_subagent_workspace",
+                description=(
+                    "Remove the isolated git worktree or temporary workspace directory created "
+                    "for a finished child sub-agent Session."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "child_session_id": {
+                            "type": "string",
+                            "description": (
+                                "Child Session ID whose isolated workspace should be removed."
+                            ),
+                        },
+                    },
+                    "required": ["child_session_id"],
+                    "additionalProperties": False,
+                },
+            ),
+            arguments_type=CleanupSubagentWorkspaceArguments,
+            handler=self.cleanup_subagent_workspace,
+        )
+        return (spawn_tool, status_tool, list_tool, cleanup_tool)  # type: ignore[return-value]

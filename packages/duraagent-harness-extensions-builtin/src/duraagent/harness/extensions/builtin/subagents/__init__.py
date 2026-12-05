@@ -29,6 +29,12 @@ from ._correlation import (
     is_outcome_delivered,
     session_depth,
 )
+from ._isolation import (
+    IsolationMode,
+    WorkspaceIsolation,
+    cleanup_isolated_workspace,
+    prepare_isolated_workspace,
+)
 from ._orchestrator import _SubagentManager
 
 __all__ = [
@@ -36,16 +42,20 @@ __all__ = [
     "SUBAGENT_EVENT_SOURCE",
     "SUBAGENT_FAILED_EVENT_NAME",
     "SUBAGENT_METADATA_KEY",
+    "IsolationMode",
     "SubagentLink",
     "SubagentState",
     "SubagentStatus",
     "SubagentsConfig",
+    "WorkspaceIsolation",
     "build_outcome_event",
     "classify_child_status",
+    "cleanup_isolated_workspace",
     "derive_child_session_id",
     "derive_initial_message_event_id",
     "derive_outcome_event_id",
     "is_outcome_delivered",
+    "prepare_isolated_workspace",
     "register",
     "session_depth",
     "subagents",

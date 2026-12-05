@@ -16,6 +16,7 @@ def test_subagents_extension_factory_and_registry():
         "spawn_subagent",
         "get_subagent_status",
         "list_subagents",
+        "cleanup_subagent_workspace",
     }
     assert ext.start is not None
     assert ext.stop is not None
@@ -41,6 +42,9 @@ def test_subagents_extension_factory_and_registry():
         "max_concurrent_children": 4,
         "poll_interval_seconds": 0.02,
         "default_max_operations_per_run": 10,
+        "default_isolation": "none",
+        "worktree_base_dir": None,
+        "cleanup_on_complete": False,
     }
 
 
@@ -51,6 +55,9 @@ def test_subagents_extension_factory_and_registry():
         {"max_concurrent_children": 0},
         {"poll_interval_seconds": 0},
         {"default_max_operations_per_run": 0},
+        {"default_isolation": "docker"},
+        {"worktree_base_dir": "   "},
+        {"cleanup_on_complete": "yes"},
     ],
 )
 def test_subagents_config_rejects_invalid_values(kwargs):

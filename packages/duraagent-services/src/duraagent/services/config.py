@@ -887,6 +887,10 @@ def _parse_profile(
                     cfg["db_path"] = str(_resolve_path(cfg["db_path"], base_dir=base_dir))
                 if ext_id == "workspace" and isinstance(cfg.get("root"), str):
                     cfg["root"] = str(_resolve_path(cfg["root"], base_dir=base_dir))
+                if ext_id == "builtin.subagents" and isinstance(cfg.get("worktree_base_dir"), str):
+                    cfg["worktree_base_dir"] = str(
+                        _resolve_path(cfg["worktree_base_dir"], base_dir=base_dir)
+                    )
                 _register_extension(reg_spec, ext_id, cfg)
             else:
                 raise ConfigError(

@@ -17,6 +17,7 @@ from ._config import (
     SUBAGENT_FAILED_EVENT_NAME,
     SUBAGENT_METADATA_KEY,
 )
+from ._isolation import WorkspaceIsolation
 
 type SubagentState = Literal["running", "idle", "waiting", "completed", "failed"]
 
@@ -52,6 +53,7 @@ class SubagentLink:
     spawn_call_id: str
     depth: int
     name: str | None = None
+    isolation: WorkspaceIsolation | None = None
 
     def __post_init__(self) -> None:
         nonblank(self.parent_session_id, "parent session identity")
@@ -69,6 +71,8 @@ class SubagentLink:
         }
         if self.name is not None:
             payload["name"] = self.name
+        if self.isolation is not None:
+            payload["isolation"] = self.isolation.to_json()
         return payload
 
     @classmethod
@@ -91,11 +95,13 @@ class SubagentLink:
             return None
         if name is not None and (not isinstance(name, str) or not name.strip()):
             return None
+        isolation = WorkspaceIsolation.from_json(raw.get("isolation"))
         return cls(
             parent_session_id=parent_session_id,
             spawn_call_id=spawn_call_id,
             depth=depth,
             name=name,
+            isolation=isolation,
         )
 
 
@@ -117,6 +123,7 @@ class SubagentStatus:
     name: str | None = None
     output: str | None = None
     error: str | None = None
+    isolation: WorkspaceIsolation | None = None
 
     def to_json(self) -> dict[str, Json]:
         payload: dict[str, Json] = {
@@ -132,6 +139,8 @@ class SubagentStatus:
             payload["output"] = self.output
         if self.error is not None:
             payload["error"] = self.error
+        if self.isolation is not None:
+            payload["isolation"] = self.isolation.to_json()
         return payload
 
 
@@ -149,6 +158,7 @@ def classify_child_status(
         "spawn_call_id": link.spawn_call_id,
         "depth": link.depth,
         "name": link.name,
+        "isolation": link.isolation,
     }
     if activation.state == "active" or pending_inputs:
         return SubagentStatus(**base, status="running")
