@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+py_files=()
+web_changed=0
+
+while IFS= read -r -d '' path; do
+  case "$path" in
+    packages/*.py|tests/*.py|examples/*.py|tools/test_projects.py)
+      py_files+=("$path")
+      ;;
+  esac
+  case "$path" in
+    packages/duraagent-clients-web/*)
+      web_changed=1
+      ;;
+  esac
+done < <(git diff --cached --name-only -z --diff-filter=ACMR)
+
+if (( ${#py_files[@]} > 0 )); then
+  uv run --no-sync ruff format --check "${py_files[@]}"
+  uv run --no-sync ruff check "${py_files[@]}"
+fi
+
+if (( web_changed == 1 )); then
+  npm --prefix packages/duraagent-clients-web run typecheck
+fi

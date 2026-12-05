@@ -11,6 +11,7 @@ Use Python 3.14+ and [uv](https://docs.astral.sh/uv/). From this checkout:
 ```bash
 uv sync --locked
 source .venv/bin/activate
+git config core.hooksPath .githooks
 ```
 
 Start the [Service](packages/duraagent-services/README.md), then connect with the
