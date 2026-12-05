@@ -1175,6 +1175,16 @@ export class WebClientStore {
     this.submitInquiryAnswer(callId, targetSessionId);
   }
 
+  submitInquiryValue(callId: string, value: unknown, targetSessionId?: string): void {
+    const entry = this.inquiryGroupFor(targetSessionId)?.entries.get(callId);
+    if (!entry) return;
+    entry.mode = "json";
+    entry.draft = JSON.stringify(value);
+    entry.error = "";
+    this.emit();
+    this.submitInquiryAnswer(callId, targetSessionId);
+  }
+
   submitInquiryAnswer(callId: string, targetSessionId?: string): void {
     const isBubbled = targetSessionId !== undefined && targetSessionId !== this.sessionId;
     const group = this.inquiryGroupFor(targetSessionId);

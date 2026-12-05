@@ -1,5 +1,6 @@
-"""External inquiry tools and opt-in, inquiry-based tool approval."""
+"""External inquiry tools and declarative, inquiry-based tool approval."""
 
 from ._extension import BuiltinConfig, builtin, register
+from .hooks.tool_approval import ApprovalAction, ApprovalRule
 
-__all__ = ["BuiltinConfig", "builtin", "register"]
+__all__ = ["ApprovalAction", "ApprovalRule", "BuiltinConfig", "builtin", "register"]

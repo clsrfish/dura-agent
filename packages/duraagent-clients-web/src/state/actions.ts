@@ -10,6 +10,7 @@ export interface SessionConfigPatch {
 export interface InquiryActions {
   submitAnswer: (callId: string, targetSessionId?: string) => void;
   submitBoolean: (callId: string, value: boolean, targetSessionId?: string) => void;
+  submitValue: (callId: string, value: unknown, targetSessionId?: string) => void;
   setMode: (callId: string, mode: "text" | "json", targetSessionId?: string) => void;
   setBoolean: (callId: string, value: boolean, targetSessionId?: string) => void;
   setDraft: (callId: string, value: string, targetSessionId?: string) => void;
@@ -72,6 +73,8 @@ export function createWebClientActions(manager: ConnectionManager): WebClientAct
       active().submitInquiryAnswer(callId, targetSessionId),
     submitBoolean: (callId, value, targetSessionId) =>
       active().submitInquiryBoolean(callId, value, targetSessionId),
+    submitValue: (callId, value, targetSessionId) =>
+      active().submitInquiryValue(callId, value, targetSessionId),
     setMode: (callId, mode, targetSessionId) =>
       active().setInquiryMode(callId, mode, targetSessionId),
     setBoolean: (callId, value, targetSessionId) =>

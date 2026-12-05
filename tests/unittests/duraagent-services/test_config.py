@@ -407,3 +407,51 @@ def test_doctor_reports_web_dir_status(tmp_path: Path, capsys):
     report = json.loads(capsys.readouterr().out)
     assert report["ok"] is True
     assert any(c["check"] == "web_ui" and c["status"] == "ok" for c in report["checks"])
+
+
+def test_approval_declarative_rules_and_default_action_from_toml(tmp_path: Path):
+    config_file = tmp_path / "duraagent.toml"
+    config_file.write_text(
+        """
+[approval]
+default_action = "ask"
+require_approval = ["write_file"]
+
+[[approval.rules]]
+action = "deny"
+tool = "run_shell"
+reason = "Blocked rm"
+match = { command = "rm -rf*" }
+
+[[approval.rules]]
+action = "allow"
+tool = "read_*"
+""".strip(),
+        encoding="utf-8",
+    )
+    loaded = load_toml_config(config_file)
+    builtin_cfg = loaded.select_profile().extension_config["builtin"]
+    assert builtin_cfg["default_action"] == "ask"
+    assert builtin_cfg["require_approval"] == ["write_file"]
+    assert builtin_cfg["rules"] == [
+        {
+            "action": "deny",
+            "tool": "run_shell",
+            "match": {"command": "rm -rf*"},
+            "reason": "Blocked rm",
+        },
+        {"action": "allow", "tool": "read_*"},
+    ]
+
+
+def test_approval_rules_reject_invalid_action_in_toml(tmp_path: Path):
+    config_file = tmp_path / "duraagent.toml"
+    config_file.write_text(
+        """
+[approval]
+default_action = "invalid"
+""".strip(),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="default_action"):
+        load_toml_config(config_file)

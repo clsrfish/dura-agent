@@ -72,7 +72,9 @@ _SERVICE_KEYS = frozenset(
 )
 _AUTH_KEYS = frozenset({"token_env", "required"})
 _STORAGE_KEYS = frozenset({"data_dir"})
-_APPROVAL_KEYS = frozenset({"require_approval"})
+_APPROVAL_KEYS = frozenset({"require_approval", "default_action", "rules"})
+_APPROVAL_ACTIONS = frozenset({"allow", "ask", "deny"})
+_APPROVAL_RULE_KEYS = frozenset({"action", "tool", "match", "reason"})
 _WORKSPACE_KEYS = frozenset(
     {
         "root",
@@ -618,10 +620,11 @@ def _parse_profile(
             extension_config[ext_id] = dict(cfg)
 
     # [approval]
-    approval_tools: list[Json] | None = None
+    approval_cfg: dict[str, Json] | None = None
     if "approval" in raw:
         approval_table = _require_table(raw["approval"], path=_p("approval"))
         _check_unknown_keys(approval_table, _APPROVAL_KEYS, path=_p("approval"))
+        parsed_approval: dict[str, Json] = {}
         if "require_approval" in approval_table:
             raw_tools = approval_table["require_approval"]
             if not isinstance(raw_tools, list) or any(
@@ -631,11 +634,63 @@ def _parse_profile(
                     "require_approval must be a list of non-empty tool names",
                     path=_p("approval.require_approval"),
                 )
-            approval_tools = list(raw_tools)
+            parsed_approval["require_approval"] = list(raw_tools)
+        if "default_action" in approval_table:
+            raw_default = approval_table["default_action"]
+            if not isinstance(raw_default, str) or raw_default not in _APPROVAL_ACTIONS:
+                raise ConfigError(
+                    f"default_action must be one of allow, ask, deny; got {raw_default!r}",
+                    path=_p("approval.default_action"),
+                )
+            parsed_approval["default_action"] = raw_default
+        if "rules" in approval_table:
+            raw_rules = approval_table["rules"]
+            if not isinstance(raw_rules, list):
+                raise ConfigError(
+                    "approval.rules must be an array of rule tables ([[approval.rules]])",
+                    path=_p("approval.rules"),
+                )
+            validated_rules: list[Json] = []
+            for idx, item in enumerate(raw_rules):
+                rule_path = _p(f"approval.rules[{idx}]")
+                rule_table = _require_table(item, path=rule_path)
+                _check_unknown_keys(rule_table, _APPROVAL_RULE_KEYS, path=rule_path)
+                action = rule_table.get("action")
+                if not isinstance(action, str) or action not in _APPROVAL_ACTIONS:
+                    raise ConfigError(
+                        f"rule action must be one of allow, ask, deny; got {action!r}",
+                        path=f"{rule_path}.action",
+                    )
+                tool = _require_nonblank_str(rule_table.get("tool"), path=f"{rule_path}.tool")
+                rule_out: dict[str, Json] = {"action": action, "tool": tool}
+                if "match" in rule_table:
+                    match_table = _require_table(rule_table["match"], path=f"{rule_path}.match")
+                    match_out: dict[str, Json] = {}
+                    for arg_name, arg_pattern in match_table.items():
+                        if not isinstance(arg_name, str) or not arg_name.strip():
+                            raise ConfigError(
+                                "match keys must be non-empty argument names",
+                                path=f"{rule_path}.match",
+                            )
+                        if not isinstance(arg_pattern, str):
+                            raise ConfigError(
+                                "match patterns must be glob strings",
+                                path=f"{rule_path}.match.{arg_name}",
+                            )
+                        match_out[arg_name] = arg_pattern
+                    rule_out["match"] = match_out
+                if "reason" in rule_table:
+                    rule_out["reason"] = _require_nonblank_str(
+                        rule_table["reason"], path=f"{rule_path}.reason"
+                    )
+                validated_rules.append(rule_out)
+            parsed_approval["rules"] = validated_rules
+        if parsed_approval:
+            approval_cfg = parsed_approval
             _register_extension(
                 "duraagent.harness.extensions.builtin:register",
                 "builtin",
-                {"require_approval": approval_tools},
+                parsed_approval,
             )
 
     # [workspace]
@@ -810,12 +865,15 @@ def _parse_profile(
             elif ext_key in _KNOWN_EXTENSION_ALIASES:
                 reg_spec, ext_id = _KNOWN_EXTENSION_ALIASES[ext_key]
                 cfg = {k: v for k, v in ext_table.items() if k != "enabled"}
-                if ext_id == "builtin" and approval_tools is not None and "require_approval" in cfg:
-                    raise ConfigError(
-                        "require_approval is defined in both [approval] and [extensions.builtin]",
-                        path=f"{ext_path}.require_approval",
-                        hint="Define require_approval in [approval] only",
-                    )
+                if ext_id == "builtin" and approval_cfg is not None:
+                    overlap = sorted(set(approval_cfg) & set(cfg))
+                    if overlap:
+                        key = overlap[0]
+                        raise ConfigError(
+                            f"{key} is defined in both [approval] and [extensions.builtin]",
+                            path=f"{ext_path}.{key}",
+                            hint=f"Define {key} in [approval] only",
+                        )
                 if ext_id == "builtin.skills" and isinstance(cfg.get("roots"), list):
                     cfg["roots"] = [
                         str(_resolve_path(item, base_dir=base_dir))
