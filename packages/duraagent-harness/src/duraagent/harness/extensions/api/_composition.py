@@ -31,7 +31,10 @@ class Composition:
             raise TypeError("Composition requires Extension bundles")
         if len({extension.id for extension in extensions}) != len(extensions):
             raise CompositionConflict("Duplicate extension identities")
-        self.extensions = extensions
+        # Canonicalize by extension.id so SessionBinding and contribution tables
+        # are deterministic regardless of registration order.
+        ordered = tuple(sorted(extensions, key=lambda item: item.id))
+        self.extensions = ordered
         self.tools: dict[str, BoundTool] = {}
         self.providers: dict[str, BoundProvider] = {}
         self.model_input_projectors: list[ModelInputProjector] = []
@@ -45,14 +48,9 @@ class Composition:
         bindings = []
         provider_bindings = []
         requirements = []
-        for original in extensions:
+        for original in ordered:
             extension = replace(original)
-            resolved_tools: list[BoundTool] = list(extension.tools)
-            if extension.tools_provider is not None:
-                dynamic_tools = extension.tools_provider()
-                if any(not isinstance(tool, BoundTool) for tool in dynamic_tools):
-                    raise TypeError("Tool contributions must be BoundTool values")
-                resolved_tools.extend(dynamic_tools)
+            resolved_tools = list(extension.resolve_tools())
             for tool in resolved_tools:
                 tool = replace(tool, definition=revalidated(tool.definition))
                 if tool.definition.name in self.tools:

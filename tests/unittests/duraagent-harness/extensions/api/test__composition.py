@@ -76,7 +76,8 @@ def test_model_input_projectors_bind_in_declaration_order():
     ]
     assert all(item.required for item in composed.binding.extensions)
     reordered = runtime(second, first).composition
-    assert not composed.binding.matches(reordered.binding)
+    assert composed.binding == reordered.binding
+    assert composed.binding.matches(reordered.binding)
 
 
 @pytest.mark.contract
@@ -112,11 +113,11 @@ def test_retry_policies_compose_in_declaration_order_and_bind_as_non_deriving_po
 @pytest.mark.contract
 @pytest.mark.requirement("EXT-002", "EXT-003")
 def test_dynamic_tools_provider_composes_tools_and_rejects_conflicts():
-    """Given a tools_provider, Composition resolves tools, binds them, and rejects duplicates."""
+    """Given callable tools, Composition resolves tools, binds them, and rejects duplicates."""
     from tests._support.extension_contracts import tool
 
     catalog = []
-    dynamic = Extension(id="dyn", version="1", tools_provider=lambda: tuple(catalog))
+    dynamic = Extension(id="dyn", version="1", tools=lambda: tuple(catalog))
     empty = runtime(dynamic).composition
     assert empty.tools == {}
     assert empty.binding.extensions[0].points == ()
@@ -132,6 +133,38 @@ def test_dynamic_tools_provider_composes_tools_and_rejects_conflicts():
     with pytest.raises(SessionConfigurationError, match="Duplicate tool names"):
         runtime(static, dynamic)
 
-    invalid = Extension(id="bad", version="1", tools_provider=lambda: (object(),))  # type: ignore[arg-type,return-value]
+    invalid = Extension(id="bad", version="1", tools=lambda: (object(),))  # type: ignore[arg-type,return-value]
     with pytest.raises(TypeError, match="BoundTool"):
         runtime(invalid)
+
+
+@pytest.mark.contract
+@pytest.mark.requirement("EXT-002", "EXT-003")
+def test_composition_canonicalizes_extension_order_for_deterministic_binding():
+    """Given extensions in any order, Composition yields identical canonical SessionBinding."""
+    from dataclasses import dataclass
+
+    from duraagent.harness.extensions.api import BoundTool, ToolDefinition
+
+    @dataclass(frozen=True)
+    class _Empty:
+        pass
+
+    ext_alpha = Extension(
+        id="alpha",
+        version="1",
+        tools=(BoundTool(definition=ToolDefinition(name="alpha_tool"), arguments_type=_Empty),),
+    )
+    ext_zeta = Extension(
+        id="zeta",
+        version="1",
+        tools=(BoundTool(definition=ToolDefinition(name="zeta_tool"), arguments_type=_Empty),),
+    )
+
+    forward = runtime(ext_alpha, ext_zeta).composition
+    reversed_order = runtime(ext_zeta, ext_alpha).composition
+
+    assert [ext.id for ext in forward.extensions] == ["alpha", "zeta"]
+    assert [ext.id for ext in reversed_order.extensions] == ["alpha", "zeta"]
+    assert forward.binding == reversed_order.binding
+    assert forward.binding.matches(reversed_order.binding)

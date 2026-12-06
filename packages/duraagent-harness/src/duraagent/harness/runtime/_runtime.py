@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
@@ -79,10 +78,8 @@ from ._lifecycle import (
     ARCHIVED_AT_METADATA_KEY,
     ARCHIVED_METADATA_KEY,
     TITLE_METADATA_KEY,
-    derive_session_title,
     is_session_archived,
     matches_session_query,
-    session_title,
 )
 from ._observation import _bind_observation_context, _RuntimeObservationHub
 from ._ports import RuntimeStore, ToolExecutions
@@ -267,7 +264,7 @@ class Runtime:
         )
         self.composition = self._configured_composition({})
         has_dynamic_tools = any(
-            extension.tools_provider is not None for extension in self.composition.extensions
+            callable(extension.tools) for extension in self.composition.extensions
         )
         self.defaults = self._validated_config(
             SessionChoices() if default_session_config is None else default_session_config,
@@ -578,9 +575,7 @@ class Runtime:
                         except Exception as error:
                             logger.exception("Extension %s failed to stop", extension.id)
                             errors.append(error)
-            if any(
-                extension.tools_provider is not None for extension in self.composition.extensions
-            ):
+            if any(callable(extension.tools) for extension in self.composition.extensions):
                 self.composition = Composition(self.composition.extensions)
             if len(errors) == 1:
                 raise errors[0]
@@ -1031,50 +1026,6 @@ class Runtime:
                 ARCHIVED_AT_METADATA_KEY: None,
             },
             event_id=event_id,
-        )
-
-    @property
-    def has_title_generator(self) -> bool:
-        """Return whether any registered extension provides a ``title_generator`` hook."""
-        return any(extension.title_generator is not None for extension in self._extensions)
-
-    async def maybe_auto_title(
-        self,
-        *,
-        session_id: str,
-        event: UserInputEvent,
-    ) -> Session | None:
-        """Derive and persist an initial title on a Session's first user prompt."""
-        session = await self.inspect(session_id=session_id)
-        if session_title(session.metadata) is not None:
-            return None
-        user_inputs = [item for item in session.history if isinstance(item, UserInputEvent)]
-        if len(user_inputs) > 1 or (
-            len(user_inputs) == 1 and user_inputs[0].event_id != event.event_id
-        ):
-            return None
-        try:
-            composition = self._session_composition(session)
-        except SessionBindingError:
-            composition = self.composition
-        derived: str | None = None
-        for extension in composition.extensions:
-            if extension.title_generator is None:
-                continue
-            candidate = extension.title_generator(session, event)
-            if inspect.isawaitable(candidate):
-                candidate = await candidate
-            if isinstance(candidate, str) and candidate.strip():
-                derived = candidate.strip()
-                break
-        if derived is None:
-            derived = derive_session_title(event.content)
-        if derived is None:
-            return None
-        return await self.update_session_metadata(
-            session_id,
-            {TITLE_METADATA_KEY: derived},
-            event_id=f"auto-title:{event.event_id}",
         )
 
     async def summarize_session(self, *, session_id: str) -> SessionSummary:

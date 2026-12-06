@@ -10,7 +10,6 @@ import sys
 import pytest
 
 from duraagent.clients.cli.transport import HttpConnection
-from duraagent.harness.extensions.api import Extension
 from duraagent.harness.runtime import ModelResponse
 from duraagent.harness.testing import MockModelProvider
 from duraagent.services.protocol import RequestError
@@ -117,20 +116,36 @@ async def test_service_lifecycle_rename_archive_search_and_restart_persistence(
 
 
 @pytest.mark.requirement("SVC-001", "EXT-006")
-async def test_service_send_invokes_extension_title_generator_hook(make_runtime, serve):
-    """When an extension provides title_generator, first Service prompt auto-titles the session."""
+async def test_service_session_extension_lets_model_update_session_title(make_runtime, serve):
+    """When builtin.session is enabled, the model sees session state and can set the title."""
+    from duraagent.harness.domain import ModelToolCall
+    from duraagent.harness.extensions.api import ExtensionRegistry, ExtensionSpec
+    from duraagent.harness.extensions.builtin import register as register_builtin
 
-    async def make_title(_session, event) -> str:
-        return f"Auto: {event.content.strip()}"
-
-    ext = Extension(
-        id="test.service_title",
-        version="1",
-        title_generator=make_title,
-        bind_to_session=False,
+    registry = ExtensionRegistry()
+    register_builtin(registry)
+    session_ext = registry.resolve(
+        registry.configure(ExtensionSpec(id="builtin.session", version="1"))
     )
-    provider = MockModelProvider([ModelResponse(session_id="t", call_id="t", content="done")])
-    runtime, _ = await make_runtime(provider, extensions=(ext,))
+
+    provider = MockModelProvider(
+        [
+            ModelResponse(
+                session_id="t",
+                call_id="t",
+                content="",
+                tool_calls=(
+                    ModelToolCall(
+                        tool_call_id="tc-title",
+                        name="update_session_metadata",
+                        arguments={"title": "Memory Leak Investigation"},
+                    ),
+                ),
+            ),
+            ModelResponse(session_id="t", call_id="t", content="done"),
+        ]
+    )
+    runtime, _ = await make_runtime(provider, extensions=(session_ext,))
     url = await serve(runtime)
     conn = _client(url)
 
@@ -139,7 +154,9 @@ async def test_service_send_invokes_extension_title_generator_hook(make_runtime,
     await runtime.wait_idle(session_id="s-auto")
 
     resource = await conn.status(session_id="s-auto")
-    assert resource["metadata"]["title"] == "Auto: Debug memory leak"
+    assert resource["metadata"]["title"] == "Memory Leak Investigation"
+    assert "(untitled)" in provider.requests[0].system_prompt
+    assert "'Memory Leak Investigation'" in provider.requests[1].system_prompt
 
 
 @pytest.mark.requirement("SVC-006")

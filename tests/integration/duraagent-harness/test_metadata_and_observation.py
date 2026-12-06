@@ -13,7 +13,6 @@ from duraagent.harness.domain import (
     ModelToolCall,
     SessionChoices,
     SessionMetadataUpdatedEvent,
-    UserInputEvent,
 )
 from duraagent.harness.extensions.api import (
     BoundTool,
@@ -430,36 +429,13 @@ async def test_session_summary_wake_source_and_attention_attribution(make_runtim
 
 
 @pytest.mark.requirement("SES-007", "RUN-015")
-async def test_session_lifecycle_rename_archive_search_and_auto_title_hook(make_runtime):
-    """Given Runtime lifecycle methods and title_generator hook, persist and filter cleanly."""
-
-    async def custom_title(_session, event: UserInputEvent) -> str | None:
-        return f"Hook: {event.content[:16]}"
-
-    title_ext = Extension(
-        id="test.title_gen",
-        version="1",
-        title_generator=custom_title,
-        bind_to_session=False,
-    )
+async def test_session_lifecycle_rename_archive_and_search(make_runtime):
+    """Given Runtime lifecycle methods, rename/archive/unarchive persist and filter cleanly."""
     provider = MockModelProvider([])
-    runtime, store = await make_runtime(provider, extensions=(title_ext,))
+    runtime, store = await make_runtime(provider)
 
     await runtime.create_session(session_id="alpha")
     await runtime.create_session(session_id="beta", metadata={"title": "Manual Title"})
-
-    # Auto-title invokes extension hook on untitled session and skips already-titled sessions
-    alpha_admission = await runtime.submit_message(
-        session_id="alpha", content="Investigate billing lag"
-    )
-    assert isinstance(alpha_admission.item, UserInputEvent)
-    await runtime.maybe_auto_title(session_id="alpha", event=alpha_admission.item)
-    assert (await runtime.inspect(session_id="alpha")).metadata["title"] == "Hook: Investigate bill"
-
-    beta_admission = await runtime.submit_message(session_id="beta", content="Should not overwrite")
-    assert isinstance(beta_admission.item, UserInputEvent)
-    await runtime.maybe_auto_title(session_id="beta", event=beta_admission.item)
-    assert (await runtime.inspect(session_id="beta")).metadata["title"] == "Manual Title"
 
     # Explicit rename updates metadata without losing history
     renamed = await runtime.rename_session(session_id="alpha", title="Billing Investigation")

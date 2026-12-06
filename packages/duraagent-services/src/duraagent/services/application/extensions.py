@@ -82,14 +82,13 @@ def save_persisted_overrides(
 
 def _capabilities_from_extension(extension: Extension) -> ExtensionCapabilities:
     caps: ExtensionCapabilities = {}
-    tools = [tool.definition.name for tool in extension.tools]
-    if extension.tools_provider is not None:
-        try:
-            for tool in extension.tools_provider():
-                if tool.definition.name not in tools:
-                    tools.append(tool.definition.name)
-        except Exception:
-            pass
+    tools: list[str] = []
+    try:
+        for tool in extension.resolve_tools():
+            if tool.definition.name not in tools:
+                tools.append(tool.definition.name)
+    except Exception:
+        pass
     if tools:
         caps["tools"] = tools
     providers = [p.provider_id for p in extension.providers]

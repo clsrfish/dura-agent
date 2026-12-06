@@ -97,9 +97,9 @@ def test_registry_registration_validates_typed_config():
     assert ext1.id == "mcp"
     assert ext1.start == ext2.start
     assert ext1.stop == ext2.stop
-    assert ext1.tools == ()
-    assert ext1.tools_provider is not None
-    assert ext1.tools_provider == ext2.tools_provider
+    assert callable(ext1.tools)
+    assert ext1.tools == ext2.tools
+    assert ext1.resolve_tools() == ()
 
 
 async def test_http_handshake_pagination_filtering_sse_and_cleanup():
@@ -347,10 +347,10 @@ async def test_http_errors_timeouts_and_cancellation():
         ),
         http_transport=httpx.MockTransport(handler),
     )
-    assert ext.start is not None and ext.stop is not None and ext.tools_provider is not None
+    assert ext.start is not None and ext.stop is not None and callable(ext.tools)
     await ext.start()
     try:
-        tools = {item.definition.name: item for item in ext.tools_provider()}
+        tools = {item.definition.name: item for item in ext.resolve_tools()}
 
         with pytest.raises(MCPProtocolError) as rpc_exc:
             await tools["srv__rpc_err"].handler(  # type: ignore[misc]

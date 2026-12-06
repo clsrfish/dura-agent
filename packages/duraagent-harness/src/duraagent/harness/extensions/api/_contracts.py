@@ -49,7 +49,6 @@ type ModelInputProjector = Callable[[Session, ModelCallRequestEvent, ModelInput]
 type RetryPolicy = Callable[[Session, str, Exception, datetime], RetryDecision | None]
 type LifecycleHook = Callable[[], Awaitable[None]]
 type ToolProvider = Callable[[], Sequence[BoundTool]]
-type TitleGenerator = Callable[[Session, Event], Awaitable[str | None] | str | None]
 type ExtensionActionHandler = Callable[[dict[str, Json]], Awaitable[Json]]
 
 
@@ -270,19 +269,25 @@ class Extension:
     id: str
     version: str
     config: dict[str, Json] = field(default_factory=dict)
-    tools: tuple[BoundTool, ...] = ()
-    tools_provider: ToolProvider | None = None
+    tools: tuple[BoundTool, ...] | ToolProvider = ()
     providers: tuple[BoundProvider, ...] = ()
     model_input: tuple[ModelInputProjector, ...] = ()
     model_call: CallContributions = field(default_factory=CallContributions)
     tool_call: CallContributions = field(default_factory=CallContributions)
     run: tuple[Wrapper, ...] = ()
     event_commit: tuple[Wrapper, ...] = ()
-    title_generator: TitleGenerator | None = None
     actions: tuple[ExtensionAction, ...] = ()
     start: LifecycleHook | None = None
     stop: LifecycleHook | None = None
     bind_to_session: bool = True
+
+    def resolve_tools(self) -> tuple[BoundTool, ...]:
+        """Return currently contributed tools from static declarations or a dynamic provider."""
+        resolved = self.tools() if callable(self.tools) else self.tools
+        tools = tuple(resolved)
+        if any(not isinstance(tool, BoundTool) for tool in tools):
+            raise TypeError("Tool contributions must be BoundTool values")
+        return tools
 
     def __post_init__(self):
         nonblank(self.id, "extension identity")
@@ -294,16 +299,14 @@ class Extension:
             self.tool_call, CallContributions
         ):
             raise TypeError("Call contributions must be declared explicitly")
-        if any(not isinstance(tool, BoundTool) for tool in self.tools):
-            raise TypeError("Tool contributions must be BoundTool values")
-        if self.tools_provider is not None and not callable(self.tools_provider):
-            raise TypeError("Tool provider must be callable")
+        if not callable(self.tools):
+            if any(not isinstance(tool, BoundTool) for tool in self.tools):
+                raise TypeError("Tool contributions must be BoundTool values")
+            object.__setattr__(self, "tools", tuple(self.tools))
         if any(not callable(projector) for projector in self.model_input):
             raise TypeError("Model input projectors must be callable")
         if any(not callable(wrapper) for wrapper in (*self.run, *self.event_commit)):
             raise TypeError("Run and event wrappers must be callable")
-        if self.title_generator is not None and not callable(self.title_generator):
-            raise TypeError("Title generator hook must be callable")
         if any(not isinstance(action, ExtensionAction) for action in self.actions):
             raise TypeError("Action contributions must be ExtensionAction values")
         seen_actions: set[str] = set()
@@ -318,8 +321,8 @@ class Extension:
         if any(not isinstance(provider, BoundProvider) for provider in self.providers):
             raise TypeError("Provider contributions must be BoundProvider values")
         if not (
-            self.tools
-            or self.tools_provider is not None
+            callable(self.tools)
+            or self.tools
             or self.providers
             or self.model_input
             or self.model_call.interceptors
@@ -332,21 +335,19 @@ class Extension:
             or self.tool_call.retry_policies
             or self.run
             or self.event_commit
-            or self.title_generator is not None
             or self.actions
             or self.start is not None
             or self.stop is not None
         ):
             raise ValueError("An Extension must contribute a capability")
         if not self.bind_to_session and (
-            self.tools
-            or self.tools_provider is not None
+            callable(self.tools)
+            or self.tools
             or self.providers
             or self.model_call.interceptors
             or self.tool_call.interceptors
         ):
             raise ValueError("Tools, providers and durable interceptors must bind to the Session")
-        object.__setattr__(self, "tools", tuple(self.tools))
         object.__setattr__(self, "providers", tuple(self.providers))
         object.__setattr__(self, "model_input", tuple(self.model_input))
         object.__setattr__(self, "actions", tuple(self.actions))

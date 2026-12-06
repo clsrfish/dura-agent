@@ -20,6 +20,7 @@ when installed). It registers all bundled extensions:
 | Traces and logs | `builtin.telemetry` |
 | Scheduler & webhook triggers | `builtin.triggers` |
 | Cross-session memory | `builtin.memory` |
+| Session self-introspection & metadata | `builtin.session` |
 
 Example `duraagent.toml` configuration:
 

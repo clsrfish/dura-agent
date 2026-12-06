@@ -90,28 +90,26 @@ def test_extension_lifecycle_hooks_validate_callability_and_allow_nonbinding():
 
 @pytest.mark.contract
 @pytest.mark.requirement("EXT-002", "EXT-003")
-def test_extension_tools_provider_validates_callability_binding_and_immutability():
-    """Given tools_provider and static tools, enforce callability, binding, and tuple storage."""
+def test_extension_tools_supports_static_and_dynamic_providers():
+    """Given static or callable tools, enforce validation, binding, and immutable tuple storage."""
     provided = tool()
-    extension = Extension(id="dynamic", version="1", tools_provider=lambda: (provided,))
-    assert extension.tools == ()
-    assert extension.tools_provider is not None
-    assert tuple(extension.tools_provider()) == (provided,)
+    extension = Extension(id="dynamic", version="1", tools=lambda: (provided,))
+    assert callable(extension.tools)
+    assert extension.resolve_tools() == (provided,)
 
     static_list = [provided]
     static_ext = Extension(id="static", version="1", tools=static_list)  # type: ignore[arg-type]
     static_list.clear()
     assert static_ext.tools == (provided,)
+    assert static_ext.resolve_tools() == (provided,)
 
-    with pytest.raises(TypeError, match="Tool provider"):
-        Extension(id="bad-provider", version="1", tools_provider="not-callable")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="BoundTool"):
         Extension(id="bad-tool", version="1", tools=(object(),))  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="bind"):
         Extension(
             id="unbound-provider",
             version="1",
-            tools_provider=lambda: (),
+            tools=lambda: (),
             bind_to_session=False,
         )
 

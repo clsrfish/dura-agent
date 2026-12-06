@@ -8,6 +8,7 @@ from .compaction import register as _register_compaction
 from .hooks.tool_approval import ApprovalAction, ApprovalRule
 from .memory import register as _register_memory
 from .retry import register as _register_retry
+from .session import register as _register_session
 from .skills import register as _register_skills
 from .subagents import register as _register_subagents
 from .telemetry import register as _register_telemetry
@@ -25,6 +26,7 @@ def register(registry: ExtensionRegistry) -> tuple[ExtensionSpec, ...]:
         _register_telemetry(registry),
         _register_triggers(registry),
         _register_memory(registry),
+        _register_session(registry),
     )
 
 

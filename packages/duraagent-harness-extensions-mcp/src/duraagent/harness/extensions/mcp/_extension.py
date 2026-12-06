@@ -117,7 +117,7 @@ class MCPManager:
             id="mcp",
             version="1",
             config=self._config.public_config(),
-            tools_provider=self._current_tools,
+            tools=self._current_tools,
             start=self.start,
             stop=self.stop,
         )

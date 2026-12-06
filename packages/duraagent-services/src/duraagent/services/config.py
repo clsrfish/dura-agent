@@ -167,6 +167,8 @@ _KNOWN_EXTENSION_ALIASES: dict[str, tuple[str, str]] = {
     "builtin.triggers": ("duraagent.harness.extensions.builtin:register", "builtin.triggers"),
     "memory": ("duraagent.harness.extensions.builtin:register", "builtin.memory"),
     "builtin.memory": ("duraagent.harness.extensions.builtin:register", "builtin.memory"),
+    "session": ("duraagent.harness.extensions.builtin:register", "builtin.session"),
+    "builtin.session": ("duraagent.harness.extensions.builtin:register", "builtin.session"),
     "workspace": ("duraagent.harness.extensions.workspace:register", "workspace"),
     "mcp": ("duraagent.harness.extensions.mcp:register", "mcp"),
 }

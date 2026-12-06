@@ -535,13 +535,7 @@ class RuntimeEndpoint:
                 content_blocks=blocks,
                 event_id=new_id() if input_id is None else input_id,
             )
-        receipt = await self._admit(message)
-        if receipt["created"] and self._runtime.has_title_generator:
-            try:
-                await self._runtime.maybe_auto_title(session_id=session_id, event=message)
-            except Exception:
-                logger.warning("Auto-title failed for Session %s", session_id, exc_info=True)
-        return receipt
+        return await self._admit(message)
 
     @_operation
     async def update_pending_input(
