@@ -14,13 +14,6 @@ dependencies = [
 
 [project.entry-points."duraagent.extensions"]
 "builtin" = "duraagent.harness.extensions.builtin:register"
-"builtin.skills" = "duraagent.harness.extensions.builtin.skills:register"
-"builtin.compaction" = "duraagent.harness.extensions.builtin.compaction:register"
-"builtin.retry" = "duraagent.harness.extensions.builtin.retry:register"
-"builtin.subagents" = "duraagent.harness.extensions.builtin.subagents:register"
-"builtin.telemetry" = "duraagent.harness.extensions.builtin.telemetry:register"
-"builtin.triggers" = "duraagent.harness.extensions.builtin.triggers:register"
-"builtin.memory" = "duraagent.harness.extensions.builtin.memory:register"
 
 [build-system]
 requires = ["hatchling>=1.27"]

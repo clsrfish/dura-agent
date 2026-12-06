@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -218,6 +219,8 @@ class SqliteStore:
         self.path = Path(location) / "sessions.sqlite3"
         self._now = now
         self._migrations = _validate_migrations(migrations)
+        self._lock = threading.RLock()
+        self._connection: sqlite3.Connection | None = None
 
     def now(self) -> datetime:
         value = self._now()
@@ -227,20 +230,52 @@ class SqliteStore:
         return value
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, isolation_level=None, timeout=30)
+        connection = sqlite3.connect(
+            self.path, isolation_level=None, timeout=30, check_same_thread=False
+        )
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
         return connection
 
+    def _ensure_connection(self) -> sqlite3.Connection:
+        if self._connection is None:
+            self._connection = self._connect()
+        return self._connection
+
+    def close(self) -> None:
+        with self._lock:
+            connection = self._connection
+            self._connection = None
+            if connection is not None:
+                connection.close()
+
+    def __del__(self) -> None:
+        with suppress(Exception):
+            self.close()
+
+    @contextmanager
+    def _read(self, *, snapshot: bool = False) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            connection = self._ensure_connection()
+            if snapshot:
+                connection.execute("BEGIN")
+            try:
+                yield connection
+            finally:
+                if connection.in_transaction:
+                    connection.rollback()
+
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
-        with closing(self._connect()) as connection:
+        with self._lock:
+            connection = self._ensure_connection()
             connection.execute("BEGIN IMMEDIATE")
             try:
                 yield connection
                 connection.commit()
             except BaseException:
-                connection.rollback()
+                if connection.in_transaction:
+                    connection.rollback()
                 raise
 
     @staticmethod
@@ -277,7 +312,7 @@ class SqliteStore:
     async def schema_version(self) -> int:
         if not self.path.exists():
             return 0
-        with closing(self._connect()) as connection:
+        with self._read() as connection:
             detected, _, _ = self._read_schema_state(connection)
             return detected
 
@@ -286,7 +321,7 @@ class SqliteStore:
         target_version = self._migrations[-1].version
 
         if self.path.exists():
-            with closing(self._connect()) as connection:
+            with self._read() as connection:
                 detected, user_version, has_table = self._read_schema_state(connection)
                 if detected > target_version:
                     raise IncompatibleSchemaVersionError(
@@ -296,7 +331,7 @@ class SqliteStore:
                 if detected == target_version and user_version == target_version and has_table:
                     return
 
-        with closing(self._connect()) as connection:
+        with self._read() as connection:
             connection.execute("PRAGMA journal_mode=WAL")
 
         with self._transaction() as connection:
@@ -395,19 +430,18 @@ class SqliteStore:
         return True
 
     async def read_history(self, *, session_id: str) -> tuple[HistoryEntry, ...]:
-        with closing(self._connect()) as connection:
+        with self._read() as connection:
             return self._history(connection, session_id)
 
     async def list_sessions(self) -> tuple[str, ...]:
-        with closing(self._connect()) as connection:
+        with self._read() as connection:
             return tuple(
                 row["session_id"]
                 for row in connection.execute("SELECT session_id FROM sessions ORDER BY session_id")
             )
 
     async def read_snapshot(self, *, session_id: str) -> SessionSnapshot:
-        with closing(self._connect()) as connection:
-            connection.execute("BEGIN")
+        with self._read(snapshot=True) as connection:
             snapshot = SessionSnapshot(
                 history=self._history(connection, session_id),
                 pending_inputs=self._pending_inputs(connection, session_id),
@@ -416,8 +450,7 @@ class SqliteStore:
             return snapshot
 
     async def read_snapshots(self) -> dict[str, SessionSnapshot]:
-        with closing(self._connect()) as connection:
-            connection.execute("BEGIN")
+        with self._read(snapshot=True) as connection:
             session_ids = [
                 row["session_id"]
                 for row in connection.execute("SELECT session_id FROM sessions ORDER BY session_id")
@@ -762,7 +795,7 @@ class SqliteStore:
         )
 
     async def read_turn(self, *, session_id: str) -> TurnState | None:
-        with closing(self._connect()) as connection:
+        with self._read() as connection:
             return self._turn(connection, session_id)
 
     async def begin_turn(self, *, session_id: str, owner: str) -> TurnState:
@@ -884,8 +917,7 @@ class SqliteStore:
             connection.execute("UPDATE sessions SET idle=1 WHERE session_id=?", (session_id,))
 
     async def pending_sessions(self) -> tuple[str, ...]:
-        with closing(self._connect()) as connection:
-            connection.execute("BEGIN")
+        with self._read(snapshot=True) as connection:
             ready = []
             for row in connection.execute("SELECT session_id, ready FROM sessions"):
                 session_id = row["session_id"]
@@ -924,7 +956,7 @@ class SqliteStore:
         return tuple(decode_event(row["data"]) for row in rows)
 
     async def pending_inputs(self, *, session_id: str) -> tuple[Event, ...]:
-        with closing(self._connect()) as connection:
+        with self._read() as connection:
             return self._pending_inputs(connection, session_id)
 
     def _insert_input(self, connection: sqlite3.Connection, event: Event) -> None:
@@ -1177,7 +1209,7 @@ class SqliteStore:
         return ResponseAdmission(created=True, response_id=identity, response=accepted)
 
     async def read_response(self, *, session_id: str, call_id: str) -> Report | None:
-        with closing(self._connect()) as connection:
+        with self._read() as connection:
             row = connection.execute(
                 "SELECT data FROM inbox WHERE session_id=? AND call_id=?", (session_id, call_id)
             ).fetchone()
@@ -1439,7 +1471,7 @@ class SqliteStore:
         )
 
     async def read_tool_call(self, *, session_id: str, call_id: str) -> ToolExecution | None:
-        with closing(self._connect()) as connection:
+        with self._read() as connection:
             return self._read_execution(connection, session_id, call_id)
 
     async def claim_tool_call(

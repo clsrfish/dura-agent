@@ -10,9 +10,12 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 
+from jsonschema import Draft202012Validator, ValidationError
+
 from duraagent.harness.domain._validation import Json, finite_json
 from duraagent.harness.extensions.api import (
     Extension,
+    ExtensionAction,
     ExtensionConfigOverride,
     ExtensionConfigurationError,
     ExtensionRegistry,
@@ -20,8 +23,10 @@ from duraagent.harness.extensions.api import (
 )
 from duraagent.harness.runtime import Runtime
 from duraagent.services.protocol.contracts import (
+    ExtensionActionResource,
     ExtensionCapabilities,
     ExtensionResource,
+    InvokeExtensionActionResult,
     RequestError,
     UpdateExtensionResult,
 )
@@ -96,6 +101,16 @@ def _capabilities_from_extension(extension: Extension) -> ExtensionCapabilities:
     ]
     if interceptors:
         caps["interceptors"] = interceptors
+    actions: list[ExtensionActionResource] = [
+        {
+            "name": action.name,
+            "description": action.description,
+            "input_schema": deepcopy(action.input_schema),
+        }
+        for action in extension.actions
+    ]
+    if actions:
+        caps["actions"] = actions
     return caps
 
 
@@ -275,4 +290,62 @@ class ExtensionCatalog:
             "extension": self._to_resource(updated),
             "removed": False,
             "restart_required": updated.reload_policy == "restart_required",
+        }
+
+    async def invoke_action(
+        self,
+        extension_id: str,
+        action: str,
+        *,
+        arguments: dict[str, Json] | None = None,
+    ) -> InvokeExtensionActionResult:
+        record = self._records.get(extension_id)
+        if record is None:
+            raise RequestError(
+                code="extension_not_found",
+                message=f"Extension '{extension_id}' is not registered or configured",
+            )
+        active = self._active_by_id.get(extension_id)
+        if active is None:
+            raise RequestError(
+                code="extension_action_not_found",
+                message=f"Extension '{extension_id}' is not active",
+            )
+        selected: ExtensionAction | None = next(
+            (item for item in active.actions if item.name == action),
+            None,
+        )
+        if selected is None:
+            raise RequestError(
+                code="extension_action_not_found",
+                message=f"Extension '{extension_id}' has no action '{action}'",
+            )
+        payload: dict[str, Json] = {} if arguments is None else arguments
+        if not isinstance(payload, dict):
+            raise RequestError(
+                code="invalid_request",
+                message="arguments must be a JSON object",
+            )
+        try:
+            finite_json(payload)
+            Draft202012Validator(selected.input_schema).validate(payload)
+        except (ValueError, ValidationError) as error:
+            raise RequestError(
+                code="invalid_request",
+                message=f"Invalid arguments for '{extension_id}.{action}': {error}",
+            ) from error
+        try:
+            result = await selected.handler(deepcopy(payload))
+        except RequestError:
+            raise
+        except (ValueError, LookupError) as error:
+            raise RequestError(
+                code="invalid_request",
+                message=str(error),
+            ) from error
+        finite_json(result)
+        return {
+            "extension_id": extension_id,
+            "action": action,
+            "result": result,
         }

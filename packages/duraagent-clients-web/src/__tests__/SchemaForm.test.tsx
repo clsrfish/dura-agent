@@ -34,4 +34,39 @@ describe("SchemaForm", () => {
     fireEvent.click(screen.getByRole("checkbox"));
     expect(onChange).toHaveBeenLastCalledWith({ mode: "strict", max_retries: 3, audit: true });
   });
+
+  it("renders structured object arrays and key-value records without falling back to JSON textareas", () => {
+    const schema: JsonSchemaProperty = {
+      type: "object",
+      properties: {
+        rules: {
+          type: "array",
+          title: "Approval Rules",
+          items: {
+            type: "object",
+            properties: {
+              action: { type: "string", title: "Action", enum: ["allow", "ask", "deny"] },
+              tool: { type: "string", title: "Tool" },
+              match: {
+                type: "object",
+                title: "Match",
+                additionalProperties: { type: "string" },
+              },
+            },
+          },
+        },
+      },
+    };
+    const onChange = vi.fn();
+
+    render(<SchemaForm schema={schema} value={{ rules: [] }} onChange={onChange} />);
+
+    // No raw JSON textarea should exist for structured object arrays.
+    expect(screen.queryByRole("textbox")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /Add/i }));
+    expect(onChange).toHaveBeenLastCalledWith({
+      rules: [{ action: "allow", tool: "", match: {} }],
+    });
+  });
 });

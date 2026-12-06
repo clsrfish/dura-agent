@@ -14,6 +14,7 @@ import {
 } from "../api/client";
 import {
   fetchExtensionsList,
+  invokeExtensionActionRequest,
   updateExtensionConfig,
 } from "./extensions";
 import {
@@ -1774,6 +1775,25 @@ export class WebClientStore {
       throw new Error("Not connected to a Runtime.");
     }
     return updateExtensionConfig(this.serviceUrl, this.token, extensionId, payload, signal);
+  }
+
+  async invokeExtensionAction(
+    extensionId: string,
+    action: string,
+    args: import("../api/types").JsonObject,
+    signal: AbortSignal,
+  ) {
+    if (!this.connected) {
+      throw new Error("Not connected to a Runtime.");
+    }
+    return invokeExtensionActionRequest(
+      this.serviceUrl,
+      this.token,
+      extensionId,
+      action,
+      args,
+      signal,
+    );
   }
 
   async updateSessionConfig(

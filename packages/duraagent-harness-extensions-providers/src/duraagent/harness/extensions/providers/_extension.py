@@ -90,16 +90,13 @@ def anthropic(
     )
 
 
-def register_openai(registry: ExtensionRegistry) -> ExtensionSpec:
+def register(registry: ExtensionRegistry) -> tuple[ExtensionSpec, ...]:
+    """Register all LLM provider extensions bundled in duraagent-harness-extensions-providers."""
     registry.register("providers.openai", "1", OpenAIConfig, openai)
-    return ExtensionSpec(id="providers.openai", version="1")
-
-
-def register_openai_compatible(registry: ExtensionRegistry) -> ExtensionSpec:
     registry.register("providers.openai-compatible", "1", OpenAICompatibleConfig, openai_compatible)
-    return ExtensionSpec(id="providers.openai-compatible", version="1")
-
-
-def register_anthropic(registry: ExtensionRegistry) -> ExtensionSpec:
     registry.register("providers.anthropic", "1", AnthropicConfig, anthropic)
-    return ExtensionSpec(id="providers.anthropic", version="1")
+    return (
+        ExtensionSpec(id="providers.openai", version="1"),
+        ExtensionSpec(id="providers.openai-compatible", version="1"),
+        ExtensionSpec(id="providers.anthropic", version="1"),
+    )

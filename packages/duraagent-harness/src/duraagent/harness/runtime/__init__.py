@@ -59,6 +59,7 @@ from ._model_input import (
     prepare_model_input,
 )
 from ._observation import current_observation_context
+from ._ports import RuntimeStore, ToolExecutions
 from ._runtime import (
     Runtime,
     create_runtime,
@@ -103,6 +104,7 @@ __all__ = [
     "Runtime",
     "RuntimeNotification",
     "RuntimeNotificationKind",
+    "RuntimeStore",
     "RuntimeSubscriber",
     "SessionAlreadyExistsError",
     "SessionBindingError",
@@ -111,6 +113,7 @@ __all__ = [
     "SessionNotFoundError",
     "SessionSummary",
     "SessionVersionConflictError",
+    "ToolExecutions",
     "ToolInvocation",
     "ToolResultSpec",
     "canonicalize_conversation_events",

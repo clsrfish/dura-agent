@@ -1,69 +1,67 @@
 """Host parsing and process-composition checks; files stay outside the domain."""
 
-import json
 import logging
 from unittest.mock import Mock
 
 import pytest
 
-from duraagent.harness.domain import SessionChoices
 from duraagent.services import bootstrap
 
 TOKEN = "test-only-service-token-not-a-credential"
 
 
-def test_explicit_file_and_allowlisted_registration(tmp_path):
-    path = tmp_path / "config.json"
+def test_explicit_toml_and_allowlisted_registration(tmp_path):
+    path = tmp_path / "duraagent.toml"
     path.write_text(
-        json.dumps(
-            {
-                "session": {
-                    "system_prompt": "global",
-                    "model": {"reasoning_effort": "high"},
-                    "max_operations_per_run": 8,
-                    "tools": ["inquire"],
-                },
-                "extensions": {"builtin": {"require_approval": ["add"]}},
-            }
-        )
+        """
+[session]
+system_prompt = "global"
+max_operations_per_run = 8
+tools = ["inquire"]
+
+[session.model]
+reasoning_effort = "high"
+
+[approval]
+require_approval = ["add"]
+""",
+        encoding="utf-8",
     )
-    defaults, values = bootstrap._configuration(path)
-    assert defaults.model.name == "default" and defaults.model.reasoning_effort == "high"
-    assert defaults.tools == ("inquire",) and defaults.max_operations_per_run == 8
+    config = bootstrap.load_toml_config(path)
+    profile = config.select_profile()
+    assert profile.session.model.name == "default"
+    assert profile.session.model.reasoning_effort == "high"
+    assert profile.session.tools == ("inquire",)
+    assert profile.session.max_operations_per_run == 8
     selected, declarations = bootstrap._extensions(
         ["duraagent.harness.extensions.builtin:register"],
-        values,
+        profile.extension_config,
     )
-    assert selected.resolve_all(declarations)[0].config == {
+    by_id = {ext.id: ext for ext in selected.resolve_all(declarations)}
+    assert by_id["builtin"].config == {
         "require_approval": ["add"],
         "default_action": "allow",
         "rules": [],
     }
-    assert bootstrap._configuration(None) == (SessionChoices(), {})
-    with pytest.raises(FileNotFoundError):
-        bootstrap._configuration(tmp_path / "missing.json")
+    with pytest.raises(bootstrap.ConfigError):
+        bootstrap.load_toml_config(tmp_path / "missing.toml")
 
 
 @pytest.mark.parametrize(
     "raw",
     [
-        "[]",
-        '{"session":[]}',
-        '{"session":{"unknown":1}}',
-        '{"session":{"max_operations_per_run":true}}',
-        '{"session":{"model":{"context_window_tokens":true}}}',
-        '{"extensions":{"builtin":[]}}',
-        '{"extensions":{"builtin":{"x":NaN}}}',
-        '{"session":{},"session":{}}',
-        '{"session":{"model":{"x":1e999}}}',
-        '{"service_token":"test-secret-not-a-credential"}',
-        '{"extensions":{"builtin":{"service_token":"test-secret-not-a-credential"}}}',
-        '{"extensions":{"unknown.module:factory":{}}}',
+        "[unknown]\nx = 1\n",
+        "[session]\nunknown = 1\n",
+        "[session]\nmax_operations_per_run = true\n",
+        "[session.model]\ncontext_window_tokens = true\n",
+        '[service]\nauth_token = "test-secret-not-a-credential"\n',
+        '[extensions."unknown.module:factory"]\nx = 1\n',
+        "not valid toml = [\n",
     ],
 )
 def test_invalid_file_fails_before_server_or_storage(tmp_path, monkeypatch, capsys, caplog, raw):
-    path = tmp_path / "config.json"
-    path.write_text(raw)
+    path = tmp_path / "duraagent.toml"
+    path.write_text(raw, encoding="utf-8")
     monkeypatch.setenv("DURA_AGENT_TOKEN", TOKEN)
 
     def forbidden(*args, **kwargs):
@@ -284,3 +282,33 @@ def test_cli_rejects_invalid_allow_origin_before_starting_server(
     assert caplog.records[0].levelno == logging.ERROR
     assert caplog.records[0].getMessage().startswith("error: ")
     assert capsys.readouterr() == ("", "")
+
+
+def test_extensions_loader_expands_single_entry_point_bundles():
+    _, builtin_specs = bootstrap._extensions(["duraagent.harness.extensions.builtin:register"])
+    builtin_ids = {spec.id for spec in builtin_specs}
+    assert {"builtin", "builtin.skills", "builtin.memory", "builtin.triggers"} <= builtin_ids
+
+    _, default_provider_specs = bootstrap._extensions(
+        ["duraagent.harness.extensions.providers:register"]
+    )
+    assert {spec.id for spec in default_provider_specs} == {
+        "providers.openai",
+        "providers.anthropic",
+    }
+
+    _, provider_specs = bootstrap._extensions(
+        ["duraagent.harness.extensions.providers:register"],
+        {
+            "providers.openai-compatible": {
+                "provider_id": "local-vllm",
+                "base_url": "http://127.0.0.1:8000/v1",
+            }
+        },
+    )
+    provider_ids = {spec.id for spec in provider_specs}
+    assert provider_ids == {
+        "providers.openai",
+        "providers.openai-compatible",
+        "providers.anthropic",
+    }

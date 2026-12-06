@@ -1,12 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import fnmatch
 import math
-import os
 import re
-import signal
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,6 +15,13 @@ from ._paths import (
     relative_display,
     resolve_workspace_path,
     walk_workspace_files,
+)
+from ._sandbox import (
+    SandboxRequest,
+    resolve_sandbox_backend,
+)
+from ._sandbox import (
+    _terminate_process as _terminate_process,
 )
 from ._truncation import truncate_text
 
@@ -31,8 +35,6 @@ WORKSPACE_TOOL_NAMES: tuple[str, ...] = (
     "grep_text",
     "run_shell",
 )
-
-_KILL_GRACE_SECONDS = 0.5
 
 
 @dataclass(frozen=True)
@@ -124,46 +126,10 @@ def _read_utf8_text(path: Path, max_file_bytes: int) -> str:
         raise ValueError("File is not valid UTF-8 text") from error
 
 
-async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
-    if proc.returncode is not None:
-        return
-    if os.name == "posix":
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            await proc.wait()
-            return
-        except OSError:
-            with contextlib.suppress(ProcessLookupError):
-                proc.terminate()
-    else:
-        with contextlib.suppress(ProcessLookupError):
-            proc.terminate()
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=_KILL_GRACE_SECONDS)
-        return
-    except TimeoutError:
-        pass
-    if proc.returncode is not None:
-        return
-    if os.name == "posix":
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            await proc.wait()
-            return
-        except OSError:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-    else:
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-    await proc.wait()
-
-
 def build_workspace_tools(config: WorkspaceConfig) -> tuple[BoundTool, ...]:
     root = config.root_path
-    binding: dict[str, Json] = {"root": config.root}
+    sandbox_backend = resolve_sandbox_backend(config.sandbox, options=config.sandbox_options)
+    binding: dict[str, Json] = {"root": config.root, "sandbox": sandbox_backend.name}
 
     async def read_file(arguments: ReadFileArguments, context: ToolContext) -> Json:
         if type(arguments.offset) is not int or arguments.offset < 1:
@@ -348,67 +314,30 @@ def build_workspace_tools(config: WorkspaceConfig) -> tuple[BoundTool, ...]:
         if context.is_cancelled:
             raise asyncio.CancelledError("Tool call cancelled")
 
-        proc = await asyncio.create_subprocess_shell(
-            arguments.command,
-            cwd=str(workdir),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            executable=config.shell_executable,
-            start_new_session=(os.name == "posix"),
+        result = await sandbox_backend.execute(
+            SandboxRequest(
+                command=arguments.command,
+                workspace_root=root,
+                workdir=workdir,
+                timeout_seconds=timeout,
+                shell_executable=config.shell_executable,
+                allow_network=config.sandbox_allow_network,
+                options=config.sandbox_options,
+            ),
+            cancelled=context.cancelled,
         )
-        communicate_task = asyncio.create_task(proc.communicate())
-        cancel_task = asyncio.create_task(context.cancelled.wait())
-        timed_out = False
-        stdout_bytes = b""
-        stderr_bytes = b""
-        try:
-            done, _ = await asyncio.wait(
-                (communicate_task, cancel_task),
-                timeout=timeout,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if cancel_task in done or context.is_cancelled:
-                await _terminate_process(proc)
-                communicate_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await communicate_task
-                raise asyncio.CancelledError("Tool call cancelled")
-            if communicate_task in done:
-                stdout_bytes, stderr_bytes = communicate_task.result()
-            else:
-                timed_out = True
-                await _terminate_process(proc)
-                try:
-                    stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                        communicate_task, timeout=_KILL_GRACE_SECONDS
-                    )
-                except TimeoutError, asyncio.CancelledError:
-                    communicate_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await communicate_task
-        except asyncio.CancelledError:
-            await _terminate_process(proc)
-            if not communicate_task.done():
-                communicate_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await communicate_task
-            raise
-        finally:
-            if not cancel_task.done():
-                cancel_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await cancel_task
 
-        stdout_raw = stdout_bytes.decode("utf-8", errors="replace")
-        stderr_raw = stderr_bytes.decode("utf-8", errors="replace")
+        stdout_raw = result.stdout.decode("utf-8", errors="replace")
+        stderr_raw = result.stderr.decode("utf-8", errors="replace")
         stdout_text, out_truncated = truncate_text(stdout_raw, config.max_output_chars)
         stderr_budget = max(1, config.max_output_chars - len(stdout_text))
         stderr_text, err_truncated = truncate_text(stderr_raw, stderr_budget)
         return {
             "command": arguments.command,
             "cwd": relative_display(root, workdir),
-            "exit_code": None if timed_out else proc.returncode,
-            "timed_out": timed_out,
+            "sandbox": sandbox_backend.name,
+            "exit_code": None if result.timed_out else result.exit_code,
+            "timed_out": result.timed_out,
             "stdout": stdout_text,
             "stderr": stderr_text,
             "truncated": out_truncated or err_truncated,

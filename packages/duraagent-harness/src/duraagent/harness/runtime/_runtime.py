@@ -611,6 +611,15 @@ class Runtime:
     async def inspect_activation(self, *, session_id: str) -> Activation:
         return self._instances.get(session_id, Activation(state="absent"))
 
+    def _next_poll_timeout(self) -> float:
+        timeout = 1.0
+        if self._idle_since:
+            now = self.store.now()
+            for since in self._idle_since.values():
+                remaining = self._idle_retention - (now - since).total_seconds()
+                timeout = min(timeout, max(0.05, remaining))
+        return timeout
+
     async def _activate_ready(self) -> None:
         while True:
             self._wake.clear()
@@ -631,7 +640,7 @@ class Runtime:
             except Exception:
                 logger.exception("Automatic Session discovery failed")
             with suppress(TimeoutError):
-                await asyncio.wait_for(self._wake.wait(), timeout=0.05)
+                await asyncio.wait_for(self._wake.wait(), timeout=self._next_poll_timeout())
 
     async def _background_run(self, session_id: str) -> None:
         self._errors.pop(session_id, None)
@@ -650,6 +659,7 @@ class Runtime:
             self._instances[session_id] = Activation(state="idle", activation_id=identity)
             self._idle_since[session_id] = self.store.now()
             self._workers.pop(session_id, None)
+            self._wake.set()
             if self._loop is not None:
                 await self._notify_session_state(session_id)
 

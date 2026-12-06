@@ -218,6 +218,13 @@ DELETE_TRIGGER_SCHEMA = object_schema(
         "deleted": {"type": "boolean"},
     }
 )
+EXTENSION_ACTION_SCHEMA = object_schema(
+    {
+        "name": {"type": "string", "minLength": 1},
+        "description": TEXT,
+        "input_schema": {"type": "object"},
+    }
+)
 EXTENSION_SCHEMA = {
     "type": "object",
     "properties": {
@@ -231,7 +238,16 @@ EXTENSION_SCHEMA = {
         "config": {"type": "object"},
         "reload_policy": {"enum": ["immediate", "restart_required"]},
         "pending_restart": {"type": "boolean"},
-        "capabilities": {"type": "object"},
+        "capabilities": {
+            "type": "object",
+            "properties": {
+                "tools": {"type": "array", "items": TEXT},
+                "providers": {"type": "array", "items": TEXT},
+                "interceptors": {"type": "array", "items": TEXT},
+                "actions": {"type": "array", "items": EXTENSION_ACTION_SCHEMA},
+            },
+            "additionalProperties": False,
+        },
     },
     "required": [
         "id",
@@ -255,6 +271,13 @@ UPDATE_EXTENSION_RESULT_SCHEMA = object_schema(
         "extension": {"oneOf": [EXTENSION_SCHEMA, {"type": "null"}]},
         "removed": {"type": "boolean"},
         "restart_required": {"type": "boolean"},
+    }
+)
+INVOKE_EXTENSION_ACTION_RESULT_SCHEMA = object_schema(
+    {
+        "extension_id": {"type": "string", "minLength": 1},
+        "action": {"type": "string", "minLength": 1},
+        "result": {},
     }
 )
 PENDING_INPUT_UPDATED_SCHEMA = object_schema(

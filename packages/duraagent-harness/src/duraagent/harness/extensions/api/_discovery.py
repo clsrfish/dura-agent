@@ -20,7 +20,20 @@ ENTRY_POINT_GROUP = "duraagent.extensions"
 
 type ExtensionStatus = Literal["active", "disabled", "missing"]
 type ExtensionReloadPolicy = Literal["immediate", "restart_required"]
-type ExtensionRegistrar = Callable[[ExtensionRegistry], ExtensionSpec]
+type ExtensionRegistrar = Callable[[ExtensionRegistry], ExtensionSpec | Sequence[ExtensionSpec]]
+
+
+def normalize_registered_specs(result: object) -> tuple[ExtensionSpec, ...]:
+    """Normalize a registrar return value into a tuple of ExtensionSpec objects."""
+    if isinstance(result, ExtensionSpec):
+        return (result,)
+    if isinstance(result, Sequence) and not isinstance(result, (str, bytes, bytearray)):
+        specs = tuple(result)
+        if all(isinstance(item, ExtensionSpec) for item in specs):
+            return specs
+    raise TypeError(
+        "Extension registrar must return an ExtensionSpec or sequence of ExtensionSpec objects"
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -130,7 +143,7 @@ def reconcile_extensions(
     registered_specs: dict[str, ExtensionSpec] = {}
     for item in installed:
         try:
-            spec = item.register(active_registry)
+            raw_result = item.register(active_registry)
         except Exception as error:
             logger.warning(
                 "Failed to register extension '%s' (%s): %s",
@@ -139,16 +152,19 @@ def reconcile_extensions(
                 error,
             )
             continue
-        if not isinstance(spec, ExtensionSpec):
+        try:
+            specs = normalize_registered_specs(raw_result)
+        except TypeError:
             logger.warning(
                 "Extension registrar '%s' returned %r instead of ExtensionSpec; skipping.",
                 item.name,
-                type(spec).__name__,
+                type(raw_result).__name__,
             )
             continue
-        if spec.id in registered_specs:
-            continue
-        registered_specs[spec.id] = spec
+        for spec in specs:
+            if spec.id in registered_specs:
+                continue
+            registered_specs[spec.id] = spec
 
     active_specs: list[ExtensionSpec] = []
     records: list[ReconciledExtension] = []

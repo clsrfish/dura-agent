@@ -15,10 +15,44 @@ _VALID_ACTIONS = frozenset({"allow", "ask", "deny"})
 
 
 @dataclass(frozen=True, kw_only=True)
+class ApprovalRuleConfig:
+    action: ApprovalAction = "ask"
+    tool: str = "*"
+    match: dict[str, str] = field(default_factory=dict)
+    reason: str | None = None
+
+    def to_json(self) -> dict[str, Json]:
+        payload: dict[str, Json] = {"action": self.action, "tool": self.tool}
+        if self.match:
+            payload["match"] = dict(self.match)
+        if self.reason is not None:
+            payload["reason"] = self.reason
+        return payload
+
+    @classmethod
+    def coerce(cls, item: object) -> ApprovalRuleConfig:
+        if isinstance(item, cls):
+            rule = ApprovalRule.from_json(item.to_json())
+            return cls(
+                action=rule.action,
+                tool=rule.tool,
+                match=dict(rule.match),
+                reason=rule.reason,
+            )
+        rule = ApprovalRule.from_json(item)
+        return cls(
+            action=rule.action,
+            tool=rule.tool,
+            match=dict(rule.match),
+            reason=rule.reason,
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
 class BuiltinConfig:
     require_approval: list[str] = field(default_factory=list)
     default_action: ApprovalAction = "allow"
-    rules: list[dict[str, Json]] = field(default_factory=list)
+    rules: list[ApprovalRuleConfig] = field(default_factory=list)
 
     def __post_init__(self):
         if (
@@ -34,8 +68,8 @@ class BuiltinConfig:
             )
         if not isinstance(self.rules, list):
             raise ValueError("Approval rules must be a list of rule mappings")
-        for item in self.rules:
-            ApprovalRule.from_json(item)
+        normalized = [ApprovalRuleConfig.coerce(item) for item in self.rules]
+        object.__setattr__(self, "rules", normalized)
 
 
 def register(registry: ExtensionRegistry) -> ExtensionSpec:
@@ -46,7 +80,7 @@ def register(registry: ExtensionRegistry) -> ExtensionSpec:
         lambda config: builtin(
             require_approval=tuple(config.require_approval),
             default_action=config.default_action,
-            rules=tuple(ApprovalRule.from_json(item) for item in config.rules),
+            rules=tuple(ApprovalRule.from_json(item.to_json()) for item in config.rules),
         ),
     )
     return ExtensionSpec(id="builtin", version="1")
@@ -56,16 +90,19 @@ def builtin(
     *,
     require_approval: tuple[str, ...] = (),
     default_action: ApprovalAction = "allow",
-    rules: tuple[ApprovalRule | dict[str, Json], ...] = (),
+    rules: tuple[ApprovalRule | ApprovalRuleConfig | dict[str, Json], ...] = (),
 ) -> Extension:
     """Expose external inquiry and enforce declarative tool approval policies."""
     if isinstance(require_approval, str):
         raise ValueError("Approval selection requires a sequence of tool names")
-    parsed_rules = tuple(ApprovalRule.from_json(item) for item in rules)
+    parsed_rules = tuple(
+        ApprovalRule.from_json(item.to_json() if isinstance(item, ApprovalRuleConfig) else item)
+        for item in rules
+    )
     settings = BuiltinConfig(
         require_approval=list(require_approval),
         default_action=default_action,
-        rules=[rule.to_json() for rule in parsed_rules],
+        rules=[ApprovalRuleConfig.coerce(rule) for rule in parsed_rules],
     )
     require_approval = tuple(settings.require_approval)
     config: dict[str, Json] = {"require_approval": list(require_approval)}

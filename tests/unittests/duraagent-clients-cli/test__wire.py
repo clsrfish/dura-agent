@@ -94,8 +94,10 @@ def test_wire_schemas_match_services_protocol_contracts():
         (contracts.RuntimeObservationItem, _wire.RUNTIME_OBSERVATION_ITEM_SCHEMA),
         (contracts.TriggerResource, _wire.TRIGGER_SCHEMA),
         (contracts.DeleteTriggerResult, _wire.DELETE_TRIGGER_SCHEMA),
+        (contracts.ExtensionActionResource, _wire.EXTENSION_ACTION_SCHEMA),
         (contracts.ExtensionResource, _wire.EXTENSION_SCHEMA),
         (contracts.UpdateExtensionResult, _wire.UPDATE_EXTENSION_RESULT_SCHEMA),
+        (contracts.InvokeExtensionActionResult, _wire.INVOKE_EXTENSION_ACTION_RESULT_SCHEMA),
         (contracts.PendingInputUpdatedResult, _wire.PENDING_INPUT_UPDATED_SCHEMA),
         (contracts.PendingInputDeletedResult, _wire.PENDING_INPUT_DELETED_SCHEMA),
     ]

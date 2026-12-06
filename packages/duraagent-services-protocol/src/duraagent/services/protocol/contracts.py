@@ -23,6 +23,7 @@ type RequestErrorCode = Literal[
     "trigger_exists",
     "trigger_paused",
     "extension_not_found",
+    "extension_action_not_found",
     "pending_input_not_found",
     "input_already_consumed",
 ]
@@ -342,10 +343,17 @@ class WebhookDeliveryResult(TypedDict):
     timestamp: str
 
 
+class ExtensionActionResource(TypedDict):
+    name: str
+    description: str
+    input_schema: dict[str, Json]
+
+
 class ExtensionCapabilities(TypedDict, total=False):
     tools: list[str]
     providers: list[str]
     interceptors: list[str]
+    actions: list[ExtensionActionResource]
 
 
 class ExtensionResource(TypedDict):
@@ -371,3 +379,9 @@ class UpdateExtensionResult(TypedDict):
     extension: ExtensionResource | None
     removed: bool
     restart_required: bool
+
+
+class InvokeExtensionActionResult(TypedDict):
+    extension_id: str
+    action: str
+    result: Json

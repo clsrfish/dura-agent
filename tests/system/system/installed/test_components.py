@@ -99,20 +99,17 @@ async def test_installed_copilot_registration_and_saved_configuration_restore_wi
     env = process_environment(tmp_path, token=TOKEN)
     port = free_port()
     url = f"http://127.0.0.1:{port}"
-    configuration = tmp_path / "config.json"
+    configuration = tmp_path / "duraagent.toml"
     configuration.write_text(
-        json.dumps(
-            {
-                "extensions": {
-                    "github-copilot": {
-                        "instances": [
-                            {"provider_id": "work", "timeout": 15.0},
-                            {"provider_id": "personal", "timeout": 25.0},
-                        ]
-                    }
-                }
-            }
-        )
+        """
+[providers.copilot]
+type = "github-copilot"
+instances = [
+  { provider_id = "work", timeout = 15.0 },
+  { provider_id = "personal", timeout = 25.0 },
+]
+""",
+        encoding="utf-8",
     )
     arguments = [
         host,

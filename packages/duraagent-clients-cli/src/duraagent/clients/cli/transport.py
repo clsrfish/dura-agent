@@ -16,6 +16,7 @@ from duraagent.services.protocol import (
     ExtensionResource,
     HistoryItem,
     InputReceipt,
+    InvokeExtensionActionResult,
     Json,
     MisfirePolicy,
     ModelResource,
@@ -42,6 +43,7 @@ from ._wire import (
     HISTORY_ITEM_SCHEMA,
     HISTORY_SCHEMA,
     INPUT_RECEIPT_SCHEMA,
+    INVOKE_EXTENSION_ACTION_RESULT_SCHEMA,
     MODELS_SCHEMA,
     PENDING_INPUT_DELETED_SCHEMA,
     PENDING_INPUT_UPDATED_SCHEMA,
@@ -72,6 +74,14 @@ class Connection(Protocol):
         enabled: bool | None = None,
         config: dict[str, Json] | None = None,
     ) -> UpdateExtensionResult: ...
+
+    async def invoke_extension_action(
+        self,
+        *,
+        extension_id: str,
+        action: str,
+        arguments: dict[str, Json] | None = None,
+    ) -> InvokeExtensionActionResult: ...
 
     async def sessions(
         self,
@@ -876,6 +886,24 @@ class HttpConnection:
                 f"{self._api_url}/extensions/{_segment(extension_id)}",
                 body=body,
                 schema=UPDATE_EXTENSION_RESULT_SCHEMA,
+            ),
+        )
+
+    async def invoke_extension_action(
+        self,
+        *,
+        extension_id: str,
+        action: str,
+        arguments: dict[str, Json] | None = None,
+    ) -> InvokeExtensionActionResult:
+        body: dict[str, Json] = {} if arguments is None else {"arguments": arguments}
+        return cast(
+            InvokeExtensionActionResult,
+            await self._request(
+                "POST",
+                f"{self._api_url}/extensions/{_segment(extension_id)}/actions/{_segment(action)}",
+                body=body,
+                schema=INVOKE_EXTENSION_ACTION_RESULT_SCHEMA,
             ),
         )
 

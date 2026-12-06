@@ -166,6 +166,7 @@ export type ExtensionReloadPolicy = "immediate" | "restart_required";
 
 export interface JsonSchemaProperty {
   type?: string | string[];
+  anyOf?: JsonSchemaProperty[];
   title?: string;
   description?: string;
   default?: JsonValue;
@@ -181,10 +182,17 @@ export interface JsonSchemaProperty {
   "x-scope"?: string;
 }
 
+export interface ExtensionActionResource {
+  name: string;
+  description: string;
+  input_schema: JsonSchemaProperty;
+}
+
 export interface ExtensionCapabilities {
   tools?: string[];
   providers?: string[];
   interceptors?: string[];
+  actions?: ExtensionActionResource[];
 }
 
 export interface ExtensionResource {
@@ -211,6 +219,12 @@ export interface UpdateExtensionResult {
   restart_required: boolean;
 }
 
+export interface InvokeExtensionActionResult {
+  extension_id: string;
+  action: string;
+  result: JsonValue;
+}
+
 export type WriteOperation =
   | "create"
   | "send"
@@ -224,6 +238,7 @@ export type WriteOperation =
   | "update_config"
   | "update_binding"
   | "update_extension"
+  | "invoke_extension_action"
   | "update_pending_input"
   | "delete_pending_input";
 

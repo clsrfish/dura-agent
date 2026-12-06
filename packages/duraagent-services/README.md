@@ -53,7 +53,6 @@ for a complete annotated configuration covering `[service]`, `[service.auth]`,
 - Use `${VAR}` or `${VAR:-default}` for environment variable expansion (`$$` for literal `$`).
 - Keep credentials out of TOML files: reference secrets by environment variable name
   (`token_env`, `api_key_env`, `header_env`, `env_vars`). Plaintext secret fields are rejected.
-- Legacy JSON configuration files (`--config /path/to/config.json`) remain supported.
 
 ## Daemon Lifecycle & Health Checks
 

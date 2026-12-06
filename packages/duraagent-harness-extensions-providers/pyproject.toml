@@ -9,9 +9,7 @@ dependencies = [
 ]
 
 [project.entry-points."duraagent.extensions"]
-"providers.openai" = "duraagent.harness.extensions.providers:register_openai"
-"providers.openai-compatible" = "duraagent.harness.extensions.providers:register_openai_compatible"
-"providers.anthropic" = "duraagent.harness.extensions.providers:register_anthropic"
+"providers" = "duraagent.harness.extensions.providers:register"
 
 [build-system]
 requires = ["hatchling>=1.27"]

@@ -1,8 +1,22 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+
+from duraagent.harness.extensions.api import Json
+
+from ._sandbox import DEFAULT_SANDBOX_BACKEND
+
+
+def _is_json_value(value: object) -> bool:
+    if value is None or isinstance(value, str | bool | int | float):
+        return not (isinstance(value, float) and not math.isfinite(value))
+    if isinstance(value, list):
+        return all(_is_json_value(item) for item in value)
+    if isinstance(value, dict):
+        return all(isinstance(k, str) and _is_json_value(v) for k, v in value.items())
+    return False
 
 
 def _positive_int(value: object, name: str) -> int:
@@ -29,6 +43,9 @@ class WorkspaceConfig:
     max_file_bytes: int = 1_048_576
     max_results: int = 200
     shell_executable: str | None = None
+    sandbox: str = DEFAULT_SANDBOX_BACKEND
+    sandbox_allow_network: bool = False
+    sandbox_options: dict[str, Json] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not isinstance(self.root, str) or not self.root.strip() or "\0" in self.root:
@@ -53,9 +70,20 @@ class WorkspaceConfig:
         ):
             raise ValueError("shell_executable must be a non-empty string or null")
 
+        if not isinstance(self.sandbox, str) or not self.sandbox.strip() or "\0" in self.sandbox:
+            raise ValueError("sandbox must be a non-empty string")
+        if not isinstance(self.sandbox_allow_network, bool):
+            raise ValueError("sandbox_allow_network must be a boolean")
+        if not isinstance(self.sandbox_options, dict) or not all(
+            isinstance(k, str) and _is_json_value(v) for k, v in self.sandbox_options.items()
+        ):
+            raise ValueError("sandbox_options must be a JSON object")
+
         object.__setattr__(self, "root", str(resolved_root))
         object.__setattr__(self, "default_timeout_seconds", default_timeout)
         object.__setattr__(self, "max_timeout_seconds", max_timeout)
+        object.__setattr__(self, "sandbox", self.sandbox.strip())
+        object.__setattr__(self, "sandbox_options", dict(self.sandbox_options))
 
     @property
     def root_path(self) -> Path:

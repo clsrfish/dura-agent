@@ -46,6 +46,26 @@ export function formatConnectionHost(url: string): string {
   }
 }
 
+export const SAVED_RUNTIMES_STORAGE_KEY = "duraagent.web.saved_runtimes.v1";
+
+interface PersistedRuntimeEntry {
+  serviceUrl: string;
+  label: string;
+}
+
+interface PersistedRuntimesState {
+  activeServiceUrl: string | null;
+  runtimes: PersistedRuntimeEntry[];
+}
+
+function defaultStorage(): Storage | null {
+  try {
+    return typeof window !== "undefined" && window.localStorage ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
 export class ConnectionManager {
   private listeners = new Set<() => void>();
   private version = 0;
@@ -56,9 +76,69 @@ export class ConnectionManager {
   private fallbackStore = new WebClientStore();
   private fallbackUnsubscribe: () => void = () => {};
   private cachedSnapshot: ConnectionManagerViewState | null = null;
+  private storage: Storage | null;
 
-  constructor() {
+  constructor(options?: { storage?: Storage | null; autoRestore?: boolean }) {
+    this.storage = options && "storage" in options ? (options.storage ?? null) : defaultStorage();
     this.fallbackUnsubscribe = this.fallbackStore.subscribe(() => this.emit());
+    if (options?.autoRestore !== false) {
+      this.restoreSavedRuntimes();
+    }
+  }
+
+  private persistRuntimes(): void {
+    if (!this.storage) return;
+    try {
+      if (this.connections.length === 0) {
+        this.storage.removeItem(SAVED_RUNTIMES_STORAGE_KEY);
+        return;
+      }
+      const active = this.activeConnection();
+      const payload: PersistedRuntimesState = {
+        activeServiceUrl: active ? active.serviceUrl : null,
+        runtimes: this.connections.map((entry) => ({
+          serviceUrl: entry.serviceUrl,
+          label: entry.label,
+        })),
+      };
+      this.storage.setItem(SAVED_RUNTIMES_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota or private-mode errors.
+    }
+  }
+
+  restoreSavedRuntimes(): number {
+    if (!this.storage) return 0;
+    let parsed: unknown;
+    try {
+      const raw = this.storage.getItem(SAVED_RUNTIMES_STORAGE_KEY);
+      if (!raw) return 0;
+      parsed = JSON.parse(raw);
+    } catch {
+      return 0;
+    }
+    if (!parsed || typeof parsed !== "object" || !Array.isArray((parsed as PersistedRuntimesState).runtimes)) {
+      return 0;
+    }
+    const { runtimes, activeServiceUrl } = parsed as PersistedRuntimesState;
+    let restored = 0;
+    let activeIdToSelect: string | null = null;
+    for (const item of runtimes) {
+      if (!item || typeof item !== "object" || typeof item.serviceUrl !== "string") continue;
+      const err = this.connect("", item.serviceUrl, typeof item.label === "string" ? item.label : "");
+      if (err === null) {
+        restored += 1;
+        if (activeServiceUrl && this.activeConnection()?.serviceUrl === activeServiceUrl) {
+          activeIdToSelect = this.activeId;
+        }
+      }
+    }
+    if (activeIdToSelect && this.activeId !== activeIdToSelect) {
+      this.activeId = activeIdToSelect;
+      this.persistRuntimes();
+      this.emit();
+    }
+    return restored;
   }
 
   private setFallbackStore(store: WebClientStore): void {
@@ -104,11 +184,11 @@ export class ConnectionManager {
     for (const entry of this.connections) {
       const snap = entry.store.getSnapshot();
       const attention = snap.sessions.filter((item) => item.needs_attention === true);
-      const label = entry.label || formatConnectionHost(snap.serviceUrl || entry.serviceUrl);
+      const label = entry.label || formatConnectionHost(entry.serviceUrl);
       connectionSummaries.push({
         id: entry.id,
         label,
-        serviceUrl: snap.serviceUrl || entry.serviceUrl,
+        serviceUrl: entry.serviceUrl,
         connected: snap.connected,
         statusState: snap.statusState,
         statusMessage: snap.statusMessage,
@@ -152,15 +232,14 @@ export class ConnectionManager {
     }
 
     const trimmedLabel = (label ?? "").trim();
-    const existing = this.connections.find(
-      (entry) => (entry.store.getSnapshot().serviceUrl || entry.serviceUrl) === normalized,
-    );
+    const existing = this.connections.find((entry) => entry.serviceUrl === normalized);
     if (existing) {
       if (trimmedLabel) {
         existing.label = trimmedLabel;
       }
       this.activeId = existing.id;
       existing.store.connect(token, normalized);
+      this.persistRuntimes();
       this.emit();
       return null;
     }
@@ -185,6 +264,7 @@ export class ConnectionManager {
     this.connections.push(entry);
     this.activeId = id;
     store.connect(token, normalized);
+    this.persistRuntimes();
     this.emit();
     return null;
   }
@@ -193,6 +273,7 @@ export class ConnectionManager {
     const entry = this.connections.find((item) => item.id === id);
     if (!entry) return;
     entry.label = label.trim();
+    this.persistRuntimes();
     this.emit();
   }
 
@@ -200,6 +281,7 @@ export class ConnectionManager {
     if (this.activeId === id) return;
     if (!this.connections.some((entry) => entry.id === id)) return;
     this.activeId = id;
+    this.persistRuntimes();
     this.emit();
   }
 
@@ -220,7 +302,7 @@ export class ConnectionManager {
     if (index === -1) return;
     const [removed] = this.connections.splice(index, 1);
     if (!removed) return;
-    const normalizedUrl = removed.store.getSnapshot().serviceUrl || removed.serviceUrl;
+    const normalizedUrl = removed.serviceUrl;
     removed.unsubscribe();
     removed.store.disconnect();
     if (normalizedUrl) {
@@ -234,6 +316,7 @@ export class ConnectionManager {
     if (this.connections.length === 0) {
       this.setFallbackStore(removed.store);
     }
+    this.persistRuntimes();
     this.emit();
   }
 

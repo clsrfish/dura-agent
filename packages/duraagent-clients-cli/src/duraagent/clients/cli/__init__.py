@@ -147,6 +147,19 @@ def parser() -> argparse.ArgumentParser:
         dest="json_output",
         help="Emit structured JSON instead of plain text",
     )
+    extension_action = extension_actions.add_parser(
+        "action",
+        help="Invoke a control-plane action exposed by an active Runtime extension",
+        allow_abbrev=False,
+    )
+    extension_action.add_argument("extension_id", type=_nonblank("Extension ID"))
+    extension_action.add_argument("action_name", type=_nonblank("Action name"))
+    extension_action.add_argument(
+        "--arguments",
+        default=None,
+        type=_json_object,
+        help="Action arguments as a JSON object",
+    )
 
     session_parser = resources.add_parser(
         "session", help="Create, inspect, and interact with Sessions"
@@ -747,6 +760,14 @@ async def execute(args: argparse.Namespace, connection: Connection) -> int:
                     f"{ext['id']} status={ext['status']} "
                     f"enabled={'yes' if ext['enabled'] else 'no'} restart_required={restart}"
                 )
+            return 0
+        if action == "action":
+            result = await connection.invoke_extension_action(
+                extension_id=args.extension_id,
+                action=args.action_name,
+                arguments=args.arguments,
+            )
+            _print(result)
             return 0
 
     if resource == "session":

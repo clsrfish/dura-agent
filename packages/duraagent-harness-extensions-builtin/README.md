@@ -4,33 +4,48 @@
 context compaction, automatic backoff retry, sub-agent orchestration and optional
 OpenTelemetry. Each capability is selected explicitly.
 
-## Select capabilities
+## Registration
 
-Add the desired registrations to the [Service](../duraagent-services/README.md)
-using `--extension MODULE:REGISTER`:
+Register the package with the [Service](../duraagent-services/README.md) using the single
+entry point `duraagent.harness.extensions.builtin:register` (automatically discovered
+when installed). It registers all bundled extensions:
 
-| Capability | Registration |
+| Capability | Extension ID |
 | --- | --- |
-| Inquiry and tool approval | `duraagent.harness.extensions.builtin:register` |
-| Local Skills | `duraagent.harness.extensions.builtin.skills:register` |
-| Context compaction | `duraagent.harness.extensions.builtin.compaction:register` |
-| Automatic backoff retry | `duraagent.harness.extensions.builtin.retry:register` |
-| Sub-agent orchestration | `duraagent.harness.extensions.builtin.subagents:register` |
-| Traces and logs | `duraagent.harness.extensions.builtin.telemetry:register` |
+| Inquiry and tool approval | `builtin` |
+| Local Skills | `builtin.skills` |
+| Context compaction | `builtin.compaction` |
+| Automatic backoff retry | `builtin.retry` |
+| Sub-agent orchestration | `builtin.subagents` |
+| Traces and logs | `builtin.telemetry` |
+| Scheduler & webhook triggers | `builtin.triggers` |
+| Cross-session memory | `builtin.memory` |
 
-For all six, a Service configuration file can contain:
+Example `duraagent.toml` configuration:
 
-```json
-{
-  "extensions": {
-    "builtin": {"require_approval": ["load_skill", "read_skill_resource"]},
-    "builtin.skills": {"roots": ["/absolute/path/skill-collection"]},
-    "builtin.compaction": {"trigger_ratio": 0.8, "keep_recent_events": 4},
-    "builtin.retry": {"max_attempts": 3, "initial_delay_seconds": 1.0, "max_delay_seconds": 60.0},
-    "builtin.subagents": {"max_depth": 2, "max_concurrent_children": 8},
-    "builtin.telemetry": {"enabled": true, "exporter": "console"}
-  }
-}
+```toml
+[approval]
+require_approval = ["load_skill", "read_skill_resource"]
+
+[extensions."builtin.skills"]
+roots = ["/absolute/path/skill-collection"]
+
+[extensions."builtin.compaction"]
+trigger_ratio = 0.8
+keep_recent_events = 4
+
+[extensions."builtin.retry"]
+max_attempts = 3
+initial_delay_seconds = 1.0
+max_delay_seconds = 60.0
+
+[extensions."builtin.subagents"]
+max_depth = 2
+max_concurrent_children = 8
+
+[extensions."builtin.telemetry"]
+enabled = true
+exporter = "console"
 ```
 
 Skill roots contain directories with `SKILL.md` files. Skill tools read

@@ -12,18 +12,20 @@ TOKEN = "test-only-service-token-not-a-credential"
 
 
 def test_service_command_wires_file_values_into_public_session_creation(tmp_path, monkeypatch):
-    path = tmp_path / "config.json"
+    path = tmp_path / "duraagent.toml"
     path.write_text(
-        json.dumps(
-            {
-                "session": {
-                    "system_prompt": "from host file",
-                    "model": {"reasoning_effort": "high"},
-                    "max_operations_per_run": 5,
-                },
-                "extensions": {"builtin": {"require_approval": ["delete"]}},
-            }
-        )
+        """
+[session]
+system_prompt = "from host file"
+max_operations_per_run = 5
+
+[session.model]
+reasoning_effort = "high"
+
+[approval]
+require_approval = ["delete"]
+""",
+        encoding="utf-8",
     )
     monkeypatch.setenv("DURA_AGENT_TOKEN", TOKEN)
 
@@ -40,8 +42,10 @@ def test_service_command_wires_file_values_into_public_session_creation(tmp_path
                 assert resource["config"]["system_prompt"] == "from host file"
                 assert resource["config"]["max_operations_per_run"] == 5
                 assert resource["config"]["model"]["reasoning_effort"] == "high"
-                assert resource["config"]["extension_config"] == {
-                    "builtin": {"require_approval": ["delete"]},
+                assert resource["config"]["extension_config"]["builtin"] == {
+                    "require_approval": ["delete"],
+                    "default_action": "allow",
+                    "rules": [],
                 }
                 assert TOKEN not in json.dumps(await connection.history(session_id="saved"))
                 completed.append(True)

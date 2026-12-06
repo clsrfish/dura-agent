@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { ExtensionsModal } from "./components/ExtensionsModal";
 import { InspectorDrawer } from "./components/InspectorDrawer";
+import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { Workspace } from "./components/Workspace";
@@ -13,13 +13,13 @@ export function App() {
     typeof window !== "undefined" ? window.innerWidth > 900 : true,
   );
   const [inspectorOpen, setInspectorOpen] = useState(false);
-  const [extensionsOpen, setExtensionsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   const canInspectSession = state.connected && state.sessionId !== null;
 
   useEffect(() => {
     if (!state.connected) {
-      setExtensionsOpen(false);
+      setSettingsOpen(false);
     }
   }, [state.connected]);
 
@@ -33,7 +33,7 @@ export function App() {
   useEffect(() => {
     setAgentViewOpen(false);
     setInspectorOpen(false);
-    setExtensionsOpen(false);
+    setSettingsOpen(false);
   }, [managerState.activeConnectionId]);
 
   useEffect(() => {
@@ -102,7 +102,7 @@ export function App() {
         onDisconnectConnection={actions.disconnectConnection}
         onJumpToAttention={handleJumpToCrossRuntimeAttention}
         onToggleNotifications={actions.toggleNotifications}
-        onOpenExtensions={() => setExtensionsOpen(true)}
+        onOpenSettings={() => setSettingsOpen(true)}
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
       />
@@ -142,12 +142,17 @@ export function App() {
           open={inspectorOpen}
           onClose={() => setInspectorOpen(false)}
         />
-        <ExtensionsModal
-          open={extensionsOpen}
+        <SettingsModal
+          open={settingsOpen}
           connected={state.connected}
-          onClose={() => setExtensionsOpen(false)}
+          serviceUrl={state.serviceUrl}
+          statusLabel={state.statusMessage || state.statusState}
+          onClose={() => setSettingsOpen(false)}
+          onRefreshConnection={() => actions.refreshConnection()}
+          onDisconnectConnection={() => actions.disconnectConnection()}
           onListExtensions={actions.listExtensions}
           onUpdateExtension={actions.updateExtension}
+          onInvokeExtensionAction={actions.invokeExtensionAction}
         />
       </main>
     </div>

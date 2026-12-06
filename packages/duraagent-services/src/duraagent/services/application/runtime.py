@@ -62,6 +62,7 @@ from duraagent.services.protocol.contracts import (
     ExtensionResource,
     HistoryItem,
     InputReceipt,
+    InvokeExtensionActionResult,
     Json,
     MisfirePolicy,
     ModelResource,
@@ -283,6 +284,23 @@ class RuntimeEndpoint:
             extension_id,
             enabled=enabled,
             config=config,
+        )
+
+    @_operation
+    async def invoke_extension_action(
+        self,
+        *,
+        extension_id: str,
+        action: str,
+        arguments: dict[str, Json] | None = None,
+    ) -> InvokeExtensionActionResult:
+        with _request_values():
+            nonblank(extension_id, "extension_id")
+            nonblank(action, "action")
+        return await self._extension_catalog().invoke_action(
+            extension_id,
+            action,
+            arguments=arguments,
         )
 
     @_operation

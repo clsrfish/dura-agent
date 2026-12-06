@@ -96,7 +96,9 @@ max_attempts = 2
             assert session["config"]["system_prompt"] == "configured via toml"
             assert session["config"]["max_operations_per_run"] == 9
             assert session["config"]["extension_config"]["builtin"] == {
-                "require_approval": ["write_file"]
+                "require_approval": ["write_file"],
+                "default_action": "allow",
+                "rules": [],
             }
             assert session["config"]["extension_config"]["workspace"]["root"] == str(
                 workspace_dir.resolve()

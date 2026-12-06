@@ -71,7 +71,7 @@ _SERVICE_KEYS = frozenset(
     }
 )
 _AUTH_KEYS = frozenset({"token_env", "required"})
-_STORAGE_KEYS = frozenset({"data_dir"})
+_STORAGE_KEYS = frozenset({"data_dir", "backend", "options"})
 _APPROVAL_KEYS = frozenset({"require_approval", "default_action", "rules"})
 _APPROVAL_ACTIONS = frozenset({"allow", "ask", "deny"})
 _APPROVAL_RULE_KEYS = frozenset({"action", "tool", "match", "reason"})
@@ -84,13 +84,16 @@ _WORKSPACE_KEYS = frozenset(
         "max_file_bytes",
         "max_results",
         "shell_executable",
+        "sandbox",
+        "sandbox_allow_network",
+        "sandbox_options",
     }
 )
 _MCP_KEYS = frozenset({"servers"})
 
 _PROVIDER_SPECS: dict[str, tuple[str, str, frozenset[str]]] = {
     "openai": (
-        "duraagent.harness.extensions.providers:register_openai",
+        "duraagent.harness.extensions.providers:register",
         "providers.openai",
         frozenset(
             {
@@ -107,7 +110,7 @@ _PROVIDER_SPECS: dict[str, tuple[str, str, frozenset[str]]] = {
         ),
     ),
     "openai-compatible": (
-        "duraagent.harness.extensions.providers:register_openai_compatible",
+        "duraagent.harness.extensions.providers:register",
         "providers.openai-compatible",
         frozenset(
             {
@@ -124,7 +127,7 @@ _PROVIDER_SPECS: dict[str, tuple[str, str, frozenset[str]]] = {
         ),
     ),
     "anthropic": (
-        "duraagent.harness.extensions.providers:register_anthropic",
+        "duraagent.harness.extensions.providers:register",
         "providers.anthropic",
         frozenset(
             {
@@ -150,44 +153,20 @@ _PROVIDER_SPECS: dict[str, tuple[str, str, frozenset[str]]] = {
 
 _KNOWN_EXTENSION_ALIASES: dict[str, tuple[str, str]] = {
     "builtin": ("duraagent.harness.extensions.builtin:register", "builtin"),
-    "skills": ("duraagent.harness.extensions.builtin.skills:register", "builtin.skills"),
-    "builtin.skills": ("duraagent.harness.extensions.builtin.skills:register", "builtin.skills"),
-    "compaction": (
-        "duraagent.harness.extensions.builtin.compaction:register",
-        "builtin.compaction",
-    ),
-    "builtin.compaction": (
-        "duraagent.harness.extensions.builtin.compaction:register",
-        "builtin.compaction",
-    ),
-    "retry": ("duraagent.harness.extensions.builtin.retry:register", "builtin.retry"),
-    "builtin.retry": ("duraagent.harness.extensions.builtin.retry:register", "builtin.retry"),
-    "subagents": (
-        "duraagent.harness.extensions.builtin.subagents:register",
-        "builtin.subagents",
-    ),
-    "builtin.subagents": (
-        "duraagent.harness.extensions.builtin.subagents:register",
-        "builtin.subagents",
-    ),
-    "telemetry": (
-        "duraagent.harness.extensions.builtin.telemetry:register",
-        "builtin.telemetry",
-    ),
-    "builtin.telemetry": (
-        "duraagent.harness.extensions.builtin.telemetry:register",
-        "builtin.telemetry",
-    ),
-    "triggers": (
-        "duraagent.harness.extensions.builtin.triggers:register",
-        "builtin.triggers",
-    ),
-    "builtin.triggers": (
-        "duraagent.harness.extensions.builtin.triggers:register",
-        "builtin.triggers",
-    ),
-    "memory": ("duraagent.harness.extensions.builtin.memory:register", "builtin.memory"),
-    "builtin.memory": ("duraagent.harness.extensions.builtin.memory:register", "builtin.memory"),
+    "skills": ("duraagent.harness.extensions.builtin:register", "builtin.skills"),
+    "builtin.skills": ("duraagent.harness.extensions.builtin:register", "builtin.skills"),
+    "compaction": ("duraagent.harness.extensions.builtin:register", "builtin.compaction"),
+    "builtin.compaction": ("duraagent.harness.extensions.builtin:register", "builtin.compaction"),
+    "retry": ("duraagent.harness.extensions.builtin:register", "builtin.retry"),
+    "builtin.retry": ("duraagent.harness.extensions.builtin:register", "builtin.retry"),
+    "subagents": ("duraagent.harness.extensions.builtin:register", "builtin.subagents"),
+    "builtin.subagents": ("duraagent.harness.extensions.builtin:register", "builtin.subagents"),
+    "telemetry": ("duraagent.harness.extensions.builtin:register", "builtin.telemetry"),
+    "builtin.telemetry": ("duraagent.harness.extensions.builtin:register", "builtin.telemetry"),
+    "triggers": ("duraagent.harness.extensions.builtin:register", "builtin.triggers"),
+    "builtin.triggers": ("duraagent.harness.extensions.builtin:register", "builtin.triggers"),
+    "memory": ("duraagent.harness.extensions.builtin:register", "builtin.memory"),
+    "builtin.memory": ("duraagent.harness.extensions.builtin:register", "builtin.memory"),
     "workspace": ("duraagent.harness.extensions.workspace:register", "workspace"),
     "mcp": ("duraagent.harness.extensions.mcp:register", "mcp"),
 }
@@ -417,6 +396,8 @@ class RuntimeProfileConfig:
 
     name: str
     data_dir: Path
+    storage_backend: str = "sqlite"
+    storage_options: dict[str, Json] = field(default_factory=dict)
     session: SessionChoices = field(default_factory=SessionChoices)
     extensions: tuple[str, ...] = ()
     extension_config: dict[str, dict[str, Json]] = field(default_factory=dict)
@@ -595,12 +576,25 @@ def _parse_profile(
     _check_unknown_keys(raw, _PROFILE_KEYS, path=path_prefix or "root")
 
     data_dir = Path.home() / ".local" / "share" / "dura-agent"
+    storage_backend = "sqlite"
+    storage_options: dict[str, Json] = {}
     if "storage" in raw:
         storage_table = _require_table(raw["storage"], path=_p("storage"))
         _check_unknown_keys(storage_table, _STORAGE_KEYS, path=_p("storage"))
         if "data_dir" in storage_table:
             raw_dir = _require_nonblank_str(storage_table["data_dir"], path=_p("storage.data_dir"))
             data_dir = _resolve_path(raw_dir, base_dir=base_dir)
+        if "backend" in storage_table:
+            storage_backend = _require_nonblank_str(
+                storage_table["backend"], path=_p("storage.backend")
+            )
+        if "options" in storage_table:
+            raw_options = _require_table(storage_table["options"], path=_p("storage.options"))
+            try:
+                finite_json(raw_options)
+            except ValueError as error:
+                raise ConfigError(str(error), path=_p("storage.options")) from error
+            storage_options = dict(raw_options)
 
     session = SessionChoices()
     if "session" in raw:
@@ -910,6 +904,8 @@ def _parse_profile(
     return RuntimeProfileConfig(
         name=name,
         data_dir=data_dir,
+        storage_backend=storage_backend,
+        storage_options=storage_options,
         session=session,
         extensions=tuple(extension_specs),
         extension_config=extension_config,

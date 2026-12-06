@@ -6,9 +6,7 @@ from ._extension import (
     anthropic,
     openai,
     openai_compatible,
-    register_anthropic,
-    register_openai,
-    register_openai_compatible,
+    register,
 )
 from ._openai import OpenAICompatibleConfig, OpenAIConfig, OpenAIProvider
 
@@ -22,7 +20,5 @@ __all__ = [
     "anthropic",
     "openai",
     "openai_compatible",
-    "register_anthropic",
-    "register_openai",
-    "register_openai_compatible",
+    "register",
 ]

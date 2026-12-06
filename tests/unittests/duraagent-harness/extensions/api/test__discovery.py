@@ -156,3 +156,22 @@ def test_reconcile_extensions_rejects_invalid_explicit_override():
     }
     with pytest.raises(ValueError, match="mode"):
         reconcile_extensions(installed, overrides)
+
+
+def test_reconcile_extensions_expands_multi_spec_registrar():
+    def _register_bundle(registry: ExtensionRegistry) -> tuple[ExtensionSpec, ...]:
+        return (_register_sample(registry), _register_required(registry))
+
+    installed = (
+        DiscoveredExtension(
+            name="bundle",
+            register=_register_bundle,
+            entry_point="test:register_bundle",
+        ),
+    )
+    _, active_specs, records = reconcile_extensions(installed)
+    assert [spec.id for spec in active_specs] == ["sample"]
+    by_id = {record.id: record for record in records}
+    assert set(by_id) == {"sample", "needs-config"}
+    assert by_id["sample"].status == "active"
+    assert by_id["needs-config"].status == "disabled"

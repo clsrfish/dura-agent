@@ -134,6 +134,10 @@ _REQUEST_SCHEMAS = {
             {"required": ["config"]},
         ],
     },
+    "invoke_extension_action": _object(
+        {"arguments": {"type": "object"}},
+        [],
+    ),
     "fork": _object(
         {
             "target_session_id": _NULLABLE_TEXT,
@@ -257,6 +261,11 @@ class Endpoints:
                 "/v1/extensions/{extension_id}",
                 self.operate,
                 name="update_extension",
+            ),
+            web.post(
+                "/v1/extensions/{extension_id}/actions/{action}",
+                self.operate,
+                name="invoke_extension_action",
             ),
             web.get("/v1/events", self.runtime_events, name="runtime_events"),
             web.get(PREFIX, self.operate, name="sessions"),

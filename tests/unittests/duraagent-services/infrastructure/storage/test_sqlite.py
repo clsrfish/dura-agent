@@ -265,3 +265,27 @@ async def test_sqlite_store_initialize_stamps_legacy_unversioned_db_with_infligh
     turn = await reopened.read_turn(session_id="session")
     assert turn is not None
     assert turn.inflight_call_ids == ("c-1", "c-2")
+
+
+async def test_sqlite_store_reuses_persistent_connection_without_wal_churn(tmp_path: Path):
+    """Repeated idle reads reuse one WAL connection instead of recreating -shm/-wal files."""
+    clock = lambda: datetime(2030, 1, 1, tzinfo=UTC)  # noqa: E731
+    store = SqliteStore(location=tmp_path, now=clock)
+    await store.initialize()
+
+    # Warm up the persistent WAL connection.
+    assert await store.pending_sessions() == ()
+    assert await store.list_sessions() == ()
+    dir_mtime_before = tmp_path.stat().st_mtime_ns
+
+    for _ in range(25):
+        assert await store.pending_sessions() == ()
+        assert await store.list_sessions() == ()
+
+    # Directory mtime must remain untouched because -shm/-wal are not unlinked and recreated.
+    assert tmp_path.stat().st_mtime_ns == dir_mtime_before
+
+    store.close()
+    # Reconnecting on demand after close remains safe.
+    assert await store.list_sessions() == ()
+    store.close()

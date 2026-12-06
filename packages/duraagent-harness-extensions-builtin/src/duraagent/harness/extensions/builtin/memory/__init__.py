@@ -8,8 +8,10 @@ from datetime import datetime
 
 from duraagent.harness.extensions.api import (
     Extension,
+    ExtensionAction,
     ExtensionRegistry,
     ExtensionSpec,
+    Json,
 )
 
 from ._models import (
@@ -80,12 +82,107 @@ def memory(
     model_input = (
         (build_memory_projector(active_store, settings),) if settings.inject_context else ()
     )
+
+    def _ns(arguments: dict[str, Json]) -> str:
+        raw = arguments.get("namespace")
+        if raw is None:
+            return settings.namespace
+        if not isinstance(raw, str) or not raw.strip():
+            raise MemoryValidationError("namespace must be a non-empty string")
+        return raw.strip()
+
+    async def list_action(arguments: dict[str, Json]) -> Json:
+        namespace = _ns(arguments)
+        raw_limit = arguments.get("limit")
+        limit = settings.default_recall_limit if raw_limit is None else int(str(raw_limit))
+        entries = active_store.list_memories(namespace=namespace, limit=limit)
+        return {
+            "namespace": namespace,
+            "count": len(entries),
+            "entries": [entry.to_dict() for entry in entries],
+        }
+
+    async def search_action(arguments: dict[str, Json]) -> Json:
+        namespace = _ns(arguments)
+        query = arguments.get("query")
+        raw_limit = arguments.get("limit")
+        limit = settings.default_recall_limit if raw_limit is None else int(str(raw_limit))
+        hits = active_store.recall(
+            namespace=namespace,
+            query=query if isinstance(query, str) else None,
+            limit=limit,
+        )
+        return {
+            "namespace": namespace,
+            "count": len(hits),
+            "hits": [hit.to_dict() for hit in hits],
+        }
+
+    async def delete_action(arguments: dict[str, Json]) -> Json:
+        namespace = _ns(arguments)
+        memory_id = arguments.get("memory_id")
+        key = arguments.get("key")
+        deleted = active_store.forget(
+            namespace=namespace,
+            memory_id=memory_id if isinstance(memory_id, str) else None,
+            key=key if isinstance(key, str) else None,
+        )
+        return {
+            "namespace": namespace,
+            "deleted": deleted,
+        }
+
+    actions = (
+        ExtensionAction(
+            name="list",
+            description="List durable memories in a namespace.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "namespace": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_RECALL_LIMIT},
+                },
+                "additionalProperties": False,
+            },
+            handler=list_action,
+        ),
+        ExtensionAction(
+            name="search",
+            description="Search durable memories in a namespace by full-text query.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "namespace": {"type": "string"},
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_RECALL_LIMIT},
+                },
+                "additionalProperties": False,
+            },
+            handler=search_action,
+        ),
+        ExtensionAction(
+            name="delete",
+            description="Delete durable memories by memory_id or key in a namespace.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "namespace": {"type": "string"},
+                    "memory_id": {"type": "string"},
+                    "key": {"type": "string"},
+                },
+                "anyOf": [{"required": ["memory_id"]}, {"required": ["key"]}],
+                "additionalProperties": False,
+            },
+            handler=delete_action,
+        ),
+    )
     return Extension(
         id="builtin.memory",
         version="1",
         config=asdict(settings),
         tools=tools,
         model_input=model_input,
+        actions=actions,
         start=start,
         stop=stop,
         bind_to_session=settings.expose_tools,

@@ -50,6 +50,32 @@ type RetryPolicy = Callable[[Session, str, Exception, datetime], RetryDecision |
 type LifecycleHook = Callable[[], Awaitable[None]]
 type ToolProvider = Callable[[], Sequence[BoundTool]]
 type TitleGenerator = Callable[[Session, Event], Awaitable[str | None] | str | None]
+type ExtensionActionHandler = Callable[[dict[str, Json]], Awaitable[Json]]
+
+
+@dataclass(frozen=True, kw_only=True)
+class ExtensionAction:
+    name: str
+    handler: ExtensionActionHandler
+    description: str = ""
+    input_schema: dict[str, Json] = field(
+        default_factory=lambda: {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        }
+    )
+
+    def __post_init__(self):
+        nonblank(self.name, "extension action name")
+        if not callable(self.handler):
+            raise TypeError("Extension action handler must be callable")
+        if not isinstance(self.description, str):
+            raise TypeError("Extension action description must be a string")
+        if not isinstance(self.input_schema, dict):
+            raise ValueError("Extension action input_schema must be a JSON object")
+        finite_json(self.input_schema)
+        object.__setattr__(self, "input_schema", deepcopy(self.input_schema))
 
 
 def _freeze_json(value: object) -> object:
@@ -253,6 +279,7 @@ class Extension:
     run: tuple[Wrapper, ...] = ()
     event_commit: tuple[Wrapper, ...] = ()
     title_generator: TitleGenerator | None = None
+    actions: tuple[ExtensionAction, ...] = ()
     start: LifecycleHook | None = None
     stop: LifecycleHook | None = None
     bind_to_session: bool = True
@@ -277,6 +304,13 @@ class Extension:
             raise TypeError("Run and event wrappers must be callable")
         if self.title_generator is not None and not callable(self.title_generator):
             raise TypeError("Title generator hook must be callable")
+        if any(not isinstance(action, ExtensionAction) for action in self.actions):
+            raise TypeError("Action contributions must be ExtensionAction values")
+        seen_actions: set[str] = set()
+        for action in self.actions:
+            if action.name in seen_actions:
+                raise ValueError(f"Duplicate extension action name: {action.name!r}")
+            seen_actions.add(action.name)
         if self.start is not None and not callable(self.start):
             raise TypeError("Extension lifecycle hooks must be callable")
         if self.stop is not None and not callable(self.stop):
@@ -299,6 +333,7 @@ class Extension:
             or self.run
             or self.event_commit
             or self.title_generator is not None
+            or self.actions
             or self.start is not None
             or self.stop is not None
         ):
@@ -314,4 +349,5 @@ class Extension:
         object.__setattr__(self, "tools", tuple(self.tools))
         object.__setattr__(self, "providers", tuple(self.providers))
         object.__setattr__(self, "model_input", tuple(self.model_input))
+        object.__setattr__(self, "actions", tuple(self.actions))
         object.__setattr__(self, "config", deepcopy(self.config))

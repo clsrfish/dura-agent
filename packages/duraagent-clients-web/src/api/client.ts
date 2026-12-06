@@ -108,6 +108,8 @@ export function buildWriteUrl(
       return `${origin}/v1/sessions/${requireParam(parameters, "session")}/binding`;
     case "update_extension":
       return `${origin}/v1/extensions/${requireParam(parameters, "extension")}`;
+    case "invoke_extension_action":
+      return `${origin}/v1/extensions/${requireParam(parameters, "extension")}/actions/${requireParam(parameters, "action")}`;
     case "update_pending_input":
     case "delete_pending_input":
       return `${origin}/v1/sessions/${requireParam(parameters, "session")}/inbox/${requireParam(parameters, "event")}`;

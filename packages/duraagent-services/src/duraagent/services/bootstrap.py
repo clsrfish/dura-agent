@@ -10,16 +10,15 @@ import sqlite3
 import sys
 import urllib.error
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from aiohttp import web
 
-from duraagent.harness.domain import ModelSettings, SessionChoices
-from duraagent.harness.domain._validation import Json, finite_json
+from duraagent.harness.domain import SessionChoices
+from duraagent.harness.domain._validation import Json
 from duraagent.harness.extensions.api import (
     Extension,
     ExtensionConfigOverride,
@@ -28,7 +27,6 @@ from duraagent.harness.extensions.api import (
     ReconciledExtension,
     discover_installed_extensions,
     reconcile_extensions,
-    typed_value,
 )
 from duraagent.harness.runtime import Runtime, create_runtime
 from duraagent.services.protocol import RequestError, RequestErrorCode
@@ -51,7 +49,7 @@ from .config import (
     normalize_origin,
     render_initial_toml,
 )
-from .infrastructure.storage.sqlite import SqliteStore
+from .infrastructure.storage import DEFAULT_STORAGE_BACKEND, open_storage
 from .interfaces.endpoints import Endpoints
 
 logger = logging.getLogger(__name__)
@@ -67,6 +65,7 @@ _ERROR_STATUS: dict[RequestErrorCode, int] = {
     "trigger_exists": 409,
     "trigger_paused": 409,
     "extension_not_found": 404,
+    "extension_action_not_found": 404,
     "pending_input_not_found": 404,
     "input_already_consumed": 409,
 }
@@ -238,6 +237,9 @@ def create_app(
         finally:
             target.mark_draining()
             await runtime.close()
+            close_store = getattr(runtime.store, "close", None)
+            if callable(close_store):
+                close_store()
 
     app = web.Application(middlewares=[boundary], client_max_size=8 * 1024 * 1024)
     app.add_routes(Endpoints(target, authorized=authorized, sockets=sockets).routes())
@@ -248,45 +250,15 @@ def create_app(
     return app
 
 
-def _configuration(path: Path | None) -> tuple[SessionChoices, dict[str, dict[str, Json]]]:
-    if path is None:
-        return SessionChoices(), {}
-
-    def pairs(items):
-        result = {}
-        for key, value in items:
-            if key in result:
-                raise ValueError(f"Duplicate configuration field: {key}")
-            result[key] = value
-        return result
-
-    data = json.loads(path.expanduser().read_text(encoding="utf-8"), object_pairs_hook=pairs)
-    finite_json(data)
-    if not isinstance(data, dict) or not data.keys() <= {"session", "extensions"}:
-        raise ValueError("Configuration must contain only session and extensions objects")
-    session = data.get("session", {})
-    extensions = data.get("extensions", {})
-    if (
-        not isinstance(session, dict)
-        or not isinstance(extensions, dict)
-        or any(not isinstance(value, dict) for value in extensions.values())
-    ):
-        raise ValueError("Session and extension configurations must be JSON objects")
-    if "model" in session:
-        session["model"] = typed_value(ModelSettings, session["model"])
-    try:
-        choices = replace(SessionChoices(), **session)
-    except TypeError as error:
-        raise ValueError("Unknown Session configuration fields") from error
-    return choices, extensions
-
-
 def _extensions(
     specifications: Sequence[str],
     configuration: dict[str, dict[str, Json]] | None = None,
+    *,
+    select_ids: Collection[str] | None = None,
 ) -> tuple[ExtensionRegistry, tuple[ExtensionSpec, ...]]:
     registry = ExtensionRegistry()
-    declarations = []
+    declarations: list[tuple[ExtensionSpec, bool]] = []
+    seen_ids: set[str] = set()
     for specification in specifications:
         module, separator, name = specification.partition(":")
         if not separator or not module or not name:
@@ -294,34 +266,65 @@ def _extensions(
         register = getattr(importlib.import_module(module), name, None)
         if not callable(register):
             raise ValueError(f"Extension registration is not callable: {specification}")
-        declaration = register(registry)
-        if not isinstance(declaration, ExtensionSpec):
-            raise ValueError(f"Registration must return an ExtensionSpec: {specification}")
-        declarations.append(declaration)
+        raw_declaration = register(registry)
+        if isinstance(raw_declaration, ExtensionSpec):
+            specs: tuple[ExtensionSpec, ...] = (raw_declaration,)
+        elif (
+            isinstance(raw_declaration, Sequence)
+            and not isinstance(raw_declaration, (str, bytes, bytearray))
+            and all(isinstance(item, ExtensionSpec) for item in raw_declaration)
+        ):
+            specs = tuple(raw_declaration)
+        else:
+            raise ValueError(
+                f"Registration must return an ExtensionSpec or sequence of ExtensionSpec: "
+                f"{specification}"
+            )
+        from_bundle = len(specs) > 1
+        for spec in specs:
+            if spec.id in seen_ids:
+                continue
+            seen_ids.add(spec.id)
+            declarations.append((spec, from_bundle))
     configuration = {} if configuration is None else configuration
-    if not configuration.keys() <= {item.id for item in declarations}:
+    if not configuration.keys() <= {item.id for item, _ in declarations}:
         raise ValueError("Global configuration selects an unknown extension")
-    return registry, tuple(
-        registry.configure(replace(item, config={**item.config, **configuration.get(item.id, {})}))
-        for item in declarations
-    )
+    configured: list[ExtensionSpec] = []
+    for item, from_bundle in declarations:
+        if select_ids is not None and item.id not in select_ids:
+            continue
+        explicit = item.id in configuration
+        candidate = replace(item, config={**item.config, **configuration.get(item.id, {})})
+        try:
+            configured.append(registry.configure(candidate))
+        except ValueError:
+            if explicit or not from_bundle:
+                raise
+    return registry, tuple(configured)
 
 
 async def create_service_runtime(
     location: Path,
     *,
+    storage_backend: str = DEFAULT_STORAGE_BACKEND,
+    storage_options: Mapping[str, Json] | None = None,
     extensions: tuple[Extension, ...] = (),
     extension_specs: tuple[ExtensionSpec, ...] = (),
     extension_registry: ExtensionRegistry | None = None,
     default_session_config: SessionChoices | None = None,
 ) -> Runtime:
-    store = SqliteStore(location=location, now=lambda: datetime.now(UTC))
-    released = store.release_stale_leases()
-    if released:
-        logger.info("cleared %d stale session lease(s) from previous daemon process", released)
+    bundle = open_storage(
+        storage_backend,
+        data_dir=location,
+        options=storage_options,
+    )
+    if bundle.release_stale_leases is not None:
+        released = bundle.release_stale_leases()
+        if released:
+            logger.info("cleared %d stale session lease(s) from previous daemon process", released)
     runtime = create_runtime(
-        store=store,
-        tool_executions=store,
+        store=bundle.store,
+        tool_executions=bundle.tool_executions,
         extensions=extensions,
         extension_specs=extension_specs,
         extension_registry=extension_registry,
@@ -419,7 +422,11 @@ async def create_app_from_config(
             if ov.enabled and ext_id in selected.extension_config
         },
     }
-    registry, declarations = _extensions(selected.extensions, merged_config)
+    registry, declarations = _extensions(
+        selected.extensions,
+        merged_config,
+        select_ids=set(selected.extension_config.keys()),
+    )
     active_declarations = tuple(
         spec
         for spec in declarations
@@ -440,6 +447,8 @@ async def create_app_from_config(
     )
     runtime = await create_service_runtime(
         selected.data_dir,
+        storage_backend=selected.storage_backend,
+        storage_options=selected.storage_options,
         extension_specs=active_declarations,
         extension_registry=registry,
         default_session_config=selected.session,
@@ -461,19 +470,13 @@ async def create_app_from_config(
     )
 
 
-def _is_toml_config(path: Path | None) -> bool:
-    if path is None:
-        return False
-    return path.suffix.lower() != ".json"
-
-
 def _resolve_launch_plan(
     args: argparse.Namespace,
     *,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     effective_env = os.environ if env is None else env
-    if args.config is not None and _is_toml_config(args.config):
+    if args.config is not None:
         service_config = load_toml_config(args.config, env=effective_env)
         selected = service_config.select_profile(args.profile)
         host = args.host if args.host is not None else service_config.service.host
@@ -490,7 +493,12 @@ def _resolve_launch_plan(
         )
         token = service_config.service.auth.resolve_token(effective_env, host=host)
         extensions = tuple(dict.fromkeys((*selected.extensions, *args.extension)))
-        registry, declarations = _extensions(extensions, selected.extension_config)
+        select_ids = set(selected.extension_config.keys()) if not args.extension else None
+        registry, declarations = _extensions(
+            extensions,
+            selected.extension_config,
+            select_ids=select_ids,
+        )
         return {
             "mode": "toml",
             "profile": selected.name,
@@ -533,10 +541,13 @@ def _resolve_launch_plan(
     )
     web_dir = args.web_dir.expanduser() if getattr(args, "web_dir", None) is not None else None
     allowed_origins = tuple(_normalize_origin(origin) for origin in args.allow_origin)
-    defaults, extension_config = _configuration(args.config)
-    registry, declarations = _extensions(args.extension, extension_config)
+    extra_records: tuple[ReconciledExtension, ...] = ()
+    if not args.extension:
+        registry, declarations, extra_records = reconcile_service_extensions(data_dir)
+    else:
+        registry, declarations = _extensions(args.extension, {})
     return {
-        "mode": "json" if args.config is not None else "flags",
+        "mode": "flags",
         "profile": "default",
         "host": host,
         "port": port,
@@ -546,11 +557,12 @@ def _resolve_launch_plan(
         "token": token,
         "shutdown_timeout": DEFAULT_SHUTDOWN_TIMEOUT_SECONDS,
         "log_level": "INFO",
-        "session_defaults": defaults,
+        "session_defaults": SessionChoices(),
         "registry": registry,
         "declarations": declarations,
+        "extra_records": extra_records,
         "extension_specs": tuple(args.extension),
-        "extension_config": extension_config,
+        "extension_config": {},
         "referenced_env_vars": (),
         "auth_token_env": "DURA_AGENT_TOKEN",
     }
@@ -710,7 +722,7 @@ def _run_status(args: argparse.Namespace) -> int:
     try:
         if args.url:
             base_url = args.url.rstrip("/")
-        elif args.config is not None and _is_toml_config(args.config):
+        elif args.config is not None:
             service_config = load_toml_config(args.config)
             host = args.host if args.host is not None else service_config.service.host
             port = args.port if args.port is not None else service_config.service.port
@@ -814,7 +826,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--config",
         type=Path,
-        help="Path to declarative duraagent.toml (or legacy JSON) configuration file",
+        help="Path to declarative duraagent.toml configuration file",
     )
     parser.add_argument(
         "--profile",
@@ -957,6 +969,7 @@ def main(argv: list[str] | None = None) -> int:
                 plan["declarations"],
                 runtime,
                 data_dir=plan["data_dir"],
+                extra_records=plan.get("extra_records", ()),
             )
             app = create_app(
                 runtime,

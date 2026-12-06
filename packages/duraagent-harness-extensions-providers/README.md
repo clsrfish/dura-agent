@@ -3,40 +3,39 @@
 `duraagent-harness-extensions-providers` provides OpenAI, OpenAI-compatible, and
 Anthropic model providers for the DuraAgent Harness using `httpx`.
 
-## Registrations
+## Registration
 
-Add the desired registrations to the [Service](../duraagent-services/README.md)
-using `--extension MODULE:REGISTER`:
+Register the package with the [Service](../duraagent-services/README.md) using the single
+entry point `duraagent.harness.extensions.providers:register` (automatically discovered
+when installed) or configure `[providers.*]` in `duraagent.toml`:
 
-| Provider | Registration | Extension ID |
-| --- | --- | --- |
-| OpenAI | `duraagent.harness.extensions.providers:register_openai` | `providers.openai` |
-| OpenAI-compatible | `duraagent.harness.extensions.providers:register_openai_compatible` | `providers.openai-compatible` |
-| Anthropic | `duraagent.harness.extensions.providers:register_anthropic` | `providers.anthropic` |
+| Provider | Extension ID |
+| --- | --- |
+| OpenAI | `providers.openai` |
+| OpenAI-compatible | `providers.openai-compatible` |
+| Anthropic | `providers.anthropic` |
 
-Example Service configuration:
+Example `duraagent.toml` configuration:
 
-```json
-{
-  "extensions": {
-    "providers.openai": {
-      "provider_id": "openai",
-      "api_key_env": "OPENAI_API_KEY",
-      "models": ["gpt-4o"]
-    },
-    "providers.openai-compatible": {
-      "provider_id": "ollama",
-      "vendor": "ollama",
-      "base_url": "http://127.0.0.1:11434/v1",
-      "models": ["llama3.2"]
-    },
-    "providers.anthropic": {
-      "provider_id": "anthropic",
-      "api_key_env": "ANTHROPIC_API_KEY",
-      "models": ["claude-sonnet-4-20250514"]
-    }
-  }
-}
+```toml
+[providers.openai]
+type = "openai"
+provider_id = "openai"
+api_key_env = "OPENAI_API_KEY"
+models = ["gpt-4o"]
+
+[providers.local]
+type = "openai-compatible"
+provider_id = "ollama"
+vendor = "ollama"
+base_url = "http://127.0.0.1:11434/v1"
+models = ["llama3.2"]
+
+[providers.anthropic]
+type = "anthropic"
+provider_id = "anthropic"
+api_key_env = "ANTHROPIC_API_KEY"
+models = ["claude-sonnet-4-20250514"]
 ```
 
 Models are addressed by their canonical `provider_id/vendor/model_id` selector

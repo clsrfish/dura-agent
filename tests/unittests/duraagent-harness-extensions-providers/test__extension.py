@@ -12,9 +12,7 @@ from duraagent.harness.extensions.providers import (
     anthropic,
     openai,
     openai_compatible,
-    register_anthropic,
-    register_openai,
-    register_openai_compatible,
+    register,
 )
 
 
@@ -48,9 +46,10 @@ def test_extension_factories_redact_api_key_from_bound_config():
 
 def test_registry_builds_all_three_provider_extensions():
     registry = ExtensionRegistry()
-    oa_spec = register_openai(registry)
-    compat_spec = register_openai_compatible(registry)
-    ant_spec = register_anthropic(registry)
+    specs = {spec.id: spec for spec in register(registry)}
+    oa_spec = specs["providers.openai"]
+    compat_spec = specs["providers.openai-compatible"]
+    ant_spec = specs["providers.anthropic"]
 
     assert (
         registry.resolve(

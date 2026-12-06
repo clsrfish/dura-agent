@@ -87,9 +87,11 @@ def test_web_client_types_match_services_protocol_contracts():
         contracts.HistoryItem,
         contracts.EphemeralUpdateItem,
         contracts.RuntimeObservationItem,
+        contracts.ExtensionActionResource,
         contracts.ExtensionCapabilities,
         contracts.ExtensionResource,
         contracts.UpdateExtensionResult,
+        contracts.InvokeExtensionActionResult,
     ]
     for typed_dict in shared_interfaces:
         name = typed_dict.__name__

@@ -1,6 +1,7 @@
 import type {
   DraftAttachment,
   ExtensionResource,
+  InvokeExtensionActionResult,
   JsonObject,
   UpdateExtensionResult,
 } from "../api/types";
@@ -84,6 +85,12 @@ export interface WebClientActions {
     payload: { enabled?: boolean; config?: JsonObject },
     signal: AbortSignal,
   ) => Promise<UpdateExtensionResult>;
+  invokeExtensionAction: (
+    extensionId: string,
+    action: string,
+    args: JsonObject,
+    signal: AbortSignal,
+  ) => Promise<InvokeExtensionActionResult>;
   toggleNotifications: () => void;
   inspector: InspectorActions;
   workspace: WorkspaceActions;
@@ -172,6 +179,8 @@ export function createWebClientActions(manager: ConnectionManager): WebClientAct
     listExtensions: (signal) => active().listExtensions(signal),
     updateExtension: (extensionId, payload, signal) =>
       active().updateExtension(extensionId, payload, signal),
+    invokeExtensionAction: (extensionId, action, args, signal) =>
+      active().invokeExtensionAction(extensionId, action, args, signal),
     toggleNotifications: () => {
       void active().toggleNotifications();
     },
