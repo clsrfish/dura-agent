@@ -23,13 +23,12 @@ class Extension <<bundle>> {
   tools: tuple[BoundTool, ...]
   providers: tuple[BoundProvider, ...]
   model_input: tuple[ModelInputProjector, ...]
-  model_call: CallContributions
-  tool_call: CallContributions
+  model_call: tuple[Interceptor, ...]
+  tool_call: tuple[Interceptor, ...]
   run: tuple[Wrapper, ...]
   event_commit: tuple[Wrapper, ...]
   {field} start: LifecycleHook?
   {field} stop: LifecycleHook?
-  bind_to_session: bool
 }
 class Composition {
   tools: dict[str, BoundTool]
@@ -37,8 +36,6 @@ class Composition {
   model_input_projectors: list[ModelInputProjector]
   interceptors: dict[str, list[Interceptor]]
   wrappers: dict[str, list[tuple[str, Wrapper]]]
-  observers: dict[str, list[InvocationObserver]]
-  retry_policies: dict[str, list[RetryPolicy]]
   binding: SessionBinding
   __init__(extensions: tuple[Extension, ...]): void
 }
@@ -92,26 +89,15 @@ class ProviderBinding {
   provider_type: str
   extension_id: str
 }
-class CallContributions {
-  interceptors: tuple[Interceptor, ...]
-  wrappers: tuple[Wrapper, ...]
-  invocation: tuple[InvocationObserver, ...]
-  retry_policies: tuple[RetryPolicy, ...]
-}
 class Interceptor <<protocol>> {
   id: str
   version: str
   binding: dict[str, Json]
   phases: tuple[str, ...]
-  intercept(session, call_id, point, report?): Decision
 }
 class Wrapper <<callable type alias>> {
 }
-class InvocationObserver <<callable type alias>> {
-}
 class ModelInputProjector <<callable type alias>> {
-}
-class RetryPolicy <<callable type alias>> {
 }
 class RunContext {
   session_id: str
@@ -135,7 +121,7 @@ Composition --> Extension : combines in\ndeclaration order
 Extension "1" o-- "0..*" BoundTool : tools
 Extension "1" o-- "0..*" BoundProvider : providers
 BoundProvider --> Provider : implements the abstract port
-Extension "1" *-- "2" CallContributions : model and tool points
+Extension "1" o-- "0..*" Interceptor : model_call and tool_call
 ' @contract-end
 ' @contract binding EXT-003
 Composition --> SessionBinding : records effective settings\nand required execution contracts
@@ -146,10 +132,9 @@ note right of SessionBinding
   Saved config is the input to per-Session factory reconstruction.
   matches(other) checks forward compatibility: previously bound providers,
   tool contracts (version/schema/binding), required extensions and relative
-  order must remain compatible, and bound interceptors and call execution
-  points (model_call:wrap:*, tool_call:wrap:*) must stay identical; new
-  non-conflicting tools, providers, non-deriving extensions, tool description
-  updates and new optional config fields are allowed.
+  order must remain compatible, and bound interceptors must stay identical;
+  new non-conflicting tools, providers, non-deriving extensions, tool
+  description updates and new optional config fields are allowed.
   ProviderBinding.extension_id references its owning required provider extension.
   Version and configuration remain solely in that extension's requirement.
   Providers cannot opt out of binding.
@@ -157,12 +142,12 @@ note right of SessionBinding
 end note
 ' @contract-end
 ' @contract interception EXT-004 EXT-008 EXT-009
-CallContributions "1" o-- "0..*" Interceptor : before / after
+Extension "1" o-- "0..*" Interceptor : before / after
 ' @contract-end
 ' @contract wrapping EXT-005
-CallContributions "1" o-- "0..*" Wrapper : invocation
+Extension "1" o-- "0..*" Interceptor : around invocation
 Extension --> Wrapper : run wrapping
-Wrapper ..> Session : reads immutable version for model or local tool
+Wrapper ..> Session : reads immutable version for run wrapping
 Wrapper ..> RunContext : leased execution attempt
 ' @contract-end
 ' @contract observation EXT-006
@@ -191,27 +176,16 @@ end note
 ' @contract-end
 
 ' @contract terminal-observation EXT-010
-CallContributions "1" o-- "0..*" InvocationObserver : actual terminal only
-InvocationObserver ..> ModelInvocation : isolated input
-InvocationObserver ..> ToolInvocation : isolated input
-InvocationObserver ..> InvocationResult : isolated completion
-note right of InvocationObserver
-  No terminal continuation or execution authority.
-  Synchronous start returns a synchronous finish callback.
-  Ordinary callback failures are diagnosed and isolated.
-  No required execution binding for observation alone.
+Interceptor ..> ModelInvocation : isolated around input
+Interceptor ..> ToolInvocation : isolated around input
+note right of Interceptor
+  Unified call-level interception across before, around, after and on_error phases.
 end note
 ' @contract-end
 
 ' @contract retry EXT-002 RUN-013
-CallContributions "1" o-- "0..*" RetryPolicy : failure classification
-RetryPolicy ..> Session : reads detached accepted facts
-RetryPolicy ..> RetryDecision : classifies retryability and optional retry_at
-note right of RetryPolicy
-  Ordered synchronous classifiers: (session, call_id, error, now) -> RetryDecision | None.
-  First non-None RetryDecision wins; fallback is ConnectionError | TimeoutError.
-  Invalid return or exception fails the Call definitively.
-end note
+Interceptor ..> Session : reads detached accepted facts
+Interceptor ..> Retry : classifies recoverable failure with optional retry_at
 ' @contract-end
 
 ' @contract lifecycle EXT-011

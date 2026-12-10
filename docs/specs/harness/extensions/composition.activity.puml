@@ -42,7 +42,7 @@ endif
 :Collect ""Extension.providers"", ""Extension.tools"", ""Extension.model_input"",\n""Extension.model_call"", ""Extension.tool_call"", ""Extension.run"" and ""Extension.event_commit"";
 ' @contract-end
 ' @contract bind EXT-003
-:Build ""Composition.binding"" with effective configuration and requirements\nfrom contributions and ""Extension.bind_to_session"";
+:Build ""Composition.binding"" with effective configuration and requirements\nfrom contributions;
 :Bind each provider identity/type to its owning required extension;\nretain version and configuration only in that extension's requirement;
 if (Restoring an existing Session?) then (yes)
   if (Stored ""Session.binding"" is compatible with ""Composition.binding""?) then (no)
@@ -54,12 +54,12 @@ endif
 }
 partition "Build bound entry points" {
 ' @contract execute EXT-004 EXT-005
-:Populate ""Composition.interceptors"" from ""CallContributions.interceptors"";\nretain ""Interceptor.id"", ""Interceptor.binding"" and ""Interceptor.phases"";
+:Populate ""Composition.interceptors"" from ""Extension.model_call"" and ""Extension.tool_call"";\nretain ""Interceptor.id"", ""Interceptor.binding"" and ""Interceptor.phases"";
 :Populate ""Composition.wrappers"" with ordered\n(processing point, wrapper) pairs from binding requirements;
 :Use ""Extension.run"" for the run entry in ""Composition.wrappers"";
 ' @contract-end
 ' @contract result EXT-004 EXT-009
-:Select after entries by ""Interceptor.phases"";\n""Interceptor.intercept(session, call_id, point, report)"" may permit (with optional report transformation and descriptive Events) or Await derived Calls;
+:Select after entries by ""Interceptor.phases"";\nInterceptor intercept(session, call_id, point, report) may permit (with optional report transformation and descriptive Events) or Await derived Calls;
 ' @contract-end
 ' @contract commit EXT-006
 :Use ""Extension.event_commit"" for observation wrappers;\noptional settings are recorded but excluded from execution comparison;\nincompatible optional settings are skipped with a diagnostic;

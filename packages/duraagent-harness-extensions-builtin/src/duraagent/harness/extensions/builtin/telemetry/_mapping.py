@@ -1,4 +1,5 @@
 import json
+from dataclasses import dataclass
 
 from opentelemetry._logs import SeverityNumber
 from opentelemetry.trace import SpanKind
@@ -19,7 +20,6 @@ from duraagent.harness.domain.events import CallEvent, CallRequestEvent
 from duraagent.harness.domain.repositories import HistoryEntry
 from duraagent.harness.runtime import (
     InvocationContext,
-    InvocationResult,
     ModelInput,
     ModelInvocation,
     ModelResponse,
@@ -27,6 +27,13 @@ from duraagent.harness.runtime import (
 )
 
 type Attributes = dict[str, AnyValue]
+
+
+@dataclass(frozen=True, kw_only=True)
+class InvocationResult:
+    report: ModelResponse | ToolResponse | None = None
+    error_type: str | None = None
+    cancelled: bool = False
 
 
 def identity(session_id: str, run_id: str | None = None) -> Attributes:

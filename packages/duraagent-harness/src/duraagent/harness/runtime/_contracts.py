@@ -178,17 +178,12 @@ class Continue:
 
 
 @dataclass(frozen=True, kw_only=True)
-class RetryDecision:
-    retryable: bool
+class Retry:
     retry_at: datetime | None = None
     reason: str | None = None
 
     def __post_init__(self):
-        if type(self.retryable) is not bool:
-            raise ValueError("Retry decision retryable flag must be a boolean")
         if self.retry_at is not None:
-            if not self.retryable:
-                raise ValueError("Non-retryable failure cannot schedule retry_at")
             if not isinstance(self.retry_at, datetime):
                 raise ValueError("Retry requires an aware timestamp")
             aware_time(self.retry_at)
@@ -220,7 +215,7 @@ class Await:
         object.__setattr__(self, "calls", tuple(self.calls))
 
 
-type Decision = Continue | Reject | Await
+type Decision = Continue | Reject | Await | Retry
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -237,8 +232,9 @@ class ExecutionPoint:
         nonblank(self.point, "execution point")
         if self.hook not in {"model_call", "tool_call"} or self.phase not in {
             "before",
-            "execution",
+            "around",
             "after",
+            "on_error",
         }:
             raise ValueError("Invalid execution point")
 
@@ -270,13 +266,6 @@ class ToolInvocation:
 
 
 type InvocationContext = ModelInvocation | ToolInvocation
-
-
-@dataclass(frozen=True, kw_only=True)
-class InvocationResult:
-    report: Report | None = None
-    error_type: str | None = None
-    cancelled: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)

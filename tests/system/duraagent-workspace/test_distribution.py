@@ -383,7 +383,7 @@ assert find_spec("litellm") is None
 assert find_spec("yaml") is not None
 registry = ExtensionRegistry()
 spec = register(registry)
-assert registry.resolve(spec).bind_to_session is False
+assert registry.resolve(spec).tools == ()
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory).resolve()
     skill = root / "sample"
@@ -396,7 +396,6 @@ with tempfile.TemporaryDirectory() as directory:
     from dataclasses import replace
     configured = registry.configure(replace(spec, config={"roots": [str(root)]}))
     extension = registry.resolve(configured)
-    assert extension.bind_to_session
     assert "Installed instructions" not in str(extension.tools[0].definition)
     async def load():
         from duraagent.harness.extensions.api import ToolContext

@@ -14,9 +14,8 @@ from ._contracts import (
     BoundProvider,
     BoundTool,
     Extension,
-    InvocationObserver,
+    Interceptor,
     ModelInputProjector,
-    RetryPolicy,
     Wrapper,
 )
 
@@ -38,16 +37,14 @@ class Composition:
         self.tools: dict[str, BoundTool] = {}
         self.providers: dict[str, BoundProvider] = {}
         self.model_input_projectors: list[ModelInputProjector] = []
-        self.wrapper_origins: dict[str, tuple[str, str]] = {}
-        self.interceptors = {"model_call": [], "tool_call": []}
-        self.observers: dict[str, list[InvocationObserver]] = {"model_call": [], "tool_call": []}
-        self.retry_policies: dict[str, list[RetryPolicy]] = {"model_call": [], "tool_call": []}
+        self.interceptors: dict[str, list[Interceptor]] = {"model_call": [], "tool_call": []}
         self.wrappers: dict[str, list[tuple[str, Wrapper]]] = {
-            hook: [] for hook in ("model_call", "tool_call", "run", "event_commit")
+            hook: [] for hook in ("run", "event_commit")
         }
-        bindings = []
-        provider_bindings = []
-        requirements = []
+        bindings: list[InterceptorBinding] = []
+        seen_interceptors: set[tuple[str, str]] = set()
+        provider_bindings: list[ProviderBinding] = []
+        requirements: list[ExtensionRequirement] = []
         for original in ordered:
             extension = replace(original)
             resolved_tools = list(extension.resolve_tools())
@@ -56,7 +53,7 @@ class Composition:
                 if tool.definition.name in self.tools:
                     raise CompositionConflict("Duplicate tool names")
                 self.tools[tool.definition.name] = tool
-            points = []
+            points: list[str] = []
             if resolved_tools:
                 points.append("tools")
             for contribution in extension.providers:
@@ -76,12 +73,8 @@ class Composition:
             if extension.providers:
                 points.append("providers")
             for hook in ("model_call", "tool_call"):
-                contribution = getattr(extension, hook)
-                self.observers[hook].extend(contribution.invocation)
-                self.retry_policies[hook].extend(contribution.retry_policies)
-                for interceptor in contribution.interceptors:
-                    if not callable(getattr(interceptor, "intercept", None)):
-                        raise TypeError("Interceptors must provide a callable intercept operation")
+                hook_interceptors: tuple[Interceptor, ...] = getattr(extension, hook)
+                for interceptor in hook_interceptors:
                     binding = InterceptorBinding(
                         id=interceptor.id,
                         version=interceptor.version,
@@ -89,17 +82,27 @@ class Composition:
                         phases=interceptor.phases,
                         config=interceptor.binding,
                     )
-                    if any(item.id == binding.id and item.hook == hook for item in bindings):
+                    if set(binding.phases) & {"before", "after", "on_error"} and not callable(
+                        getattr(interceptor, "intercept", None)
+                    ):
+                        raise TypeError(
+                            "Interceptors with before/after/on_error phases "
+                            "must provide callable intercept"
+                        )
+                    if "around" in binding.phases and not callable(
+                        getattr(interceptor, "around", None)
+                    ):
+                        raise TypeError(
+                            "Interceptors with around phase must provide callable around"
+                        )
+                    key = (hook, binding.id)
+                    if key in seen_interceptors:
                         raise CompositionConflict("Duplicate interceptor identity within hook")
-                    bindings.append(binding)
+                    seen_interceptors.add(key)
                     self.interceptors[hook].append(interceptor)
-                if contribution.interceptors:
+                    bindings.append(binding)
+                if hook_interceptors:
                     points.append(f"{hook}:intercept")
-                for index in range(len(contribution.wrappers)):
-                    point = f"{hook}:wrap:{index}"
-                    points.append(point)
-                for index in range(len(contribution.retry_policies)):
-                    points.append(f"{hook}:retry:{index}")
             self.model_input_projectors.extend(extension.model_input)
             points.extend(f"model_input:{index}" for index in range(len(extension.model_input)))
             self.wrappers["run"].extend(("run", wrapper) for wrapper in extension.run)
@@ -112,20 +115,8 @@ class Composition:
                 version=extension.version,
                 config=extension.config,
                 points=tuple(points),
-                required=extension.bind_to_session and bool(points),
+                required=bool(points),
             )
-            for hook in ("model_call", "tool_call"):
-                self.wrapper_origins.update(
-                    (point, (extension.id, extension.version))
-                    for point in requirement.execution_points(hook)
-                )
-                self.wrappers[hook].extend(
-                    zip(
-                        requirement.execution_points(hook),
-                        getattr(extension, hook).wrappers,
-                        strict=True,
-                    )
-                )
             requirements.append(requirement)
         self.binding = SessionBinding(
             tools=tuple(tool.definition for tool in self.tools.values()),

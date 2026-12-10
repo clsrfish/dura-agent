@@ -6,7 +6,7 @@ from typing import ClassVar
 import pytest
 
 from duraagent.harness.domain import ModelToolCall, ToolCallRequestEvent, ToolResultEvent
-from duraagent.harness.extensions.api import BoundTool, CallContributions, Extension, ToolDefinition
+from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
 from duraagent.harness.runtime import Continue, ModelResponse
 from duraagent.harness.testing import MockModelProvider
 
@@ -93,7 +93,7 @@ async def test_approval_derives_one_inquiry_and_interprets_its_result_after_rest
         Extension(
             id="remaining",
             version="1",
-            tool_call=CallContributions(interceptors=(RemainingInterceptor(),)),
+            tool_call=(RemainingInterceptor(),),
         ),
     )
     first = MockModelProvider(

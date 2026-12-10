@@ -12,7 +12,6 @@ from duraagent.clients.cli.transport import HttpConnection
 from duraagent.harness.domain import ModelResultEvent, ModelSettings, ModelToolCall, SessionChoices
 from duraagent.harness.extensions.api import (
     BoundTool,
-    CallContributions,
     Extension,
     ExtensionRegistry,
     ExtensionSpec,
@@ -60,13 +59,22 @@ def registry(*, settings_type=Settings, version="1", observed=None, builds=None)
         if builds is not None:
             builds.append(asdict(settings))
 
-        async def answer(session, call_id, point, call_next):
-            await asyncio.sleep(0)
-            return ModelResponse(
-                session_id=session.session_id,
-                call_id=call_id,
-                content=json.dumps(asdict(settings), sort_keys=True),
-            )
+        class _Answer:
+            id = "answer"
+            version = "1"
+            phases = ("around",)
+
+            @property
+            def binding(self):
+                return {}
+
+            async def around(self, context, call_next):
+                await asyncio.sleep(0)
+                return ModelResponse(
+                    session_id=context.request.session_id,
+                    call_id=context.request.call_id,
+                    content=json.dumps(asdict(settings), sort_keys=True),
+                )
 
         async def observe(entry, call_next):
             observed.append((entry.event.session_id, settings.label))
@@ -75,9 +83,7 @@ def registry(*, settings_type=Settings, version="1", observed=None, builds=None)
         return Extension(
             id="configured",
             version=version,
-            model_call=CallContributions(wrappers=(answer,))
-            if observed is None
-            else CallContributions(),
+            model_call=(_Answer(),) if observed is None else (),
             event_commit=(observe,) if observed is not None else (),
         )
 
@@ -707,13 +713,17 @@ async def test_public_creation_inherits_omitted_globals_and_preserves_explicit_e
     assert inherited["max_operations_per_run"] == 7 and inherited["tools"] == ["inquire"]
     assert inherited["model"]["reasoning_effort"] == "high"
     assert inherited["model"]["context_window_tokens"] == 4096
-    assert inherited["extension_config"] == {"builtin": {"require_approval": ["add"]}}
+    assert inherited["extension_config"] == {
+        "builtin": {"require_approval": ["add"], "default_action": "allow", "rules": []}
+    }
     explicit = (await connection.status(session_id="override"))["config"]
     assert explicit["system_prompt"] == "global instructions" and explicit["tools"] == []
     assert explicit["model"]["reasoning_effort"] is None
     assert explicit["model"]["context_window_tokens"] is None
     assert explicit["max_operations_per_run"] == 2
-    assert explicit["extension_config"] == options["extension_config"]
+    assert explicit["extension_config"] == {
+        "builtin": {"require_approval": [], "default_action": "allow", "rules": []}
+    }
     assert not runtime.composition.providers
     capsys.readouterr()
 
@@ -738,12 +748,12 @@ async def test_service_rejects_configuration_before_creating_history(
     """Given invalid public configuration, when creating, then no Session or effect is accepted."""
     store = make_store()
     selected = ExtensionRegistry()
-    declaration = register_builtin(selected)
+    declarations = register_builtin(selected)
     runtime = create_runtime(
         store=store,
         tool_executions=store,
         extension_registry=selected,
-        extension_specs=(declaration,),
+        extension_specs=declarations,
     )
     await runtime.initialize()
     with pytest.raises(RequestError) as caught:

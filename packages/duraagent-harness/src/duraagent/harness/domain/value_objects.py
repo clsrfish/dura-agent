@@ -155,7 +155,7 @@ class InterceptorBinding:
             raise ValueError("Unknown interception hook")
         if not self.phases or len(set(self.phases)) != len(self.phases):
             raise ValueError("Interceptor phases must be nonempty and unique")
-        if not set(self.phases) <= {"before", "after"}:
+        if not set(self.phases) <= {"before", "around", "after", "on_error"}:
             raise ValueError("Unknown interceptor phase")
         finite_json(self.config)
         object.__setattr__(self, "phases", tuple(self.phases))

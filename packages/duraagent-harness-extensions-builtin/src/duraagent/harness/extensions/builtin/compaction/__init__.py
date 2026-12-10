@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import asdict
 
 from duraagent.harness.extensions.api import (
-    CallContributions,
     Extension,
     ExtensionRegistry,
     ExtensionSpec,
@@ -33,7 +32,7 @@ def compaction(config: CompactionConfig | None = None) -> Extension:
         version="1",
         config=asdict(settings),
         model_input=(project_compacted_input,),
-        model_call=CallContributions(interceptors=(ContextCompaction(settings),)),
+        model_call=(ContextCompaction(settings),),
     )
 
 

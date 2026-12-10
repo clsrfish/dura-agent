@@ -866,13 +866,12 @@ marker alongside the separate extension interface vocabulary.
 | ModelDescriptor | Available model coordinates and canonical selector, separating configured provider instance identity from adapter type; not domain state. | MOD-003 |
 | ModelInvocation | Detached terminal observation input containing the accepted request, prepared ModelInput and selected provider identity/type. No continuation or authority. | EXT-010 |
 | ToolInvocation | Detached terminal observation input for a local handler, with request, definition and an actual model-supplied tool-call ID when available. External waits do not enter this boundary. | EXT-010 |
-| InvocationResult | Detached completion information: a validated report and/or original exception class name and cancellation flag, never the exception object or traceback. A rejected nondefinitive response retains only neutral failed evidence. | EXT-010 |
 | RuntimeStore | Harness storage port extending Session history with a persisted identity directory, durable input, turn accounting, report staging and fenced atomic commitment. | RUN-002, RUN-006, SVC-006 |
 | TurnState | Durable turn identity, charged attempt count, in-flight Call identities and exhaustion; not a domain Session status. | RUN-006, RUN-014 |
 | StagedResult | Durable definitive Report paired with the input acknowledgement handle consumed by final commitment. | RUN-002 |
 | Report | Model output or a Tool response supplied to result processing; distinct from an accepted Final result. | RUN-002 |
 | ExecutionPoint | Execution-bound identity, version, hook, phase and position supplied with a Session version and Call identity. Carries no copied request, start, result, derived Calls or ModelInput. | EXT-004, EXT-005 |
-| RetryDecision | Execution-side classification of an invocation failure (`retryable`, optional `retry_at`, optional `reason`) returned by a `RetryPolicy`. | RUN-013 |
+| Retry | Execution-side decision returned by an `on_error` `Interceptor` indicating retryability with optional `retry_at` and `reason`. | RUN-013 |
 | ToolExecutions | Port for claiming local Tool execution and retaining its definitive outcome across interruption. | RUN-003 |
 | ToolExecution | Durable claim or completed effect evidence, including the original receipt time; not the Call's domain status. | RUN-003 |
 
@@ -1072,16 +1071,17 @@ Idle/active/absent are runtime observations, never new Session or Call statuses.
 
 A known model/tool invocation failure MUST be recorded as CallAttemptFailedEvent
 before it is exposed as recoverable work. Extensions MAY contribute ordered
-`RetryPolicy` callables on `CallContributions.retry_policies` to classify an
-invocation exception into a `RetryDecision` (`retryable`, optional `retry_at` and
-optional `reason`), or return `None` to defer to the next policy; when no policy
-claims the exception, Harness falls back to treating `ConnectionError | TimeoutError`
-as retryable without scheduling `retry_at`. A policy that raises or returns an
-unsupported value fails the Call definitively. Recoverable failures retain
-the accepted start and request, not a definitive failed result; when `RetryDecision`
-supplies `retry_at`, Harness MUST atomically commit `CallRetryScheduledEvent`
-(referencing that `CallAttemptFailedEvent`) alongside the failure fact. Definitive failure
-also records the appropriate Final result and any required causal closure.
+`on_error` `Interceptor` instances on `model_call` / `tool_call` to classify an
+invocation exception into `Retry` (with optional `retry_at` and optional `reason`),
+`Reject` (definitive failure with `reason`), or `Continue` to defer to the next
+interceptor; when no interceptor claims the exception, Harness falls back to
+treating `ConnectionError | TimeoutError` as retryable without scheduling
+`retry_at`. An interceptor that raises or returns an unsupported value fails the
+Call definitively. Recoverable failures retain the accepted start and request,
+not a definitive failed result; when `Retry` supplies `retry_at`, Harness MUST
+atomically commit `CallRetryScheduledEvent` (referencing that
+`CallAttemptFailedEvent`) alongside the failure fact. Definitive failure also
+records the appropriate Final result and any required causal closure.
 If an admitted report supersedes that failed Final result, the observed failure
 fact MUST still be retained; selecting a report does not erase an invocation error.
 Execution-wrapper failure without known output follows the same failure rules;
@@ -1183,21 +1183,18 @@ path and the extension identity/version recorded in Session bindings.
 | Extension | An assembly-time bundle of providers, tools, model-input projectors, interception, invocation and optional host-managed lifecycle hooks; has no Session state of its own. | EXT-002, EXT-003, EXT-011 |
 | LifecycleHook | Optional async callable `() -> Awaitable[None]` on an Extension for Runtime-owned `start()` / `stop()` resource management; never a durable Session binding point. | EXT-002, EXT-011 |
 | ModelInputProjector | Synchronous pure projection hook transforming a detached ModelInput from accepted Session facts and request boundary without mutating persisted history. | EXT-002, MOD-001, MOD-002 |
-| RetryPolicy | Synchronous error classifier `(session, call_id, error, now)` returning `RetryDecision` or `None` to classify retryability and optional `retry_at`. | EXT-002, RUN-013 |
-| CallContributions | Ordered interceptors, execution wrappers, terminal observers and retry policies for model or tool work. | EXT-002, EXT-004, EXT-005, EXT-010, RUN-013 |
 | BoundTool | Tool definition paired with validated input and an optional local ToolHandler; absence of a local handler means external result delivery, not success. | EXT-002, EXT-012 |
 | ToolHandler | Async local tool callable `(arguments, context: ToolContext) -> Json` invoked after committed start and execution claim. | EXT-002, EXT-012 |
 | ToolContext | Frozen, read-only execution context carrying `session_id`, `call_id`, deeply immutable `session_metadata`, immutable `session_config`, per-invocation cancellation signal `cancelled`, and optional `ToolRuntimeHandle`. | EXT-012 |
 | ToolRuntimeHandle | Narrow host-supplied handle exposing only controlled sub-session operations (`create_session`, `submit_message`, `submit_event`, `wait_idle`, `inspect`, `inspect_state`, `inspect_activation`, `list_sessions`, `activate`) without mutable Session internals, RuntimeStore or Runtime lifecycle controls. | EXT-012 |
 | BoundProvider | A stable configured provider identity and adapter type paired with an implementation of the Provider port. | EXT-002, MOD-003 |
 | ProviderBinding | Accepted provider identity, type and owning required extension identity; the referenced extension requirement owns version and effective configuration. | EXT-003, MOD-003 |
-| Interceptor | Before/after execution hook implementing an extension's rule. Returns decisions or proposed Events; cannot commit them itself. | EXT-004, EXT-008, EXT-009 |
-| Wrapper | Invocation adapter reading an immutable Session version, selected Call identity and bound ExecutionPoint; its continuation remains process-local, not a durable wait. | EXT-005 |
+| Interceptor | Unified Call execution hook (`before`, `around`, `after`, `on_error`) implementing an extension's rule or non-binding observation. Returns decisions or proposed Events; cannot commit them itself. | EXT-002, EXT-004, EXT-005, EXT-008, EXT-009, EXT-010, RUN-013 |
+| Wrapper | Process-local `run` / `event_commit` wrapper; its continuation remains process-local, not a durable wait. | EXT-005, EXT-006 |
 | RunContext | Identity of one execution attempt, not a Session or a lease capability. | EXT-005 |
 | ObservationContext | Read-only snapshot identifying the current process-local Runtime observation owner. Not configurable, persisted, exported or execution authority. | EXT-006, EXT-010 |
 | HistoryEntry | Detached observation of an already committed Event, with recording position and time. | EXT-006 |
 | EventObserver | A post-commit role of Wrapper, not an interceptor that can reject an Event. | EXT-006 |
-| InvocationObserver | Synchronous start callback returning a synchronous completion callback; receives detached input/result information but no terminal continuation. | EXT-010 |
 | Composition | Validates and combines contributions, preserving order and producing executable contracts and Session binding. | EXT-002, EXT-003 |
 | SessionBinding | Replay-breaking execution requirements used to check forward-compatible restoration, separate from mutable runtime capabilities and optional observation. | EXT-003 |
 
@@ -1431,17 +1428,17 @@ repeat the original executor. Only definitive reports enter after interception.
 Interceptor failure MUST preserve the report and expose the failure; recovery
 MUST NOT repeat a known effect or publish a resultless completion.
 
-### EXT-010 — Read-only terminal invocation observation
+### EXT-010 — Call-level `around` invocation interception
 
-`CallContributions.invocation` observes the actual Provider or local tool handler,
-inside the existing execution wrappers and after authority revalidation. Execution
-short-circuits, Await decisions, external tool starts/waits and recovery from a
-known report MUST NOT trigger this boundary. Input is a separate `ModelInvocation`
+An `around`-phase `Interceptor` wraps a Model Call or local Tool Call with a
+separate `ModelInvocation` or `ToolInvocation` context and `call_next`
+continuation. Observation-only interceptors (such as telemetry) isolate their
+own faults and forward `call_next()` outcomes without altering business state.
 or `ToolInvocation` snapshot for each observer, not a second mutable Session.
 The start callback returns a completion callback; Harness alone invokes the
-terminal exactly once, without exposing it to observers. Starts follow declaration
+terminal exactly once. Starts follow declaration
 order and completions unwind that order. Each completion receives its own detached
-`InvocationResult`. Observer mutation MUST NOT alter the terminal input, returned
+`Report` or observes the original exception. Observer mutation MUST NOT alter the terminal input, returned
 report, another observer's snapshot or persisted facts. Ordinary initialization,
 completion and cleanup failures MUST be diagnosed without skipping the terminal,
 replacing its result or masking its exception. Cancellation MUST propagate after
@@ -1461,7 +1458,7 @@ composition (`Runtime.composition.extensions`: direct extensions followed by
 globally configured `extension_specs`) and are NOT invoked on transient
 per-Session composition reconstructions during admission, restoration or execution.
 Lifecycle hooks are process-local runtime hooks, not durable Session binding
-points, and do not require `bind_to_session=True`.
+points.
 
 `Runtime.start()` MUST invoke `start()` hooks in extension declaration order
 before starting the activation loop. If any `start()` hook fails (including
@@ -1788,11 +1785,8 @@ not production contracts. Concrete store selection belongs to
 | duraagent.harness.runtime.ModelResponse | Unaccepted model report, including truncated output | harness/execution/call-execution.activity:report |
 | duraagent.harness.runtime.ModelInvocation | Detached actual model invocation snapshot | harness/execution/contracts.class:observation |
 | duraagent.harness.runtime.ToolInvocation | Detached local tool invocation snapshot | harness/execution/contracts.class:observation |
-| duraagent.harness.runtime.InvocationResult | Detached terminal completion and exception category | harness/execution/contracts.class:observation |
 | duraagent.harness.runtime.InvocationContext | Model/tool terminal snapshot union | harness/execution/contracts.class:observation |
-| duraagent.harness.extensions.api.InvocationObserver | Read-only synchronous start/finish observation, without a continuation | harness/extensions/contracts.class:terminal-observation |
 | duraagent.harness.extensions.api.ModelInputProjector | Synchronous pure projection hook composing ModelInput at the execution boundary | harness/extensions/contracts.class:projection |
-| duraagent.harness.extensions.api.RetryPolicy | Synchronous invocation-failure classifier returning an optional RetryDecision | harness/extensions/contracts.class:retry |
 | duraagent.harness.runtime.RunContext | One process-local leased invocation identity | harness/extensions/contracts.class:wrapping |
 | duraagent.harness.runtime.ObservationContext | Detached process-local Runtime observation ownership, not durable identity | harness/extensions/contracts.class:observation |
 | duraagent.harness.runtime.current_observation_context | Read the current Runtime observation owner without execution authority | harness/extensions/contracts.class:observation |
@@ -1817,7 +1811,7 @@ not production contracts. Concrete store selection belongs to
 | duraagent.harness.runtime.parse_model_selector | Decode only a canonical percent-encoded provider/vendor/model selector, without discovery | harness/execution/contracts.class:catalog |
 | duraagent.harness.runtime.ToolResultSpec | Tool result schema and optional deadline, without a second copy of requested input | harness/execution/call-execution.activity:delivery |
 | duraagent.harness.runtime.Continue | Interceptor permission, proposed contributions, and controlled before/after overrides | harness/execution/call-execution.activity:before |
-| duraagent.harness.runtime.RetryDecision | Classified retryability, optional scheduled retry time and optional failure reason | harness/execution/call-execution.activity:retry |
+| duraagent.harness.runtime.Retry | Interceptor on_error decision requesting retry with optional scheduled retry time and reason | harness/execution/call-execution.activity:retry |
 | duraagent.harness.runtime.Reject | Interceptor rejection and proposed descriptive Events | harness/execution/call-execution.activity:reject |
 | duraagent.harness.runtime.Await | Proposed derived requests; requests themselves establish blocking | harness/execution/call-execution.activity:derive |
 | duraagent.harness.runtime.RunLeaseLostError | Report lost execution authority | harness/runtime/session-activation.sequence:lease |
@@ -1836,7 +1830,7 @@ not production contracts. Concrete store selection belongs to
 | duraagent.harness.extensions.api.typed_value | Validate finite JSON against an extension-owned dataclass, including nested defaults | harness/extensions/contracts.class:resolution |
 | duraagent.harness.extensions.api.Extension | Bundle supported contributions | harness/extensions/contracts.class:contributions |
 | duraagent.harness.extensions.api.LifecycleHook | Optional async extension start/stop hook | harness/extensions/contracts.class:lifecycle |
-| duraagent.harness.extensions.api.CallContributions | Ordered interception and wrapping contributions | harness/extensions/contracts.class:interception |
+| duraagent.harness.extensions.api.Interceptor | Unified Call interceptor supporting before, around, after, and on_error phases | harness/extensions/contracts.class:interception |
 | duraagent.harness.extensions.api.BoundTool | Tool declaration with optional local execution | harness/extensions/contracts.class:contributions |
 | duraagent.harness.extensions.api.ToolHandler | Typed local tool callable receiving arguments and ToolContext | harness/extensions/contracts.class:tool-context |
 | duraagent.harness.extensions.api.ToolContext | Frozen read-only tool execution context and cancellation signal | harness/extensions/contracts.class:tool-context |

@@ -11,21 +11,13 @@ from duraagent.harness.domain._validation import Json, finite_json, nonblank, re
 from duraagent.harness.domain.value_objects import SessionChoices, ToolDefinition, ToolResultSpec
 
 if TYPE_CHECKING:
-    from datetime import datetime
-
     from duraagent.harness.domain import ModelCallRequestEvent, Session
     from duraagent.harness.domain.events import Event
     from duraagent.harness.runtime._contracts import (
         Activation,
         Admission,
-        Decision,
         EphemeralUpdate,
-        ExecutionPoint,
-        InvocationContext,
-        InvocationResult,
         Provider,
-        Report,
-        RetryDecision,
         RuntimeSubscriber,
         SessionSummary,
     )
@@ -33,20 +25,21 @@ if TYPE_CHECKING:
 
 
 class Interceptor(Protocol):
-    id: str
-    version: str
-    phases: tuple[str, ...]
-    binding: dict[str, Json]
+    @property
+    def id(self) -> str: ...
 
-    async def intercept(
-        self, session: Session, call_id: str, point: ExecutionPoint, *, report: Report | None = None
-    ) -> Decision: ...
+    @property
+    def version(self) -> str: ...
+
+    @property
+    def phases(self) -> tuple[str, ...]: ...
+
+    @property
+    def binding(self) -> dict[str, Json]: ...
 
 
 type Wrapper = Callable[..., Awaitable[object]]
-type InvocationObserver = Callable[[InvocationContext], Callable[[InvocationResult], None]]
 type ModelInputProjector = Callable[[Session, ModelCallRequestEvent, ModelInput], ModelInput]
-type RetryPolicy = Callable[[Session, str, Exception, datetime], RetryDecision | None]
 type LifecycleHook = Callable[[], Awaitable[None]]
 type ToolProvider = Callable[[], Sequence[BoundTool]]
 type ExtensionActionHandler = Callable[[dict[str, Json]], Awaitable[Json]]
@@ -248,23 +241,6 @@ class BoundProvider:
 
 
 @dataclass(frozen=True, kw_only=True)
-class CallContributions:
-    interceptors: tuple[Interceptor, ...] = ()
-    wrappers: tuple[Wrapper, ...] = ()
-    invocation: tuple[InvocationObserver, ...] = ()
-    retry_policies: tuple[RetryPolicy, ...] = ()
-
-    def __post_init__(self):
-        if any(not callable(wrapper) for wrapper in self.wrappers):
-            raise TypeError("Invocation wrappers must be callable")
-        if any(not callable(observer) for observer in self.invocation):
-            raise TypeError("Invocation observers must be callable")
-        if any(not callable(policy) for policy in self.retry_policies):
-            raise TypeError("Retry policies must be callable")
-        object.__setattr__(self, "retry_policies", tuple(self.retry_policies))
-
-
-@dataclass(frozen=True, kw_only=True)
 class Extension:
     id: str
     version: str
@@ -272,14 +248,13 @@ class Extension:
     tools: tuple[BoundTool, ...] | ToolProvider = ()
     providers: tuple[BoundProvider, ...] = ()
     model_input: tuple[ModelInputProjector, ...] = ()
-    model_call: CallContributions = field(default_factory=CallContributions)
-    tool_call: CallContributions = field(default_factory=CallContributions)
+    model_call: tuple[Interceptor, ...] = ()
+    tool_call: tuple[Interceptor, ...] = ()
     run: tuple[Wrapper, ...] = ()
     event_commit: tuple[Wrapper, ...] = ()
     actions: tuple[ExtensionAction, ...] = ()
     start: LifecycleHook | None = None
     stop: LifecycleHook | None = None
-    bind_to_session: bool = True
 
     def resolve_tools(self) -> tuple[BoundTool, ...]:
         """Return currently contributed tools from static declarations or a dynamic provider."""
@@ -295,10 +270,14 @@ class Extension:
         if not isinstance(self.config, dict):
             raise ValueError("Extension configuration must be a JSON object")
         finite_json(self.config)
-        if not isinstance(self.model_call, CallContributions) or not isinstance(
-            self.tool_call, CallContributions
-        ):
-            raise TypeError("Call contributions must be declared explicitly")
+        if isinstance(self.model_call, str | bytes) or not isinstance(self.model_call, Sequence):
+            raise TypeError("model_call contributions must be a sequence of Interceptors")
+        if isinstance(self.tool_call, str | bytes) or not isinstance(self.tool_call, Sequence):
+            raise TypeError("tool_call contributions must be a sequence of Interceptors")
+        model_call = tuple(self.model_call)
+        tool_call = tuple(self.tool_call)
+        object.__setattr__(self, "model_call", model_call)
+        object.__setattr__(self, "tool_call", tool_call)
         if not callable(self.tools):
             if any(not isinstance(tool, BoundTool) for tool in self.tools):
                 raise TypeError("Tool contributions must be BoundTool values")
@@ -325,14 +304,8 @@ class Extension:
             or self.tools
             or self.providers
             or self.model_input
-            or self.model_call.interceptors
-            or self.tool_call.interceptors
-            or self.model_call.wrappers
-            or self.tool_call.wrappers
-            or self.model_call.invocation
-            or self.tool_call.invocation
-            or self.model_call.retry_policies
-            or self.tool_call.retry_policies
+            or model_call
+            or tool_call
             or self.run
             or self.event_commit
             or self.actions
@@ -340,14 +313,6 @@ class Extension:
             or self.stop is not None
         ):
             raise ValueError("An Extension must contribute a capability")
-        if not self.bind_to_session and (
-            callable(self.tools)
-            or self.tools
-            or self.providers
-            or self.model_call.interceptors
-            or self.tool_call.interceptors
-        ):
-            raise ValueError("Tools, providers and durable interceptors must bind to the Session")
         object.__setattr__(self, "providers", tuple(self.providers))
         object.__setattr__(self, "model_input", tuple(self.model_input))
         object.__setattr__(self, "actions", tuple(self.actions))

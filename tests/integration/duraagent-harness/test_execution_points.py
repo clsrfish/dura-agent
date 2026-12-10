@@ -10,10 +10,7 @@ from duraagent.harness.domain import (
     ResumeRequestedEvent,
     SessionChoices,
 )
-from duraagent.harness.extensions.api import (
-    CallContributions,
-    Extension,
-)
+from duraagent.harness.extensions.api import Extension
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import Await, Continue, ModelResponse, create_runtime
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
@@ -35,44 +32,53 @@ def response(content="", *, tool=False):
 
 
 @pytest.mark.parametrize("family", ["model", "tool"])
-async def test_wrapper_points_keep_same_keys_and_results_independent_across_restart(
+async def test_interceptor_points_keep_same_keys_and_results_independent_across_restart(
     tmp_path, family
 ):
     visits = []
 
-    def wrapper(index):
-        async def execute(session, call_id, point, call_next):
-            call = session.call(call_id)
-            if isinstance(call.request, ModelCallRequestEvent) and call.request.prompt:
-                return await call_next()
-            name = f"checks:{family}_call:wrap:{index}"
-            assert point.point == name
-            derived = call.received(point.point)
-            visits.append((name, tuple(item.request.origin.point for item in derived)))
-            if not derived:
-                return Await(
-                    calls=(
-                        session.derive_call(
-                            call_id,
-                            ModelCallRequestEvent(
-                                session_id=session.session_id, prompt=f"check-{index}"
-                            ),
-                            key="check",
-                            point=point.point,
-                        ),
-                    )
-                )
-            assert len(derived) == 1
-            assert derived[0].request.origin.point == name
-            assert derived[0].result.content == f"result-{index}"
-            return await call_next()
+    def make_check(index):
+        class _Check:
+            id = f"check-{index}"
+            version = "1"
+            phases = ("before",)
 
-        return execute
+            @property
+            def binding(self):
+                return {}
+
+            async def intercept(self, session, call_id, point, *, report=None):
+                call = session.call(call_id)
+                if isinstance(call.request, ModelCallRequestEvent) and call.request.prompt:
+                    return Continue()
+                name = f"check-{index}"
+                assert point.point == name
+                derived = call.received(point.point)
+                visits.append((name, tuple(item.request.origin.point for item in derived)))
+                if not derived:
+                    return Await(
+                        calls=(
+                            session.derive_call(
+                                call_id,
+                                ModelCallRequestEvent(
+                                    session_id=session.session_id, prompt=f"check-{index}"
+                                ),
+                                key="check",
+                                point=point.point,
+                            ),
+                        )
+                    )
+                assert len(derived) == 1
+                assert derived[0].request.origin.point == name
+                assert derived[0].result.content == f"result-{index}"
+                return Continue()
+
+        return _Check()
 
     checks = Extension(
         id="checks",
         version="1",
-        **{f"{family}_call": CallContributions(wrappers=(wrapper(0), wrapper(1)))},
+        **{f"{family}_call": (make_check(0), make_check(1))},
     )
     extensions = (local_tools.extension(), checks)
     scripted = [response("result-0"), response("result-1"), response("done")]
@@ -103,40 +109,55 @@ async def test_wrapper_points_keep_same_keys_and_results_independent_across_rest
         for event in session.history
         if isinstance(event, ModelCallRequestEvent)
         and event.origin is not None
-        and event.origin.status == "executing"
+        and event.origin.status == "before"
     ]
     assert len(derived) == 2 and session.calls == {} and session.quiescent
-    assert {request.origin.point for request in derived} == {
-        f"checks:{family}_call:wrap:0",
-        f"checks:{family}_call:wrap:1",
-    }
+    assert {request.origin.point for request in derived} == {"check-0", "check-1"}
     assert all(not points or points == (point,) for point, points in visits)
 
 
-async def test_wrapper_cannot_impersonate_another_bound_point(tmp_path):
-    async def impersonate(session, call_id, point, call_next):
-        request = session.derive_call(
-            call_id,
-            ModelCallRequestEvent(session_id=session.session_id, prompt="Inspect"),
-            key="check",
-            point=point.point,
-        )
-        return Await(
-            calls=(
-                replace(
-                    request,
-                    origin=replace(request.origin, point="checks:model_call:wrap:1"),
-                ),
-            )
-        )
+async def test_interceptor_cannot_impersonate_another_bound_point(tmp_path):
+    class _Impersonate:
+        id = "check-0"
+        version = "1"
+        phases = ("before",)
 
-    async def next_wrapper(session, call_id, point, call_next):
-        return await call_next()
+        @property
+        def binding(self):
+            return {}
+
+        async def intercept(self, session, call_id, point, *, report=None):
+            request = session.derive_call(
+                call_id,
+                ModelCallRequestEvent(session_id=session.session_id, prompt="Inspect"),
+                key="check",
+                point=point.point,
+            )
+            return Await(
+                calls=(
+                    replace(
+                        request,
+                        origin=replace(request.origin, point="check-1"),
+                    ),
+                )
+            )
+
+    class _Other:
+        id = "check-1"
+        version = "1"
+        phases = ("before",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def intercept(self, session, call_id, point, *, report=None):
+            return Continue()
 
     extension = Extension(
         id="checks",
         version="1",
-        model_call=CallContributions(wrappers=(impersonate, next_wrapper)),
+        model_call=(_Impersonate(), _Other()),
     )
     store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
     runtime = create_runtime(
@@ -177,9 +198,7 @@ async def test_after_interceptor_corruption_cannot_replace_staged_output(tmp_pat
                 object.__setattr__(report, "content", "Rewritten")
             return Continue()
 
-    extension = Extension(
-        id="policy", version="1", model_call=CallContributions(interceptors=(CorruptResult(),))
-    )
+    extension = Extension(id="policy", version="1", model_call=(CorruptResult(),))
     store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
     provider = MockModelProvider([response("Original")])
     runtime = create_runtime(

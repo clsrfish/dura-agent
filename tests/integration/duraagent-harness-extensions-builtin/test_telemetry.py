@@ -258,39 +258,11 @@ async def test_external_approval_wait_and_restart_do_not_create_tool_effect_span
         len([span for span in spans(requests) if span.name.startswith("execute_tool")]) == previous
     )
     assert len(effects) == 1
-    without_telemetry, _ = await make_runtime(
-        resumed_provider, store=store, extensions=extensions[:-1]
-    )
-    await without_telemetry.restore(session_id="s")
     incompatible, _ = await make_runtime(
         resumed_provider, store=store, extensions=(tool, builtin())
     )
     with pytest.raises(SessionBindingError):
         await incompatible.restore(session_id="s")
-
-
-@pytest.mark.requirement("TEL-001")
-async def test_optional_settings_change_or_addition_does_not_weaken_required_bindings(
-    make_runtime, collector
-):
-    """Given accepted execution requirements, when observation changes, then it remains optional."""
-    provider = MockModelProvider([])
-    runtime, store = await make_runtime(provider, extensions=(builtin(),))
-    await runtime.create_session(session_id="s")
-    updated, _ = await make_runtime(
-        provider,
-        store=store,
-        extensions=(
-            builtin(),
-            telemetry(TelemetryConfig(enabled=True, exporter="otlp_http")),
-        ),
-    )
-    await updated.restore(session_id="s")
-    other, _ = await make_runtime(
-        MockModelProvider([], provider_id="other"), store=store, extensions=(builtin(),)
-    )
-    with pytest.raises(SessionBindingError):
-        await other.restore(session_id="s")
 
 
 @pytest.mark.requirement("TEL-001", "MOD-004")

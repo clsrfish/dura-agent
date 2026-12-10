@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 
 from duraagent.harness.domain import CallAttemptFailedEvent, Session
-from duraagent.harness.extensions.api import RetryPolicy
-from duraagent.harness.runtime import RetryDecision
+from duraagent.harness.domain._validation import Json
+from duraagent.harness.runtime import Continue, Decision, ExecutionPoint, Reject, Retry
 
 from ._config import RetryConfig
 
@@ -107,25 +108,39 @@ def _is_transient_transport_error(error: Exception) -> bool:
     return False
 
 
-def backoff_retry_policy(config: RetryConfig) -> RetryPolicy:
-    """Create a Harness RetryPolicy for transient HTTP and transport failures."""
-    retryable_codes = frozenset(config.retryable_status_codes)
+class BackoffRetryInterceptor:
+    """Harness on_error Interceptor for transient HTTP and transport failures."""
 
-    def classify(
-        session: Session, call_id: str, error: Exception, now: datetime
-    ) -> RetryDecision | None:
+    id = "builtin.retry"
+    version = "1"
+    phases = ("on_error",)
+
+    def __init__(self, config: RetryConfig) -> None:
+        self._config = config
+        self._retryable_codes = frozenset(config.retryable_status_codes)
+        self.binding: dict[str, Json] = asdict(config)
+
+    async def intercept(
+        self,
+        session: Session,
+        call_id: str,
+        point: ExecutionPoint,
+        *,
+        report: object = None,
+        error: Exception | None = None,
+        now: datetime | None = None,
+    ) -> Decision:
+        if error is None or now is None:
+            return Continue()
         status_code = _extract_status_code(error)
         if status_code is not None:
-            if status_code not in retryable_codes:
-                return RetryDecision(
-                    retryable=False,
-                    reason=f"Non-retryable HTTP {status_code}",
-                )
+            if status_code not in self._retryable_codes:
+                return Reject(reason=f"Non-retryable HTTP {status_code}")
             label = f"HTTP {status_code}"
         elif _is_transient_transport_error(error):
             label = type(error).__name__
         else:
-            return None
+            return Continue()
 
         prior_failures = sum(
             1
@@ -133,26 +148,25 @@ def backoff_retry_policy(config: RetryConfig) -> RetryPolicy:
             if isinstance(event, CallAttemptFailedEvent) and event.call_id == call_id
         )
         attempt = prior_failures + 1
-        if attempt >= config.max_attempts:
-            return RetryDecision(
-                retryable=False,
-                reason=f"{label} retry attempts exhausted ({attempt}/{config.max_attempts})",
+        if attempt >= self._config.max_attempts:
+            return Reject(
+                reason=f"{label} retry attempts exhausted ({attempt}/{self._config.max_attempts})"
             )
 
         exponential = min(
-            config.max_delay_seconds,
-            config.initial_delay_seconds * (config.multiplier ** (attempt - 1)),
+            self._config.max_delay_seconds,
+            self._config.initial_delay_seconds * (self._config.multiplier ** (attempt - 1)),
         )
         retry_after = _extract_retry_after(error, now=now)
         delay = (
-            min(config.max_delay_seconds, max(exponential, retry_after))
+            min(self._config.max_delay_seconds, max(exponential, retry_after))
             if retry_after is not None
             else exponential
         )
-        return RetryDecision(
-            retryable=True,
+        return Retry(
             retry_at=now + timedelta(seconds=delay),
-            reason=f"{label} backoff (attempt {attempt}/{config.max_attempts}, delay {delay:.2f}s)",
+            reason=(
+                f"{label} backoff (attempt {attempt}/{self._config.max_attempts}, "
+                f"delay {delay:.2f}s)"
+            ),
         )
-
-    return classify

@@ -66,7 +66,6 @@ async def test_update_session_metadata_is_durable_idempotent_and_does_not_wake_e
         id="test.observer",
         version="1",
         event_commit=(observe_commit,),
-        bind_to_session=False,
     )
     provider = MockModelProvider([])
     runtime, store = await make_runtime(provider, extensions=(observer_ext,))

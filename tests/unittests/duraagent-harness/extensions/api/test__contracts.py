@@ -4,8 +4,8 @@ from dataclasses import FrozenInstanceError, replace
 import pytest
 
 from duraagent.harness.domain import SessionChoices
-from duraagent.harness.extensions.api import CallContributions, Extension, ToolContext
-from tests._support.extension_contracts import Rule, tool
+from duraagent.harness.extensions.api import Extension, ToolContext
+from tests._support.extension_contracts import tool
 from tests._support.model_catalog import contribution
 
 
@@ -27,13 +27,11 @@ def test_provider_capabilities_cannot_be_optional_or_missing_the_provider_port()
         replace(contribution(), provider=object())
     with pytest.raises(TypeError, match="BoundProvider"):
         Extension(id="models", version="1", providers=(object(),))
-    with pytest.raises(ValueError, match="bind"):
-        Extension(id="models", version="1", providers=(contribution(),), bind_to_session=False)
 
 
 @pytest.mark.contract
 @pytest.mark.requirement("EXT-002", "EXT-003")
-@pytest.mark.mechanism("Extension", "BoundTool", "CallContributions", "Composition")
+@pytest.mark.mechanism("Extension", "BoundTool", "Interceptor", "Composition")
 @pytest.mark.diagram(
     "harness/extensions/contracts.class:contributions",
     "harness/extensions/composition.activity:validate",
@@ -43,44 +41,37 @@ def test_provider_capabilities_cannot_be_optional_or_missing_the_provider_port()
     [
         "empty",
         "model-input-projector",
-        "call-wrapper",
+        "model-call-type",
         "run-wrapper",
         "event-wrapper",
-        "unbound-tool",
-        "unbound-policy",
     ],
 )
 def test_extension_contributions_must_be_supported_and_durably_bound(fault):
-    """Given unsupported or unbound durable behavior, when declared, then assembly rejects it."""
-    with pytest.raises(TypeError if ("wrapper" in fault or "projector" in fault) else ValueError):
-        if fault == "call-wrapper":
-            CallContributions(wrappers=(None,))
-        else:
-            fields = {
-                "empty": {},
-                "model-input-projector": {"model_input": (None,)},
-                "run-wrapper": {"run": (None,)},
-                "event-wrapper": {"event_commit": (None,)},
-                "unbound-tool": {"tools": (tool(),), "bind_to_session": False},
-                "unbound-policy": {
-                    "model_call": CallContributions(interceptors=(Rule(),)),
-                    "bind_to_session": False,
-                },
-            }[fault]
-            Extension(id="feature", version="1", **fields)
+    """Given unsupported or empty extension contributions, when declared, then assembly rejects."""
+    with pytest.raises(
+        TypeError if ("wrapper" in fault or "projector" in fault or "type" in fault) else ValueError
+    ):
+        fields = {
+            "empty": {},
+            "model-input-projector": {"model_input": (None,)},
+            "model-call-type": {"model_call": "invalid"},
+            "run-wrapper": {"run": (None,)},
+            "event-wrapper": {"event_commit": (None,)},
+        }[fault]
+        Extension(id="feature", version="1", **fields)
 
 
 @pytest.mark.contract
 @pytest.mark.requirement("EXT-002", "EXT-011")
 @pytest.mark.mechanism("Extension", "LifecycleHook")
 @pytest.mark.diagram("harness/extensions/contracts.class:lifecycle")
-def test_extension_lifecycle_hooks_validate_callability_and_allow_nonbinding():
-    """Given lifecycle hooks, when declared, then non-callable hooks fail and nonbinding works."""
+def test_extension_lifecycle_hooks_validate_callability():
+    """Given lifecycle hooks, when declared, then non-callable hooks fail."""
 
     async def noop():
         return None
 
-    extension = Extension(id="watcher", version="1", start=noop, stop=noop, bind_to_session=False)
+    extension = Extension(id="watcher", version="1", start=noop, stop=noop)
     assert extension.start is noop and extension.stop is noop
     with pytest.raises(TypeError, match="lifecycle"):
         Extension(id="bad-start", version="1", start="not-callable")  # type: ignore[arg-type]
@@ -91,7 +82,7 @@ def test_extension_lifecycle_hooks_validate_callability_and_allow_nonbinding():
 @pytest.mark.contract
 @pytest.mark.requirement("EXT-002", "EXT-003")
 def test_extension_tools_supports_static_and_dynamic_providers():
-    """Given static or callable tools, enforce validation, binding, and immutable tuple storage."""
+    """Given static or callable tools, enforce validation and immutable tuple storage."""
     provided = tool()
     extension = Extension(id="dynamic", version="1", tools=lambda: (provided,))
     assert callable(extension.tools)
@@ -105,13 +96,6 @@ def test_extension_tools_supports_static_and_dynamic_providers():
 
     with pytest.raises(TypeError, match="BoundTool"):
         Extension(id="bad-tool", version="1", tools=(object(),))  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="bind"):
-        Extension(
-            id="unbound-provider",
-            version="1",
-            tools=lambda: (),
-            bind_to_session=False,
-        )
 
 
 @pytest.mark.contract

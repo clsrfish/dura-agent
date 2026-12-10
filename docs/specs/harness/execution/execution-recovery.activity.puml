@@ -38,7 +38,7 @@ elseif (call is ToolCall and ""ToolCall.start"" exists\nand ""BoundTool.handler"
 ' @contract-end
 ' @contract recovery RUN-004 RUN-010
 elseif (""call.status"" = executing?) then (yes)
-  :Read the materialized Call and ""call.received(point)""\nfrom the restored Session version;
+  :Read the materialized Call and ""call.received(point)\nfrom the restored Session version;
 ' @contract-end
 ' @contract retry EVT-005 RUN-013
   if (""call.attempt_failure"" exists?) then (yes)
@@ -55,7 +55,7 @@ elseif (""call.status"" = executing?) then (yes)
 ' @contract-end
 ' @contract unstarted RUN-003 EXT-008
 else (work not started)
-  :Re-enter ""Interceptor.intercept(session, call_id, point)""\nwith ""ExecutionPoint.phase"" = before;
+  :Re-enter Interceptor intercept(session, call_id, point)\nwith ""ExecutionPoint.phase"" = before;
 endif
 stop
 ' @contract-end

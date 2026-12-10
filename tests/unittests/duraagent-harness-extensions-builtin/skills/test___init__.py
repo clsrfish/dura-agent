@@ -31,7 +31,6 @@ def test_config_is_typed_canonical_and_snapshot_is_not_saved(tmp_path, monkeypat
     second = registry.resolve(spec)
     assert first.config == second.config and first.tools[0].definition == second.tools[0].definition
     assert first.tools[0].definition.binding == {}
-    assert first.bind_to_session is True
     assert "Original instructions" not in str(first.tools[0].definition)
     pinned = registry.resolve(
         registry.configure(

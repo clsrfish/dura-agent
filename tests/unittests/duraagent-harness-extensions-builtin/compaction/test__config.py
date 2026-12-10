@@ -14,13 +14,12 @@ def test_compaction_extension_registration_and_wiring():
     extension = compaction()
     assert extension.id == "builtin.compaction"
     assert extension.version == "1"
-    assert extension.bind_to_session is True
     assert len(extension.model_input) == 1
-    (interceptor,) = extension.model_call.interceptors
+    (interceptor,) = extension.model_call
     assert interceptor.id == "context-compaction"
     assert interceptor.phases == ("before",)
     assert interceptor.binding == extension.config
-    assert extension.tool_call.interceptors == ()
+    assert extension.tool_call == ()
 
     registry = ExtensionRegistry()
     spec = register(registry)

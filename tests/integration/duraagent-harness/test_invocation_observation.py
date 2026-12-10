@@ -18,13 +18,12 @@ from duraagent.harness.domain import (
     ToolCallRequestEvent,
     UserInputEvent,
 )
-from duraagent.harness.extensions.api import BoundTool, CallContributions, Extension, ToolDefinition
+from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
 from duraagent.harness.runtime import (
     Await,
-    ModelInvocation,
+    Continue,
     ModelResponse,
     SessionAlreadyExistsError,
-    ToolInvocation,
     current_observation_context,
 )
 from duraagent.harness.testing import MockModelProvider
@@ -32,153 +31,78 @@ from duraagent.harness.testing import MockModelProvider
 pytestmark = pytest.mark.contract
 
 
-@pytest.mark.parametrize("fault", ["none", "start", "finish", "mutate", "invalid"])
+@pytest.mark.parametrize("decision", ["short-circuit", "derive"])
 @pytest.mark.requirement("EXT-010")
-@pytest.mark.mechanism(
-    "InvocationObserver",
-    "ModelInvocation",
-    "ToolInvocation",
-    "InvocationResult",
-    "CallContributions",
-)
+@pytest.mark.mechanism("Interceptor", "ModelInvocation", "ToolInvocation")
 @pytest.mark.diagram(
     "harness/extensions/contracts.class:terminal-observation",
     "harness/execution/contracts.class:observation",
 )
-async def test_observers_cannot_skip_repeat_or_change_terminal_results(make_runtime, fault, caplog):
-    """Given observer faults, when a model and tool execute, then inputs/results remain fixed."""
-    started, finished, effects, independent = [], [], [], []
-
-    def observe(context):
-        started.append(context)
-        if fault == "start":
-            raise RuntimeError("observer secret")
-        if fault == "invalid":
-            return None
-        if fault == "mutate":
-            if isinstance(context, ModelInvocation):
-                context.model_input.tools[0].input_schema["type"] = "null"
-            else:
-                context.request.arguments["value"]["nested"] = "changed"
-
-        def complete(result):
-            finished.append(result)
-            if fault == "finish":
-                raise RuntimeError("observer secret")
-            if fault == "mutate" and result.report is not None:
-                if isinstance(result.report, ModelResponse) and result.report.tool_calls:
-                    result.report.tool_calls[0].arguments["value"]["nested"] = "changed"
-                elif not isinstance(result.report, ModelResponse):
-                    result.report.result["nested"] = "changed"
-
-        return complete
-
-    def witness(context):
-        independent.append(context)
-        return lambda result: independent.append(result)
-
-    @dataclass(frozen=True)
-    class Arguments:
-        value: dict[str, str]
-
-    async def perform(arguments, context):
-        effects.append(arguments.value.copy())
-        return arguments.value
-
-    tools = Extension(
-        id="tool",
-        version="1",
-        tools=(
-            BoundTool(
-                definition=ToolDefinition(name="read", input_schema={"type": "object"}),
-                arguments_type=Arguments,
-                handler=perform,
-            ),
-        ),
-    )
-    observer = Extension(
-        id="observe",
-        version="1",
-        model_call=CallContributions(invocation=(observe, witness)),
-        tool_call=CallContributions(invocation=(observe, witness)),
-    )
-    provider = MockModelProvider(
-        [
-            ModelResponse(
-                session_id="template",
-                call_id="template",
-                content="",
-                tool_calls=(
-                    ModelToolCall(
-                        tool_call_id="provider-id",
-                        name="read",
-                        arguments={"value": {"nested": "kept"}},
-                    ),
-                ),
-            ),
-            ModelResponse(session_id="template", call_id="template", content="done"),
-        ]
-    )
-    runtime, _ = await make_runtime(provider, extensions=(observer, tools))
-    await runtime.submit_message(session_id="s", content="work")
-    await runtime.run(session_id="s")
-    session = await runtime.restore(session_id="s")
-    assert len(provider.requests) == 2 and effects == [{"nested": "kept"}]
-    assert len(started) == 3
-    assert isinstance(started[1], ToolInvocation)
-    assert started[1].model_tool_call_id == "provider-id"
-    assert (
-        next(item for item in session.binding.extensions if item.id == "observe").required is False
-    )
-    assert provider.requests[0].tools[0].input_schema == {"type": "object"}
-    assert independent[0].model_input.tools[0].input_schema == {"type": "object"}
-    assert independent[1].report.tool_calls[0].arguments["value"] == {"nested": "kept"}
-    assert independent[2].request.arguments["value"] == {"nested": "kept"}
-    assert [event.content for event in session.history if isinstance(event, ModelResultEvent)] == [
-        "",
-        "done",
-    ]
-    assert "observer secret" not in caplog.text
-    if fault in ("start", "finish", "invalid"):
-        assert "Invocation observer" in caplog.text
-
-
-@pytest.mark.parametrize("decision", ["short-circuit", "derive"])
-@pytest.mark.requirement("EXT-010")
 async def test_short_circuits_and_derived_waits_do_not_invoke_terminal_observers(
     make_runtime, decision
 ):
-    """Given execution wrapping, when it supplies or waits, then observe only real terminal work."""
+    """Given interception or around short-circuit, observe only real terminal work."""
     observed = []
 
-    def observe(context):
-        observed.append(context.request.call_id)
-        return lambda outcome: None
+    class _Observe:
+        id = "observe"
+        version = "1"
+        phases = ("around",)
 
-    async def wrapper(session, call_id, point, call_next):
-        call = session.call(call_id)
-        if decision == "short-circuit":
-            return ModelResponse(session_id=session.session_id, call_id=call_id, content="supplied")
-        if call.request.prompt is None and not call.received(point.point):
-            return Await(
-                calls=(
-                    session.derive_call(
-                        call_id,
-                        ModelCallRequestEvent(session_id=session.session_id, prompt="child"),
-                        point=point.point,
-                        key="child",
-                    ),
-                )
+        @property
+        def binding(self):
+            return {}
+
+        async def around(self, context, call_next):
+            observed.append(context.request.call_id)
+            return await call_next()
+
+    class _ShortCircuit:
+        id = "short-circuit"
+        version = "1"
+        phases = ("around",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def around(self, context, call_next):
+            return ModelResponse(
+                session_id=context.request.session_id,
+                call_id=context.request.call_id,
+                content="supplied",
             )
-        return await call_next()
+
+    class _Derive:
+        id = "derive"
+        version = "1"
+        phases = ("before",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def intercept(self, session, call_id, point, *, report=None):
+            call = session.call(call_id)
+            if call.request.prompt is None and not call.received(point.point):
+                return Await(
+                    calls=(
+                        session.derive_call(
+                            call_id,
+                            ModelCallRequestEvent(session_id=session.session_id, prompt="child"),
+                            point=point.point,
+                            key="child",
+                        ),
+                    )
+                )
+            return Continue()
 
     extension = Extension(
         id="wrap",
         version="1",
-        model_call=CallContributions(
-            wrappers=(wrapper,),
-            invocation=(observe,),
-        ),
+        model_call=(_ShortCircuit(), _Observe())
+        if decision == "short-circuit"
+        else (_Derive(), _Observe()),
     )
     provider = MockModelProvider(
         [
@@ -193,49 +117,6 @@ async def test_short_circuits_and_derived_waits_do_not_invoke_terminal_observers
     assert len(set(observed)) == len(observed)
 
 
-@pytest.mark.parametrize(
-    "error", [ValueError("business secret"), asyncio.CancelledError("cancel secret")]
-)
-@pytest.mark.requirement("EXT-010")
-async def test_observers_receive_only_error_categories_and_unwind_without_masking(
-    make_runtime, error, caplog
-):
-    """Given terminal failure, when observation also fails, then preserve the original."""
-    outcomes, order = [], []
-
-    def observe(context):
-        def finish(outcome):
-            outcomes.append(outcome)
-            order.append("outer")
-
-        return finish
-
-    def broken(context):
-        def finish(outcome):
-            order.append("inner")
-            raise RuntimeError("observer secret")
-
-        return finish
-
-    class Provider(MockModelProvider):
-        async def complete(self, *args, **kwargs):
-            raise error
-
-    extension = Extension(
-        id="observe", version="1", model_call=CallContributions(invocation=(observe, broken))
-    )
-    runtime, _ = await make_runtime(Provider([]), extensions=(extension,))
-    await runtime.submit_message(session_id="s", content="work")
-    with pytest.raises(type(error)) as caught:
-        await runtime.run(session_id="s")
-    assert caught.value is error
-    assert order == ["inner", "outer"]
-    assert outcomes[0].report is None
-    assert outcomes[0].error_type.endswith(type(error).__name__)
-    assert outcomes[0].cancelled == isinstance(error, asyncio.CancelledError)
-    assert "secret" not in repr(outcomes) and "observer secret" not in caplog.text
-
-
 @pytest.mark.requirement("EXT-010")
 @pytest.mark.parametrize("phase", ["start", "finish", "terminal"])
 async def test_observer_cancellation_unwinds_every_started_observer(make_runtime, phase):
@@ -243,22 +124,42 @@ async def test_observer_cancellation_unwinds_every_started_observer(make_runtime
     order, outcomes = [], []
     cancellation = asyncio.CancelledError("private cancellation")
 
-    def outer(context):
-        def complete(result):
-            order.append("outer")
-            outcomes.append(result)
+    class _Outer:
+        id = "outer"
+        version = "1"
+        phases = ("around",)
 
-        return complete
+        @property
+        def binding(self):
+            return {}
 
-    def inner(context):
-        if phase == "start":
-            raise cancellation
+        async def around(self, context, call_next):
+            try:
+                return await call_next()
+            except BaseException as exc:
+                order.append("outer")
+                outcomes.append(isinstance(exc, asyncio.CancelledError))
+                raise
 
-        def complete(result):
+    class _Inner:
+        id = "inner"
+        version = "1"
+        phases = ("around",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def around(self, context, call_next):
+            if phase == "start":
+                raise cancellation
+            try:
+                await call_next()
+            except BaseException:
+                order.append("inner")
+                raise
             order.append("inner")
-            raise asyncio.CancelledError() if phase == "terminal" else cancellation
-
-        return complete
+            raise cancellation
 
     class Provider(MockModelProvider):
         async def complete(self, *args, **kwargs):
@@ -268,9 +169,7 @@ async def test_observer_cancellation_unwinds_every_started_observer(make_runtime
             return result
 
     provider = Provider([ModelResponse(session_id="t", call_id="t", content="done")])
-    extension = Extension(
-        id="observe", version="1", model_call=CallContributions(invocation=(outer, inner))
-    )
+    extension = Extension(id="observe", version="1", model_call=(_Outer(), _Inner()))
     runtime, _ = await make_runtime(provider, extensions=(extension,))
     await runtime.submit_message(session_id="s", content="work")
     with pytest.raises(asyncio.CancelledError) as caught:
@@ -278,7 +177,7 @@ async def test_observer_cancellation_unwinds_every_started_observer(make_runtime
     assert caught.value is cancellation
     assert order == (["outer"] if phase == "start" else ["inner", "outer"])
     assert len(provider.requests) == (0 if phase == "start" else 1)
-    assert outcomes[0].cancelled == (phase != "finish")
+    assert outcomes == [True]
 
 
 @pytest.mark.parametrize(
@@ -305,14 +204,22 @@ async def test_runtime_observation_ownership_unwinds_nested_runs_admissions_and_
                 raise error
         return await call_next(entry)
 
-    def terminal_observer(context):
-        owner = current_observation_context()
-        invocations.append(owner)
+    class _TerminalObserver:
+        id = "terminal-observer"
+        version = "1"
+        phases = ("around",)
 
-        def finish(result):
-            assert current_observation_context() == owner
+        @property
+        def binding(self):
+            return {}
 
-        return finish
+        async def around(self, context, call_next):
+            owner = current_observation_context()
+            invocations.append(owner)
+            try:
+                return await call_next()
+            finally:
+                assert current_observation_context() == owner
 
     async def run_observer(context, call_next):
         owner = current_observation_context()
@@ -342,8 +249,7 @@ async def test_runtime_observation_ownership_unwinds_nested_runs_admissions_and_
         version="1",
         run=(run_observer,),
         event_commit=(event_observer,),
-        model_call=CallContributions(invocation=(terminal_observer,)),
-        bind_to_session=False,
+        model_call=(_TerminalObserver(),),
     )
     outer, _ = await make_runtime(
         MockModelProvider([ModelResponse(session_id="t", call_id="t", content="outer")]),
@@ -475,34 +381,75 @@ async def test_rejected_response_metadata_is_retained_without_authorizing_partia
         effects.append(arguments.value)
         return arguments.value
 
-    async def wrapper(session, call_id, point, call_next):
-        call = session.call(call_id)
-        if derived and call.request.origin is None and not call.received(point.point):
-            return Await(
-                calls=(
-                    session.derive_call(
-                        call_id,
-                        ModelCallRequestEvent(session_id=session.session_id, prompt="Inspect"),
-                        point=point.point,
-                        key="inspect",
-                    ),
+    class _Derive:
+        id = "derive"
+        version = "1"
+        phases = ("before",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def intercept(self, session, call_id, point, *, report=None):
+            call = session.call(call_id)
+            if derived and call.request.origin is None and not call.received(point.point):
+                return Await(
+                    calls=(
+                        session.derive_call(
+                            call_id,
+                            ModelCallRequestEvent(session_id=session.session_id, prompt="Inspect"),
+                            point=point.point,
+                            key="inspect",
+                        ),
+                    )
                 )
-            )
-        if source == "wrapper":
-            return replace(report, session_id=session.session_id, call_id=call_id)
-        try:
-            return await call_next()
-        except ValueError as error:
-            if replacement is not None:
-                raise replacement from error
-            raise
+            return Continue()
+
+    class _Wrap:
+        id = "wrap"
+        version = "1"
+        phases = ("around",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def around(self, context, call_next):
+            if source == "wrapper":
+                return replace(
+                    report,
+                    session_id=context.request.session_id,
+                    call_id=context.request.call_id,
+                )
+            try:
+                return await call_next()
+            except ValueError as error:
+                if replacement is not None:
+                    raise replacement from error
+                raise
+
+    class _Observe:
+        id = "observe"
+        version = "1"
+        phases = ("around",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def around(self, context, call_next):
+            try:
+                res = await call_next()
+                outcomes.append((res, None))
+                return res
+            except BaseException as exc:
+                outcomes.append((getattr(exc, "report", None), type(exc).__name__))
+                raise
 
     extension = Extension(
         id="wrap",
         version="1",
-        model_call=CallContributions(
-            wrappers=(wrapper,), invocation=(lambda context: outcomes.append,)
-        ),
+        model_call=(_Derive(), _Wrap(), _Observe()),
         tools=(
             BoundTool(
                 definition=ToolDefinition(name="read"),
@@ -532,11 +479,11 @@ async def test_rejected_response_metadata_is_retained_without_authorizing_partia
             isinstance(event, ToolCallRequestEvent) for event in session.history
         )
         assert len(provider.requests) == len(outcomes) == (0 if source == "wrapper" else 1)
-        for outcome in outcomes:
-            assert outcome.report.call_id == final.call_id
-            assert outcome.report.metadata == metadata and outcome.report.stop_reason == "length"
-            assert outcome.report.content is None and outcome.report.tool_calls == ()
-            assert outcome.error_type is not None and outcome.report.outcome == "failed"
+        for obs_report, obs_error in outcomes:
+            assert obs_report.call_id == final.call_id
+            assert obs_report.metadata == metadata and obs_report.stop_reason == "length"
+            assert obs_report.content is None and obs_report.tool_calls == ()
+            assert obs_error is not None and obs_report.outcome == "failed"
         assert "unaccepted-content" not in repr(session.history) + repr(outcomes)
     finally:
         await runtime.close()
@@ -564,18 +511,43 @@ async def test_network_failure_without_response_remains_retryable_after_rebuild(
     failure = failure_type("request unavailable")
     outcomes = []
 
-    async def wrapper(session, call_id, point, call_next):
-        try:
-            return await call_next()
-        except ValueError as error:
-            raise failure from error
+    class _Wrap:
+        id = "wrap"
+        version = "1"
+        phases = ("around",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def around(self, context, call_next):
+            try:
+                return await call_next()
+            except ValueError as error:
+                raise failure from error
+
+    class _Observe:
+        id = "observe"
+        version = "1"
+        phases = ("around",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def around(self, context, call_next):
+            try:
+                res = await call_next()
+                outcomes.append(res)
+                return res
+            except BaseException:
+                outcomes.append(None)
+                raise
 
     extension = Extension(
         id="wrap",
         version="1",
-        model_call=CallContributions(
-            wrappers=(wrapper,), invocation=(lambda context: outcomes.append,)
-        ),
+        model_call=(_Wrap(), _Observe()),
     )
     provider = MockModelProvider(
         [failure if source == "provider" else ValueError("provider returned no response")]
@@ -593,7 +565,7 @@ async def test_network_failure_without_response_remains_retryable_after_rebuild(
         attempts = [event for event in session.history if isinstance(event, CallAttemptFailedEvent)]
         assert len(attempts) == 1 and attempts[0].call_id == request.call_id
         assert not any(isinstance(event, ModelResultEvent) for event in session.history)
-        assert len(outcomes) == len(provider.requests) == 1 and outcomes[0].report is None
+        assert len(outcomes) == len(provider.requests) == 1 and outcomes[0] is None
     finally:
         await runtime.close()
 

@@ -70,13 +70,13 @@ def _session_with_tool_call(tool_name: str, arguments: dict | None = None):
 @pytest.mark.parametrize("names", [(), ("delete",)])
 @pytest.mark.parametrize("tool_name", ["inquire", "read"])
 async def test_approval_is_opt_in_and_does_not_intercept_its_inquiry(names, tool_name):
-    (approval,) = builtin(require_approval=names).tool_call.interceptors
+    (approval,) = builtin(require_approval=names).tool_call
     session, request = _session_with_tool_call(tool_name)
     assert await approval.intercept(session, request.call_id, approval_point()) == Continue()
 
 
 async def test_tool_approval_rejects_model_call():
-    (approval,) = builtin(require_approval=("delete",)).tool_call.interceptors
+    (approval,) = builtin(require_approval=("delete",)).tool_call
     request = ModelCallRequestEvent(session_id="session")
     session = Session((SessionCreatedEvent(session_id="session"), request))
     with pytest.raises(ValueError, match="requires a Tool Call"):
@@ -97,7 +97,7 @@ async def test_declarative_rules_match_tool_globs_and_arguments_in_order():
             ApprovalRule(action="allow", tool="read_*"),
         ),
     )
-    (approval,) = ext.tool_call.interceptors
+    (approval,) = ext.tool_call
 
     # Explicit deny with custom reason
     s1, r1 = _session_with_tool_call("run_shell", {"command": "rm -rf /tmp/foo"})
@@ -144,7 +144,7 @@ async def test_allow_session_answer_is_durable_in_history_and_cannot_bypass_deny
             ),
         ),
     )
-    (approval,) = ext.tool_call.interceptors
+    (approval,) = ext.tool_call
 
     # First call asks for approval
     session, req1 = _session_with_tool_call("run_shell", {"command": "echo hi"})

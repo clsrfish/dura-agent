@@ -1,7 +1,6 @@
 from dataclasses import dataclass, field
 
 from duraagent.harness.extensions.api import (
-    CallContributions,
     Extension,
     ExtensionRegistry,
     ExtensionSpec,
@@ -115,13 +114,11 @@ def builtin(
         version="1",
         config=config,
         tools=(inquire(),),
-        tool_call=CallContributions(
-            interceptors=(
-                ToolApproval(
-                    require_approval,
-                    default_action=settings.default_action,
-                    rules=parsed_rules,
-                ),
-            )
+        tool_call=(
+            ToolApproval(
+                require_approval,
+                default_action=settings.default_action,
+                rules=parsed_rules,
+            ),
         ),
     )

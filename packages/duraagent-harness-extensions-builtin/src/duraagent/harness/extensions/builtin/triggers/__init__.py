@@ -107,7 +107,6 @@ def triggers(
         tools=tools,
         start=active_engine.start,
         stop=active_engine.stop,
-        bind_to_session=settings.expose_tools,
     )
 
 

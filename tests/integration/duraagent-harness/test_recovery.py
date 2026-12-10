@@ -17,7 +17,7 @@ from duraagent.harness.domain import (
     ToolResponse,
     ToolResultEvent,
 )
-from duraagent.harness.extensions.api import BoundTool, CallContributions, Extension, ToolDefinition
+from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
 from duraagent.harness.runtime import (
     Continue,
     ModelResponse,
@@ -171,9 +171,9 @@ async def test_final_commit_is_atomic_and_staged_model_output_is_reused(
         Extension(
             id="settlement",
             version="1",
-            model_call=CallContributions(interceptors=(gate, Settlement())),
+            model_call=(gate, Settlement()),
         ),
-        Extension(id="observe", version="1", bind_to_session=False, event_commit=(observe,)),
+        Extension(id="observe", version="1", event_commit=(observe,)),
     )
     provider = MockModelProvider([model_result()])
     runtime, _ = await make_runtime(provider, extensions=extensions, store=store)
@@ -237,10 +237,18 @@ async def test_interrupted_tool_effect_recovers_from_evidence_without_domain_con
     invocations = []
     external_results = {}
 
-    async def identify(session, call_id, point, call_next):
-        assert call_id == session.call(call_id).start.call_id
-        invocations.append(call_id)
-        return await call_next()
+    class _Identify:
+        id = "identify"
+        version = "1"
+        phases = ("around",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def around(self, context, call_next):
+            invocations.append(context.request.call_id)
+            return await call_next()
 
     async def write(arguments, context):
         history = await store.read_history(session_id="session")
@@ -255,7 +263,7 @@ async def test_interrupted_tool_effect_recovers_from_evidence_without_domain_con
 
     extensions = (
         tool_extension(handler=write),
-        Extension(id="identity", version="1", tool_call=CallContributions(wrappers=(identify,))),
+        Extension(id="identity", version="1", tool_call=(_Identify(),)),
     )
     first_provider = MockModelProvider([model_result(tool=True)])
     runtime, _ = await make_runtime(first_provider, extensions=extensions, store=store)
@@ -597,13 +605,20 @@ async def test_interrupted_model_without_staged_output_can_resume_the_same_call(
     """Given an interrupted model without output, when resumed, then reuse the original request."""
     identifiers = []
 
-    async def identify(session, call_id, point, call_next):
-        identifiers.append(call_id)
-        return await call_next()
+    class _Identify:
+        id = "identify"
+        version = "1"
+        phases = ("around",)
 
-    extensions = (
-        Extension(id="identity", version="1", model_call=CallContributions(wrappers=(identify,))),
-    )
+        @property
+        def binding(self):
+            return {}
+
+        async def around(self, context, call_next):
+            identifiers.append(context.request.call_id)
+            return await call_next()
+
+    extensions = (Extension(id="identity", version="1", model_call=(_Identify(),)),)
 
     class InterruptedProvider(MockModelProvider):
         async def complete(self, model_input, *, session_id, call_id):
@@ -663,7 +678,7 @@ async def test_recovery_distinguishes_unstarted_work_from_a_started_external_cal
 
     extensions = (
         tool_extension(handler=None if phase == "external" else write),
-        Extension(id="gate", version="1", tool_call=CallContributions(interceptors=(gate,))),
+        Extension(id="gate", version="1", tool_call=(gate,)),
     )
     initial = MockModelProvider([model_result(tool=True)])
     runtime, _ = await make_runtime(
@@ -739,28 +754,34 @@ async def test_execution_derivation_survives_restart_without_restarting_or_reaut
         effects.append(arguments.value)
         return 7
 
-    async def inspect_first(session, call_id, point, call_next):
-        call = session.call(call_id)
-        call_ids.append(call.start.call_id)
-        received = call.received(point.point)
-        if not received:
-            child = ModelCallRequestEvent(session_id=session.session_id, prompt="Inspect first")
-            return Await(
-                calls=(session.derive_call(call_id, child, point=point.point, key="inspect"),)
-            )
-        assert len(received) == 1 and received[0].finished
-        assert received[0].result.content == "Inspected"
-        return await call_next()
+    class _InspectFirst:
+        id = "inspect-first"
+        version = "1"
+        phases = ("before",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def intercept(self, session, call_id, point, *, report=None):
+            call = session.call(call_id)
+            call_ids.append(call_id)
+            received = call.received(point.point)
+            if not received:
+                child = ModelCallRequestEvent(session_id=session.session_id, prompt="Inspect first")
+                return Await(
+                    calls=(session.derive_call(call_id, child, point=point.point, key="inspect"),)
+                )
+            assert len(received) == 1 and received[0].finished
+            assert received[0].result.content == "Inspected"
+            return Continue()
 
     extensions = (
         tool_extension(handler=write),
         Extension(
             id="consumer",
             version="1",
-            tool_call=CallContributions(
-                interceptors=(gate,),
-                wrappers=(inspect_first,),
-            ),
+            tool_call=(gate, _InspectFirst()),
         ),
     )
     initial = MockModelProvider([model_result(tool=True)])
@@ -774,7 +795,7 @@ async def test_execution_derivation_survives_restart_without_restarting_or_reaut
     assert effects == [] and len(call_ids) == len(gate.calls) == 1
     suspended = await runtime.restore(session_id="session")
     parent = next(call for call in suspended.calls.values() if call.request.kind == "tool")
-    assert parent.waiting and parent.status == "executing"
+    assert parent.waiting and parent.status == "before"
     provider = MockModelProvider(
         [
             ModelResponse(session_id="template", call_id="template", content="Inspected"),
@@ -788,7 +809,7 @@ async def test_execution_derivation_survives_restart_without_restarting_or_reaut
         if (await resumed.restore(session_id="session")).quiescent:
             break
     finished = await resumed.restore(session_id="session")
-    assert effects == ["a"] and len(gate.calls) == 1
+    assert effects == ["a"] and len(gate.calls) == 2 and len(set(gate.calls)) == 1
     assert call_ids == [call_ids[0], call_ids[0]]
     assert (
         len(
@@ -823,13 +844,22 @@ async def test_wrapper_failure_cannot_discard_known_effect_evidence(make_runtime
         effects.append(arguments.value)
         return {"values": [7]} if nested else 7
 
-    async def substitute(session, call_id, point, call_next):
-        receipt = await call_next()
-        if nested:
-            receipt.result["values"][0] = "corrupted"
-        if failure is not ValueError:
-            raise failure("Wrapper lost its reply after receiving the effect result")
-        return replace(receipt, session_id="foreign")
+    class _Substitute:
+        id = "substitute"
+        version = "1"
+        phases = ("around",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def around(self, context, call_next):
+            receipt = await call_next()
+            if nested:
+                receipt.result["values"][0] = "corrupted"
+            if failure is not ValueError:
+                raise failure("Wrapper lost its reply after receiving the effect result")
+            return replace(receipt, session_id="foreign")
 
     extensions = (
         tool_extension(
@@ -843,7 +873,7 @@ async def test_wrapper_failure_cannot_discard_known_effect_evidence(make_runtime
             if nested
             else None,
         ),
-        Extension(id="wrapper", version="1", tool_call=CallContributions(wrappers=(substitute,))),
+        Extension(id="wrapper", version="1", tool_call=(_Substitute(),)),
     )
     provider = MockModelProvider([model_result(tool=True), model_result()])
     runtime, store = await make_runtime(provider, extensions=extensions)
@@ -956,20 +986,27 @@ async def test_completed_derivation_resumes_the_same_idempotent_execution_after_
             raise asyncio.CancelledError
         return external_results[context.call_id]
 
-    async def inspect_first(session, call_id, point, call_next):
-        visits.append(call_id)
-        if not session.call(call_id).received(point.point):
-            child = ModelCallRequestEvent(session_id=session.session_id, prompt="Inspect")
-            return Await(
-                calls=(session.derive_call(call_id, child, point=point.point, key="inspect"),)
-            )
-        return await call_next()
+    class _InspectFirst:
+        id = "inspect-first"
+        version = "1"
+        phases = ("before",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def intercept(self, session, call_id, point, *, report=None):
+            visits.append(call_id)
+            if not session.call(call_id).received(point.point):
+                child = ModelCallRequestEvent(session_id=session.session_id, prompt="Inspect")
+                return Await(
+                    calls=(session.derive_call(call_id, child, point=point.point, key="inspect"),)
+                )
+            return Continue()
 
     extensions = (
         tool_extension(handler=write),
-        Extension(
-            id="consumer", version="1", tool_call=CallContributions(wrappers=(inspect_first,))
-        ),
+        Extension(id="consumer", version="1", tool_call=(_InspectFirst(),)),
     )
     runtime, _ = await make_runtime(
         MockModelProvider([model_result(tool=True)]),
@@ -990,7 +1027,7 @@ async def test_completed_derivation_resumes_the_same_idempotent_execution_after_
     await recovered.run(session_id="session")
     finished = await recovered.restore(session_id="session")
     assert finished.active_call is None
-    assert effects == ["a"] and len(visits) == 3 and len(set(visits)) == 1
+    assert effects == ["a"] and len(visits) == 2 and len(set(visits)) == 1
     assert len(final_provider.requests) == 1
 
 
@@ -1254,37 +1291,34 @@ async def test_failure_fact_persistence_error_is_not_an_execution_result(
 
 @pytest.mark.requirement("RUN-003", "RUN-004", "EXT-005", "EXT-009")
 @pytest.mark.diagram("harness/execution/call-execution.activity:known-output")
-@pytest.mark.parametrize("failure", [ValueError, ConnectionError, TimeoutError, "derive"])
+@pytest.mark.parametrize("failure", [ValueError, ConnectionError, TimeoutError, "invalid-type"])
 async def test_model_wrapper_failure_preserves_known_output(make_runtime, failure):
-    """Given provider output, when its wrapper fails, then recover without repeating it."""
+    """Given provider output, when around fails, recover without repeating it."""
     from duraagent.harness.domain import CallAttemptFailedEvent
-    from duraagent.harness.runtime import Await
 
     visits = []
 
-    async def broken(session, call_id, point, call_next):
-        visits.append(call_id)
-        await call_next()
-        if failure == "derive":
-            return Await(
-                calls=(
-                    session.derive_call(
-                        call_id,
-                        ModelCallRequestEvent(session_id="session", prompt="Too late"),
-                        point=point.point,
-                        key="late",
-                    ),
-                )
-            )
-        raise failure("wrapper failed")
+    class _Broken:
+        id = "broken"
+        version = "1"
+        phases = ("around",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def around(self, context, call_next):
+            visits.append(context.request.call_id)
+            await call_next()
+            if failure == "invalid-type":
+                return "not-a-model-response"
+            raise failure("wrapper failed")
 
     provider = MockModelProvider([model_result()])
-    extensions = (
-        Extension(id="wrapper", version="1", model_call=CallContributions(wrappers=(broken,))),
-    )
+    extensions = (Extension(id="wrapper", version="1", model_call=(_Broken(),)),)
     runtime, store = await make_runtime(provider, extensions=extensions)
     await runtime.submit_message(session_id="session", content="Work")
-    with pytest.raises(ValueError if failure == "derive" else failure):
+    with pytest.raises(TypeError if failure == "invalid-type" else failure):
         await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
     assert session.active_call.result is None
@@ -1323,20 +1357,29 @@ async def test_derivation_persistence_error_does_not_finalize_source(
                 raise OSError("derived history unavailable")
             return await super().append(**kwargs)
 
-    async def inspect_first(session, call_id, point, call_next):
-        call = session.call(call_id)
-        if (kind == "tool" or call.request.prompt is None) and not call.received(point.point):
-            return Await(
-                calls=(
-                    session.derive_call(
-                        call_id,
-                        ModelCallRequestEvent(session_id="session", prompt="Inspect"),
-                        point=point.point,
-                        key="inspect",
-                    ),
+    class _InspectFirst:
+        id = "inspect-first"
+        version = "1"
+        phases = ("before",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def intercept(self, session, call_id, point, *, report=None):
+            call = session.call(call_id)
+            if (kind == "tool" or call.request.prompt is None) and not call.received(point.point):
+                return Await(
+                    calls=(
+                        session.derive_call(
+                            call_id,
+                            ModelCallRequestEvent(session_id="session", prompt="Inspect"),
+                            point=point.point,
+                            key="inspect",
+                        ),
+                    )
                 )
-            )
-        return await call_next()
+            return Continue()
 
     effects = []
 
@@ -1347,7 +1390,7 @@ async def test_derivation_persistence_error_does_not_finalize_source(
     provider = MockModelProvider(
         ([model_result(tool=True)] if kind == "tool" else []) + [model_result(), model_result()]
     )
-    contribution = CallContributions(wrappers=(inspect_first,))
+    contribution = (_InspectFirst(),)
     runtime, store = await make_runtime(
         provider,
         store=InterruptedStore(make_store()),
@@ -1356,8 +1399,8 @@ async def test_derivation_persistence_error_does_not_finalize_source(
             Extension(
                 id="inspection",
                 version="1",
-                model_call=contribution if kind == "model" else CallContributions(),
-                tool_call=contribution if kind == "tool" else CallContributions(),
+                model_call=contribution if kind == "model" else (),
+                tool_call=contribution if kind == "tool" else (),
             ),
         ),
     )
@@ -1366,7 +1409,7 @@ async def test_derivation_persistence_error_does_not_finalize_source(
         await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
     original = session.active_call
-    assert original.status == "executing" and len(provider.requests) == int(kind == "tool")
+    assert original.status == "before" and len(provider.requests) == int(kind == "tool")
     assert (
         await store.read_turn(session_id="session")
     ).inflight_call_id == original.request.call_id
@@ -1497,30 +1540,38 @@ async def test_report_admitted_inside_wrapper_prevents_terminal_invocation(
         effects.append((context.session_id, context.call_id))
         raise TimeoutError("initial tool interruption")
 
-    async def report_first(session, call_id, point, call_next):
-        visits.append(call_id)
-        call = session.call(call_id)
-        if retry and call.attempt_failure is None:
-            return await call_next()
-        if kind == "model":
-            await runtime.submit_response(
-                session_id=session.session_id,
-                response=ModelResponse(
-                    session_id=session.session_id, call_id=call_id, content="received"
-                ),
-            )
-        else:
-            await runtime.submit_tool_result(
-                session_id=session.session_id, call_id=call_id, result=7
-            )
-        return await call_next()
+    class _ReportFirst:
+        id = "report-first"
+        version = "1"
+        phases = ("around",)
 
-    contribution = CallContributions(wrappers=(report_first,))
+        @property
+        def binding(self):
+            return {}
+
+        async def around(self, context, call_next):
+            call_id = context.request.call_id
+            session_id = context.request.session_id
+            visits.append(call_id)
+            if retry and len(visits) == 1:
+                return await call_next()
+            if kind == "model":
+                await runtime.submit_response(
+                    session_id=session_id,
+                    response=ModelResponse(
+                        session_id=session_id, call_id=call_id, content="received"
+                    ),
+                )
+            else:
+                await runtime.submit_tool_result(session_id=session_id, call_id=call_id, result=7)
+            return await call_next()
+
+    contribution = (_ReportFirst(),)
     wrapper = Extension(
         id="receipt-wrapper",
         version="1",
-        model_call=contribution if kind == "model" else CallContributions(),
-        tool_call=contribution if kind == "tool" else CallContributions(),
+        model_call=contribution if kind == "model" else (),
+        tool_call=contribution if kind == "tool" else (),
     )
     provider = MockModelProvider(
         [model_result(tool=True), model_result()]
@@ -1572,51 +1623,63 @@ async def test_definitive_wrapper_failure_without_output_is_a_failed_attempt(
     """Given no produced output, when execution wrapping fails, then retain failure and Final."""
     from duraagent.harness.runtime import Await
 
-    async def broken(session, call_id, point, call_next):
-        if failure in {"duplicate-event", "duplicate-call"}:
-            proposal = ModelCallRequestEvent(session_id=session.session_id, prompt="Inspect")
-            first = session.derive_call(call_id, proposal, point=point.point, key="first")
-            second = session.derive_call(call_id, proposal, point=point.point, key="second")
-            second = (
-                replace(second, call_id="another-derived-call")
-                if failure == "duplicate-event"
-                else replace(second, event_id="another-derived-event")
-            )
-            return Await(calls=(first, second))
-        if failure == "contributed-await":
-            return Await(
-                calls=(
-                    session.derive_call(
-                        call_id,
-                        ModelCallRequestEvent(session_id=session.session_id, prompt="Inspect"),
-                        point=point.point,
-                        key="inspect",
+    class _Broken:
+        id = "broken"
+        version = "1"
+        phases = ("before",) if failure != "exception" else ("around",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def intercept(self, session, call_id, point, *, report=None):
+            if failure in {"duplicate-event", "duplicate-call"}:
+                proposal = ModelCallRequestEvent(session_id=session.session_id, prompt="Inspect")
+                first = session.derive_call(call_id, proposal, point=point.point, key="first")
+                second = session.derive_call(call_id, proposal, point=point.point, key="second")
+                second = (
+                    replace(second, call_id="another-derived-call")
+                    if failure == "duplicate-event"
+                    else replace(second, event_id="another-derived-event")
+                )
+                return Await(calls=(first, second))
+            if failure == "contributed-await":
+                return Await(
+                    calls=(
+                        session.derive_call(
+                            call_id,
+                            ModelCallRequestEvent(session_id=session.session_id, prompt="Inspect"),
+                            point=point.point,
+                            key="inspect",
+                        ),
                     ),
-                ),
-                events=(
-                    ContributedEvent(
-                        session_id=session.session_id,
-                        call_id=call_id,
-                        origin_id=point.origin_id,
-                        origin_version=point.origin_version,
-                        hook=point.hook,
-                        phase="before",
-                        name="invalid-wrapper-contribution",
-                        value=True,
+                    events=(
+                        ContributedEvent(
+                            session_id=session.session_id,
+                            call_id=call_id,
+                            origin_id=point.origin_id,
+                            origin_version=point.origin_version,
+                            hook=point.hook,
+                            phase="after",
+                            name="invalid-wrapper-contribution",
+                            value=True,
+                        ),
                     ),
-                ),
-            )
-        raise ValueError("invalid execution wrapper")
+                )
+            return Continue()
+
+        async def around(self, context, call_next):
+            raise ValueError("invalid execution wrapper")
 
     async def unexpected(arguments, context):
         raise AssertionError("The terminal handler must not execute")
 
-    contribution = CallContributions(wrappers=(broken,))
+    contribution = (_Broken(),)
     wrapper = Extension(
         id="broken",
         version="1",
-        model_call=contribution if kind == "model" else CallContributions(),
-        tool_call=contribution if kind == "tool" else CallContributions(),
+        model_call=contribution if kind == "model" else (),
+        tool_call=contribution if kind == "tool" else (),
     )
     provider = MockModelProvider(
         [model_result(tool=True), model_result()] if kind == "tool" else []
@@ -1629,12 +1692,20 @@ async def test_definitive_wrapper_failure_without_output_is_a_failed_attempt(
         await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
     failures = [event for event in session.history if isinstance(event, CallAttemptFailedEvent)]
-    assert len(failures) == 1 and failures[0].reason == str(caught.value)
+    if failure == "exception":
+        assert len(failures) == 1 and failures[0].reason == str(caught.value)
+        failed_call_id = failures[0].call_id
+    else:
+        assert failures == []
+        failed_call_id = next(
+            event.call_id
+            for event in session.history
+            if isinstance(event, ModelResultEvent | ToolResultEvent) and event.outcome == "failed"
+        )
     result = next(
         event
         for event in session.history
-        if isinstance(event, ModelResultEvent | ToolResultEvent)
-        and event.call_id == failures[0].call_id
+        if isinstance(event, ModelResultEvent | ToolResultEvent) and event.call_id == failed_call_id
     )
     assert result.outcome == "failed"
     assert len(provider.requests) == int(kind == "tool")
@@ -1644,7 +1715,9 @@ async def test_definitive_wrapper_failure_without_output_is_a_failed_attempt(
     await runtime.run(session_id="session")
     settled = await runtime.restore(session_id="session")
     assert settled.quiescent
-    assert sum(isinstance(event, CallAttemptFailedEvent) for event in settled.history) == 1
+    assert sum(isinstance(event, CallAttemptFailedEvent) for event in settled.history) == int(
+        failure == "exception"
+    )
     assert len(provider.requests) == (2 if kind == "tool" else 0)
 
 
@@ -1675,32 +1748,47 @@ async def test_terminal_boundary_failure_is_not_an_executor_failure(
         effects.append(context.call_id)
         return 7
 
-    async def interrupt(session, call_id, point, call_next):
-        if not visits:
-            if failure == "storage":
-                store.armed = True
-            else:
-                storage_clock.current += timedelta(seconds=61)
-        visits.append(call_id)
-        try:
-            return await call_next()
-        except OSError, RunLeaseLostError:
-            if not swallow:
-                raise
-            return (
-                ModelResponse(
-                    session_id=session.session_id, call_id=call_id, content="invalid fallback"
-                )
-                if kind == "model"
-                else ToolResponse(session_id=session.session_id, call_id=call_id, result=8)
-            )
+    class _Interrupt:
+        id = "interrupt"
+        version = "1"
+        phases = ("around",)
 
-    contribution = CallContributions(wrappers=(interrupt,))
+        @property
+        def binding(self):
+            return {}
+
+        async def around(self, context, call_next):
+            if not visits:
+                if failure == "storage":
+                    store.armed = True
+                else:
+                    storage_clock.current += timedelta(seconds=61)
+            visits.append(context.request.call_id)
+            try:
+                return await call_next()
+            except OSError, RunLeaseLostError:
+                if not swallow:
+                    raise
+                return (
+                    ModelResponse(
+                        session_id=context.request.session_id,
+                        call_id=context.request.call_id,
+                        content="invalid fallback",
+                    )
+                    if kind == "model"
+                    else ToolResponse(
+                        session_id=context.request.session_id,
+                        call_id=context.request.call_id,
+                        result=8,
+                    )
+                )
+
+    contribution = (_Interrupt(),)
     wrapper = Extension(
         id="interruption",
         version="1",
-        model_call=contribution if kind == "model" else CallContributions(),
-        tool_call=contribution if kind == "tool" else CallContributions(),
+        model_call=contribution if kind == "model" else (),
+        tool_call=contribution if kind == "tool" else (),
     )
     provider = MockModelProvider(
         [model_result(tool=True), model_result()] if kind == "tool" else [model_result()]
@@ -1903,8 +1991,8 @@ async def test_before_overrides_after_await_and_report_transforms_recover_across
         Extension(
             id="hooks",
             version="1",
-            model_call=CallContributions(interceptors=(BeforeModel(),)),
-            tool_call=CallContributions(interceptors=(ToolHooks(),)),
+            model_call=(BeforeModel(),),
+            tool_call=(ToolHooks(),),
         ),
     )
     provider = MockModelProvider([model_result(tool=True), model_result(), model_result()])
@@ -1950,7 +2038,7 @@ async def test_before_overrides_after_await_and_report_transforms_recover_across
 
 
 @pytest.mark.requirement("RUN-013", "EVT-004", "EVT-005", "SES-004")
-@pytest.mark.mechanism("RetryPolicy", "RetryDecision")
+@pytest.mark.mechanism("Interceptor", "Retry")
 @pytest.mark.diagram(
     "harness/execution/call-execution.activity:retry",
     "harness/extensions/contracts.class:retry",
@@ -1958,9 +2046,9 @@ async def test_before_overrides_after_await_and_report_transforms_recover_across
 async def test_retry_policy_scheduled_backoff_survives_restart_without_rerunning_before(
     make_runtime, make_store, storage_clock
 ):
-    """Given a RetryPolicy backoff, a fresh Runtime honors retry_at without rerunning before."""
+    """Given an on_error Retry backoff, a fresh Runtime honors retry_at without rerunning before."""
     from duraagent.harness.domain import CallRetryScheduledEvent, Session
-    from duraagent.harness.runtime import RetryDecision
+    from duraagent.harness.runtime import Retry
 
     class ServiceUnavailableError(RuntimeError):
         pass
@@ -1981,24 +2069,29 @@ async def test_retry_policy_scheduled_backoff_survives_restart_without_rerunning
             before_runs += 1
             return Continue()
 
-    def retry_503(session, call_id, error, now):
-        if isinstance(error, ServiceUnavailableError):
-            return RetryDecision(
-                retryable=True,
-                retry_at=now + timedelta(seconds=15),
-                reason="HTTP 503 backoff",
-            )
-        return None
+    class _Retry503:
+        id = "retry-503"
+        version = "1"
+        phases = ("on_error",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def intercept(self, session, call_id, point, *, report=None, error=None, now=None):
+            if isinstance(error, ServiceUnavailableError):
+                return Retry(
+                    retry_at=now + timedelta(seconds=15),
+                    reason="HTTP 503 backoff",
+                )
+            return Continue()
 
     store = make_store()
     extensions = (
         Extension(
             id="resilience",
             version="1",
-            model_call=CallContributions(
-                interceptors=(CountBefore(),),
-                retry_policies=(retry_503,),
-            ),
+            model_call=(CountBefore(), _Retry503()),
         ),
     )
     provider = MockModelProvider([ServiceUnavailableError("503"), model_result()])
@@ -2025,15 +2118,24 @@ async def test_retry_policy_scheduled_backoff_survives_restart_without_rerunning
 
 
 @pytest.mark.requirement("RUN-013", "EVT-004")
-@pytest.mark.mechanism("RetryPolicy")
+@pytest.mark.mechanism("Interceptor")
 @pytest.mark.diagram("harness/execution/call-execution.activity:retry")
 @pytest.mark.parametrize("kind", ["model", "tool"])
 async def test_retry_policy_exception_retains_concurrent_receipt(make_runtime, kind):
-    """Given a concurrent receipt, a raising RetryPolicy retains it and exposes the error."""
+    """Given a concurrent receipt, a raising on_error interceptor retains it and exposes error."""
     from duraagent.harness.domain import CallAttemptFailedEvent
 
-    def broken_policy(session, call_id, error, now):
-        raise RuntimeError("retry policy crashed")
+    class _BrokenPolicy:
+        id = "broken-policy"
+        version = "1"
+        phases = ("on_error",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def intercept(self, session, call_id, point, *, report=None, error=None, now=None):
+            raise RuntimeError("retry policy crashed")
 
     model_calls = 0
 
@@ -2068,12 +2170,8 @@ async def test_retry_policy_exception_retains_concurrent_receipt(make_runtime, k
     retry_ext = Extension(
         id="broken-retry",
         version="1",
-        model_call=CallContributions(retry_policies=(broken_policy,))
-        if kind == "model"
-        else CallContributions(),
-        tool_call=CallContributions(retry_policies=(broken_policy,))
-        if kind == "tool"
-        else CallContributions(),
+        model_call=(_BrokenPolicy(),) if kind == "model" else (),
+        tool_call=(_BrokenPolicy(),) if kind == "tool" else (),
     )
     extensions = (
         (tool_extension(handler=broken_tool), retry_ext) if kind == "tool" else (retry_ext,)
@@ -2194,7 +2292,7 @@ async def test_before_derivation_keeps_its_descriptive_contribution(make_runtime
             Extension(
                 id="annotation",
                 version="1",
-                model_call=CallContributions(interceptors=(Annotate(),)),
+                model_call=(Annotate(),),
             ),
         ),
     )

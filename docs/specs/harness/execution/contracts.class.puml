@@ -92,13 +92,7 @@ class ToolInvocation <<observation snapshot>> {
   definition: ToolDefinition
   model_tool_call_id: str?
 }
-class InvocationResult <<observation completion>> {
-  report: Report?
-  error_type: str?
-  cancelled: bool
-}
-class RetryDecision <<execution value>> {
-  retryable: bool
+class Retry <<execution value>> {
   retry_at: datetime?
   reason: str?
 }
@@ -157,14 +151,10 @@ ToolExecutions --> ToolExecution : claims and records effects
 ' @contract observation EXT-010
 SessionExecution --> ModelInvocation : snapshot at actual Provider boundary
 SessionExecution --> ToolInvocation : snapshot at actual local handler boundary
-SessionExecution --> InvocationResult : terminal result and/or exception class\nthen unwind observers
-note right of InvocationResult
-  Observers receive separate copies, not the terminal continuation.
-  No shared mutable input/result, authority or exception text.
-  Ordinary callback failure cannot skip or repeat terminal work.
+note right of ToolInvocation
+  Non-binding around interceptors receive separate copies of invocation inputs
+  and returned reports. Ordinary failure cannot skip or repeat terminal work.
   Known results, Await and external waits bypass this boundary.
-  Rejected nondefinitive responses retain metadata and stop reason,
-  without partial content, tool proposals or successful finalization.
 end note
 ' @contract-end
 

@@ -27,7 +27,6 @@ from duraagent.harness.domain import (
 )
 from duraagent.harness.extensions.api import (
     BoundTool,
-    CallContributions,
     Extension,
     ExtensionSpec,
     ToolDefinition,
@@ -240,7 +239,7 @@ def test_inquiry_receipts_preserve_protocol_and_resume(
             id="approval",
             version="1",
             tools=builtin().tools,
-            model_call=CallContributions(interceptors=(Approval(),)),
+            model_call=(Approval(),),
         )
     )
     invoke(*flags, "session", "create", "--session-id", "demo", "--model", MODEL)
@@ -292,7 +291,7 @@ def test_inspection_does_not_load_capabilities_but_execution_requires_binding(
             id="approval",
             version="1",
             tools=builtin().tools,
-            model_call=CallContributions(interceptors=(Approval(),)),
+            model_call=(Approval(),),
         )
     )
     invoke(*flags, "session", "create", "--session-id", "demo", "--model", MODEL)
@@ -335,11 +334,7 @@ def test_after_policy_recovery_reuses_known_staged_result(
                 raise ValueError("After policy failed")
             return Continue()
 
-    flags = install_extension(
-        Extension(
-            id="after", version="1", model_call=CallContributions(interceptors=(BrokenAfter(),))
-        )
-    )
+    flags = install_extension(Extension(id="after", version="1", model_call=(BrokenAfter(),)))
     invoke(*flags, "session", "create", "--session-id", "demo", "--model", MODEL)
     provider[1].append({"content": "authoritative"})
     code, _, error = invoke(*flags, "session", "send", "demo", "work")
@@ -447,14 +442,20 @@ def test_lost_tool_reply_retries_the_same_execution_without_repeating_the_effect
             raise ConnectionError("Effect result was lost")
         return 5
 
-    async def record_execution(session, call_id, point, call_next):
-        call_ids.append(call_id)
-        return await call_next()
+    class _RecordExecution:
+        id = "record-execution"
+        version = "1"
+        phases = ("around",)
+        binding: ClassVar[dict[str, object]] = {}
+
+        async def around(self, context, call_next):
+            call_ids.append(context.request.call_id)
+            return await call_next()
 
     flags = install_extension(
         replace(
             arithmetic(uncertain),
-            tool_call=CallContributions(wrappers=(record_execution,)),
+            tool_call=(_RecordExecution(),),
         )
     )
     invoke(*flags, "session", "create", "--session-id", "demo", "--model", MODEL)

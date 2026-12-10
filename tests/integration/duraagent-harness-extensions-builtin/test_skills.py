@@ -15,7 +15,6 @@ from duraagent.harness.domain import (
     ToolResultEvent,
 )
 from duraagent.harness.extensions.api import (
-    CallContributions,
     Extension,
     ExtensionRegistry,
     ExtensionSpec,
@@ -606,10 +605,19 @@ async def test_change_after_composition_is_rechecked_before_the_actual_skill_eff
                 (skill / "references" / "note.txt").write_text("changed after run composition")
             return await super().complete(model_input, session_id=session_id, call_id=call_id)
 
-    def observe(context):
-        if timing == "invocation":
-            (skill / "references" / "note.txt").write_text("changed after the wrapper guard")
-        return lambda result: None
+    class _Observe:
+        id = "observe"
+        version = "1"
+        phases = ("around",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def around(self, context, call_next):
+            if timing == "invocation":
+                (skill / "references" / "note.txt").write_text("changed after the guard")
+            return await call_next()
 
     provider = ChangeDuringModel([response("load_skill")])
     runtime = await configured(
@@ -621,8 +629,7 @@ async def test_change_after_composition_is_rechecked_before_the_actual_skill_eff
             Extension(
                 id="mutate",
                 version="1",
-                bind_to_session=False,
-                tool_call=CallContributions(invocation=(observe,)),
+                tool_call=(_Observe(),),
             ),
         ),
     )
@@ -648,16 +655,24 @@ async def test_staged_and_completed_skill_results_recover_without_reloading_effe
     write_skill(root)
     invocations = []
 
-    def observed(context):
-        invocations.append(context.request.name)
-        return lambda result: None
+    class _Observed:
+        id = "observed"
+        version = "1"
+        phases = ("around",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def around(self, context, call_next):
+            invocations.append(context.request.name)
+            return await call_next()
 
     extension = skills(SkillsConfig(roots=[str(root)]))
     observer = Extension(
         id="read-observer",
         version="1",
-        bind_to_session=False,
-        tool_call=CallContributions(invocation=(observed,)),
+        tool_call=(_Observed(),),
     )
 
     class Interrupted(store_proxy):

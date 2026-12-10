@@ -324,4 +324,3 @@ def test_extension_registration_and_tool_surface():
     )
     assert projection_only.tools == ()
     assert len(projection_only.model_input) == 1
-    assert projection_only.bind_to_session is False

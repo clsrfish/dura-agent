@@ -15,10 +15,21 @@ from duraagent.harness.domain import (
     SessionCreatedEvent,
 )
 from duraagent.harness.extensions.builtin.retry import (
+    BackoffRetryInterceptor,
     RetryConfig,
-    backoff_retry_policy,
     parse_retry_after,
 )
+from duraagent.harness.runtime import Continue, ExecutionPoint, Reject, Retry
+
+
+def _point() -> ExecutionPoint:
+    return ExecutionPoint(
+        origin_id="builtin.retry",
+        origin_version="0.1.0",
+        hook="model_call",
+        phase="on_error",
+        point="on_error:builtin.retry",
+    )
 
 
 def _session_with_failures(prior_failures: int) -> tuple[Session, str]:
@@ -65,9 +76,10 @@ def test_parse_retry_after_handles_seconds_http_date_and_invalid_values():
     assert parse_retry_after("", now=now) is None
 
 
-def test_backoff_policy_applies_exponential_backoff_and_max_attempts():
+@pytest.mark.asyncio
+async def test_backoff_policy_applies_exponential_backoff_and_max_attempts():
     now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
-    policy = backoff_retry_policy(
+    interceptor = BackoffRetryInterceptor(
         RetryConfig(
             max_attempts=4,
             initial_delay_seconds=2.0,
@@ -78,68 +90,78 @@ def test_backoff_policy_applies_exponential_backoff_and_max_attempts():
     error = _FakeHTTPError(503)
 
     s0, call_id = _session_with_failures(0)
-    d1 = policy(s0, call_id, error, now)
-    assert d1 is not None and d1.retryable is True
+    d1 = await interceptor.intercept(s0, call_id, _point(), error=error, now=now)
+    assert isinstance(d1, Retry)
     assert d1.retry_at == now + timedelta(seconds=2.0)
 
     s1, call_id = _session_with_failures(1)
-    d2 = policy(s1, call_id, error, now)
-    assert d2 is not None and d2.retryable is True
+    d2 = await interceptor.intercept(s1, call_id, _point(), error=error, now=now)
+    assert isinstance(d2, Retry)
     assert d2.retry_at == now + timedelta(seconds=4.0)
 
     s2, call_id = _session_with_failures(2)
-    d3 = policy(s2, call_id, error, now)
-    assert d3 is not None and d3.retryable is True
+    d3 = await interceptor.intercept(s2, call_id, _point(), error=error, now=now)
+    assert isinstance(d3, Retry)
     # 2 * 2^2 = 8.0, capped at max_delay_seconds=5.0
     assert d3.retry_at == now + timedelta(seconds=5.0)
 
     s3, call_id = _session_with_failures(3)
-    d4 = policy(s3, call_id, error, now)
-    assert d4 is not None and d4.retryable is False
-    assert d4.retry_at is None
+    d4 = await interceptor.intercept(s3, call_id, _point(), error=error, now=now)
+    assert isinstance(d4, Reject)
 
 
-def test_backoff_policy_respects_retry_after_header_and_cap():
+@pytest.mark.asyncio
+async def test_backoff_policy_respects_retry_after_header_and_cap():
     now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
-    policy = backoff_retry_policy(
+    interceptor = BackoffRetryInterceptor(
         RetryConfig(max_attempts=3, initial_delay_seconds=1.0, max_delay_seconds=30.0)
     )
     session, call_id = _session_with_failures(0)
 
-    d_seconds = policy(session, call_id, _FakeHTTPError(429, retry_after="12"), now)
-    assert d_seconds is not None and d_seconds.retryable is True
+    d_seconds = await interceptor.intercept(
+        session, call_id, _point(), error=_FakeHTTPError(429, retry_after="12"), now=now
+    )
+    assert isinstance(d_seconds, Retry)
     assert d_seconds.retry_at == now + timedelta(seconds=12.0)
 
-    d_capped = policy(
+    d_capped = await interceptor.intercept(
         session,
         call_id,
-        _FakeHTTPError(429, headers={"Retry-After": "120"}),
-        now,
+        _point(),
+        error=_FakeHTTPError(429, headers={"Retry-After": "120"}),
+        now=now,
     )
-    assert d_capped is not None and d_capped.retryable is True
+    assert isinstance(d_capped, Retry)
     assert d_capped.retry_at == now + timedelta(seconds=30.0)
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status_code", [400, 401, 403, 404, 422])
-def test_backoff_policy_marks_non_retryable_client_errors(status_code):
+async def test_backoff_policy_marks_non_retryable_client_errors(status_code):
     now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
-    policy = backoff_retry_policy(RetryConfig())
+    interceptor = BackoffRetryInterceptor(RetryConfig())
     session, call_id = _session_with_failures(0)
 
-    decision = policy(session, call_id, _FakeHTTPError(status_code), now)
-    assert decision is not None
-    assert decision.retryable is False
-    assert decision.retry_at is None
+    decision = await interceptor.intercept(
+        session, call_id, _point(), error=_FakeHTTPError(status_code), now=now
+    )
+    assert isinstance(decision, Reject)
 
 
-def test_backoff_policy_handles_transport_errors_and_defers_unknown_errors():
+@pytest.mark.asyncio
+async def test_backoff_policy_handles_transport_errors_and_defers_unknown_errors():
     now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
-    policy = backoff_retry_policy(RetryConfig(initial_delay_seconds=3.0))
+    interceptor = BackoffRetryInterceptor(RetryConfig(initial_delay_seconds=3.0))
     session, call_id = _session_with_failures(0)
 
     for error in (TimeoutError("timed out"), ConnectionError("reset")):
-        decision = policy(session, call_id, error, now)
-        assert decision is not None and decision.retryable is True
+        decision = await interceptor.intercept(session, call_id, _point(), error=error, now=now)
+        assert isinstance(decision, Retry)
         assert decision.retry_at == now + timedelta(seconds=3.0)
 
-    assert policy(session, call_id, ValueError("bad input"), now) is None
+    assert isinstance(
+        await interceptor.intercept(
+            session, call_id, _point(), error=ValueError("bad input"), now=now
+        ),
+        Continue,
+    )

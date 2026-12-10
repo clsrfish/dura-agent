@@ -10,7 +10,6 @@ import pytest
 from duraagent.harness.domain import ModelSettings, SessionBindingUpdatedEvent, SessionChoices
 from duraagent.harness.extensions.api import (
     BoundProvider,
-    CallContributions,
     Extension,
     ExtensionRegistry,
     ExtensionSpec,
@@ -68,9 +67,7 @@ def _build_runtime(
             id="policy",
             version=policy_version,
             config={"mode": cfg.mode},
-            model_call=CallContributions(
-                interceptors=(_PolicyInterceptor(policy_version, cfg.mode),)
-            ),
+            model_call=(_PolicyInterceptor(policy_version, cfg.mode),),
         ),
     )
     provider_ext = Extension(

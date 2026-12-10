@@ -82,32 +82,41 @@ def test_model_input_projectors_bind_in_declaration_order():
 
 @pytest.mark.contract
 @pytest.mark.requirement("EXT-002", "EXT-003", "RUN-013")
-@pytest.mark.mechanism("RetryPolicy", "CallContributions", "Composition")
+@pytest.mark.mechanism("Interceptor", "Composition")
 @pytest.mark.diagram(
     "harness/extensions/contracts.class:retry",
     "harness/extensions/contracts.class:binding",
 )
-def test_retry_policies_compose_in_declaration_order_and_bind_as_non_deriving_points():
-    """Given retry policy contributions, compose them in order and allow safe additive evolution."""
-    from duraagent.harness.extensions.api import CallContributions
+def test_on_error_interceptors_compose_in_canonical_order():
+    """Given on_error interceptor contributions, compose them in canonical order and bind them."""
+    from duraagent.harness.runtime import Continue
 
-    first = Extension(
-        id="retry-a",
-        version="1",
-        model_call=CallContributions(retry_policies=(lambda s, c, e, n: None,)),
-    )
+    class _OnError:
+        version = "1"
+        phases = ("on_error",)
+
+        @property
+        def binding(self):
+            return {}
+
+        def __init__(self, identity: str):
+            self.id = identity
+
+        async def intercept(self, session, call_id, point, *, report=None, error=None, now=None):
+            return Continue()
+
+    first = Extension(id="retry-a", version="1", model_call=(_OnError("retry-a"),))
     second = Extension(
         id="retry-b",
         version="1",
-        model_call=CallContributions(retry_policies=(lambda s, c, e, n: None,)),
-        tool_call=CallContributions(retry_policies=(lambda s, c, e, n: None,)),
+        model_call=(_OnError("retry-b"),),
+        tool_call=(_OnError("retry-b"),),
     )
     composed = runtime(first, second).composition
-    assert len(composed.retry_policies["model_call"]) == 2
-    assert len(composed.retry_policies["tool_call"]) == 1
-    assert composed.binding.extensions[0].points == ("model_call:retry:0",)
-    assert composed.binding.extensions[1].points == ("model_call:retry:0", "tool_call:retry:0")
-    assert runtime(first).composition.binding.matches(composed.binding)
+    assert [item.id for item in composed.interceptors["model_call"]] == ["retry-a", "retry-b"]
+    assert [item.id for item in composed.interceptors["tool_call"]] == ["retry-b"]
+    assert composed.binding.extensions[0].points == ("model_call:intercept",)
+    assert composed.binding.extensions[1].points == ("model_call:intercept", "tool_call:intercept")
 
 
 @pytest.mark.contract

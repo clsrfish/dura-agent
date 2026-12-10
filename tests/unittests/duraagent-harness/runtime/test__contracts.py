@@ -81,23 +81,22 @@ def test_noncanonical_model_selectors_are_rejected_without_discovery(selector):
 
 @pytest.mark.contract
 @pytest.mark.requirement("RUN-013", "EXT-008", "EXT-009")
-@pytest.mark.mechanism("RetryDecision")
+@pytest.mark.mechanism("Retry")
 @pytest.mark.diagram("harness/execution/call-execution.activity:retry")
 def test_retry_decision_and_continue_validate_override_values():
-    """Given RetryDecision or Continue overrides, reject malformed timestamps or payloads."""
+    """Given Retry or Continue overrides, reject malformed timestamps or payloads."""
     from datetime import UTC, datetime
 
     from duraagent.harness.domain import ModelSettings
-    from duraagent.harness.runtime import Continue, RetryDecision
+    from duraagent.harness.runtime import Continue, Retry
 
     aware = datetime(2026, 1, 1, tzinfo=UTC)
-    assert RetryDecision(retryable=True, retry_at=aware, reason="HTTP 429").retry_at == aware
+    assert Retry(retry_at=aware, reason="HTTP 429").retry_at == aware
+    assert Retry().retry_at is None
     with pytest.raises(ValueError):
-        RetryDecision(retryable=False, retry_at=aware)
+        Retry(retry_at=aware.replace(tzinfo=None))
     with pytest.raises(ValueError):
-        RetryDecision(retryable=True, retry_at=aware.replace(tzinfo=None))
-    with pytest.raises(ValueError):
-        RetryDecision(retryable=True, reason="  ")
+        Retry(reason="  ")
     with pytest.raises(ValueError):
         Continue(arguments={"bad": float("nan")})
     override = Continue(model=ModelSettings(name="work/vendor/model"), arguments={"a": 1})

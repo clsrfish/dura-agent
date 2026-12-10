@@ -29,7 +29,6 @@ async def test_extension_actions_advertised_and_invoked_over_http(tmp_path):
                 handler=ping,
             ),
         ),
-        bind_to_session=False,
     )
     runtime = await create_service_runtime(tmp_path / "store", extensions=(ext,))
     app = create_app(runtime)
@@ -142,5 +141,4 @@ def test_extension_rejects_duplicate_action_names():
                 ExtensionAction(name="ping", handler=noop),
                 ExtensionAction(name="ping", handler=noop),
             ),
-            bind_to_session=False,
         )

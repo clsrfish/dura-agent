@@ -19,7 +19,6 @@ from duraagent.harness.domain import (
 from duraagent.harness.extensions.api import (
     BoundProvider,
     BoundTool,
-    CallContributions,
     Extension,
     ExtensionRegistry,
     ExtensionSpec,
@@ -268,17 +267,26 @@ class CombinedProvider:
 
 def register_combined_provider(registry: ExtensionRegistry):
     def factory(config):
-        def observe_tool(context):
-            record_invocation(
-                config.invocations,
-                kind="tool",
-                session_id=context.request.session_id,
-                call_id=context.request.call_id,
-                request_id=context.request.event_id,
-                tool=context.definition.name,
-                arguments=context.request.arguments,
-            )
-            return lambda result: None
+        class _ObserveTool:
+            id = "observe-tool"
+            version = "1"
+            phases = ("around",)
+
+            @property
+            def binding(self):
+                return {}
+
+            async def around(self, context, call_next):
+                record_invocation(
+                    config.invocations,
+                    kind="tool",
+                    session_id=context.request.session_id,
+                    call_id=context.request.call_id,
+                    request_id=context.request.event_id,
+                    tool=context.definition.name,
+                    arguments=context.request.arguments,
+                )
+                return await call_next()
 
         return Extension(
             id="combined-provider",
@@ -291,7 +299,7 @@ def register_combined_provider(registry: ExtensionRegistry):
                 )
                 for instance in config.instances
             ),
-            tool_call=CallContributions(invocation=(observe_tool,)),
+            tool_call=(_ObserveTool(),),
         )
 
     registry.register("combined-provider", "1", CombinedConfig, factory)

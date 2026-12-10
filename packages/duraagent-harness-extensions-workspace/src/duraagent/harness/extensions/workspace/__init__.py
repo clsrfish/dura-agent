@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import asdict
 
 from duraagent.harness.extensions.api import (
-    CallContributions,
     Extension,
     ExtensionRegistry,
     ExtensionSpec,
@@ -76,12 +75,8 @@ def workspace(config: WorkspaceConfig) -> Extension:
         version="1",
         config=asdict(config),
         tools=build_workspace_tools(config),
-        tool_call=CallContributions(
-            interceptors=(
-                OutputTruncationInterceptor(
-                    config.max_output_chars, tool_names=WORKSPACE_TOOL_NAMES
-                ),
-            )
+        tool_call=(
+            OutputTruncationInterceptor(config.max_output_chars, tool_names=WORKSPACE_TOOL_NAMES),
         ),
     )
 

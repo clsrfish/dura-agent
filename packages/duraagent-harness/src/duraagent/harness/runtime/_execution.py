@@ -7,6 +7,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from typing import Any, cast
 
 from duraagent.harness.domain import (
     CallAttemptFailedEvent,
@@ -32,7 +33,7 @@ from duraagent.harness.domain.value_objects import ModelSettings, ToolResultSpec
 from duraagent.harness.extensions.api._composition import Composition
 from duraagent.harness.extensions.api._contracts import (
     BoundTool,
-    InvocationObserver,
+    Interceptor,
     ToolContext,
     ToolRuntimeHandle,
     Wrapper,
@@ -46,14 +47,13 @@ from ._contracts import (
     EphemeralUpdate,
     ExecutionPoint,
     InvocationContext,
-    InvocationResult,
     ModelInvocation,
     ModelResponse,
     ObservationContext,
     ReceiptPendingError,
     Reject,
     Report,
-    RetryDecision,
+    Retry,
     RunLeaseLostError,
     SessionVersionConflictError,
     StagedResult,
@@ -133,46 +133,22 @@ async def _observe_event(
             logger.exception("Post-commit observer failed")
 
 
-async def _observe_invocation[T: Report](
+async def _run_around[T: Report](
     context: InvocationContext,
-    observers: list[InvocationObserver],
+    interceptors: list[Interceptor],
     terminal: Callable[[], Awaitable[T]],
 ) -> T:
-    completions: list[Callable[[InvocationResult], None]] = []
-    outcome = InvocationResult()
-    try:
-        for observer in observers:
-            try:
-                completion = observer(deepcopy(context))
-                if not callable(completion):
-                    raise TypeError("Invocation observer must return a completion callback")
-                completions.append(completion)
-            except Exception as error:
-                logger.warning(
-                    "Invocation observer initialization failed (%s)", type(error).__name__
-                )
-        report = await terminal()
-        outcome = InvocationResult(report=report)
-        return report
-    except BaseException as error:
-        outcome = InvocationResult(
-            report=error.report if isinstance(error, _IncompleteModelResponse) else None,
-            error_type=f"{type(error).__module__}.{type(error).__qualname__}",
-            cancelled=isinstance(error, asyncio.CancelledError),
-        )
-        raise
-    finally:
-        cancellation: asyncio.CancelledError | None = None
-        for completion in reversed(completions):
-            try:
-                completion(deepcopy(outcome))
-            except asyncio.CancelledError as error:
-                if cancellation is None:
-                    cancellation = error
-            except Exception as error:
-                logger.warning("Invocation observer completion failed (%s)", type(error).__name__)
-        if cancellation is not None and not outcome.cancelled:
-            raise cancellation
+    around_list = [item for item in interceptors if "around" in item.phases]
+    if not around_list:
+        return await terminal()
+
+    async def step(index: int) -> T:
+        if index == len(around_list):
+            return await terminal()
+        around_fn = cast(Any, around_list[index]).around
+        return await around_fn(deepcopy(context), lambda: step(index + 1))
+
+    return await step(0)
 
 
 class SessionExecution:
@@ -676,12 +652,33 @@ class SessionExecution:
         invoked = False
         boundary_error: Exception | None = None
 
+        origin = request.origin
+        source = session_snapshot.calls.get(origin.call_id) if origin is not None else None
+        model_tool_call_id = (
+            origin.key
+            if origin is not None
+            and (origin.status, origin.point) == ("completed", "result")
+            and isinstance(source, ModelCall)
+            else None
+        )
+        tool_invocation = ToolInvocation(
+            request=request,
+            definition=tool.definition,
+            model_tool_call_id=model_tool_call_id,
+        )
+
         async def consume() -> ToolResponse:
             nonlocal produced, invoked, boundary_error
             if boundary_error is not None:
                 raise boundary_error
             if invoked:
                 raise ValueError("A tool continuation cannot perform its effect twice")
+            existing = await self.store.read_response(
+                session_id=session_snapshot.session_id, call_id=request.call_id
+            )
+            if isinstance(existing, ToolResponse):
+                produced = deepcopy(existing)
+                return existing
             try:
                 async with self._commit_lock:
                     fresh = await self._restore()
@@ -710,93 +707,70 @@ class SessionExecution:
             if tool.handler is None:
                 raise TypeError("Local consumption requires a handler")
 
-            async def perform() -> ToolResponse:
-                assert tool.handler is not None
-                effective_arguments = (
-                    start.arguments if start.arguments is not None else request.arguments
-                )
-                typed_arguments = self._arguments(tool, effective_arguments)
-                cancel_event = asyncio.Event()
-                tool_context = ToolContext(
-                    session_id=session_snapshot.session_id,
-                    call_id=request.call_id,
-                    session_metadata=session_snapshot.metadata,
-                    session_config=session_snapshot.config,
-                    cancelled=cancel_event,
-                    runtime=self._tool_runtime,
-                    _emit=self._ephemeral_emit,
-                )
-                handler_task = asyncio.create_task(tool.handler(typed_arguments, tool_context))
-                try:
-                    value = await asyncio.shield(handler_task)
-                except asyncio.CancelledError:
-                    cancel_event.set()
-                    if handler_task.done():
-                        if handler_task.cancelled():
-                            handler_task.result()
-                        else:
-                            error = handler_task.exception()
-                            if error is not None:
-                                logger.error(
-                                    "Tool handler failed on cancellation boundary",
-                                    exc_info=error,
-                                )
-                        raise
-                    handler_task.cancel()
-                    try:
-                        await asyncio.wait_for(handler_task, timeout=2.0)
-                    except asyncio.CancelledError, TimeoutError:
-                        pass
-                    except Exception:
-                        logger.exception("Tool handler cleanup failed after cancellation")
-                    raise
-                matches_schema(value, result_spec.result_schema)
-                return ToolResponse(
-                    session_id=session_snapshot.session_id,
-                    call_id=request.call_id,
-                    result=value,
-                )
-
-            origin = request.origin
-            source = session_snapshot.calls.get(origin.call_id) if origin is not None else None
-            model_tool_call_id = (
-                origin.key
-                if origin is not None
-                and (origin.status, origin.point) == ("completed", "result")
-                and isinstance(source, ModelCall)
-                else None
+            assert tool.handler is not None
+            effective_arguments = (
+                start.arguments if start.arguments is not None else request.arguments
             )
-            response = await _observe_invocation(
-                ToolInvocation(
-                    request=request,
-                    definition=tool.definition,
-                    model_tool_call_id=model_tool_call_id,
-                ),
-                self.composition.observers["tool_call"],
-                perform,
+            typed_arguments = self._arguments(tool, effective_arguments)
+            cancel_event = asyncio.Event()
+            tool_context = ToolContext(
+                session_id=session_snapshot.session_id,
+                call_id=request.call_id,
+                session_metadata=session_snapshot.metadata,
+                session_config=session_snapshot.config,
+                cancelled=cancel_event,
+                runtime=self._tool_runtime,
+                _emit=self._ephemeral_emit,
+            )
+            handler_task = asyncio.create_task(tool.handler(typed_arguments, tool_context))
+            try:
+                value = await asyncio.shield(handler_task)
+            except asyncio.CancelledError:
+                cancel_event.set()
+                if handler_task.done():
+                    if handler_task.cancelled():
+                        handler_task.result()
+                    else:
+                        error = handler_task.exception()
+                        if error is not None:
+                            logger.error(
+                                "Tool handler failed on cancellation boundary",
+                                exc_info=error,
+                            )
+                    raise
+                handler_task.cancel()
+                try:
+                    await asyncio.wait_for(handler_task, timeout=2.0)
+                except asyncio.CancelledError, TimeoutError:
+                    pass
+                except Exception:
+                    logger.exception("Tool handler cleanup failed after cancellation")
+                raise
+            matches_schema(value, result_spec.result_schema)
+            response = ToolResponse(
+                session_id=session_snapshot.session_id,
+                call_id=request.call_id,
+                result=value,
             )
             produced = deepcopy(response)
             return response
 
         try:
-            outcome = await self._invoke_call(session_snapshot, call_snapshot, consume)
+            outcome = await _run_around(
+                tool_invocation,
+                self.composition.interceptors["tool_call"],
+                consume,
+            )
             if boundary_error is not None:
                 raise boundary_error
-            if isinstance(outcome, Await):
-                if invoked:
-                    raise ValueError("A consumer cannot suspend after invoking its effect")
-                session_snapshot.accept(
-                    *self._derived_additions(session_snapshot, call_snapshot, outcome)
-                )
-            else:
-                if not isinstance(outcome, ToolResponse):
-                    raise TypeError("Tool consumers must return a ToolResponse or derived requests")
-                outcome = revalidated(outcome)
-                self._check_report_owner(outcome, call_snapshot)
-                if outcome.outcome == "unknown":
-                    raise ValueError("Execution report is not definitive")
-                if outcome.outcome == "succeeded":
-                    matches_schema(outcome.result, result_spec.result_schema)
+            if not isinstance(outcome, ToolResponse):
+                raise TypeError("Tool execution must return a ToolResponse")
+            outcome = revalidated(outcome)
+            self._check_report_owner(outcome, call_snapshot)
+            if outcome.outcome == "unknown":
+                raise ValueError("Execution report is not definitive")
+            if outcome.outcome == "succeeded":
+                matches_schema(outcome.result, result_spec.result_schema)
         except Exception as error:
             if boundary_error is not None:
                 if isinstance(boundary_error, ReceiptPendingError):
@@ -817,7 +791,7 @@ class SessionExecution:
                     )
                 else:
                     try:
-                        retry_decision = self._classify_retry(fresh, fresh_call, error)
+                        error_decision = await self._on_error(fresh, fresh_call, error)
                     except Exception as policy_error:
                         if await self._fail_or_retain(
                             fresh,
@@ -830,12 +804,12 @@ class SessionExecution:
                         ):
                             deferred_idle[0] = True
                         raise policy_error from error
-                    if retry_decision.retryable:
+                    if isinstance(error_decision, Retry):
                         await self._attempt_failed(
                             fresh_call,
                             owner,
                             error,
-                            decision=retry_decision,
+                            decision=error_decision,
                             mark_idle=False,
                         )
                         deferred_idle[0] = True
@@ -845,7 +819,7 @@ class SessionExecution:
                             fresh_call,
                             owner,
                             error,
-                            reason=retry_decision.reason or str(error) or type(error).__name__,
+                            reason=error_decision.reason,
                             context="Consumer",
                             mark_idle=False,
                         ):
@@ -854,17 +828,14 @@ class SessionExecution:
         async with self._commit_lock:
             fresh = await self._restore()
             fresh_call = fresh.calls[call_id]
-            if isinstance(outcome, Await):
-                await self._accept_await(fresh, fresh_call, outcome, owner)
-            else:
-                await self.tool_executions.complete_tool_call(
-                    session_id=fresh.session_id,
-                    request=request,
-                    owner=owner,
-                    outcome=outcome.outcome,
-                    result=outcome.result,
-                )
-                await self._stage(fresh, fresh_call, outcome, owner)
+            await self.tool_executions.complete_tool_call(
+                session_id=fresh.session_id,
+                request=request,
+                owner=owner,
+                outcome=outcome.outcome,
+                result=outcome.result,
+            )
+            await self._stage(fresh, fresh_call, outcome, owner)
             await self.store.finish_operation(session_id=session_id, owner=owner, call_id=call_id)
         return True
 
@@ -947,8 +918,34 @@ class SessionExecution:
             invoked = False
             boundary_error: Exception | None = None
 
+            request = call.request
+            if not isinstance(request, ModelCallRequestEvent):
+                raise TypeError("Model execution requires a model request")
+            model_input = prepare_model_input(
+                request,
+                session,
+                tuple(tool.definition for tool in self.composition.tools.values()),
+                projectors=tuple(self.composition.model_input_projectors),
+            )
+            provider_id = ""
+            provider_type = ""
+            try:
+                selector_provider, _, _ = parse_model_selector(model_input.model.name)
+                binding = self.composition.providers.get(selector_provider)
+                if binding is not None:
+                    provider_id = binding.provider_id
+                    provider_type = binding.provider_type
+            except ValueError:
+                pass
+            model_invocation = ModelInvocation(
+                request=request,
+                model_input=model_input,
+                provider_id=provider_id,
+                provider_type=provider_type,
+            )
+
             async def invoke() -> ModelResponse:
-                nonlocal produced, invoked, boundary_error
+                nonlocal produced, rejected, invoked, boundary_error
                 if boundary_error is not None:
                     raise boundary_error
                 if invoked:
@@ -970,45 +967,18 @@ class SessionExecution:
                     boundary_error = error
                     raise
                 invoked = True
-                request = call.request
-                if not isinstance(request, ModelCallRequestEvent):
-                    raise TypeError("Model execution requires a model request")
-                model_input = prepare_model_input(
-                    request,
-                    session,
-                    tuple(tool.definition for tool in self.composition.tools.values()),
-                    projectors=tuple(self.composition.model_input_projectors),
-                )
                 provider = resolve_provider(self.composition.providers, model_input.model.name)
-                binding = self.composition.providers[
-                    parse_model_selector(model_input.model.name)[0]
-                ]
-
-                async def complete() -> ModelResponse:
-                    nonlocal rejected
-                    response = await provider.complete(
-                        model_input, session_id=session.session_id, call_id=request.call_id
-                    )
-                    if not isinstance(response, ModelResponse):
-                        raise TypeError("The terminal Provider must return a ModelResponse")
-                    response = revalidated(response)
-                    self._check_report_owner(response, call)
-                    if not response.definitive:
-                        error = _IncompleteModelResponse(response)
-                        rejected = error.report
-                        raise error
-                    return response
-
-                response = await _observe_invocation(
-                    ModelInvocation(
-                        request=request,
-                        model_input=model_input,
-                        provider_id=binding.provider_id,
-                        provider_type=binding.provider_type,
-                    ),
-                    self.composition.observers["model_call"],
-                    complete,
+                response = await provider.complete(
+                    model_input, session_id=session.session_id, call_id=request.call_id
                 )
+                if not isinstance(response, ModelResponse):
+                    raise TypeError("The terminal Provider must return a ModelResponse")
+                response = revalidated(response)
+                self._check_report_owner(response, call)
+                if not response.definitive:
+                    error = _IncompleteModelResponse(response)
+                    rejected = error.report
+                    raise error
                 produced = deepcopy(response)
                 return response
 
@@ -1016,23 +986,20 @@ class SessionExecution:
                 report = (
                     supplied
                     if supplied is not None
-                    else await self._invoke_call(session, call, invoke)
+                    else await _run_around(
+                        model_invocation,
+                        self.composition.interceptors["model_call"],
+                        invoke,
+                    )
                 )
                 if boundary_error is not None:
                     raise boundary_error
-                if isinstance(report, Await):
-                    if invoked:
-                        raise ValueError(
-                            "A model wrapper cannot suspend after invoking its provider"
-                        )
-                    session.accept(*self._derived_additions(session, call, report))
-                else:
-                    if not isinstance(report, ModelResponse):
-                        raise TypeError("Provider must return a ModelResponse")
-                    report = revalidated(report)
-                    self._check_report_owner(report, call)
-                    if not report.definitive:
-                        raise _IncompleteModelResponse(report)
+                if not isinstance(report, ModelResponse):
+                    raise TypeError("Provider must return a ModelResponse")
+                report = revalidated(report)
+                self._check_report_owner(report, call)
+                if not report.definitive:
+                    raise _IncompleteModelResponse(report)
             except Exception as error:
                 if boundary_error is not None:
                     raise
@@ -1042,7 +1009,7 @@ class SessionExecution:
                     await self._receive(session, produced, owner)
                 elif rejected is None:
                     try:
-                        retry_decision = self._classify_retry(session, call, error)
+                        error_decision = await self._on_error(session, call, error)
                     except Exception as policy_error:
                         await self._fail_or_retain(
                             session,
@@ -1053,15 +1020,15 @@ class SessionExecution:
                             context="Model",
                         )
                         raise policy_error from error
-                    if retry_decision.retryable:
-                        await self._attempt_failed(call, owner, error, decision=retry_decision)
+                    if isinstance(error_decision, Retry):
+                        await self._attempt_failed(call, owner, error, decision=error_decision)
                     else:
                         await self._fail_or_retain(
                             session,
                             call,
                             owner,
                             error,
-                            reason=retry_decision.reason or str(error) or type(error).__name__,
+                            reason=error_decision.reason,
                             model_report=rejected,
                             context="Model",
                         )
@@ -1076,10 +1043,7 @@ class SessionExecution:
                         context="Model",
                     )
                 raise
-            if isinstance(report, Await):
-                await self._accept_await(session, call, report, owner)
-            else:
-                await self._stage(session, call, report, owner)
+            await self._stage(session, call, report, owner)
             return True
         try:
             return await self._tool(session, call, owner, override_arguments=override_arguments)
@@ -1088,57 +1052,32 @@ class SessionExecution:
                 "Concurrent receipt superseded the tool progression snapshot"
             ) from error
 
-    async def _invoke_call(
-        self,
-        session: Session,
-        call: ModelCall | ToolCall,
-        terminal: Callable[[], Awaitable[object]],
-    ) -> object:
-        hook = f"{call.request.kind}_call"
-        wrappers = self.composition.wrappers[hook]
-
-        async def step(index: int) -> object:
-            if index == len(wrappers):
-                return await terminal()
-            name, wrapper = wrappers[index]
-            origin_id, version = self.composition.wrapper_origins[name]
-            point = ExecutionPoint(
-                origin_id=origin_id,
-                origin_version=version,
-                hook=hook,
-                phase="execution",
-                point=name,
-            )
-            forwarded = []
-
-            async def call_next() -> object:
-                result = await step(index + 1)
-                forwarded.append(result)
-                return result
-
-            baseline = session.history, deepcopy(point)
-            result = await wrapper(session, call.request.call_id, point, call_next)
-            if not json_equal((session.history, point), baseline):
-                raise ValueError("Wrapper changed fixed invocation input")
-            if isinstance(result, Await) and not any(result is value for value in forwarded):
-                self._derived_additions(session, call, result, point)
-            return result
-
-        return await step(0)
-
-    def _classify_retry(
+    async def _on_error(
         self, session: Session, call: ModelCall | ToolCall, error: Exception
-    ) -> RetryDecision:
+    ) -> Retry | Reject:
         hook = f"{call.request.kind}_call"
         now = self.store.now()
-        for policy in self.composition.retry_policies[hook]:
-            decision = policy(deepcopy(session), call.request.call_id, error, now)
-            if decision is None:
+        for interceptor in self.composition.interceptors[hook]:
+            if "on_error" not in interceptor.phases:
                 continue
-            if not isinstance(decision, RetryDecision):
-                raise TypeError("Retry policy must return a RetryDecision or None")
-            return revalidated(decision)
-        return RetryDecision(retryable=isinstance(error, ConnectionError | TimeoutError))
+            point = ExecutionPoint(
+                origin_id=interceptor.id,
+                origin_version=interceptor.version,
+                hook=hook,
+                phase="on_error",
+                point=f"on_error:{interceptor.id}",
+            )
+            decision = await cast(Any, interceptor).intercept(
+                deepcopy(session), call.request.call_id, point, error=error, now=now
+            )
+            if isinstance(decision, Continue):
+                continue
+            if isinstance(decision, Retry | Reject):
+                return revalidated(decision)
+            raise TypeError("on_error Interceptor must return Continue, Retry, or Reject")
+        if isinstance(error, ConnectionError | TimeoutError):
+            return Retry()
+        return Reject(reason=str(error) or type(error).__name__)
 
     async def _fail_or_retain(
         self,
@@ -1174,7 +1113,7 @@ class SessionExecution:
         owner: str,
         error: Exception,
         *,
-        decision: RetryDecision | None = None,
+        decision: Retry | None = None,
         mark_idle: bool = True,
     ) -> None:
         reason = (
@@ -1229,7 +1168,9 @@ class SessionExecution:
                     point=interceptor.id,
                 )
                 baseline = working.history, deepcopy(point)
-                decision = await interceptor.intercept(working, current.request.call_id, point)
+                decision = await cast(Any, interceptor).intercept(
+                    working, current.request.call_id, point
+                )
                 if not json_equal((working.history, point), baseline):
                     raise ValueError("Interceptor changed fixed execution input")
                 if not isinstance(decision, Continue | Reject | Await):
@@ -1469,12 +1410,33 @@ class SessionExecution:
         invoked = False
         boundary_error: Exception | None = None
 
+        origin = request.origin
+        source = session.calls.get(origin.call_id) if origin is not None else None
+        model_tool_call_id = (
+            origin.key
+            if origin is not None
+            and (origin.status, origin.point) == ("completed", "result")
+            and isinstance(source, ModelCall)
+            else None
+        )
+        tool_invocation = ToolInvocation(
+            request=request,
+            definition=tool.definition,
+            model_tool_call_id=model_tool_call_id,
+        )
+
         async def consume() -> ToolResponse:
             nonlocal produced, invoked, boundary_error
             if boundary_error is not None:
                 raise boundary_error
             if invoked:
                 raise ValueError("A tool continuation cannot perform its effect twice")
+            existing = await self.store.read_response(
+                session_id=session.session_id, call_id=request.call_id
+            )
+            if isinstance(existing, ToolResponse):
+                produced = deepcopy(existing)
+                return existing
             try:
                 await self.store.begin_operation(
                     session_id=session.session_id,
@@ -1496,91 +1458,70 @@ class SessionExecution:
             if tool.handler is None:
                 raise TypeError("Local consumption requires a handler")
 
-            async def perform() -> ToolResponse:
-                assert tool.handler is not None
-                effective_arguments = (
-                    start.arguments if start.arguments is not None else request.arguments
-                )
-                typed_arguments = self._arguments(tool, effective_arguments)
-                cancel_event = asyncio.Event()
-                tool_context = ToolContext(
-                    session_id=session.session_id,
-                    call_id=request.call_id,
-                    session_metadata=session.metadata,
-                    session_config=session.config,
-                    cancelled=cancel_event,
-                    runtime=self._tool_runtime,
-                    _emit=self._ephemeral_emit,
-                )
-                handler_task = asyncio.create_task(tool.handler(typed_arguments, tool_context))
-                try:
-                    value = await asyncio.shield(handler_task)
-                except asyncio.CancelledError:
-                    cancel_event.set()
-                    if handler_task.done():
-                        if handler_task.cancelled():
-                            handler_task.result()
-                        else:
-                            error = handler_task.exception()
-                            if error is not None:
-                                logger.error(
-                                    "Tool handler failed on cancellation boundary",
-                                    exc_info=error,
-                                )
-                        raise
-                    handler_task.cancel()
-                    try:
-                        await asyncio.wait_for(handler_task, timeout=2.0)
-                    except asyncio.CancelledError, TimeoutError:
-                        pass
-                    except Exception:
-                        logger.exception("Tool handler cleanup failed after cancellation")
-                    raise
-                matches_schema(value, result_spec.result_schema)
-                return ToolResponse(
-                    session_id=session.session_id,
-                    call_id=request.call_id,
-                    result=value,
-                )
-
-            origin = request.origin
-            source = session.calls.get(origin.call_id) if origin is not None else None
-            model_tool_call_id = (
-                origin.key
-                if origin is not None
-                and (origin.status, origin.point) == ("completed", "result")
-                and isinstance(source, ModelCall)
-                else None
+            assert tool.handler is not None
+            effective_arguments = (
+                start.arguments if start.arguments is not None else request.arguments
             )
-            response = await _observe_invocation(
-                ToolInvocation(
-                    request=request,
-                    definition=tool.definition,
-                    model_tool_call_id=model_tool_call_id,
-                ),
-                self.composition.observers["tool_call"],
-                perform,
+            typed_arguments = self._arguments(tool, effective_arguments)
+            cancel_event = asyncio.Event()
+            tool_context = ToolContext(
+                session_id=session.session_id,
+                call_id=request.call_id,
+                session_metadata=session.metadata,
+                session_config=session.config,
+                cancelled=cancel_event,
+                runtime=self._tool_runtime,
+                _emit=self._ephemeral_emit,
+            )
+            handler_task = asyncio.create_task(tool.handler(typed_arguments, tool_context))
+            try:
+                value = await asyncio.shield(handler_task)
+            except asyncio.CancelledError:
+                cancel_event.set()
+                if handler_task.done():
+                    if handler_task.cancelled():
+                        handler_task.result()
+                    else:
+                        error = handler_task.exception()
+                        if error is not None:
+                            logger.error(
+                                "Tool handler failed on cancellation boundary",
+                                exc_info=error,
+                            )
+                    raise
+                handler_task.cancel()
+                try:
+                    await asyncio.wait_for(handler_task, timeout=2.0)
+                except asyncio.CancelledError, TimeoutError:
+                    pass
+                except Exception:
+                    logger.exception("Tool handler cleanup failed after cancellation")
+                raise
+            matches_schema(value, result_spec.result_schema)
+            response = ToolResponse(
+                session_id=session.session_id,
+                call_id=request.call_id,
+                result=value,
             )
             produced = deepcopy(response)
             return response
 
         try:
-            outcome = await self._invoke_call(session, call, consume)
+            outcome = await _run_around(
+                tool_invocation,
+                self.composition.interceptors["tool_call"],
+                consume,
+            )
             if boundary_error is not None:
                 raise boundary_error
-            if isinstance(outcome, Await):
-                if invoked:
-                    raise ValueError("A consumer cannot suspend after invoking its effect")
-                session.accept(*self._derived_additions(session, call, outcome))
-            else:
-                if not isinstance(outcome, ToolResponse):
-                    raise TypeError("Tool consumers must return a ToolResponse or derived requests")
-                outcome = revalidated(outcome)
-                self._check_report_owner(outcome, call)
-                if outcome.outcome == "unknown":
-                    raise ValueError("Execution report is not definitive")
-                if outcome.outcome == "succeeded":
-                    matches_schema(outcome.result, result_spec.result_schema)
+            if not isinstance(outcome, ToolResponse):
+                raise TypeError("Tool execution must return a ToolResponse")
+            outcome = revalidated(outcome)
+            self._check_report_owner(outcome, call)
+            if outcome.outcome == "unknown":
+                raise ValueError("Execution report is not definitive")
+            if outcome.outcome == "succeeded":
+                matches_schema(outcome.result, result_spec.result_schema)
         except Exception as error:
             if boundary_error is not None:
                 raise
@@ -1594,7 +1535,7 @@ class SessionExecution:
                 )
             else:
                 try:
-                    retry_decision = self._classify_retry(session, call, error)
+                    error_decision = await self._on_error(session, call, error)
                 except Exception as policy_error:
                     await self._fail_or_retain(
                         session,
@@ -1605,29 +1546,26 @@ class SessionExecution:
                         context="Consumer",
                     )
                     raise policy_error from error
-                if retry_decision.retryable:
-                    await self._attempt_failed(call, owner, error, decision=retry_decision)
+                if isinstance(error_decision, Retry):
+                    await self._attempt_failed(call, owner, error, decision=error_decision)
                 else:
                     await self._fail_or_retain(
                         session,
                         call,
                         owner,
                         error,
-                        reason=retry_decision.reason or str(error) or type(error).__name__,
+                        reason=error_decision.reason,
                         context="Consumer",
                     )
             raise
-        if isinstance(outcome, Await):
-            await self._accept_await(session, call, outcome, owner)
-        else:
-            await self.tool_executions.complete_tool_call(
-                session_id=session.session_id,
-                request=request,
-                owner=owner,
-                outcome=outcome.outcome,
-                result=outcome.result,
-            )
-            await self._stage(session, call, outcome, owner)
+        await self.tool_executions.complete_tool_call(
+            session_id=session.session_id,
+            request=request,
+            owner=owner,
+            outcome=outcome.outcome,
+            result=outcome.result,
+        )
+        await self._stage(session, call, outcome, owner)
         return True
 
     @staticmethod
@@ -1698,7 +1636,7 @@ class SessionExecution:
             )
             supplied = deepcopy(current_report)
             baseline = working.history, deepcopy(point), deepcopy(supplied)
-            decision = await interceptor.intercept(
+            decision = await cast(Any, interceptor).intercept(
                 working, call.request.call_id, point, report=supplied
             )
             if not json_equal((working.history, point, supplied), baseline):

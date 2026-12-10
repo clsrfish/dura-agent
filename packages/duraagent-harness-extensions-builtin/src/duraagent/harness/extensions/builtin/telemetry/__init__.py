@@ -9,23 +9,24 @@ from opentelemetry import context as otel_context
 from opentelemetry._logs import SeverityNumber
 from opentelemetry.trace import Span, SpanKind, StatusCode, set_span_in_context
 
+from duraagent.harness.domain._validation import Json
 from duraagent.harness.domain.repositories import HistoryEntry
 from duraagent.harness.extensions.api import (
-    CallContributions,
     Extension,
     ExtensionRegistry,
     ExtensionSpec,
 )
 from duraagent.harness.runtime import (
     InvocationContext,
-    InvocationResult,
     ModelInvocation,
     RunContext,
     current_observation_context,
 )
+from duraagent.harness.runtime._contracts import Report
 
 from . import _mapping
 from ._config import TelemetryConfig
+from ._mapping import InvocationResult
 from ._sdk import Scope, diagnose
 
 __all__ = ["TelemetryConfig", "register", "telemetry"]
@@ -150,43 +151,77 @@ def telemetry(config: TelemetryConfig | None = None) -> Extension:
                     if scope is not None:
                         await scope.close()
 
-    def observe(context: InvocationContext) -> Callable[[InvocationResult], None]:
-        scope = _active.get()
-        if not enabled or scope is None or not _owns(scope, context.request.session_id):
-            return lambda result: None
-        name, kind, attributes = _mapping.invocation(context)
-        if scope.run_id is not None:
-            attributes["duraagent.run.id"] = scope.run_id
-        span_attributes = attributes.copy()
-        if span_content:
-            span_attributes.update(_mapping.content(context))
-        span, token = _start(scope, name, kind, span_attributes)
+    class _TelemetryAroundInterceptor:
+        id = "builtin.telemetry"
+        version = "1"
+        phases = ("around",)
 
-        def finish(result: InvocationResult) -> None:
+        @property
+        def binding(self) -> dict[str, Json]:
+            return {}
+
+        async def around(
+            self,
+            context: InvocationContext,
+            call_next: Callable[[], Awaitable[Report]],
+        ) -> Report:
+            scope = _active.get()
+            if not enabled or scope is None or not _owns(scope, context.request.session_id):
+                return await call_next()
+            span, token = None, None
+            attributes: _mapping.Attributes = {}
             try:
-                details = _mapping.result_attributes(result)
-                if isinstance(context, ModelInvocation) and result.error_type is not None:
-                    details.setdefault("gen_ai.response.finish_reasons", ["error"])
-                if span is not None:
-                    span.set_attributes(details)
-                    if span_content:
-                        span.set_attributes(_mapping.content(context, result))
-                    if "error.type" in details and not result.cancelled:
-                        span.set_status(StatusCode.ERROR)
-                log_attributes = {**attributes, **details}
-                if event_content:
-                    log_attributes.update(_mapping.content(context, result))
-                scope.emit(
-                    "gen_ai.client.inference.operation.details"
-                    if isinstance(context, ModelInvocation)
-                    else "duraagent.tool.invocation.details",
-                    log_attributes,
-                    severity=SeverityNumber.DEBUG,
+                name, kind, attributes = _mapping.invocation(context)
+                if scope.run_id is not None:
+                    attributes["duraagent.run.id"] = scope.run_id
+                span_attributes = attributes.copy()
+                if span_content:
+                    span_attributes.update(_mapping.content(context))
+                span, token = _start(scope, name, kind, span_attributes)
+            except Exception as obs_error:
+                diagnose("invocation span initialization", obs_error)
+            result = InvocationResult()
+            try:
+                report = await call_next()
+                result = InvocationResult(report=report)
+                return report
+            except BaseException as error:
+                result = InvocationResult(
+                    report=getattr(error, "report", None),
+                    error_type=f"{type(error).__module__}.{type(error).__qualname__}",
+                    cancelled=isinstance(error, asyncio.CancelledError),
                 )
+                raise
             finally:
-                _end(span, token)
+                try:
+                    details = _mapping.result_attributes(result)
+                    if isinstance(context, ModelInvocation) and result.error_type is not None:
+                        details.setdefault("gen_ai.response.finish_reasons", ["error"])
+                    if span is not None:
+                        span.set_attributes(details)
+                        if span_content:
+                            span.set_attributes(_mapping.content(context, result))
+                        if "error.type" in details and not result.cancelled:
+                            span.set_status(StatusCode.ERROR)
+                    log_attributes = {**attributes, **details}
+                    if event_content:
+                        log_attributes.update(_mapping.content(context, result))
+                    scope.emit(
+                        "gen_ai.client.inference.operation.details"
+                        if isinstance(context, ModelInvocation)
+                        else "duraagent.tool.invocation.details",
+                        log_attributes,
+                        severity=SeverityNumber.DEBUG,
+                    )
+                except Exception as obs_error:
+                    diagnose("invocation observation", obs_error)
+                finally:
+                    try:
+                        _end(span, token)
+                    except Exception as obs_error:
+                        diagnose("invocation span shutdown", obs_error)
 
-        return finish
+    around_interceptor = _TelemetryAroundInterceptor()
 
     async def event_commit(
         entry: HistoryEntry, call_next: Callable[[HistoryEntry], Awaitable[object]]
@@ -219,10 +254,9 @@ def telemetry(config: TelemetryConfig | None = None) -> Extension:
         id="builtin.telemetry",
         version="1",
         config=asdict(settings),
-        bind_to_session=False,
         run=(run,),
-        model_call=CallContributions(invocation=(observe,)),
-        tool_call=CallContributions(invocation=(observe,)),
+        model_call=(around_interceptor,),
+        tool_call=(around_interceptor,),
         event_commit=(event_commit,),
     )
 

@@ -24,7 +24,7 @@ else (no)
 ' @contract-end
 ' @contract before EXT-008 MOD-002
   if (""call.status"" = before?) then (yes)
-    :Bind ""ExecutionPoint.phase"" = before;\ndecision := ""Interceptor.intercept(session, call_id, point)"";\nparticipants query ""call.received(point)"";
+    :Bind ""ExecutionPoint.phase"" = before;\ndecision := Interceptor intercept(session, call_id, point);\nparticipants query ""call.received(point);
 ' @contract-end
 ' @contract reject EXT-008 DEP-006
     if (decision = reject?) then (yes)
@@ -99,8 +99,8 @@ else (no)
   endif
 ' @contract-end
 ' @contract retry EVT-004 EVT-005 RUN-013
-  if (Classified recoverable invocation failure via RetryPolicy or default fallback?) then (yes)
-    :Commit CallAttemptFailedEvent without a Final result;\natomically include CallRetryScheduledEvent when RetryDecision supplies retry_at;\nexpose the failure and preserve the original request/start;
+  if (Classified recoverable invocation failure via on_error Interceptor or default fallback?) then (yes)
+    :Commit CallAttemptFailedEvent without a Final result;\natomically include CallRetryScheduledEvent when Retry supplies retry_at;\nexpose the failure and preserve the original request/start;
     :Wait for due time and recheck reports, budget and authority before retry;
     stop
   endif
@@ -120,7 +120,7 @@ else (no)
 endif
 ' @contract-end
 ' @contract after EXT-009 RUN-002 RUN-004 DEP-003
-:Enter ""SessionExecution._finalize(session, call, staged)"";\n""Interceptor.intercept(session, call_id, point, report)"" receives\n""StagedResult.response"" (or prior transformed report); ""ExecutionPoint.phase"" = after;\nCall result is still absent;
+:Enter ""SessionExecution._finalize(session, call, staged)"";\nInterceptor intercept(session, call_id, point, report) receives\n""StagedResult.response"" (or prior transformed report); ""ExecutionPoint.phase"" = after;\nCall result is still absent;
 if (After interceptor returns derived requests?) then (yes)
   :""SessionExecution._commit(session, derived_requests_and_contributions)"";\nretain ""StagedResult.response"" without finalizing; re-enter finalization when derived Calls complete;
   stop

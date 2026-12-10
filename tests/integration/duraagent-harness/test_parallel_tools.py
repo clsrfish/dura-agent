@@ -14,7 +14,7 @@ from duraagent.harness.domain import (
     ToolResultEvent,
     TurnLimitReachedEvent,
 )
-from duraagent.harness.extensions.api import BoundTool, CallContributions, Extension, ToolDefinition
+from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
 from duraagent.harness.runtime import Await, Continue, ModelResponse
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 
@@ -52,7 +52,7 @@ def _parallel_tools_extension(handlers: dict[str, object], *, interceptors=()) -
         id="parallel-tools",
         version="1",
         tools=tools,
-        tool_call=CallContributions(interceptors=interceptors),
+        tool_call=interceptors,
     )
 
 
@@ -467,12 +467,20 @@ async def test_parallel_tool_batch_error_priority_beats_version_conflict(make_ru
     sibling_failed = asyncio.Event()
     proceed_wrapper = asyncio.Event()
 
-    async def delaying_wrapper(session, call_id, point, call_next):
-        call = session.calls[call_id]
-        if call.request.arguments == {"key": "first"}:
-            wrapper_entered.set()
-            await asyncio.wait_for(proceed_wrapper.wait(), timeout=2.0)
-        return await call_next()
+    class _DelayingAround:
+        id = "delaying"
+        version = "1"
+        phases = ("around",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def around(self, context, call_next):
+            if context.request.arguments == {"key": "first"}:
+                wrapper_entered.set()
+                await asyncio.wait_for(proceed_wrapper.wait(), timeout=2.0)
+            return await call_next()
 
     async def work(arguments: KeyArguments, context) -> str:
         if arguments.key == "second":
@@ -495,7 +503,7 @@ async def test_parallel_tool_batch_error_priority_beats_version_conflict(make_ru
                 handler=work,
             ),
         ),
-        tool_call=CallContributions(wrappers=(delaying_wrapper,)),
+        tool_call=(_DelayingAround(),),
     )
     provider = MockModelProvider(
         responses=[

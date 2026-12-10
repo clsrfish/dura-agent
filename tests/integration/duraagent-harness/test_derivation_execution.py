@@ -19,7 +19,6 @@ from duraagent.harness.domain import (
 )
 from duraagent.harness.extensions.api import (
     BoundTool,
-    CallContributions,
     Extension,
     ToolDefinition,
 )
@@ -94,7 +93,7 @@ async def test_before_reentry_keeps_results_local_and_preserves_partial_registra
     extension = Extension(
         id="checks",
         version="1",
-        model_call=CallContributions(interceptors=(Check("alpha"), Check("beta"))),
+        model_call=(Check("alpha"), Check("beta")),
     )
     initial = MockModelProvider([])
     runtime, _ = await make_runtime(
@@ -175,9 +174,7 @@ async def test_derived_request_commit_survives_lost_ack_without_a_companion_wait
                 )
             )
 
-    extension = Extension(
-        id="check", version="1", model_call=CallContributions(interceptors=(Check(),))
-    )
+    extension = Extension(id="check", version="1", model_call=(Check(),))
     runtime, _ = await make_runtime(
         MockModelProvider([]), extensions=(extension,), store=Interrupt(make_store())
     )
@@ -212,9 +209,8 @@ async def test_derived_request_commit_survives_lost_ack_without_a_companion_wait
     "harness/execution/execution-recovery.activity:staged-result",
     "harness/execution/call-execution.activity:consumer-wait",
 )
-@pytest.mark.parametrize("point", ["before", "execution"])
 async def test_local_model_tool_results_resume_the_same_point_after_staging_interruption(
-    make_runtime, make_store, store_proxy, point
+    make_runtime, make_store, store_proxy
 ):
     """Given local Model/Tool work, when staging is interrupted, then resume only its recipient."""
     effects = []
@@ -257,14 +253,7 @@ async def test_local_model_tool_results_resume_the_same_point_after_staging_inte
             if session.call(call_id).request.origin is not None:
                 return Continue()
             before_visits.append(call_id)
-            return check(session, call_id, execution_point) if point == "before" else Continue()
-
-    async def invoke(session, call_id, execution_point, call_next):
-        if session.call(call_id).request.origin is None and point == "execution":
-            decision = check(session, call_id, execution_point)
-            if isinstance(decision, Await):
-                return decision
-        return await call_next()
+            return check(session, call_id, execution_point)
 
     extension = Extension(
         id="checks",
@@ -276,7 +265,7 @@ async def test_local_model_tool_results_resume_the_same_point_after_staging_inte
                 handler=lookup,
             ),
         ),
-        model_call=CallContributions(interceptors=(Check(),), wrappers=(invoke,)),
+        model_call=(Check(),),
     )
 
     class Interrupt(store_proxy):
@@ -304,14 +293,10 @@ async def test_local_model_tool_results_resume_the_same_point_after_staging_inte
         await runtime.run(session_id="session")
     suspended = await runtime.restore(session_id="session")
     source, model, tool = suspended.calls.values()
-    assert source.waiting and source.status == ("before" if point == "before" else "executing")
+    assert source.waiting and source.status == "before"
     assert isinstance(model.request, ModelCallRequestEvent) and model.finished
     assert isinstance(tool.request, ToolCallRequestEvent) and tool.result is None
-    recipient = (
-        source.request.call_id,
-        source.status,
-        "check" if point == "before" else "checks:model_call:wrap:0",
-    )
+    recipient = (source.request.call_id, source.status, "check")
     assert model.recipient == tool.recipient == recipient
     assert effects == ["lookup"] and received == []
     assert len(provider.requests) == 1 and provider.requests[0].prompt == "Inspect"
@@ -327,7 +312,7 @@ async def test_local_model_tool_results_resume_the_same_point_after_staging_inte
     assert finished.history[: len(suspended.history)] == suspended.history
     assert effects == ["lookup"]
     assert received == [(model.request.call_id, tool.request.call_id)]
-    assert len(before_visits) == (2 if point == "before" else 1)
+    assert len(before_visits) == 2
     for call in (source, model, tool):
         starts = [
             event

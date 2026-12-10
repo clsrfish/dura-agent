@@ -14,7 +14,6 @@ from duraagent.harness.domain import (
 )
 from duraagent.harness.extensions.api import (
     BoundTool,
-    CallContributions,
     Extension,
     ExtensionRegistry,
     ExtensionSpec,
@@ -47,7 +46,7 @@ class InterceptorStub:
 
 
 def policy_extension(policy):
-    return Extension(id="policy", version="1", model_call=CallContributions(interceptors=(policy,)))
+    return Extension(id="policy", version="1", model_call=(policy,))
 
 
 def response(content="done"):
@@ -518,8 +517,8 @@ async def test_before_interceptor_overrides_model_and_tool_arguments_durably(mak
         id="overrides",
         version="1",
         tools=(tool,),
-        model_call=CallContributions(interceptors=(first_model, second_model)),
-        tool_call=CallContributions(interceptors=(tool_override,)),
+        model_call=(first_model, second_model),
+        tool_call=(tool_override,),
     )
     runtime, _ = await make_runtime(provider, extensions=(ext,))
     await runtime.submit_message(session_id="session", content="Work")
@@ -607,8 +606,8 @@ async def test_after_interceptor_transforms_model_and_tool_reports_durably(make_
         id="transforms",
         version="1",
         tools=(tool,),
-        model_call=CallContributions(interceptors=(trim_model,)),
-        tool_call=CallContributions(interceptors=(redact_tool,)),
+        model_call=(trim_model,),
+        tool_call=(redact_tool,),
     )
     runtime, _ = await make_runtime(provider, extensions=(ext,))
     await runtime.submit_message(session_id="session", content="Work")
@@ -652,7 +651,7 @@ async def test_after_interceptor_transforms_model_and_tool_reports_durably(make_
                 id="bad",
                 version="1",
                 tools=(tool,),
-                tool_call=CallContributions(interceptors=(bad_time,)),
+                tool_call=(bad_time,),
             ),
         ),
     )
@@ -732,9 +731,7 @@ async def test_after_interceptor_can_await_derived_verification_call(make_runtim
         id="verifier",
         version="1",
         tools=(tool,),
-        tool_call=CallContributions(
-            interceptors=(InterceptorStub(verify_after, phases=("after",)),)
-        ),
+        tool_call=(InterceptorStub(verify_after, phases=("after",)),),
     )
     runtime, _ = await make_runtime(provider, extensions=(ext,))
     await runtime.submit_message(session_id="session", content="Work")
@@ -749,7 +746,7 @@ async def test_after_interceptor_can_await_derived_verification_call(make_runtim
 
 
 @pytest.mark.requirement("RUN-013", "EXT-002", "EVT-004", "EVT-005")
-@pytest.mark.mechanism("RetryPolicy", "RetryDecision")
+@pytest.mark.mechanism("Interceptor", "Retry")
 @pytest.mark.diagram(
     "harness/execution/call-execution.activity:retry",
     "harness/extensions/contracts.class:retry",
@@ -757,36 +754,44 @@ async def test_after_interceptor_can_await_derived_verification_call(make_runtim
 async def test_retry_policy_classifies_custom_transient_errors_and_schedules_backoff(
     make_runtime, storage_clock
 ):
-    """Given a RetryPolicy, classify HTTP 429 with backoff and fail definitively after cap."""
+    """Given an on_error interceptor, classify HTTP 429 and fail definitively after cap."""
     from datetime import timedelta
 
     from duraagent.harness.domain import CallAttemptFailedEvent, CallRetryScheduledEvent
-    from duraagent.harness.runtime import RetryDecision
+    from duraagent.harness.runtime import Retry
 
     class RateLimitError(RuntimeError):
         status_code = 429
 
-    def classify(session, call_id, error, now):
-        if not isinstance(error, RateLimitError):
-            return None
-        attempts = sum(
-            1
-            for event in session.history
-            if isinstance(event, CallAttemptFailedEvent) and event.call_id == call_id
-        )
-        if attempts >= 2:
-            return RetryDecision(retryable=False, reason="rate limit retries exhausted")
-        return RetryDecision(
-            retryable=True,
-            retry_at=now + timedelta(seconds=5),
-            reason="HTTP 429 backoff",
-        )
+    class _Retry429:
+        id = "retry-429"
+        version = "1"
+        phases = ("on_error",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def intercept(self, session, call_id, point, *, report=None, error=None, now=None):
+            if not isinstance(error, RateLimitError):
+                return Continue()
+            attempts = sum(
+                1
+                for event in session.history
+                if isinstance(event, CallAttemptFailedEvent) and event.call_id == call_id
+            )
+            if attempts >= 2:
+                return Reject(reason="rate limit retries exhausted")
+            return Retry(
+                retry_at=now + timedelta(seconds=5),
+                reason="HTTP 429 backoff",
+            )
 
     provider = MockModelProvider([RateLimitError("429"), response("Recovered")])
     ext = Extension(
         id="retry-429",
         version="1",
-        model_call=CallContributions(retry_policies=(classify,)),
+        model_call=(_Retry429(),),
     )
     runtime, _ = await make_runtime(provider, extensions=(ext,))
     await runtime.submit_message(session_id="session", content="Work")
@@ -902,11 +907,9 @@ async def test_after_transform_followed_by_after_await_hides_uncommitted_transfo
     ext = Extension(
         id="chain",
         version="1",
-        model_call=CallContributions(
-            interceptors=(
-                NamedAfter("redact", first_after),
-                NamedAfter("verify", second_after),
-            )
+        model_call=(
+            NamedAfter("redact", first_after),
+            NamedAfter("verify", second_after),
         ),
     )
     runtime, _ = await make_runtime(provider, extensions=(ext,))

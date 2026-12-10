@@ -8,14 +8,13 @@ from functools import cached_property
 from duraagent.harness.domain._validation import Json
 from duraagent.harness.extensions.api import (
     BoundTool,
-    CallContributions,
     Extension,
     ExtensionRegistry,
     ExtensionSpec,
     ToolContext,
     ToolDefinition,
 )
-from duraagent.harness.runtime import ModelInput, SessionBindingError
+from duraagent.harness.runtime import Continue, ModelInput, SessionBindingError
 
 from ._document import parse_document, skill_name
 from ._sources import MAX_ROOTS, Catalog, discover, resource_path, text_content
@@ -128,9 +127,17 @@ def skills(config: SkillsConfig | None = None) -> Extension:
             raise ValueError("Skill resource is not a file in the selected skill")
         return {"name": name, "path": arguments.path, "text": text_content(content)}
 
-    async def guard(session, call_id, point, call_next):
-        verified()
-        return await call_next()
+    class _SnapshotGuard:
+        id = "builtin.skills.snapshot"
+        version = "1"
+        phases = ("before",)
+        binding: dict[str, Json] = {"catalog_sha256": fingerprint} if settings.pin_snapshot else {}
+
+        async def intercept(self, session, call_id, point, *, report=None, error=None, now=None):
+            verified()
+            return Continue()
+
+    guard = _SnapshotGuard()
 
     catalog_text = json.dumps(
         [{"name": skill.name, "description": skill.description} for skill in catalog.skills],
@@ -208,12 +215,8 @@ def skills(config: SkillsConfig | None = None) -> Extension:
             ),
         ),
         model_input=(project_catalog,),
-        model_call=CallContributions(wrappers=(guard,))
-        if settings.pin_snapshot
-        else CallContributions(),
-        tool_call=CallContributions(wrappers=(guard,))
-        if settings.pin_snapshot
-        else CallContributions(),
+        model_call=(guard,) if settings.pin_snapshot else (),
+        tool_call=(guard,) if settings.pin_snapshot else (),
     )
 
 

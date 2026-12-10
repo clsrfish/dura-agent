@@ -15,7 +15,6 @@ from duraagent.harness.domain import (
 )
 from duraagent.harness.extensions.api import (
     BoundTool,
-    CallContributions,
     Extension,
     ProviderBinding,
     SessionBinding,
@@ -304,7 +303,7 @@ def test_session_binding_allows_additive_capabilities_and_nonbreaking_metadata()
                     arguments_type=Arguments,
                 ),
             ),
-            tool_call=CallContributions(interceptors=(Rule("approve", binding={"a": 1}),)),
+            tool_call=(Rule("approve", binding={"a": 1}),),
         ),
     ).composition.binding
     evolved = runtime(
@@ -335,9 +334,7 @@ def test_session_binding_allows_additive_capabilities_and_nonbreaking_metadata()
                     arguments_type=Arguments,
                 ),
             ),
-            tool_call=CallContributions(
-                interceptors=(Rule("approve", binding={"a": 1}),),
-            ),
+            tool_call=(Rule("approve", binding={"a": 1}),),
         ),
         Extension(
             id="extra_ext",
@@ -367,8 +364,6 @@ def test_session_binding_allows_additive_capabilities_and_nonbreaking_metadata()
         "interceptor-phases",
         "interceptor-config",
         "interceptor-order",
-        "add-call-wrapper",
-        "add-wrapper-extension",
         "remove-extension",
         "extension-optional",
         "extension-version",
@@ -405,7 +400,7 @@ def test_session_binding_rejects_replay_breaking_changes(mutation):
             version="1",
             config={"limit": 3, "label": "a"},
             providers=(contribution(),),
-            model_call=CallContributions(wrappers=(noop,)),
+            run=(noop,),
         ),
         Extension(
             id="tools",
@@ -422,11 +417,9 @@ def test_session_binding_rejects_replay_breaking_changes(mutation):
                     arguments_type=Arguments,
                 ),
             ),
-            tool_call=CallContributions(
-                interceptors=(
-                    Rule("first", binding={"k": 1}),
-                    Rule("second", phases=("after",)),
-                )
+            tool_call=(
+                Rule("first", binding={"k": 1}),
+                Rule("second", phases=("after",)),
             ),
         ),
     ).composition.binding
@@ -476,54 +469,6 @@ def test_session_binding_rejects_replay_breaking_changes(mutation):
         )
     elif mutation == "interceptor-order":
         candidate = replace(base, interceptors=(base.interceptors[1], base.interceptors[0]))
-    elif mutation == "add-call-wrapper":
-        candidate = replace(
-            base,
-            extensions=(
-                replace(
-                    base.extensions[0],
-                    points=(*base.extensions[0].points, "model_call:wrap:models:1"),
-                ),
-                base.extensions[1],
-            ),
-        )
-    elif mutation == "add-wrapper-extension":
-        candidate = runtime(
-            Extension(
-                id="models",
-                version="1",
-                config={"limit": 3, "label": "a"},
-                providers=(contribution(),),
-                model_call=CallContributions(wrappers=(noop,)),
-            ),
-            Extension(
-                id="tools",
-                version="1",
-                tools=(
-                    BoundTool(
-                        definition=ToolDefinition(
-                            name="read",
-                            description="Read",
-                            input_schema={"type": "object"},
-                            version="1",
-                            binding={"mode": "ro"},
-                        ),
-                        arguments_type=Arguments,
-                    ),
-                ),
-                tool_call=CallContributions(
-                    interceptors=(
-                        Rule("first", binding={"k": 1}),
-                        Rule("second", phases=("after",)),
-                    )
-                ),
-            ),
-            Extension(
-                id="extra_wrapper",
-                version="1",
-                tool_call=CallContributions(wrappers=(noop,)),
-            ),
-        ).composition.binding
     elif mutation == "remove-extension":
         candidate = replace(base, providers=(), extensions=(base.extensions[1],))
     elif mutation == "extension-optional":

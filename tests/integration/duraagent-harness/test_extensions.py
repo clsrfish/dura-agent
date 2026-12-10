@@ -15,7 +15,6 @@ from duraagent.harness.domain import (
     UserInputEvent,
 )
 from duraagent.harness.extensions.api import (
-    CallContributions,
     Extension,
     ExtensionRegistry,
     ExtensionSpec,
@@ -26,8 +25,17 @@ from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from tests._support.extension_contracts import Rule, Settings, forward, tool
 
 
-async def forward_call(session, call_id, point, call_next):
-    return await call_next()
+class _ForwardAround:
+    id = "forward-around"
+    version = "1"
+    phases = ("around",)
+
+    @property
+    def binding(self):
+        return {}
+
+    async def around(self, context, call_next):
+        return await call_next()
 
 
 def result(*, tool=False):
@@ -47,7 +55,7 @@ pytestmark = pytest.mark.contract
 
 
 @pytest.mark.requirement("EXT-002")
-@pytest.mark.mechanism("Composition", "CallContributions", "BoundTool")
+@pytest.mark.mechanism("Composition", "Interceptor", "BoundTool")
 @pytest.mark.diagram("harness/extensions/composition.activity:validate")
 @pytest.mark.parametrize(
     "fault",
@@ -63,7 +71,7 @@ async def test_composition_rejects_colliding_names_and_invalid_interception_phas
     if "phase" in fault:
         first.phases = {
             "empty-phase": (),
-            "phase": ("around",),
+            "phase": ("invalid",),
             "duplicate-phase": ("before", "before"),
         }[fault]
     extensions = (
@@ -71,15 +79,13 @@ async def test_composition_rejects_colliding_names_and_invalid_interception_phas
             id="first",
             version="1",
             tools=(tool(),) if fault == "tool" else (),
-            model_call=CallContributions(interceptors=(first,)),
+            model_call=(first,),
         ),
         Extension(
             id="first" if fault == "bundle" else "second",
             version="1",
             tools=(tool(),) if fault == "tool" else (),
-            model_call=CallContributions(interceptors=(second,))
-            if fault == "interceptor"
-            else CallContributions(),
+            model_call=(second,) if fault == "interceptor" else (),
             run=(forward,),
         ),
     )
@@ -90,9 +96,7 @@ async def test_composition_rejects_colliding_names_and_invalid_interception_phas
 
 
 @pytest.mark.requirement("EXT-002", "EXT-003", "EXT-004", "EXT-005", "DEP-004")
-@pytest.mark.mechanism(
-    "BoundTool", "CallContributions", "Interceptor", "Wrapper", "ExecutionPoint", "RunContext"
-)
+@pytest.mark.mechanism("BoundTool", "Interceptor", "Wrapper", "ExecutionPoint", "RunContext")
 @pytest.mark.diagram(
     "harness/extensions/contracts.class:interception",
     "harness/extensions/contracts.class:wrapping",
@@ -100,27 +104,26 @@ async def test_composition_rejects_colliding_names_and_invalid_interception_phas
     "harness/extensions/composition.activity:return",
 )
 async def test_all_execution_points_keep_policy_order_and_wrapper_nesting(make_runtime):
-    """Given bound and transparent wrappers, when invoked, then preserve order and point scope."""
+    """Given multiple around interceptors, preserve policy order and onion nesting."""
     trace = []
 
-    def wrapper(hook, name):
-        async def invoke(session, call_id, point, call_next):
-            other = "tool" if hook == "model" else "model"
-            for invalid in (f"{name}:{hook}_call:intercept", f"{name}:{other}_call:wrap:0"):
-                with pytest.raises(ValueError):
-                    session.derive_call(
-                        call_id,
-                        ModelCallRequestEvent(session_id=session.session_id),
-                        point=invalid,
-                        key="invalid",
-                    )
-            assert point.phase == "execution" and point.hook == f"{hook}_call"
-            trace.append(f"{hook}:{name}:enter")
-            value = await call_next()
-            trace.append(f"{hook}:{name}:exit")
-            return value
+    def around_interceptor(hook, name):
+        class _Around:
+            id = f"{hook}:{name}:around"
+            version = "1"
+            phases = ("around",)
 
-        return invoke
+            @property
+            def binding(self):
+                return {}
+
+            async def around(self, context, call_next):
+                trace.append(f"{hook}:{name}:enter")
+                value = await call_next()
+                trace.append(f"{hook}:{name}:exit")
+                return value
+
+        return _Around()
 
     def run_wrapper(name):
         async def invoke(context, call_next):
@@ -147,12 +150,8 @@ async def test_all_execution_points_keep_policy_order_and_wrapper_nesting(make_r
                 id=name,
                 version="1",
                 tools=(tool(calculate),) if name == "a" else (),
-                model_call=CallContributions(
-                    interceptors=(Rule(name, trace),), wrappers=(wrapper("model", name),)
-                ),
-                tool_call=CallContributions(
-                    interceptors=(Rule(name, trace),), wrappers=(wrapper("tool", name),)
-                ),
+                model_call=(Rule(name, trace), around_interceptor("model", name)),
+                tool_call=(Rule(name, trace), around_interceptor("tool", name)),
                 run=(run_wrapper(name),),
                 event_commit=(observe,) if name == "a" else (),
             )
@@ -161,9 +160,8 @@ async def test_all_execution_points_keep_policy_order_and_wrapper_nesting(make_r
         Extension(
             id="trace",
             version="1",
-            model_call=CallContributions(wrappers=(wrapper("model", "trace"),)),
-            tool_call=CallContributions(wrappers=(wrapper("tool", "trace"),)),
-            bind_to_session=False,
+            model_call=(around_interceptor("model", "trace"),),
+            tool_call=(around_interceptor("tool", "trace"),),
         ),
     )
     runtime, _ = await make_runtime(
@@ -191,7 +189,7 @@ async def test_all_execution_points_keep_policy_order_and_wrapper_nesting(make_r
         item.id
         for item in (await runtime.restore(session_id="session")).binding.extensions
         if item.required
-    } == {"a", "b", "provider:mock"}
+    } == {"a", "b", "trace", "provider:mock"}
     assert (await runtime.restore(session_id="session")).active_call is None
 
 
@@ -207,7 +205,7 @@ async def test_execution_requirements_cannot_change_when_restoring_a_session(mak
         id="first",
         version="1",
         config={"limit": 1},
-        model_call=CallContributions(wrappers=(forward_call,)),
+        model_call=(_ForwardAround(),),
     )
     second = Extension(id="second", version="1", run=(forward,))
     runtime, _ = await make_runtime(MockModelProvider([]), extensions=(first, second))
@@ -216,7 +214,7 @@ async def test_execution_requirements_cannot_change_when_restoring_a_session(mak
         "identity": replace(first, id="different"),
         "version": replace(first, version="2"),
         "configuration": replace(first, config={"limit": True}),
-        "point": replace(first, model_call=CallContributions(), tool_call=first.model_call),
+        "point": replace(first, model_call=(), tool_call=first.model_call),
     }[change]
     resumed, _ = await make_runtime(MockModelProvider([]), extensions=(changed, second))
     with pytest.raises(ValueError):
@@ -255,9 +253,7 @@ async def test_profile_selected_events_keep_interceptor_origin(make_runtime):
     def factory(settings):
         policy = Contributor("usage-policy")
         policy.limit = settings.limit
-        return Extension(
-            id="bundle", version="1", model_call=CallContributions(interceptors=(policy,))
-        )
+        return Extension(id="bundle", version="1", model_call=(policy,))
 
     registry = ExtensionRegistry()
     registry.register("bundle", "1", Settings, factory)
@@ -287,22 +283,29 @@ async def test_profile_selected_events_keep_interceptor_origin(make_runtime):
 
 
 @pytest.mark.requirement("EXT-005")
-@pytest.mark.mechanism("Wrapper", "ExecutionPoint")
+@pytest.mark.mechanism("Interceptor", "ExecutionPoint")
 @pytest.mark.diagram("harness/execution/contracts.class:participants")
 @pytest.mark.parametrize("fault", ["input", "result-owner"])
 async def test_wrappers_cannot_replace_fixed_input_or_result_ownership(make_runtime, fault):
-    """Given a wrapper, when it substitutes ownership, then no foreign Event is accepted."""
+    """Given an around interceptor, when it substitutes ownership, reject foreign Events."""
 
-    async def substitute(session, call_id, point, call_next):
-        if fault == "input":
-            return await call_next(session, "other")
-        candidate = await call_next()
-        return replace(candidate, session_id="foreign")
+    class _Substitute:
+        id = "substitute"
+        version = "1"
+        phases = ("around",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def around(self, context, call_next):
+            if fault == "input":
+                return await call_next(context, "other")
+            candidate = await call_next()
+            return replace(candidate, session_id="foreign")
 
     provider = MockModelProvider([result()])
-    extension = Extension(
-        id="wrapper", version="1", model_call=CallContributions(wrappers=(substitute,))
-    )
+    extension = Extension(id="wrapper", version="1", model_call=(_Substitute(),))
     runtime, _ = await make_runtime(provider, extensions=(extension,))
     await runtime.submit_message(session_id="session", content="Work")
     with pytest.raises((TypeError, ValueError)):
@@ -362,7 +365,7 @@ async def test_participant_cannot_impersonate_another_valid_bound_point(make_run
             Extension(
                 id="rules",
                 version="1",
-                model_call=CallContributions(interceptors=(Impersonator("first"), Rule("other"))),
+                model_call=(Impersonator("first"), Rule("other")),
             ),
         ),
     )
@@ -379,7 +382,7 @@ async def test_participant_cannot_impersonate_another_valid_bound_point(make_run
 
 
 @pytest.mark.requirement("EXT-003", "EXT-006")
-@pytest.mark.mechanism("EventObserver", "HistoryEntry", "SessionBinding")
+@pytest.mark.mechanism("EventObserver", "Wrapper", "HistoryEntry", "SessionBinding")
 @pytest.mark.diagram(
     "harness/extensions/contracts.class:observation",
     "harness/extensions/composition.activity:commit",
@@ -486,7 +489,6 @@ async def test_extension_lifecycle_order_idempotency_and_context_manager(make_ru
         version="1",
         start=make_hook("start:direct"),
         stop=make_hook("stop:direct"),
-        bind_to_session=False,
     )
     registry = ExtensionRegistry()
     registry.register(
@@ -498,7 +500,6 @@ async def test_extension_lifecycle_order_idempotency_and_context_manager(make_ru
             version="1",
             start=make_hook(f"start:registered:{settings.limit}"),
             stop=make_hook(f"stop:registered:{settings.limit}"),
-            bind_to_session=False,
         ),
     )
     _, store = await make_runtime(MockModelProvider([]))
@@ -575,23 +576,20 @@ async def test_extension_startup_failure_rolls_back_and_leaves_runtime_stopped(
                 version="1",
                 start=start_first,
                 stop=stop_first,
-                bind_to_session=False,
             ),
             Extension(
                 id="ext-2-second",
                 version="1",
                 start=start_second,
                 stop=stop_second,
-                bind_to_session=False,
             ),
             Extension(
                 id="ext-3-third",
                 version="1",
                 start=start_third,
                 stop=stop_third,
-                bind_to_session=False,
             ),
-            Extension(id="ext-4-fourth", version="1", start=start_fourth, bind_to_session=False),
+            Extension(id="ext-4-fourth", version="1", start=start_fourth),
         ),
     )
     with pytest.raises(RuntimeError, match="third failed to start"):
@@ -642,9 +640,9 @@ async def test_extension_shutdown_is_best_effort_and_surfaces_stop_errors(make_r
     runtime, _ = await make_runtime(
         MockModelProvider([]),
         extensions=(
-            Extension(id="first", version="1", stop=stop_first, bind_to_session=False),
-            Extension(id="second", version="1", stop=stop_second, bind_to_session=False),
-            Extension(id="third", version="1", stop=stop_third, bind_to_session=False),
+            Extension(id="first", version="1", stop=stop_first),
+            Extension(id="second", version="1", stop=stop_second),
+            Extension(id="third", version="1", stop=stop_third),
         ),
     )
     await runtime.start()
@@ -657,8 +655,8 @@ async def test_extension_shutdown_is_best_effort_and_surfaces_stop_errors(make_r
     single, _ = await make_runtime(
         MockModelProvider([]),
         extensions=(
-            Extension(id="first", version="1", stop=stop_second, bind_to_session=False),
-            Extension(id="second", version="1", stop=stop_third, bind_to_session=False),
+            Extension(id="first", version="1", stop=stop_second),
+            Extension(id="second", version="1", stop=stop_third),
         ),
     )
     await single.start()
@@ -791,7 +789,6 @@ async def test_extension_lifecycle_serializes_concurrent_start_and_close(make_ru
                 version="1",
                 start=slow_start,
                 stop=slow_stop,
-                bind_to_session=False,
             ),
         ),
     )

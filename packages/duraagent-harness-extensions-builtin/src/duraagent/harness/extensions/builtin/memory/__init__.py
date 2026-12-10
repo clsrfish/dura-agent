@@ -185,7 +185,6 @@ def memory(
         actions=actions,
         start=start,
         stop=stop,
-        bind_to_session=settings.expose_tools,
     )
 
 

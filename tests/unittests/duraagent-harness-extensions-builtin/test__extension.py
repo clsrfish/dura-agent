@@ -7,10 +7,10 @@ def test_builtin_binds_approval_configuration_and_external_inquiry():
     extension = builtin(require_approval=("delete",))
     assert extension.id == "builtin"
     assert extension.config == {"require_approval": ["delete"]}
-    (approval,) = extension.tool_call.interceptors
+    (approval,) = extension.tool_call
     assert approval.phases == ("before",)
     assert approval.binding == extension.config
-    assert extension.model_call.interceptors == ()
+    assert extension.model_call == ()
     (inquiry,) = extension.tools
     assert inquiry.definition.name == "inquire"
     assert inquiry.handler is None

@@ -22,7 +22,6 @@ from duraagent.harness.domain import (
 )
 from duraagent.harness.extensions.api import (
     BoundTool,
-    CallContributions,
     Extension,
     ExtensionRegistry,
     ToolDefinition,
@@ -35,6 +34,7 @@ from duraagent.harness.extensions.builtin.telemetry import (
 )
 from duraagent.harness.runtime import (
     Await,
+    Continue,
     ModelResponse,
     create_runtime,
     current_observation_context,
@@ -236,7 +236,7 @@ async def test_disabled_factory_and_reconstruction_allocate_no_sdk_or_network(bu
     spec = register(registry)
     for _ in range(10):
         extension = registry.resolve(replace(spec, config={"enabled": True}))
-        assert extension.bind_to_session is False
+        assert extension.id == "builtin.telemetry"
 
 
 @pytest.mark.parametrize(
@@ -288,7 +288,11 @@ async def test_sdk_failures_are_diagnosed_without_changing_business_results(
         next(event for event in session.history if isinstance(event, ModelResultEvent)).content
         == SECRET
     )
-    assert "OpenTelemetry" in caplog.text or "Invocation observer" in caplog.text
+    assert (
+        "OpenTelemetry" in caplog.text
+        or "Invocation observer" in caplog.text
+        or "Non-binding around interceptor" in caplog.text
+    )
     assert "SDK-secret" not in caplog.text
     assert not trace.get_current_span().get_span_context().is_valid
 
@@ -515,38 +519,47 @@ async def test_derived_work_is_actual_local_work_with_source_identity_not_a_fake
     async def perform(arguments, context):
         return {"done": True}
 
-    async def wrap(session, call_id, point, call_next):
-        call = session.call(call_id)
-        if call.request.prompt is None and not call.received(point.point):
-            return Await(
-                calls=(
-                    session.derive_call(
-                        call_id,
-                        ModelCallRequestEvent(
-                            session_id=session.session_id,
-                            prompt="local-child-prompt",
+    class _Derive:
+        id = "derive"
+        version = "1"
+        phases = ("before",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def intercept(self, session, call_id, point, *, report=None):
+            call = session.call(call_id)
+            if call.request.prompt is None and not call.received(point.point):
+                return Await(
+                    calls=(
+                        session.derive_call(
+                            call_id,
+                            ModelCallRequestEvent(
+                                session_id=session.session_id,
+                                prompt="local-child-prompt",
+                            ),
+                            point=point.point,
+                            key="child",
                         ),
-                        point=point.point,
-                        key="child",
-                    ),
-                    session.derive_call(
-                        call_id,
-                        ToolCallRequestEvent(
-                            session_id=session.session_id,
-                            name="local",
-                            arguments={},
+                        session.derive_call(
+                            call_id,
+                            ToolCallRequestEvent(
+                                session_id=session.session_id,
+                                name="local",
+                                arguments={},
+                            ),
+                            point=point.point,
+                            key="local",
                         ),
-                        point=point.point,
-                        key="local",
-                    ),
+                    )
                 )
-            )
-        return await call_next()
+            return Continue()
 
     extension = Extension(
         id="derive",
         version="1",
-        model_call=CallContributions(wrappers=(wrap,)),
+        model_call=(_Derive(),),
         tools=(
             BoundTool(
                 definition=ToolDefinition(name="local"), arguments_type=NoArguments, handler=perform
@@ -684,11 +697,19 @@ async def test_rejected_model_response_keeps_neutral_evidence_without_partial_co
         response_id="rejected-response", model="reported-model", input_tokens=0, output_tokens=7
     )
 
-    def mutate(context):
-        def finish(result):
-            object.__setattr__(result.report.metadata, "response_id", "observer-rewrite")
+    class _Mutate:
+        id = "mutate"
+        version = "1"
+        phases = ("around",)
 
-        return finish
+        @property
+        def binding(self):
+            return {}
+
+        async def around(self, context, call_next):
+            report = await call_next()
+            object.__setattr__(report.metadata, "response_id", "observer-rewrite")
+            return report
 
     runtime, _, provider = await build(
         MockModelProvider(
@@ -702,9 +723,7 @@ async def test_rejected_model_response_keeps_neutral_evidence_without_partial_co
             ]
         ),
         config=TelemetryConfig(enabled=True, capture_content=mode),
-        extensions=(
-            Extension(id="mutate", version="1", model_call=CallContributions(invocation=(mutate,))),
-        ),
+        extensions=(Extension(id="mutate", version="1", model_call=(_Mutate(),)),),
     )
     await runtime.submit_message(session_id="s", content="work")
     with pytest.raises(ValueError, match="not definitive") as caught:

@@ -22,7 +22,7 @@ note over Execution
   Call.result remains absent.
   ExecutionPoint.phase = after; Report is supplied separately.
 end note
-Execution -> After : ""Interceptor.intercept(session, call_id, point, report)""
+Execution -> After : Interceptor intercept(session, call_id, point, report)
 After --> Execution : Continue (with optional report transformation / contributions) or Await derived Calls
 Execution -> Session : ""Session.accept(transformations_contributions_and_final)""
 Session --> Execution : prepared : Session; not yet durably committed

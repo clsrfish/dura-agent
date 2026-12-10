@@ -12,8 +12,9 @@ def test_retry_extension_factory_and_registry():
     ext = retry()
     assert ext.id == "builtin.retry"
     assert ext.version == "1"
-    assert len(ext.model_call.retry_policies) == 1
-    assert ext.tool_call.retry_policies == ()
+    assert len(ext.model_call) == 1
+    assert ext.model_call[0].phases == ("on_error",)
+    assert ext.tool_call == ()
 
     registry = ExtensionRegistry()
     spec = register(registry)
@@ -31,8 +32,8 @@ def test_retry_extension_factory_and_registry():
             },
         )
     )
-    assert len(resolved.model_call.retry_policies) == 1
-    assert len(resolved.tool_call.retry_policies) == 1
+    assert len(resolved.model_call) == 1
+    assert len(resolved.tool_call) == 1
 
 
 @pytest.mark.parametrize(

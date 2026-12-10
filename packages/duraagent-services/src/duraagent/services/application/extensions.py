@@ -95,8 +95,8 @@ def _capabilities_from_extension(extension: Extension) -> ExtensionCapabilities:
     if providers:
         caps["providers"] = providers
     interceptors = [
-        *(ic.id for ic in extension.model_call.interceptors),
-        *(ic.id for ic in extension.tool_call.interceptors),
+        *(ic.id for ic in extension.model_call),
+        *(ic.id for ic in extension.tool_call),
     ]
     if interceptors:
         caps["interceptors"] = interceptors

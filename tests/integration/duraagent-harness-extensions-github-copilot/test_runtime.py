@@ -16,7 +16,6 @@ from duraagent.harness.domain import (
 )
 from duraagent.harness.extensions.api import (
     BoundTool,
-    CallContributions,
     Extension,
     ExtensionRegistry,
 )
@@ -131,8 +130,24 @@ async def test_real_litellm_response_evidence_survives_runtime_rejection_and_rec
         effects.append(arguments.value)
         return arguments.value + 1
 
-    def observe(context):
-        return outcomes.append
+    class _Observe:
+        id = "observe"
+        version = "1"
+        phases = ("around",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def around(self, context, call_next):
+            try:
+                report = await call_next()
+            except BaseException as error:
+                if getattr(error, "report", None) is not None:
+                    outcomes.append(error.report)
+                raise
+            outcomes.append(report)
+            return report
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     store = SqliteStore(location=tmp_path / "store", now=lambda: datetime.now(UTC))
@@ -143,7 +158,7 @@ async def test_real_litellm_response_evidence_survives_runtime_rejection_and_rec
             version="1",
             tools=(BoundTool(definition=TOOL, arguments_type=Arguments, handler=add),),
         ),
-        Extension(id="observe", version="1", model_call=CallContributions(invocation=(observe,))),
+        Extension(id="observe", version="1", model_call=(_Observe(),)),
     )
 
     def runtime():
@@ -166,18 +181,17 @@ async def test_real_litellm_response_evidence_survives_runtime_rejection_and_rec
     session = await rebuilt.restore(session_id="s")
     final = next(event for event in session.history if isinstance(event, ModelResultEvent))
     assert len(requests) == len(outcomes) == 1 and effects == []
-    assert final.metadata == outcomes[0].report.metadata == metadata
-    assert final.stop_reason == outcomes[0].report.stop_reason == reason
+    assert final.metadata == outcomes[0].metadata == metadata
+    assert final.stop_reason == outcomes[0].stop_reason == reason
     assert decode_event(encode_event(final)) == final
     assert not any(isinstance(event, ToolCallRequestEvent) for event in session.history)
     if reason != "stop":
-        assert final.outcome == outcomes[0].report.outcome == "failed"
-        assert final.content is outcomes[0].report.content is None
-        assert final.tool_calls == outcomes[0].report.tool_calls == ()
-        assert outcomes[0].error_type is not None and not outcomes[0].cancelled
+        assert final.outcome == outcomes[0].outcome == "failed"
+        assert final.content is outcomes[0].content is None
+        assert final.tool_calls == outcomes[0].tool_calls == ()
         assert "unaccepted-partial-content" not in encode_event(final) + repr(outcomes)
     else:
-        assert final.outcome == "succeeded" and outcomes[0].error_type is None
+        assert final.outcome == "succeeded"
     await rebuilt.run(session_id="s")
     assert len(requests) == len(outcomes) == 1
 
