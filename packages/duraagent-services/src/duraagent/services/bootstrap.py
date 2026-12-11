@@ -10,18 +10,19 @@ import sqlite3
 import sys
 import urllib.error
 import urllib.request
-from collections.abc import Collection, Mapping, Sequence
-from dataclasses import replace
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from aiohttp import web
 
 from duraagent.harness.domain import SessionChoices
 from duraagent.harness.domain._validation import Json
 from duraagent.harness.extensions.api import (
+    DiscoveredExtension,
     Extension,
     ExtensionConfigOverride,
+    ExtensionRegistrar,
     ExtensionRegistry,
     ExtensionSpec,
     ReconciledExtension,
@@ -106,9 +107,9 @@ def _discover_trigger_manager(runtime: Runtime) -> TriggerManager | None:
     if not isinstance(extensions, (tuple, list)):
         return None
     for extension in extensions:
-        owner = getattr(getattr(extension, "start", None), "__self__", None)
-        if isinstance(owner, TriggerManager):
-            return owner
+        for service in getattr(extension, "services", ()):
+            if isinstance(service, TriggerManager):
+                return service
     return None
 
 
@@ -250,15 +251,9 @@ def create_app(
     return app
 
 
-def _extensions(
-    specifications: Sequence[str],
-    configuration: dict[str, dict[str, Json]] | None = None,
-    *,
-    select_ids: Collection[str] | None = None,
-) -> tuple[ExtensionRegistry, tuple[ExtensionSpec, ...]]:
-    registry = ExtensionRegistry()
-    declarations: list[tuple[ExtensionSpec, bool]] = []
-    seen_ids: set[str] = set()
+def _load_extra_discovered(specifications: Sequence[str]) -> tuple[DiscoveredExtension, ...]:
+    """Load explicit MODULE:REGISTER specs as additive discovered extensions."""
+    discovered: list[DiscoveredExtension] = []
     for specification in specifications:
         module, separator, name = specification.partition(":")
         if not separator or not module or not name:
@@ -266,41 +261,14 @@ def _extensions(
         register = getattr(importlib.import_module(module), name, None)
         if not callable(register):
             raise ValueError(f"Extension registration is not callable: {specification}")
-        raw_declaration = register(registry)
-        if isinstance(raw_declaration, ExtensionSpec):
-            specs: tuple[ExtensionSpec, ...] = (raw_declaration,)
-        elif (
-            isinstance(raw_declaration, Sequence)
-            and not isinstance(raw_declaration, (str, bytes, bytearray))
-            and all(isinstance(item, ExtensionSpec) for item in raw_declaration)
-        ):
-            specs = tuple(raw_declaration)
-        else:
-            raise ValueError(
-                f"Registration must return an ExtensionSpec or sequence of ExtensionSpec: "
-                f"{specification}"
+        discovered.append(
+            DiscoveredExtension(
+                name=specification,
+                register=cast(ExtensionRegistrar, register),
+                entry_point=specification,
             )
-        from_bundle = len(specs) > 1
-        for spec in specs:
-            if spec.id in seen_ids:
-                continue
-            seen_ids.add(spec.id)
-            declarations.append((spec, from_bundle))
-    configuration = {} if configuration is None else configuration
-    if not configuration.keys() <= {item.id for item, _ in declarations}:
-        raise ValueError("Global configuration selects an unknown extension")
-    configured: list[ExtensionSpec] = []
-    for item, from_bundle in declarations:
-        if select_ids is not None and item.id not in select_ids:
-            continue
-        explicit = item.id in configuration
-        candidate = replace(item, config={**item.config, **configuration.get(item.id, {})})
-        try:
-            configured.append(registry.configure(candidate))
-        except ValueError:
-            if explicit or not from_bundle:
-                raise
-    return registry, tuple(configured)
+        )
+    return tuple(discovered)
 
 
 async def create_service_runtime(
@@ -394,13 +362,45 @@ def _build_extension_catalog(
 def reconcile_service_extensions(
     data_dir: Path,
     *,
+    profile_overrides: Mapping[str, ExtensionConfigOverride] | None = None,
     overrides: Mapping[str, ExtensionConfigOverride] | None = None,
+    extra_specs: Sequence[str] = (),
 ) -> tuple[ExtensionRegistry, tuple[ExtensionSpec, ...], tuple[ReconciledExtension, ...]]:
-    """Discover installed entry-point extensions and reconcile with persisted overrides."""
-    merged = load_persisted_overrides(data_dir / EXTENSIONS_STATE_FILENAME)
+    """Discover installed entry-point extensions and reconcile overrides.
+
+    Precedence (lowest -> highest):
+    1. Installed Python entry points (`duraagent.extensions`) + additive `extra_specs`
+    2. Profile TOML overrides (`profile_overrides`, including `enabled = false`)
+    3. Persisted UI/API overrides (`{data_dir}/extensions.json`)
+    4. Caller-supplied explicit `overrides`
+    """
+    installed: list[DiscoveredExtension] = []
+    seen_entry_points: set[str] = set()
+    if extra_specs:
+        for extra in _load_extra_discovered(extra_specs):
+            if extra.entry_point not in seen_entry_points:
+                installed.append(extra)
+                seen_entry_points.add(extra.entry_point)
+    for item in discover_installed_extensions():
+        if item.entry_point not in seen_entry_points:
+            installed.append(item)
+            seen_entry_points.add(item.entry_point)
+    persisted = load_persisted_overrides(data_dir / EXTENSIONS_STATE_FILENAME)
+    merged: dict[str, ExtensionConfigOverride] = {}
+    if profile_overrides:
+        merged.update(profile_overrides)
+    for ext_id, ov in persisted.items():
+        base = merged.get(ext_id)
+        if base is not None and ov.enabled:
+            merged[ext_id] = ExtensionConfigOverride(
+                enabled=True,
+                config={**base.config, **ov.config},
+            )
+        else:
+            merged[ext_id] = ov
     if overrides is not None:
         merged.update(overrides)
-    return reconcile_extensions(discover_installed_extensions(), merged)
+    return reconcile_extensions(installed, merged)
 
 
 async def create_app_from_config(
@@ -414,36 +414,10 @@ async def create_app_from_config(
     selected = config.select_profile(profile)
     token = config.service.auth.resolve_token(effective_env, host=config.service.host)
     persisted = load_persisted_overrides(selected.data_dir / EXTENSIONS_STATE_FILENAME)
-    merged_config = {
-        **selected.extension_config,
-        **{
-            ext_id: {**selected.extension_config.get(ext_id, {}), **ov.config}
-            for ext_id, ov in persisted.items()
-            if ov.enabled and ext_id in selected.extension_config
-        },
-    }
-    registry, declarations = _extensions(
-        selected.extensions,
-        merged_config,
-        select_ids=set(selected.extension_config.keys()),
-    )
-    active_declarations = tuple(
-        spec
-        for spec in declarations
-        if not (spec.id in persisted and not persisted[spec.id].enabled)
-    )
-    disabled_records = tuple(
-        ReconciledExtension(
-            id=spec.id,
-            version=spec.version,
-            status="disabled",
-            enabled=False,
-            config_schema=registry.schema(spec.id, spec.version),
-            defaults=registry.defaults(spec.id, spec.version),
-            config={**spec.config, **persisted[spec.id].config},
-        )
-        for spec in declarations
-        if spec.id in persisted and not persisted[spec.id].enabled
+    registry, active_declarations, records = reconcile_service_extensions(
+        selected.data_dir,
+        profile_overrides=selected.extension_overrides(),
+        extra_specs=selected.extensions,
     )
     runtime = await create_service_runtime(
         selected.data_dir,
@@ -458,7 +432,7 @@ async def create_app_from_config(
         active_declarations,
         runtime,
         data_dir=selected.data_dir,
-        extra_records=disabled_records,
+        extra_records=records,
         persisted=persisted,
     )
     return create_app(
@@ -492,12 +466,11 @@ def _resolve_launch_plan(
             dict.fromkeys((*service_config.service.allowed_origins, *cli_origins))
         )
         token = service_config.service.auth.resolve_token(effective_env, host=host)
-        extensions = tuple(dict.fromkeys((*selected.extensions, *args.extension)))
-        select_ids = set(selected.extension_config.keys()) if not args.extension else None
-        registry, declarations = _extensions(
-            extensions,
-            selected.extension_config,
-            select_ids=select_ids,
+        extra_specs = tuple(dict.fromkeys((*selected.extensions, *args.extension)))
+        registry, declarations, extra_records = reconcile_service_extensions(
+            data_dir,
+            profile_overrides=selected.extension_overrides(),
+            extra_specs=extra_specs,
         )
         return {
             "mode": "toml",
@@ -513,7 +486,8 @@ def _resolve_launch_plan(
             "session_defaults": selected.session,
             "registry": registry,
             "declarations": declarations,
-            "extension_specs": extensions,
+            "extra_records": extra_records,
+            "extension_specs": extra_specs,
             "extension_config": selected.extension_config,
             "referenced_env_vars": selected.referenced_env_vars,
             "auth_token_env": service_config.service.auth.token_env,
@@ -541,11 +515,10 @@ def _resolve_launch_plan(
     )
     web_dir = args.web_dir.expanduser() if getattr(args, "web_dir", None) is not None else None
     allowed_origins = tuple(_normalize_origin(origin) for origin in args.allow_origin)
-    extra_records: tuple[ReconciledExtension, ...] = ()
-    if not args.extension:
-        registry, declarations, extra_records = reconcile_service_extensions(data_dir)
-    else:
-        registry, declarations = _extensions(args.extension, {})
+    registry, declarations, extra_records = reconcile_service_extensions(
+        data_dir,
+        extra_specs=tuple(args.extension),
+    )
     return {
         "mode": "flags",
         "profile": "default",

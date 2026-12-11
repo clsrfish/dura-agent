@@ -15,7 +15,7 @@ from aiohttp.test_utils import TestServer
 
 from duraagent.clients import cli
 from duraagent.clients.cli.transport import HttpConnection, ServiceError
-from duraagent.harness.extensions.api import ExtensionRegistry
+from duraagent.harness.extensions.api import ExtensionConfigOverride, ExtensionRegistry
 from duraagent.harness.extensions.github_copilot.auth import main as provider_main
 from duraagent.harness.runtime import create_runtime
 from duraagent.services import bootstrap
@@ -37,11 +37,13 @@ def main(argv=None):
 
     async def invoke():
         is_readonly_session = args.resource == "session" and args.action in {"status", "history"}
-        registry, declarations = (
-            (ExtensionRegistry(), ())
+        registry, declarations, _ = (
+            (ExtensionRegistry(), (), ())
             if is_readonly_session
-            else bootstrap._extensions(
-                [*host.extension, "duraagent.harness.extensions.github_copilot:register"]
+            else bootstrap.reconcile_service_extensions(
+                host.store,
+                overrides={"github-copilot": ExtensionConfigOverride(enabled=True)},
+                extra_specs=host.extension,
             )
         )
         store = SqliteStore(location=host.store, now=lambda: datetime.now(UTC))

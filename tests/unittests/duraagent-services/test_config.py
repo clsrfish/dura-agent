@@ -184,7 +184,10 @@ def test_env_expansion_defaults_escaping_and_errors():
             '[approval]\nrequire_approval = ["a"]\n[extensions.builtin]\nrequire_approval = ["b"]',
             "defined in both [approval] and [extensions.builtin]",
         ),
-        ("[extensions.unknown_ext]\nfoo = 1", "Unknown extension 'unknown_ext'"),
+        (
+            '[extensions."bad.module:register"]\nfoo = 1',
+            "Invalid extension id 'bad.module:register'",
+        ),
         (
             '[storage]\ndata_dir = "./a"\n[profiles.p1.storage]\ndata_dir = "./b"',
             "Cannot mix top-level runtime section",
@@ -261,7 +264,9 @@ require_approval = ["run_shell"]
     parsed = json.loads(out)
     assert parsed["ok"] is True
     assert parsed["auth_enabled"] is True
-    assert set(parsed["extensions"]) == {"builtin", "workspace"}
+    assert {"builtin", "workspace", "builtin.skills", "builtin.triggers"} <= set(
+        parsed["extensions"]
+    )
 
     # doctor --json succeeds
     assert bootstrap.main(["doctor", "--config", str(config_file), "--json"]) == 0
@@ -407,6 +412,28 @@ def test_doctor_reports_web_dir_status(tmp_path: Path, capsys):
     report = json.loads(capsys.readouterr().out)
     assert report["ok"] is True
     assert any(c["check"] == "web_ui" and c["status"] == "ok" for c in report["checks"])
+
+
+def test_toml_allows_third_party_extensions_without_register_and_preserves_disabled(tmp_path: Path):
+    cfg = parse_toml_config(
+        """
+[extensions.acme-plugin]
+endpoint = "https://acme.example.com"
+
+[extensions.compaction]
+enabled = false
+""",
+        base_dir=tmp_path,
+        env={},
+    )
+    profile = cfg.select_profile()
+    assert profile.extensions == ()
+    assert profile.extension_config == {"acme-plugin": {"endpoint": "https://acme.example.com"}}
+    assert profile.disabled_extensions == frozenset({"builtin.compaction"})
+    overrides = profile.extension_overrides()
+    assert overrides["acme-plugin"].enabled is True
+    assert overrides["acme-plugin"].config == {"endpoint": "https://acme.example.com"}
+    assert overrides["builtin.compaction"].enabled is False
 
 
 def test_approval_declarative_rules_and_default_action_from_toml(tmp_path: Path):

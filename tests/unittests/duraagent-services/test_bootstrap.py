@@ -33,9 +33,9 @@ require_approval = ["add"]
     assert profile.session.model.reasoning_effort == "high"
     assert profile.session.tools == ("inquire",)
     assert profile.session.max_operations_per_run == 8
-    selected, declarations = bootstrap._extensions(
-        ["duraagent.harness.extensions.builtin:register"],
-        profile.extension_config,
+    selected, declarations, _ = bootstrap.reconcile_service_extensions(
+        tmp_path / "store",
+        profile_overrides=profile.extension_overrides(),
     )
     by_id = {ext.id: ext for ext in selected.resolve_all(declarations)}
     assert by_id["builtin"].config == {
@@ -284,31 +284,47 @@ def test_cli_rejects_invalid_allow_origin_before_starting_server(
     assert capsys.readouterr() == ("", "")
 
 
-def test_extensions_loader_expands_single_entry_point_bundles():
-    _, builtin_specs = bootstrap._extensions(["duraagent.harness.extensions.builtin:register"])
-    builtin_ids = {spec.id for spec in builtin_specs}
-    assert {"builtin", "builtin.skills", "builtin.memory", "builtin.triggers"} <= builtin_ids
+def test_reconcile_service_extensions_auto_discovers_installed_bundles_and_respects_disable(
+    tmp_path,
+):
+    from duraagent.harness.extensions.api import ExtensionConfigOverride
 
-    _, default_provider_specs = bootstrap._extensions(
-        ["duraagent.harness.extensions.providers:register"]
-    )
-    assert {spec.id for spec in default_provider_specs} == {
-        "providers.openai",
-        "providers.anthropic",
-    }
-
-    _, provider_specs = bootstrap._extensions(
-        ["duraagent.harness.extensions.providers:register"],
-        {
-            "providers.openai-compatible": {
-                "provider_id": "local-vllm",
-                "base_url": "http://127.0.0.1:8000/v1",
-            }
+    registry, specs, records = bootstrap.reconcile_service_extensions(
+        tmp_path / "store",
+        profile_overrides={
+            "builtin.compaction": ExtensionConfigOverride(enabled=False, config={}),
+            "providers.openai-compatible": ExtensionConfigOverride(
+                enabled=True,
+                config={
+                    "provider_id": "local-vllm",
+                    "base_url": "http://127.0.0.1:8000/v1",
+                },
+            ),
         },
     )
-    provider_ids = {spec.id for spec in provider_specs}
-    assert provider_ids == {
-        "providers.openai",
+    active_ids = {spec.id for spec in specs}
+    assert {
+        "builtin",
+        "builtin.skills",
+        "builtin.memory",
+        "builtin.triggers",
         "providers.openai-compatible",
-        "providers.anthropic",
-    }
+    } <= active_ids
+    assert "builtin.compaction" not in active_ids
+    assert "providers.openai" not in active_ids
+    assert "providers.anthropic" not in active_ids
+    assert "github-copilot" not in active_ids
+
+    by_record_id = {record.id: record for record in records}
+    assert by_record_id["builtin.compaction"].status == "disabled"
+    assert by_record_id["builtin.compaction"].enabled is False
+    assert by_record_id["providers.openai"].status == "disabled"
+    assert by_record_id["providers.anthropic"].status == "disabled"
+    assert by_record_id["github-copilot"].status == "disabled"
+
+    # TriggerManager is exposed explicitly via Extension.services rather than start.__self__.
+    by_ext_id = {ext.id: ext for ext in registry.resolve_all(specs)}
+    assert any(
+        isinstance(service, bootstrap.TriggerManager)
+        for service in by_ext_id["builtin.triggers"].services
+    )

@@ -16,7 +16,7 @@ from yarl import URL
 
 from duraagent.harness.domain import ModelSettings, SessionChoices
 from duraagent.harness.domain._validation import Json, finite_json
-from duraagent.harness.extensions.api import typed_value
+from duraagent.harness.extensions.api import ExtensionConfigOverride, typed_value
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -91,9 +91,8 @@ _WORKSPACE_KEYS = frozenset(
 )
 _MCP_KEYS = frozenset({"servers"})
 
-_PROVIDER_SPECS: dict[str, tuple[str, str, frozenset[str]]] = {
+_PROVIDER_SPECS: dict[str, tuple[str, frozenset[str]]] = {
     "openai": (
-        "duraagent.harness.extensions.providers:register",
         "providers.openai",
         frozenset(
             {
@@ -110,7 +109,6 @@ _PROVIDER_SPECS: dict[str, tuple[str, str, frozenset[str]]] = {
         ),
     ),
     "openai-compatible": (
-        "duraagent.harness.extensions.providers:register",
         "providers.openai-compatible",
         frozenset(
             {
@@ -127,7 +125,6 @@ _PROVIDER_SPECS: dict[str, tuple[str, str, frozenset[str]]] = {
         ),
     ),
     "anthropic": (
-        "duraagent.harness.extensions.providers:register",
         "providers.anthropic",
         frozenset(
             {
@@ -145,32 +142,20 @@ _PROVIDER_SPECS: dict[str, tuple[str, str, frozenset[str]]] = {
         ),
     ),
     "github-copilot": (
-        "duraagent.harness.extensions.github_copilot:register",
         "github-copilot",
         frozenset({"type", "provider_id", "timeout", "instances"}),
     ),
 }
 
-_KNOWN_EXTENSION_ALIASES: dict[str, tuple[str, str]] = {
-    "builtin": ("duraagent.harness.extensions.builtin:register", "builtin"),
-    "skills": ("duraagent.harness.extensions.builtin:register", "builtin.skills"),
-    "builtin.skills": ("duraagent.harness.extensions.builtin:register", "builtin.skills"),
-    "compaction": ("duraagent.harness.extensions.builtin:register", "builtin.compaction"),
-    "builtin.compaction": ("duraagent.harness.extensions.builtin:register", "builtin.compaction"),
-    "retry": ("duraagent.harness.extensions.builtin:register", "builtin.retry"),
-    "builtin.retry": ("duraagent.harness.extensions.builtin:register", "builtin.retry"),
-    "subagents": ("duraagent.harness.extensions.builtin:register", "builtin.subagents"),
-    "builtin.subagents": ("duraagent.harness.extensions.builtin:register", "builtin.subagents"),
-    "telemetry": ("duraagent.harness.extensions.builtin:register", "builtin.telemetry"),
-    "builtin.telemetry": ("duraagent.harness.extensions.builtin:register", "builtin.telemetry"),
-    "triggers": ("duraagent.harness.extensions.builtin:register", "builtin.triggers"),
-    "builtin.triggers": ("duraagent.harness.extensions.builtin:register", "builtin.triggers"),
-    "memory": ("duraagent.harness.extensions.builtin:register", "builtin.memory"),
-    "builtin.memory": ("duraagent.harness.extensions.builtin:register", "builtin.memory"),
-    "session": ("duraagent.harness.extensions.builtin:register", "builtin.session"),
-    "builtin.session": ("duraagent.harness.extensions.builtin:register", "builtin.session"),
-    "workspace": ("duraagent.harness.extensions.workspace:register", "workspace"),
-    "mcp": ("duraagent.harness.extensions.mcp:register", "mcp"),
+_EXTENSION_ID_ALIASES: dict[str, str] = {
+    "skills": "builtin.skills",
+    "compaction": "builtin.compaction",
+    "retry": "builtin.retry",
+    "subagents": "builtin.subagents",
+    "telemetry": "builtin.telemetry",
+    "triggers": "builtin.triggers",
+    "memory": "builtin.memory",
+    "session": "builtin.session",
 }
 
 
@@ -403,7 +388,18 @@ class RuntimeProfileConfig:
     session: SessionChoices = field(default_factory=SessionChoices)
     extensions: tuple[str, ...] = ()
     extension_config: dict[str, dict[str, Json]] = field(default_factory=dict)
+    disabled_extensions: frozenset[str] = frozenset()
     referenced_env_vars: tuple[str, ...] = ()
+
+    def extension_overrides(self) -> dict[str, ExtensionConfigOverride]:
+        """Convert profile extension config and disable flags into reconciliation overrides."""
+        overrides: dict[str, ExtensionConfigOverride] = {
+            ext_id: ExtensionConfigOverride(enabled=True, config=dict(cfg))
+            for ext_id, cfg in self.extension_config.items()
+        }
+        for ext_id in self.disabled_extensions:
+            overrides[ext_id] = ExtensionConfigOverride(enabled=False, config={})
+        return overrides
 
 
 @dataclass(frozen=True)
@@ -605,11 +601,18 @@ def _parse_profile(
 
     extension_specs: list[str] = []
     extension_config: dict[str, dict[str, Json]] = {}
+    disabled_extensions: set[str] = set()
     referenced_env_vars: list[str] = []
 
-    def _register_extension(spec: str, ext_id: str, cfg: dict[str, Json]) -> None:
-        if spec not in extension_specs:
-            extension_specs.append(spec)
+    def _configure_extension(
+        ext_id: str,
+        cfg: dict[str, Json],
+        *,
+        register_spec: str | None = None,
+    ) -> None:
+        if register_spec is not None and register_spec not in extension_specs:
+            extension_specs.append(register_spec)
+        disabled_extensions.discard(ext_id)
         if ext_id in extension_config:
             extension_config[ext_id] = {**extension_config[ext_id], **cfg}
         else:
@@ -683,11 +686,7 @@ def _parse_profile(
             parsed_approval["rules"] = validated_rules
         if parsed_approval:
             approval_cfg = parsed_approval
-            _register_extension(
-                "duraagent.harness.extensions.builtin:register",
-                "builtin",
-                parsed_approval,
-            )
+            _configure_extension("builtin", parsed_approval)
 
     # [workspace]
     if "workspace" in raw:
@@ -702,11 +701,7 @@ def _parse_profile(
         ws_cfg: dict[str, Any] = dict(ws_table)
         ws_root = _require_nonblank_str(ws_cfg["root"], path=_p("workspace.root"))
         ws_cfg["root"] = str(_resolve_path(ws_root, base_dir=base_dir))
-        _register_extension(
-            "duraagent.harness.extensions.workspace:register",
-            "workspace",
-            ws_cfg,
-        )
+        _configure_extension("workspace", ws_cfg)
 
     # [providers.<name>]
     if "providers" in raw:
@@ -735,7 +730,7 @@ def _parse_profile(
                     path=f"{prov_path}.type",
                     hint=f"Supported provider types: {', '.join(sorted(_PROVIDER_SPECS))}",
                 )
-            reg_spec, ext_id, allowed_fields = _PROVIDER_SPECS[prov_type]
+            ext_id, allowed_fields = _PROVIDER_SPECS[prov_type]
             _check_unknown_keys(prov_table, allowed_fields, path=prov_path)
 
             if prov_type == "github-copilot":
@@ -778,14 +773,10 @@ def _parse_profile(
                     referenced_env_vars.append("OPENAI_API_KEY")
                 elif prov_type == "anthropic":
                     referenced_env_vars.append("ANTHROPIC_API_KEY")
-                _register_extension(reg_spec, ext_id, cfg)
+                _configure_extension(ext_id, cfg)
 
         if copilot_instances:
-            _register_extension(
-                "duraagent.harness.extensions.github_copilot:register",
-                "github-copilot",
-                {"instances": copilot_instances},
-            )
+            _configure_extension("github-copilot", {"instances": copilot_instances})
 
     # [mcp] / [[mcp.servers]]
     if "mcp" in raw:
@@ -817,11 +808,7 @@ def _parse_profile(
                     raw_servers[idx] = server
                 if not isinstance(server.get("name"), str) or not server["name"].strip():
                     raise ConfigError("MCP server requires a non-empty 'name'", path=server_path)
-            _register_extension(
-                "duraagent.harness.extensions.mcp:register",
-                "mcp",
-                {"servers": raw_servers},
-            )
+            _configure_extension("mcp", {"servers": raw_servers})
 
     # [extensions.<name>]
     if "extensions" in raw:
@@ -838,65 +825,66 @@ def _parse_profile(
             enabled = True
             if "enabled" in ext_table:
                 enabled = _require_bool(ext_table["enabled"], path=f"{ext_path}.enabled")
-            if not enabled:
-                continue
 
-            if "register" in ext_table:
+            has_register = "register" in ext_table
+            if has_register:
                 reg_spec = _require_nonblank_str(ext_table["register"], path=f"{ext_path}.register")
                 ext_id = str(ext_table.get("id", ext_key))
-                if "config" in ext_table:
-                    extra_keys = set(ext_table) - {"register", "enabled", "id", "config"}
-                    if extra_keys:
-                        joined = ", ".join(sorted(extra_keys))
-                        raise ConfigError(
-                            f"Cannot mix 'config' table with inline keys: {joined}",
-                            path=ext_path,
-                        )
-                    cfg = dict(_require_table(ext_table["config"], path=f"{ext_path}.config"))
-                else:
-                    cfg = {
-                        k: v for k, v in ext_table.items() if k not in {"register", "enabled", "id"}
-                    }
-                _register_extension(reg_spec, ext_id, cfg)
-            elif ext_key in _KNOWN_EXTENSION_ALIASES:
-                reg_spec, ext_id = _KNOWN_EXTENSION_ALIASES[ext_key]
-                cfg = {k: v for k, v in ext_table.items() if k != "enabled"}
-                if ext_id == "builtin" and approval_cfg is not None:
-                    overlap = sorted(set(approval_cfg) & set(cfg))
-                    if overlap:
-                        key = overlap[0]
-                        raise ConfigError(
-                            f"{key} is defined in both [approval] and [extensions.builtin]",
-                            path=f"{ext_path}.{key}",
-                            hint=f"Define {key} in [approval] only",
-                        )
-                if ext_id == "builtin.skills" and isinstance(cfg.get("roots"), list):
-                    cfg["roots"] = [
-                        str(_resolve_path(item, base_dir=base_dir))
-                        if isinstance(item, str)
-                        else item
-                        for item in cfg["roots"]
-                    ]
-                if ext_id in {"builtin.memory", "builtin.triggers"} and isinstance(
-                    cfg.get("db_path"), str
-                ):
-                    cfg["db_path"] = str(_resolve_path(cfg["db_path"], base_dir=base_dir))
-                if ext_id == "workspace" and isinstance(cfg.get("root"), str):
-                    cfg["root"] = str(_resolve_path(cfg["root"], base_dir=base_dir))
-                if ext_id == "builtin.subagents" and isinstance(cfg.get("worktree_base_dir"), str):
-                    cfg["worktree_base_dir"] = str(
-                        _resolve_path(cfg["worktree_base_dir"], base_dir=base_dir)
-                    )
-                _register_extension(reg_spec, ext_id, cfg)
             else:
-                raise ConfigError(
-                    f"Unknown extension {ext_key!r}",
-                    path=ext_path,
-                    hint=(
-                        'Provide register = "module:register" for custom extensions, or use a '
-                        f"built-in alias ({', '.join(sorted(_KNOWN_EXTENSION_ALIASES))})"
-                    ),
+                if ":" in ext_key:
+                    raise ConfigError(
+                        f"Invalid extension id {ext_key!r}",
+                        path=ext_path,
+                        hint=(
+                            "Use the extension id as the table name, or set "
+                            'register = "module:register" for an unpackaged local extension'
+                        ),
+                    )
+                reg_spec = None
+                ext_id = _EXTENSION_ID_ALIASES.get(ext_key, str(ext_table.get("id", ext_key)))
+
+            if not enabled:
+                extension_config.pop(ext_id, None)
+                disabled_extensions.add(ext_id)
+                continue
+
+            if "config" in ext_table:
+                extra_keys = set(ext_table) - {"register", "enabled", "id", "config"}
+                if extra_keys:
+                    joined = ", ".join(sorted(extra_keys))
+                    raise ConfigError(
+                        f"Cannot mix 'config' table with inline keys: {joined}",
+                        path=ext_path,
+                    )
+                cfg = dict(_require_table(ext_table["config"], path=f"{ext_path}.config"))
+            else:
+                cfg = {k: v for k, v in ext_table.items() if k not in {"register", "enabled", "id"}}
+
+            if ext_id == "builtin" and approval_cfg is not None:
+                overlap = sorted(set(approval_cfg) & set(cfg))
+                if overlap:
+                    key = overlap[0]
+                    raise ConfigError(
+                        f"{key} is defined in both [approval] and [extensions.builtin]",
+                        path=f"{ext_path}.{key}",
+                        hint=f"Define {key} in [approval] only",
+                    )
+            if ext_id == "builtin.skills" and isinstance(cfg.get("roots"), list):
+                cfg["roots"] = [
+                    str(_resolve_path(item, base_dir=base_dir)) if isinstance(item, str) else item
+                    for item in cfg["roots"]
+                ]
+            if ext_id in {"builtin.memory", "builtin.triggers"} and isinstance(
+                cfg.get("db_path"), str
+            ):
+                cfg["db_path"] = str(_resolve_path(cfg["db_path"], base_dir=base_dir))
+            if ext_id == "workspace" and isinstance(cfg.get("root"), str):
+                cfg["root"] = str(_resolve_path(cfg["root"], base_dir=base_dir))
+            if ext_id == "builtin.subagents" and isinstance(cfg.get("worktree_base_dir"), str):
+                cfg["worktree_base_dir"] = str(
+                    _resolve_path(cfg["worktree_base_dir"], base_dir=base_dir)
                 )
+            _configure_extension(ext_id, cfg, register_spec=reg_spec)
 
     try:
         finite_json(extension_config)
@@ -911,6 +899,7 @@ def _parse_profile(
         session=session,
         extensions=tuple(extension_specs),
         extension_config=extension_config,
+        disabled_extensions=frozenset(disabled_extensions),
         referenced_env_vars=tuple(dict.fromkeys(referenced_env_vars)),
     )
 
