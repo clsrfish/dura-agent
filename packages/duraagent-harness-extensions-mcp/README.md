@@ -13,33 +13,23 @@ startup, and exposes them to DuraAgent Harness Sessions.
 
 ## Registration and configuration
 
-Register with the [Service](../duraagent-services/README.md) using
-`--extension duraagent.harness.extensions.mcp:register` and a configuration entry:
+Once installed, the [Service](../duraagent-services/README.md) discovers this
+extension automatically via Python entry points (`duraagent.extensions`). Configure
+MCP servers in `duraagent.toml` (or via Settings UI):
 
-```json
-{
-  "extensions": {
-    "mcp": {
-      "servers": [
-        {
-          "name": "docs",
-          "transport": "stdio",
-          "command": "python",
-          "args": ["-m", "my_mcp_server"],
-          "request_timeout_seconds": 30.0
-        },
-        {
-          "name": "remote",
-          "transport": "http",
-          "url": "http://127.0.0.1:8080/mcp",
-          "header_env": {
-            "Authorization": "MCP_REMOTE_AUTH"
-          }
-        }
-      ]
-    }
-  }
-}
+```toml
+[[mcp.servers]]
+name = "docs"
+transport = "stdio"
+command = "python"
+args = ["-m", "my_mcp_server"]
+request_timeout_seconds = 30.0
+
+[[mcp.servers]]
+name = "remote"
+transport = "http"
+url = "http://127.0.0.1:8080/mcp"
+header_env = { Authorization = "MCP_REMOTE_AUTH" }
 ```
 
 For direct embedding with `builtin` tool approval:

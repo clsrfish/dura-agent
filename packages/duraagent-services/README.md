@@ -11,12 +11,12 @@ After [workspace setup](../../README.md#set-up-locally), authenticate the
 ```bash
 dura-agent-github-copilot login
 export DURA_AGENT_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-dura-agent-service \
-  --data-dir "$HOME/.local/share/dura-agent" \
-  --extension duraagent.harness.extensions.github_copilot:register \
-  --extension duraagent.harness.extensions.builtin:register \
-  serve
+dura-agent-service --data-dir "$HOME/.local/share/dura-agent" serve
 ```
+
+Installed extensions declaring the `duraagent.extensions` Python entry-point group
+are discovered automatically on startup. Enable external providers or customize
+extension settings via `duraagent.toml` or the Settings UI (`/v1/extensions`).
 
 The Service listens on `127.0.0.1:8765`. Connect with the
 [CLI](../duraagent-clients-cli/README.md) or [Web client](../duraagent-clients-web/README.md).

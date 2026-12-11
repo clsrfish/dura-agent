@@ -14,8 +14,6 @@ dura-agent-service \
   --data-dir "$HOME/.local/share/dura-agent" \
   --allow-origin http://127.0.0.1:5173 \
   --allow-origin http://localhost:5173 \
-  --extension duraagent.harness.extensions.github_copilot:register \
-  --extension duraagent.harness.extensions.builtin:register \
   serve
 ```
 

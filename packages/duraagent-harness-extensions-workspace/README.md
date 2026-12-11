@@ -20,23 +20,18 @@ configured `max_output_chars` ceiling on tool reports.
 
 ## Registration and configuration
 
-Register with the [Service](../duraagent-services/README.md) using
-`--extension duraagent.harness.extensions.workspace:register` and a configuration
-entry:
+Once installed, the [Service](../duraagent-services/README.md) discovers this
+extension automatically via Python entry points (`duraagent.extensions`). Configure
+the workspace root in `duraagent.toml` (or via Settings UI):
 
-```json
-{
-  "extensions": {
-    "workspace": {
-      "root": "/absolute/path/to/workspace",
-      "default_timeout_seconds": 30.0,
-      "max_timeout_seconds": 300.0,
-      "max_output_chars": 32000,
-      "max_file_bytes": 1048576,
-      "max_results": 200
-    }
-  }
-}
+```toml
+[workspace]
+root = "/absolute/path/to/workspace"
+default_timeout_seconds = 30.0
+max_timeout_seconds = 300.0
+max_output_chars = 32000
+max_file_bytes = 1048576
+max_results = 200
 ```
 
 For direct embedding with `builtin` tool approval:
