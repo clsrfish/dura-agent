@@ -6,4 +6,4 @@ cd "$(git rev-parse --show-toplevel)"
 uv run --no-sync pyright
 pnpm --dir packages/duraagent-clients-web run build
 pnpm --dir packages/duraagent-clients-web test
-uv run --no-sync python tools/test_projects.py --kind unittests -j 4
+uv run --no-sync pytest -q tests/unittests tests/integration/duraagent-services/test_service.py

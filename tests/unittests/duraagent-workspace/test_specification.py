@@ -17,7 +17,6 @@ STRUCTURAL = tuple(
         "test_dependencies.py",
         "test_specification.py",
         "test_workspace.py",
-        "tools/test_test_projects.py",
     )
 )
 CONTRACT_WORKERS = (TESTS / "_support" / "installed_host.py",)

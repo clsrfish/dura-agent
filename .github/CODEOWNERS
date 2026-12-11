@@ -1,0 +1,12 @@
+# High-impact governance, guardrail, and public contract paths.
+# Changes here require explicit human review (never silently weaken the exam).
+
+/.github/ @clsrfish
+/.githooks/ @clsrfish
+/AGENTS.md @clsrfish
+/docs/ubiquitous-language.md @clsrfish
+/docs/specs/ @clsrfish
+/packages/duraagent-services-protocol/ @clsrfish
+/tests/unittests/duraagent-workspace/test_specification.py @clsrfish
+/tests/unittests/duraagent-workspace/test_dependencies.py @clsrfish
+/tests/unittests/duraagent-workspace/test_workspace.py @clsrfish

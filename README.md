@@ -23,20 +23,20 @@ To learn direct embedding without HTTP, start with the [examples](examples/READM
 
 | Component | Entry point |
 | --- | --- |
-| Harness | [Domain, execution and extension APIs](packages/duraagent-harness/README.md) |
-| Service | [Host startup and configuration](packages/duraagent-services/README.md) |
-| Service contracts | [Shared input/output types](packages/duraagent-services-protocol/README.md) |
-| CLI | [Commands, live watch and Python client](packages/duraagent-clients-cli/README.md) |
-| Web | [Browser UI (Conversation View, Agent View) and local tests](packages/duraagent-clients-web/README.md) |
-| Builtin extension | [Inquiry, approval, Skills, compaction, retry, sub-agent orchestration and telemetry](packages/duraagent-harness-extensions-builtin/README.md) |
-| Workspace extension | [Local file, search and shell tools](packages/duraagent-harness-extensions-workspace/README.md) |
-| Providers extension | [OpenAI, OpenAI-compatible and Anthropic providers](packages/duraagent-harness-extensions-providers/README.md) |
-| MCP extension | [MCP client tools over stdio and Streamable HTTP](packages/duraagent-harness-extensions-mcp/README.md) |
-| Copilot extension | [Provider login and configuration](packages/duraagent-harness-extensions-github-copilot/README.md) |
-| Examples | [Direct embedding and a shared-process host](examples/README.md) |
+| Harness | [Domain, execution and extension APIs](packages/duraagent-harness/README.md "read when changing core domain, runtime, or extension contracts") |
+| Service | [Host startup and configuration](packages/duraagent-services/README.md "read when changing HTTP/SSE host, storage, or service config") |
+| Service contracts | [Shared input/output types](packages/duraagent-services-protocol/README.md "read when changing public service request/response schemas") |
+| CLI | [Commands, live watch and Python client](packages/duraagent-clients-cli/README.md "read when changing CLI commands or Python HTTP client") |
+| Web | [Browser UI (Conversation View, Agent View) and local tests](packages/duraagent-clients-web/README.md "read when changing Web UI, frontend API types, or browser tests") |
+| Builtin extension | [Inquiry, approval, Skills, compaction, retry, sub-agent orchestration and telemetry](packages/duraagent-harness-extensions-builtin/README.md "read when changing builtin tools, approval, compaction, skills, subagents, or telemetry") |
+| Workspace extension | [Local file, search and shell tools](packages/duraagent-harness-extensions-workspace/README.md "read when changing filesystem, search, or shell tools") |
+| Providers extension | [OpenAI, OpenAI-compatible and Anthropic providers](packages/duraagent-harness-extensions-providers/README.md "read when changing OpenAI or Anthropic model providers") |
+| MCP extension | [MCP client tools over stdio and Streamable HTTP](packages/duraagent-harness-extensions-mcp/README.md "read when changing MCP client transport or tool bridging") |
+| Copilot extension | [Provider login and configuration](packages/duraagent-harness-extensions-github-copilot/README.md "read when changing GitHub Copilot auth or provider adapter") |
+| Examples | [Direct embedding and a shared-process host](examples/README.md "read when changing embedding examples") |
 
-The [specification](docs/ubiquitous-language.md) owns vocabulary, architecture,
-behavioral requirements and UML navigation. The [test guide](tests/README.md)
+The [specification](docs/ubiquitous-language.md "read when changing domain vocabulary, architecture boundaries, or normative requirements") owns vocabulary, architecture,
+behavioral requirements and UML navigation. The [test guide](tests/README.md "read when adding or running tests across projects")
 explains how to run and organize tests.
 
 ## Build

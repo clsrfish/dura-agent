@@ -21,6 +21,26 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Classify high-risk guardrail and contract changes
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          protected=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" | grep -E '^(\.github/|\.githooks/|AGENTS\.md$|docs/ubiquitous-language\.md$|docs/specs/|packages/duraagent-services-protocol/|tests/unittests/duraagent-workspace/test_(specification|dependencies|workspace)\.py$)' || true)
+          if [ -n "$protected" ]; then
+            {
+              echo "### Human Review Required: Protected Guardrail / Contract Paths Changed"
+              echo ""
+              echo "This PR modifies verification guardrails, specifications, or public contracts:"
+              echo '```'
+              echo "$protected"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Diff Risk Classification: Standard (no guardrail or public protocol changes)" >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.14"
@@ -57,13 +77,15 @@ jobs:
       - name: Install browser system dependencies (cached Chromium)
         if: steps.playwright-cache.outputs.cache-hit == 'true'
         run: uv run --no-sync playwright install-deps chromium
+      - name: Check Markdown links
+        run: git ls-files -z '*.md' | xargs -0 pnpm dlx markdown-link-check -q -c .markdown-link-check.json
       - name: Check formatting and lint
         run: |
-          uv run --no-sync ruff format --check packages tests examples tools
-          uv run --no-sync ruff check packages tests examples tools
+          uv run --no-sync ruff format --check packages tests examples
+          uv run --no-sync ruff check packages tests examples
       - name: Check types
         run: uv run --no-sync pyright
-      - name: Run independent pytest projects at every test level
-        run: uv run --no-sync python tools/test_projects.py --jobs 2
+      - name: Run tests
+        run: uv run --no-sync pytest
       - name: Build distributions
         run: uv build --all-packages --python "3.14"

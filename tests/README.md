@@ -1,8 +1,8 @@
-# Test projects
+# Test suites
 
-Each `tests/<kind>/<owner>/` is an independent pytest project with its own
-`pytest.ini`, root directory and fixture scope. Projects share the locked uv
-development environment, not collection state or globally registered fixtures.
+Tests are organized by level and package owner under `tests/<kind>/<owner>/`,
+sharing the unified `[tool.pytest.ini_options]` configuration in root
+`pyproject.toml` with directory-scoped `conftest.py` fixtures.
 
 | Kind | Scope |
 | --- | --- |
@@ -10,6 +10,22 @@ development environment, not collection state or globally registered fixtures.
 | `integration` | Cooperation between real components, adapters, storage or transport |
 | `system` | Complete application, browser, process and installed-distribution flows |
 | `acceptance` | Explicit consumer acceptance goals against documented delivery criteria |
+
+## Philosophy
+
+Every test level (`unittests`, `integration`, `system`, `acceptance`) is
+behavior-driven (Given condition → When action → Then observable outcome), not
+line-by-line coverage:
+
+- **Test first from clear requirements**: once a requirement is defined, write
+  executable behavior tests across the relevant levels first, then implement
+  until those tests pass.
+- **Decouple from implementation details**: assert public contracts and
+  observable outcomes rather than internal structure, so refactoring internals
+  does not break tests.
+- **Treat persistent failure as a requirement signal**: if tests continue to
+  fail, re-examine the implementation or the requirement definition itself—never
+  weaken assertions to force green.
 
 A public API, requirement ID, private import or temporary file does not determine
 the test level. Acceptance currently checks the installed product's durable
@@ -44,45 +60,32 @@ for untested modules.
 
 Workspace Python targets mirror repository paths:
 `examples/shared_runtime.py` maps to
-`duraagent-workspace/examples/test_shared_runtime.py`, and
-`tools/test_projects.py` to `duraagent-workspace/tools/test_test_projects.py`.
+`duraagent-workspace/examples/test_shared_runtime.py`.
 The existing workspace `test_dependencies.py`, `test_specification.py` and
 `test_workspace.py` are narrow exceptions for repository-wide import directions,
 specification/UML resources and workspace/distribution manifests respectively;
 they do not claim a single production Python target. This exception does not
-apply to ordinary module unit tests. Only create projects containing actual tests.
+apply to ordinary module unit tests.
 
 ## Run
 
 From the repository root, using the existing locked development environment:
 
 ```bash
-# Unified check (ruff, pyright, web typecheck/Vitest, and pytest; silent on success).
-uv run --no-sync python tools/check.py          # fast (unittests + lint + web)
-uv run --no-sync python tools/check.py all      # full suite + web build
-
-# All projects, each in a separate pytest process.
-uv run --no-sync python tools/test_projects.py
+# Full test suite.
+uv run --no-sync pytest
 
 # One test level.
-uv run --no-sync python tools/test_projects.py --kind unittests
+uv run --no-sync pytest tests/unittests
 
-# Discover each project's tests without running them.
-uv run --no-sync python tools/test_projects.py -- --collect-only -q
-
-# One project, or one file in that project, uses pytest directly.
+# One package or file.
 uv run --no-sync pytest tests/integration/duraagent-services
 uv run --no-sync pytest \
   tests/unittests/duraagent-harness-extensions-builtin/skills/test__document.py
 ```
 
-Running `pytest` from inside a project also works. Do not pass several projects
-to one pytest invocation: pytest does not combine their configurations. Root
-recursive pytest is rejected with the aggregate command instead.
-The aggregate runs every selected project and exits nonzero if any fails,
-including collection failures. Common pytest options follow `--`; an empty
-selection in a project remains pytest exit 5, not a silently successful result.
-For focused `-k`/`-m` selections, prefer the relevant project directly.
+Standard pytest selectors (`-k`, `-m`, `--collect-only`) work directly at the
+root or on any subdirectory.
 
 `--basetemp /absolute/path` on the aggregate creates a separate temporary directory
 per kind/owner. Pytest clears these directories when used; choose a dedicated

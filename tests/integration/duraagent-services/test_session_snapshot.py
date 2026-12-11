@@ -1,5 +1,4 @@
 import asyncio
-import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from threading import Event
@@ -89,16 +88,11 @@ async def test_snapshot_inspection_is_read_only_and_does_not_take_execution_owne
     assert await store.acquire_run(session_id="session", owner="held", lease_seconds=60)
     original = await store.read_snapshot(session_id="session")
     statements = []
-    connect = store._connect
-
-    def traced_connection():
-        connection = connect()
-        connection.set_trace_callback(statements.append)
-        return connection
+    connection = store._ensure_connection()
 
     try:
+        connection.set_trace_callback(statements.append)
         with monkeypatch.context() as patch:
-            patch.setattr(store, "_connect", traced_connection)
             patch.setattr(
                 store, "now", Mock(side_effect=AssertionError("Inspection read the clock"))
             )
@@ -114,10 +108,13 @@ async def test_snapshot_inspection_is_read_only_and_does_not_take_execution_owne
             assert session.history == tuple(entry.event for entry in original.history)
             assert pending == original.pending_inputs
             assert statements[0] == "BEGIN"
-            assert all(statement.startswith("SELECT") for statement in statements[1:])
+            assert statements[-1] == "ROLLBACK"
+            assert all(statement.startswith("SELECT") for statement in statements[1:-1])
+        connection.set_trace_callback(None)
         assert not await store.acquire_run(session_id="session", owner="other", lease_seconds=60)
         assert await store.read_snapshot(session_id="session") == original
     finally:
+        connection.set_trace_callback(None)
         await store.release_run(session_id="session", owner="held")
     original.history[0].event.metadata["nested"]["value"] = "changed"
     assert (await store.read_snapshot(session_id="session")).history[0].event.metadata == {
@@ -126,7 +123,7 @@ async def test_snapshot_inspection_is_read_only_and_does_not_take_execution_owne
 
 
 @pytest.mark.parametrize("failing_read", ["_history", "_pending_inputs"])
-async def test_snapshot_read_errors_close_the_connection_and_remain_faults(
+async def test_snapshot_read_errors_rollback_transaction_and_remain_faults(
     tmp_path, monkeypatch, failing_read
 ):
     store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
@@ -139,22 +136,12 @@ async def test_snapshot_read_errors_close_the_connection_and_remain_faults(
     await runtime.initialize()
     await runtime.create_session(session_id="session")
     before = await store.read_snapshot(session_id="session")
-    connections = []
-    connect = store._connect
     failure = ValueError("Malformed persisted state")
 
-    def tracked_connection():
-        connection = connect()
-        connections.append(connection)
-        return connection
-
     with monkeypatch.context() as patch:
-        patch.setattr(store, "_connect", tracked_connection)
         patch.setattr(store, failing_read, Mock(side_effect=failure))
         with pytest.raises(ValueError) as caught:
             await RuntimeEndpoint(runtime).status(session_id="session")
         assert caught.value is failure
-    assert len(connections) == 1
-    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
-        connections[0].execute("SELECT 1")
+    assert not store._ensure_connection().in_transaction
     assert await store.read_snapshot(session_id="session") == before

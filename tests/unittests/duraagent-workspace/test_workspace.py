@@ -1,6 +1,7 @@
 """Workspace configuration checks, separate from installed-product acceptance."""
 
-import re
+import json
+import subprocess
 import tomllib
 from typing import get_args
 
@@ -42,38 +43,63 @@ def test_workspace_is_virtual_and_resolves_independent_distribution_members():
     }
 
 
-def _parse_ts_interfaces(source: str) -> dict[str, set[str]]:
-    interfaces: dict[str, set[str]] = {}
-    for match in re.finditer(r"export interface (\w+)\s*\{([^}]*)\}", source, re.MULTILINE):
-        name, body = match.group(1), match.group(2)
-        fields: set[str] = set()
-        for line in body.splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.startswith("//"):
-                continue
-            field_match = re.match(r"(?:readonly\s+)?([A-Za-z_]\w*)\??\s*:", stripped)
-            if field_match:
-                fields.add(field_match.group(1))
-        interfaces[name] = fields
-    return interfaces
+_TS_AST_SCRIPT = """
+import fs from "node:fs";
+import ts from "typescript";
+
+const filePath = process.argv[1];
+const sf = ts.createSourceFile(
+  filePath,
+  fs.readFileSync(filePath, "utf8"),
+  ts.ScriptTarget.Latest,
+  true,
+);
+const isExported = (n) => (ts.getCombinedModifierFlags(n) & ts.ModifierFlags.Export) !== 0;
+
+const interfaces = {};
+const unions = {};
+sf.forEachChild((node) => {
+  if (!isExported(node)) return;
+  if (ts.isInterfaceDeclaration(node)) {
+    interfaces[node.name.text] = node.members
+      .filter(
+        (m) => ts.isPropertySignature(m) && (ts.isIdentifier(m.name) || ts.isStringLiteral(m.name)),
+      )
+      .map((m) => m.name.text);
+  } else if (ts.isTypeAliasDeclaration(node)) {
+    const members = ts.isUnionTypeNode(node.type) ? node.type.types : [node.type];
+    const literals = members
+      .filter((t) => ts.isLiteralTypeNode(t) && ts.isStringLiteral(t.literal))
+      .map((t) => t.literal.text);
+    if (literals.length > 0 && literals.length === members.length) {
+      unions[node.name.text] = literals;
+    }
+  }
+});
+process.stdout.write(JSON.stringify({ interfaces, unions }));
+"""
 
 
-def _parse_ts_string_unions(source: str) -> dict[str, set[str]]:
-    unions: dict[str, set[str]] = {}
-    for match in re.finditer(r"export type (\w+)\s*=\s*([^;]+);", source, re.MULTILINE):
-        name, rhs = match.group(1), match.group(2)
-        literals = re.findall(r'"([^"]+)"', rhs)
-        if literals:
-            unions[name] = set(literals)
-    return unions
+def _read_ts_declarations() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    web_dir = ROOT / "packages" / "duraagent-clients-web"
+    types_path = web_dir / "src" / "api" / "types.ts"
+    result = subprocess.run(
+        ["node", "--input-type=module", "-e", _TS_AST_SCRIPT, str(types_path)],
+        cwd=web_dir,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(result.stdout)
+    interfaces = {name: set(fields) for name, fields in payload["interfaces"].items()}
+    unions = {name: set(values) for name, values in payload["unions"].items()}
+    return interfaces, unions
 
 
 @pytest.mark.requirement("SVC-001")
 def test_web_client_types_match_services_protocol_contracts():
     """Keep Web TypeScript resource interfaces and literal unions aligned with services-protocol."""
-    source = (ROOT / "packages" / "duraagent-clients-web" / "src" / "api" / "types.ts").read_text()
-    ts_interfaces = _parse_ts_interfaces(source)
-    ts_unions = _parse_ts_string_unions(source)
+    ts_interfaces, ts_unions = _read_ts_declarations()
 
     shared_interfaces = [
         contracts.ModelResource,

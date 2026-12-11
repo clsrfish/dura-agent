@@ -224,6 +224,7 @@ async def test_turn_limit_preserves_queued_followup_for_next_turn(make_runtime):
         assert any(isinstance(e, TurnLimitReachedEvent) for e in session_after_limit.history)
 
         await runtime.run(session_id="s-limit")
+        await runtime.wait_idle(session_id="s-limit")
         _, pending_after = await runtime.inspect_state(session_id="s-limit")
         assert provider.calls == 2
         assert pending_after == ()

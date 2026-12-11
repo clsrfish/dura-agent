@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import sys
+import tomllib
 from configparser import ConfigParser
 from email.parser import BytesParser
 from zipfile import ZipFile
@@ -162,11 +163,26 @@ print(json.dumps({
         destination = cases / "tests" / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(TESTS / name, destination)
-    configuration = ConfigParser(interpolation=None)
-    configuration.read(cases / "pytest.ini")
-    configuration["pytest"]["pythonpath"] = "."
-    with (cases / "pytest.ini").open("w") as output:
-        configuration.write(output)
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    pytest_options = pyproject["tool"]["pytest"]["ini_options"]
+    markers = "\n".join(pytest_options["markers"])
+
+    def write_isolated_ini(destination, *, pythonpath):
+        configuration = ConfigParser(interpolation=None)
+        configuration["pytest"] = {
+            "testpaths": ".",
+            "pythonpath": str(pythonpath),
+            "addopts": " ".join(pytest_options["addopts"]),
+            "consider_namespace_packages": "true",
+            "markers": "\n" + markers,
+        }
+        with destination.open("w") as output:
+            configuration.write(output)
+
+    checkout_ini = tmp_path / "checkout-pytest.ini"
+    write_isolated_ini(checkout_ini, pythonpath=ROOT)
+    installed_ini = cases / "pytest.ini"
+    write_isolated_ini(installed_ini, pythonpath=".")
     isolated_env = {
         **os.environ,
         "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
@@ -174,12 +190,17 @@ print(json.dumps({
         "PYTEST_PLUGINS": "",
     }
     inventories = []
-    for python, directory in ((sys.executable, HARNESS_PROJECT), (environment, cases)):
+    for python, directory, ini in (
+        (sys.executable, HARNESS_PROJECT, checkout_ini),
+        (environment, cases, installed_ini),
+    ):
         collected = run(
             str(python),
             "-I",
             "-m",
             "pytest",
+            "-c",
+            str(ini),
             "-q",
             "--collect-only",
             "-m",

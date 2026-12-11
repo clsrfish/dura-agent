@@ -2597,10 +2597,10 @@ previews. Annotations provide traceability, not generated semantics.
 Use the affected project from the evidence table for focused changes. Full validation:
 
 ```bash
-uv run --no-sync python tools/test_projects.py
+uv run --no-sync pytest
 uv run --no-sync pyright
-uv run --no-sync ruff format --check packages tests examples tools/test_projects.py
-uv run --no-sync ruff check packages tests examples tools/test_projects.py
+uv run --no-sync ruff format --check packages tests examples
+uv run --no-sync ruff check packages tests examples
 uv build --all-packages
 ```
 
