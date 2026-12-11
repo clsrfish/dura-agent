@@ -97,11 +97,15 @@ Tests use deterministic providers and loopback collectors, not live models or lo
 ## Behavioral contracts and fixtures
 
 `pytest.mark.contract` identifies specification behavior evidence independently
-of level. `requirement`, vocabulary and diagram markers preserve traceability.
-Contract scenarios and their helper/fixture closure use declared public contracts
-and cannot skip or xfail. Structural checks cannot substitute for behavior.
-The `acceptance` marker belongs only to consumer acceptance scenarios; it no
-longer means every normative contract. See [GOV-001](../docs/ubiquitous-language.md#gov-001--traceable-behavioral-contracts-and-supporting-checks).
+of level. `requirement`, vocabulary (`terms`, `mechanism`, `architecture`,
+`builtin`), and `diagram` markers preserve traceability to
+[docs/ubiquitous-language.md](../docs/ubiquitous-language.md) and
+`docs/specs/**/*.puml` (`@boundary`, `@models`, `@role`,
+`@contract`/`@contract-end`). Contract scenarios and their helper/fixture
+closure use declared public contracts and cannot skip or xfail. Structural
+checks (`test_dependencies.py`, `test_specification.py`, `test_workspace.py`)
+cannot substitute for behavioral contracts. The `acceptance` marker belongs only
+to consumer acceptance scenarios.
 
 Fixtures stay in the smallest project or module needing them. Real shared
 helpers live in `tests/_support/` and are imported explicitly, never through

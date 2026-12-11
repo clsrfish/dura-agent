@@ -3,7 +3,7 @@
 This is the normative vocabulary and behavioral baseline for dura-agent.
 **MUST** and **MUST NOT** express required behavior. This document specifies the
 target model; behavior is verified by explicitly marked contract scenarios across
-the [test projects](../tests/README.md), not assumed from structural agreement.
+the [test suites](../tests/README.md), not assumed from structural agreement.
 Requirement IDs identify semantics, not an implementation or compatibility promise.
 
 The product has three boundaries: an infrastructure-independent **Harness**, a
@@ -52,11 +52,6 @@ decisions and interactions; scenarios demonstrate conformance.
 | [Builtin context compaction](specs/extensions/builtin/compaction.sequence.puml) | Durable derived summarization and deterministic ModelInput projection |
 | [Service interaction](specs/services/protocol/session-interaction.sequence.puml) | Authentication, resource routing, live Events and transport failures |
 | [Web browsing and inputs](specs/clients/web/browse.sequence.puml) | Independent local client, explicit input admission/retry and page-owned authority/selection |
-| [Test projects](../tests/README.md) | Independent unit, integration, system and consumer acceptance projects; contract evidence is independent of level |
-| [`tests/acceptance/system/`](../tests/acceptance/system/) | Installed-product acceptance goals: durable approval/recovery and agreement between independent clients |
-| [Dependency checks](../tests/unittests/duraagent-workspace/test_dependencies.py) | Package dependency directions |
-| [Workspace checks](../tests/unittests/duraagent-workspace/test_workspace.py) | Workspace and build configuration |
-| [Specification checks](../tests/unittests/duraagent-workspace/test_specification.py) | Vocabulary, UML and requirement traceability; structural agreement is not behavioral evidence |
 
 Diagram paths express ownership; filenames express a topic and diagram type:
 `<owner>/<topic>.<class|state|activity|sequence|component>.puml`.
@@ -109,8 +104,7 @@ Directories separate responsibilities, not required Python modules or class inve
 to internal `SessionExecution`. Execution applies domain decisions; Runtime manages
 which Sessions run and remain resident. Core diagrams use generic mechanisms,
 not selected tools, providers or storage implementations. Concrete capabilities
-belong in their own diagrams. See ARC-001–ARC-005 for dependency rules and GOV-001
-for evidence requirements.
+belong in their own diagrams. See ARC-001–ARC-005 for dependency rules.
 
 ## Architecture vocabulary
 
@@ -2007,7 +2001,7 @@ Session/Call, records prepared input and raises scripted errors. Neither impleme
 domain transitions. Fault injectors forward public ports and may fail before or
 after a write, rather than subclassing an adapter or simulating its business logic.
 Adversarial tests may alter public values, but accepted state remains isolated
-under SES-003. GOV-001 defines the suite's evidence boundaries.
+under SES-003.
 
 ## Service transport
 
@@ -2500,130 +2494,3 @@ page-memory drafts and retry identities do not survive reload. Reconnecting with
 authority MUST discover saved Sessions and their durable history. Restarting only
 the Web process does not clear an already loaded page's memory. Process acceptance
 MUST clean up its own hosts and report startup/exit failures without logging tokens.
-
-## Executable contracts and change discipline
-
-### GOV-001 — Traceable behavioral contracts and supporting checks
-
-Behavioral contract scenarios establish conformance to the numbered requirements.
-Their purpose is independent of test level: a pure domain rule can be a unit test,
-real Runtime/storage cooperation an integration test, and an installed client
-workflow a system test. Acceptance tests establish explicit consumer acceptance
-goals against documented delivery criteria. Public APIs, requirement markers and
-multiple components alone do not make a scenario an acceptance test.
-
-Every numbered requirement MUST have independently authored evidence tagged
-`@pytest.mark.requirement("ID")`; every referenced ID must exist. Every behavioral
-requirement (outside ARC/GOV) MUST have a scenario explicitly marked
-`pytest.mark.contract`, on the module or test function, at its appropriate level.
-Architecture and documentation references alone cannot satisfy behavioral
-evidence. ARC requirements use dependency checks and, where applicable,
-installation or public-boundary contracts; GOV requirements use documentation
-checks. Structural checks MUST NOT claim the contract marker.
-
-Each contract scenario states the relevant precondition, consumer action and
-observable outcome. Derive assertions from vocabulary, ownership and numbered
-rules, not incidental implementation behavior. Check rejected operations leave
-accepted state intact, and check restart, identity and external effects where the
-criterion requires them. Use the real subject through declared public contracts;
-deterministic providers, tool handlers and fault injection at infrastructure ports
-control external conditions rather than replacing the behavior being accepted.
-
-Scenarios may adapt to a new implementation without prescribing its inheritance,
-backing fields, freezing mechanism or private layout. Construct inputs through
-public APIs; object corruption that bypasses constructors belongs to defensive
-implementation regressions. Unmodeled internal types need not have globally unique
-names. Contract failures remain failures: no skips, expected failures or
-test-local replacement implementations. Structural checks establish dependency or
-documentation consistency, not behavior. Review definitions, guards and recovery
-branches against linked assertions, including rejections; traceability alone does
-not establish acceptance.
-
-| Location | Evidence |
-| --- | --- |
-| `tests/unittests/<distribution>/` | Isolated modules and domain rules, including public contracts and defensive regressions |
-| `tests/integration/<owner>/` | Real component cooperation, including Runtime, extension, SQLite and transport contracts |
-| `tests/system/<owner>/` | Complete browser, process and installed-distribution flows |
-| `tests/acceptance/system/` | Explicit installed-product recovery and composed-capability acceptance goals |
-| `tests/unittests/duraagent-workspace/` | Package dependency, workspace/build and specification consistency checks |
-| `tests/_support/harness.py` | Shared pure Harness fixtures, unchanged in isolated-wheel execution |
-| `tests/_support/runtime.py` | Concrete storage/network fixtures imported only by projects that require them |
-
-Each kind/owner directory is an independent pytest project. The root runner
-aggregates separate pytest processes; recursive collection does not merge nested
-pytest configurations. See the [test guide](../tests/README.md) for owner names,
-unit target mapping, fixture boundaries and commands.
-
-Discover contract evidence recursively across projects, identifying scenarios and
-diagrams by relative path rather than basename. Public-import and no-bypass
-checks include each contract's helpers, project-local fixtures and copied process
-workers. The isolated Harness wheel runs the same pure contract scenarios and
-shared fixtures outside the checkout, with no outer package fixtures or source
-imports. Implementation regressions may inspect private details but do not
-thereby become normative evidence; platform guards on non-contract process tests
-remain intact. Client-only tests remain independent of Harness/Service
-implementation. Shared process helpers use explicit support imports.
-
-Each vocabulary term must justify at least one rule, appear in a diagram as a
-class, state or explicit role, and have scenarios covering all its requirements.
-Use exact vocabulary, `@models` for code-name mappings and `' @role Term` for roles.
-
-| Vocabulary | Diagram boundary annotation | Scenario marker |
-| --- | --- | --- |
-| Domain | Default | `terms` |
-| Execution | `' @boundary execution` | `mechanism` |
-| Extension interfaces | `' @boundary extension` | `mechanism` |
-| Architecture | `' @boundary architecture` | `architecture` |
-| Builtin capability | `' @boundary builtin` | `builtin` |
-
-These vocabularies remain distinct. All have the same coverage and reference
-checks; execution/runtime views can reference domain concepts without owning
-their rules. Domain views exclude execution/composition requirements; Runtime
-views delegate Call, derivation, model-input and interception semantics.
-
-Each relationship, transition and execution/recovery branch belongs to a region
-delimited by `' @contract name REQUIREMENT-ID ...` and `' @contract-end`.
-Link it with `@pytest.mark.diagram("relative/path/topic.type:name")`, relative to
-`docs/specs` without `.puml`. References resolve in both directions and cover the
-region's requirements. Shared member references follow the rules at the start
-of this document; prose-only behavior is permitted.
-
-Only actual PlantUML delimiters may match `@start` or `@end` followed by a word:
-VS Code scans raw comments too. The `@contract-end` spelling preserves complete
-previews. Annotations provide traceability, not generated semantics.
-
-### Validation
-
-Use the affected project from the evidence table for focused changes. Full validation:
-
-```bash
-uv run --no-sync pytest
-uv run --no-sync pyright
-uv run --no-sync ruff format --check packages tests examples
-uv run --no-sync ruff check packages tests examples
-uv build --all-packages
-```
-
-All test levels are required for full validation. Within a project,
-`pytest -m contract` selects normative behavioral evidence; `-m acceptance`
-selects only consumer acceptance scenarios. Requirement markers provide
-traceability, not a test-level classification. A project with no selected cases
-keeps pytest's nonzero empty-selection result.
-State-sequence scenarios compare
-every valid prefix and replay with an independent oracle, including invalid batch
-prefixes. Distribution system tests use isolated installs constrained by `uv.lock`
-and never invokes a model. Process-recovery regressions interrupt real workers at
-admission, staging, effects and commits, then reopen SQLite using a deterministic
-lease clock; they do not prove power-loss durability or external exactly-once effects.
-
-The `Core validation` workflow runs locked installation, static checks, every project
-and distribution builds on Python 3.14. Behavior changes require an explicit
-specification decision and aligned UML/scenarios; refactoring does not justify
-weakening requirements. New concepts need definitions, ownership, lifecycle and evidence.
-
-Self-contained UML sources render locally without remote includes or public
-rendering servers. Component/class/state views use Graphviz; activity/sequence
-views use PlantUML layout.
-
-Rendered files are previews, not specification sources. Layout links do not declare
-dependencies; reduce crossings without removing transitions or associations.

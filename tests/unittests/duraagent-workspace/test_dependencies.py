@@ -358,7 +358,6 @@ def test_clients_do_not_depend_on_harness_or_service_implementation_objects(root
     assert not forbidden, f"Clients bypass the Service protocol boundary: {forbidden}"
 
 
-@pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize(
     "source",
     [
@@ -378,7 +377,6 @@ def test_dependency_evidence_includes_relative_and_aliased_imports(tmp_path, sou
     assert any(within(name, "duraagent.harness.runtime") for name in imports["nested/module.py"])
 
 
-@pytest.mark.requirement("GOV-001")
 @pytest.mark.parametrize(
     "source",
     [
@@ -433,7 +431,6 @@ def test_pure_harness_contracts_and_shared_fixtures_do_not_import_outer_packages
     )
 
 
-@pytest.mark.requirement("GOV-001")
 def test_missing_or_empty_packages_cannot_count_as_architecture_conformance(tmp_path):
     """Fail dependency checks when the implementation being checked is missing."""
     with pytest.raises(AssertionError, match="Missing required package"):
