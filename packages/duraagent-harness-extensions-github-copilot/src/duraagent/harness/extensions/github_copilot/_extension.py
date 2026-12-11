@@ -44,4 +44,4 @@ def github_copilot(config: GitHubCopilotConfig | None = None) -> Extension:
 
 def register(registry: ExtensionRegistry) -> ExtensionSpec:
     registry.register("github-copilot", "1", GitHubCopilotConfig, github_copilot)
-    return ExtensionSpec(id="github-copilot", version="1")
+    return ExtensionSpec(id="github-copilot", version="1", default_enabled=False)

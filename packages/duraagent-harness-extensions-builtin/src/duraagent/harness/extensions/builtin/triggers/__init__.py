@@ -105,6 +105,7 @@ def triggers(
         version="1",
         config=asdict(settings),
         tools=tools,
+        services=(active_engine,),
         start=active_engine.start,
         stop=active_engine.stop,
     )

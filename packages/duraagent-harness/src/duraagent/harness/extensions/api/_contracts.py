@@ -197,12 +197,15 @@ class ExtensionSpec:
     id: str
     version: str
     config: dict[str, Json] = field(default_factory=dict)
+    default_enabled: bool = True
 
     def __post_init__(self):
         nonblank(self.id, "extension identity")
         nonblank(self.version, "extension version")
         if not isinstance(self.config, dict):
             raise ValueError("Extension configuration must be a JSON object")
+        if not isinstance(self.default_enabled, bool):
+            raise ValueError("Extension default_enabled must be a boolean")
         finite_json(self.config)
         object.__setattr__(self, "config", deepcopy(self.config))
 
@@ -253,6 +256,7 @@ class Extension:
     run: tuple[Wrapper, ...] = ()
     event_commit: tuple[Wrapper, ...] = ()
     actions: tuple[ExtensionAction, ...] = ()
+    services: tuple[object, ...] = ()
     start: LifecycleHook | None = None
     stop: LifecycleHook | None = None
 
@@ -299,6 +303,9 @@ class Extension:
             raise TypeError("Extension lifecycle hooks must be callable")
         if any(not isinstance(provider, BoundProvider) for provider in self.providers):
             raise TypeError("Provider contributions must be BoundProvider values")
+        if isinstance(self.services, str | bytes) or not isinstance(self.services, Sequence):
+            raise TypeError("Service contributions must be a sequence")
+        services = tuple(self.services)
         if not (
             callable(self.tools)
             or self.tools
@@ -309,6 +316,7 @@ class Extension:
             or self.run
             or self.event_commit
             or self.actions
+            or services
             or self.start is not None
             or self.stop is not None
         ):
@@ -316,4 +324,5 @@ class Extension:
         object.__setattr__(self, "providers", tuple(self.providers))
         object.__setattr__(self, "model_input", tuple(self.model_input))
         object.__setattr__(self, "actions", tuple(self.actions))
+        object.__setattr__(self, "services", services)
         object.__setattr__(self, "config", deepcopy(self.config))

@@ -173,7 +173,9 @@ def reconcile_extensions(
         schema = active_registry.schema(spec.id, spec.version)
         defaults = active_registry.defaults(spec.id, spec.version)
         override = override_map.get(ext_id)
-        if override is not None and not override.enabled:
+        if (override is not None and not override.enabled) or (
+            override is None and not spec.default_enabled
+        ):
             records.append(
                 ReconciledExtension(
                     id=ext_id,
@@ -182,7 +184,7 @@ def reconcile_extensions(
                     enabled=False,
                     config_schema=schema,
                     defaults=defaults,
-                    config={**defaults, **spec.config, **override.config},
+                    config={**defaults, **spec.config, **(override.config if override else {})},
                 )
             )
             continue

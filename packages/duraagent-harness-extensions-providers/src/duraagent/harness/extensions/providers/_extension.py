@@ -96,7 +96,7 @@ def register(registry: ExtensionRegistry) -> tuple[ExtensionSpec, ...]:
     registry.register("providers.openai-compatible", "1", OpenAICompatibleConfig, openai_compatible)
     registry.register("providers.anthropic", "1", AnthropicConfig, anthropic)
     return (
-        ExtensionSpec(id="providers.openai", version="1"),
-        ExtensionSpec(id="providers.openai-compatible", version="1"),
-        ExtensionSpec(id="providers.anthropic", version="1"),
+        ExtensionSpec(id="providers.openai", version="1", default_enabled=False),
+        ExtensionSpec(id="providers.openai-compatible", version="1", default_enabled=False),
+        ExtensionSpec(id="providers.anthropic", version="1", default_enabled=False),
     )
