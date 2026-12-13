@@ -1,3 +1,5 @@
+"""Domain entity lifecycle and identity invariants."""
+
 from contextlib import suppress
 from dataclasses import replace
 from datetime import timedelta
@@ -13,17 +15,16 @@ from duraagent.harness.domain import (
     ToolResultEvent,
 )
 from duraagent.harness.runtime import ToolResultSpec
+from tests._support.spec import spec
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("CAL-001", "CAL-004", "CAL-005")
-@pytest.mark.diagram(
-    "harness/domain/call.state:request",
-    "harness/domain/call.state:final",
-    "harness/execution/call-execution.activity:delivery",
+@spec(
+    given="a started Call",
+    when="a result is accepted",
+    then="and only then it is completed",
 )
+@pytest.mark.contract
 def test_completed_status_requires_a_final_result(policy_session, finish_model):
-    """Given a started Call, when a result is accepted, then and only then it is completed."""
     from duraagent.harness.domain import CallStartedEvent
 
     session, source = policy_session
@@ -46,11 +47,14 @@ def test_completed_status_requires_a_final_result(policy_session, finish_model):
         session.accept(finish_model(request))
 
 
+@spec(
+    given="recorded tool input",
+    when="a public view is edited",
+    then="the original work is intact",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("SES-003")
 @pytest.mark.parametrize("view", ["call", "model-result"])
 def test_tool_input_views_cannot_rewrite_committed_work(tool_session, view):
-    """Given recorded tool input, when a public view is edited, then the original work is intact."""
     session, request, _ = tool_session
     before = session.history
     if view == "call":
@@ -63,10 +67,13 @@ def test_tool_input_views_cannot_rewrite_committed_work(tool_session, view):
     assert session.calls[request.call_id].request.arguments == {"key": "a"}
 
 
+@spec(
+    given="an unstarted model Call",
+    when="success is claimed",
+    then="require a start fact",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("CAL-003", "CAL-005")
 def test_success_cannot_skip_model_execution_start(make_session, finish_model):
-    """Given an unstarted model Call, when success is claimed, then require a start fact."""
     request = ModelCallRequestEvent(session_id="session")
     session = make_session(request)
     with pytest.raises(ValueError):
@@ -74,14 +81,17 @@ def test_success_cannot_skip_model_execution_start(make_session, finish_model):
     assert session.call(request.call_id).status == "before"
 
 
+@spec(
+    given="a requested Call",
+    when="a result belongs elsewhere",
+    then="no state advances",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("CAL-001")
 @pytest.mark.parametrize("kind", ["model", "tool"])
 @pytest.mark.parametrize("fault", ["family"])
 def test_call_rejects_foreign_identity_or_call_family(
     make_session, start_model, finish_model, tool_session, kind, fault
 ):
-    """Given a requested Call, when a result belongs elsewhere, then no state advances."""
     if kind == "model":
         request = ModelCallRequestEvent(session_id="session")
         session = make_session(request, start_model(request))
@@ -104,17 +114,14 @@ def test_call_rejects_foreign_identity_or_call_family(
     assert session.history == before and (not session.calls[request.call_id].finished)
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("CAL-002", "CAL-003")
-@pytest.mark.terms("Call start")
-@pytest.mark.diagram(
-    "harness/domain/records.class:start",
-    "harness/domain/call.state:start",
-    "harness/execution/call-execution.activity:delivery",
+@spec(
+    given="a Tool request",
+    when="its start is invalid or repeated",
+    then="reject",
 )
+@pytest.mark.contract
 @pytest.mark.parametrize("fault", ["missing-spec", "duplicate"])
 def test_tool_start_requires_its_result_spec_and_cannot_repeat(tool_session, fault):
-    """Given a Tool request, when its start is invalid or repeated, then reject."""
     session, request, dispatch = tool_session
     if fault == "duplicate":
         session = session.accept(dispatch)
@@ -130,15 +137,16 @@ def test_tool_start_requires_its_result_spec_and_cannot_repeat(tool_session, fau
     assert session.calls[request.call_id].request.arguments == {"key": "a"}
 
 
+@spec(
+    given="either family",
+    when="execution begins",
+    then="the same start fact drives its state",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("CAL-001", "CAL-002", "CAL-003", "CAL-004", "CAL-005", "RUN-010")
-@pytest.mark.terms("Call", "Call start", "Model Call", "Tool Call")
-@pytest.mark.diagram("harness/domain/records.class:start", "harness/domain/call.state:start")
 @pytest.mark.parametrize("kind", ["model", "tool"])
 def test_call_families_share_request_start_result_lifecycle(
     kind, policy_session, tool_session, finish_model, receipt_time
 ):
-    """Given either family, when execution begins, then the same start fact drives its state."""
     if kind == "model":
         session, source = policy_session
         request = session.derive_call(
@@ -188,11 +196,13 @@ def test_call_families_share_request_start_result_lifecycle(
     assert Session.replay(completed.history).calls == completed.calls
 
 
+@spec(
+    given="a Model request",
+    when="tool-only constraints are supplied",
+    then="reject atomically",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("CAL-001", "CAL-003")
-@pytest.mark.terms("Call start")
 def test_model_start_cannot_carry_tool_result_constraints(make_session):
-    """Given a Model request, when tool-only constraints are supplied, then reject atomically."""
     request = ModelCallRequestEvent(session_id="session")
     session = make_session(request)
     with pytest.raises(ValueError):
@@ -204,12 +214,13 @@ def test_model_start_cannot_carry_tool_result_constraints(make_session):
     assert session.call(request.call_id).status == "before"
 
 
+@spec(
+    given="no delivery",
+    when="finalizing a tool",
+    then="only definitive failure is allowed",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("CAL-003")
-@pytest.mark.terms("Tool Call")
-@pytest.mark.diagram("harness/execution/call-execution.activity:delivery")
 def test_undispatched_tool_can_fail_but_cannot_claim_success(tool_session):
-    """Given no delivery, when finalizing a tool, then only definitive failure is allowed."""
     session, request, _ = tool_session
     with pytest.raises(ValueError):
         session.accept(
@@ -231,14 +242,17 @@ def test_undispatched_tool_can_fail_but_cannot_claim_success(tool_session):
     assert failed.calls[request.call_id].outcome == "failed"
 
 
+@spec(
+    given="an executor failure",
+    when="admitted",
+    then="start and receipt constraints still apply",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("CAL-003", "CAL-004")
 @pytest.mark.parametrize("started", [False, True])
 @pytest.mark.parametrize("timing", ["timely", "late"])
 def test_failed_executor_responses_require_a_start_and_authoritative_time(
     tool_session, receipt_time, started, timing
 ):
-    """Given an executor failure, when admitted, then start and receipt constraints still apply."""
     session, request, start = tool_session
     start = replace(start, result_spec=replace(start.result_spec, expires_at=receipt_time))
     if started:
@@ -259,18 +273,14 @@ def test_failed_executor_responses_require_a_start_and_authoritative_time(
         assert session.call(request.call_id).result is None
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("CAL-003", "CAL-004")
-@pytest.mark.terms("Tool response")
-@pytest.mark.diagram(
-    "harness/domain/records.class:start",
-    "harness/domain/call.state:final",
-    "harness/execution/call-execution.activity:receipt",
-    "harness/execution/call-execution.activity:pending",
+@spec(
+    given="delivery constraints",
+    when="a receipt violates them",
+    then="the Call remains pending",
 )
+@pytest.mark.contract
 @pytest.mark.parametrize("fault", ["schema", "late"])
 def test_invalid_receipt_cannot_finish_a_dispatched_tool(tool_session, receipt_time, fault):
-    """Given delivery constraints, when a receipt violates them, then the Call remains pending."""
     session, request, dispatch = tool_session
     dispatch = replace(dispatch, result_spec=replace(dispatch.result_spec, expires_at=receipt_time))
     session = session.accept(dispatch)
@@ -303,16 +313,14 @@ def test_invalid_receipt_cannot_finish_a_dispatched_tool(tool_session, receipt_t
     assert finished.call(final.call_id).request.origin == request.origin
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("CAL-001", "CAL-004")
-@pytest.mark.terms("Final result")
-@pytest.mark.diagram(
-    "harness/domain/records.class:final",
-    "harness/domain/call.state:final",
+@spec(
+    given="a finished tool",
+    when="another result arrives",
+    then="the original outcome stays final",
 )
+@pytest.mark.contract
 @pytest.mark.parametrize("outcome", ["succeeded", "failed"])
 def test_finished_tool_retains_its_original_outcome(tool_session, receipt_time, outcome):
-    """Given a finished tool, when another result arrives, then the original outcome stays final."""
     session, request, dispatch = tool_session
     result = ToolResultEvent(
         session_id="session",
@@ -328,13 +336,16 @@ def test_finished_tool_retains_its_original_outcome(tool_session, receipt_time, 
     assert finished.calls[request.call_id].start == dispatch
 
 
+@spec(
+    given="invalid process coordinates",
+    when="proposing facts",
+    then="reject the entire batch",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EVT-004", "EVT-005", "SES-002")
 @pytest.mark.parametrize("fault", ["unstarted", "wrong-cause", "missing-failure", "duplicate"])
 def test_process_facts_cannot_invent_execution_or_retry_intent(
     make_session, start_model, finish_model, receipt_time, fault
 ):
-    """Given invalid process coordinates, when proposing facts, then reject the entire batch."""
     from duraagent.harness.domain import CallAttemptFailedEvent, CallRetryScheduledEvent
 
     request = ModelCallRequestEvent(session_id="session")

@@ -21,8 +21,8 @@ from duraagent.harness.extensions.api import (
 )
 from duraagent.harness.runtime import (
     EphemeralUpdate,
+    ModelContext,
     ModelDescriptor,
-    ModelInput,
     ModelResponse,
     create_runtime,
     emit_ephemeral,
@@ -30,6 +30,7 @@ from duraagent.harness.runtime import (
 from duraagent.harness.testing import MOCK_MODEL
 from duraagent.services.bootstrap import create_app
 from duraagent.services.protocol import EphemeralUpdateItem
+from tests._support.spec import spec
 
 TOKEN = "test-only-service-token-not-a-credential"
 
@@ -39,6 +40,11 @@ class WorkArgs:
     n: int
 
 
+@spec(
+    given="ephemeral model and tool updates",
+    when="streaming over WS",
+    then="history omits them",
+)
 async def test_service_ws_streams_ephemeral_without_persisting_and_reconnect_catches_up(
     make_store,
 ):
@@ -57,7 +63,7 @@ async def test_service_ws_streams_ephemeral_without_persisting_and_reconnect_cat
             )
 
         async def complete(
-            self, model_input: ModelInput, *, session_id: str, call_id: str
+            self, model_context: ModelContext, *, session_id: str, call_id: str
         ) -> ModelResponse:
             nonlocal turn
             turn += 1
@@ -215,7 +221,13 @@ async def test_service_ws_streams_ephemeral_without_persisting_and_reconnect_cat
         assert reconnected_ephemerals == []
 
 
+@spec(
+    given="a slow WS client during an ephemeral burst",
+    when="executing",
+    then="the run finishes",
+)
 async def test_disconnected_or_slow_ws_client_never_blocks_harness_execution(make_store):
+
     class BurstProvider:
         async def models(self) -> tuple[ModelDescriptor, ...]:
             return (
@@ -228,7 +240,7 @@ async def test_disconnected_or_slow_ws_client_never_blocks_harness_execution(mak
             )
 
         async def complete(
-            self, model_input: ModelInput, *, session_id: str, call_id: str
+            self, model_context: ModelContext, *, session_id: str, call_id: str
         ) -> ModelResponse:
             for i in range(400):
                 emit_ephemeral(
@@ -301,6 +313,11 @@ async def test_disconnected_or_slow_ws_client_never_blocks_harness_execution(mak
         assert runtime.has_ephemeral_subscribers("s-burst") is False
 
 
+@spec(
+    given="an ephemeral emitted mid-poll",
+    when="WS streams",
+    then="the frame is not dropped",
+)
 async def test_ws_does_not_drop_ephemeral_dequeued_during_history_poll(
     make_store,
     monkeypatch,
@@ -360,6 +377,11 @@ async def test_ws_does_not_drop_ephemeral_dequeued_during_history_poll(
             assert frame["item"]["text"] == "mid-poll-token"
 
 
+@spec(
+    given="a burst of 80 ephemeral updates while WS waits",
+    when="drained",
+    then="FIFO order holds",
+)
 async def test_ws_preserves_strict_fifo_order_for_ephemeral_burst_while_waiting(
     make_store,
 ):

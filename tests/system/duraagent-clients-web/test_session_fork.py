@@ -14,15 +14,22 @@ from tests._support.browser import (
     select_session,
     wait_for_event,
 )
+from tests._support.spec import spec
 
 pytestmark = pytest.mark.contract
 
 
-@pytest.mark.requirement("WEB-001", "WEB-002", "WEB-004")
+@spec(
+    given="a multi-turn foreground session",
+    when="forking from an earlier historical turn and continuing both branches",
+    then=(
+        "the fork displays a lineage badge, diverges cleanly, and respects strict CSP and zero "
+        "overflow"
+    ),
+)
 async def test_web_session_fork_from_turn_lineage_divergence_csp_and_overflow(
     make_runtime, serve, browser_page
 ):
-    """Fork from a historical turn, verify lineage badge and divergence, check CSP and overflow."""
     provider = MockModelProvider(
         [
             ModelResponse(session_id="t", call_id="t", content="First answer"),

@@ -1,3 +1,5 @@
+"""GitHub Copilot authentication token resolution and error handling."""
+
 import json
 import logging
 from pathlib import Path
@@ -7,8 +9,14 @@ import pytest
 from duraagent.harness.extensions.github_copilot import auth
 from tests._support.copilot import authenticated as authenticated
 from tests._support.copilot import litellm as litellm
+from tests._support.spec import spec
 
 
+@spec(
+    given="login command",
+    when="authenticating",
+    then="cached JSON prints without token",
+)
 def test_login_is_separate_and_does_not_print_the_credential(
     litellm, monkeypatch, capsys, caplog, tmp_path
 ):
@@ -26,6 +34,11 @@ def test_login_is_separate_and_does_not_print_the_credential(
     assert output.err == "" and caplog.records == []
 
 
+@spec(
+    given="a failing login",
+    when="running auth CLI",
+    then="error is logged with exit 1",
+)
 @pytest.mark.parametrize(
     "failure",
     [
@@ -36,6 +49,7 @@ def test_login_is_separate_and_does_not_print_the_credential(
     ],
 )
 def test_login_failures_are_logged_without_success_output(failure, monkeypatch, capsys, caplog):
+
     def login():
         raise failure
 

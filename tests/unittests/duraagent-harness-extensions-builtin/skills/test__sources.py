@@ -1,12 +1,25 @@
+"""Behavioral tests for skill source containment, limits, and safe filesystem reading."""
+
 import os
 
 import pytest
 
 from duraagent.harness.extensions.builtin.skills import SkillsConfig, skills
-from duraagent.harness.extensions.builtin.skills import _sources as sources
 from tests._support.skill_documents import FULLWIDTH_SAMPLE, invoke, write_skill
+from tests._support.spec import spec
+
+# Spec-declared discovery/verification limits (docs/ubiquitous-language.md).
+MAX_SKILLS = 128
+MAX_ENTRIES = 4096
+MAX_DEPTH = 8
+MAX_FILE_BYTES = 1024 * 1024
 
 
+@spec(
+    given="traversal or non-canonical resource paths",
+    when="calling read_skill_resource",
+    then="it raises ValueError",
+)
 @pytest.mark.parametrize(
     "path",
     [
@@ -29,6 +42,11 @@ async def test_reject_traversal_and_noncanonical_resource_paths(tmp_path, path):
         await invoke(extension, "read_skill_resource", name="sample", path=path)
 
 
+@spec(
+    given="missing, non-UTF-8, FIFO, or symlinked skill sources",
+    when="constructing SkillsConfig",
+    then="it fails explicitly with ValueError",
+)
 @pytest.mark.parametrize(
     "fault",
     [
@@ -67,6 +85,11 @@ def test_missing_unsafe_and_invalid_sources_are_not_silently_skipped(tmp_path, f
         SkillsConfig(roots=[str(root)])
 
 
+@spec(
+    given="a concurrent file, hardlink, directory, or ancestor swap during discovery",
+    when="constructing SkillsConfig",
+    then="reads never escape the configured root and validation fails",
+)
 @pytest.mark.parametrize("fault", ["file", "file-hardlink", "directory", "ancestor"])
 def test_replacement_between_validation_and_open_cannot_read_outside_root(
     tmp_path, monkeypatch, fault
@@ -108,13 +131,18 @@ def test_replacement_between_validation_and_open_cannot_read_outside_root(
         assert os.fstat(descriptor).st_ino != outside_inode, "Read escaped the configured root"
         return original_read(descriptor, length)
 
-    monkeypatch.setattr(sources.os, "open", racing_open)
-    monkeypatch.setattr(sources.os, "read", guarded_read)
+    monkeypatch.setattr(os, "open", racing_open)
+    monkeypatch.setattr(os, "read", guarded_read)
     with pytest.raises(ValueError):
         SkillsConfig(roots=[str(root)])
     assert replaced
 
 
+@spec(
+    given="a SKILL.md modified mid-read",
+    when="constructing SkillsConfig",
+    then="the mutation is detected and rejected",
+)
 def test_change_during_read_is_detected(tmp_path, monkeypatch):
     skill = write_skill(tmp_path)
     target = skill / "SKILL.md"
@@ -129,15 +157,20 @@ def test_change_during_read_is_detected(tmp_path, monkeypatch):
             target.write_bytes(target.read_bytes() + b"Changed")
         return data
 
-    monkeypatch.setattr(sources.os, "read", racing_read)
+    monkeypatch.setattr(os, "read", racing_read)
     with pytest.raises(ValueError, match="changed"):
         SkillsConfig(roots=[str(tmp_path)])
 
 
+@spec(
+    given="128 skills vs 129 skills under a root",
+    when="constructing SkillsConfig",
+    then="128 succeeds and 129 raises ValueError",
+)
 def test_actual_skill_count_limit(tmp_path):
     root = tmp_path / "root-0"
     root.mkdir()
-    for index in range(sources.MAX_SKILLS):
+    for index in range(MAX_SKILLS):
         write_skill(root, f"skill-{index}")
     SkillsConfig(roots=[str(root)])
     write_skill(root, "overflow")
@@ -145,6 +178,11 @@ def test_actual_skill_count_limit(tmp_path):
         SkillsConfig(roots=[str(root)])
 
 
+@spec(
+    given="two roots containing skills whose names collide canonically",
+    when="constructing SkillsConfig",
+    then="it raises ValueError",
+)
 def test_canonical_name_collisions_are_rejected(tmp_path):
     root = tmp_path / "root"
     write_skill(root, "sample")
@@ -154,10 +192,15 @@ def test_canonical_name_collisions_are_rejected(tmp_path):
         SkillsConfig(roots=[str(root), str(second)])
 
 
+@spec(
+    given="4096 entries vs 4097 entries across a skill root",
+    when="constructing SkillsConfig",
+    then="4096 succeeds and 4097 raises ValueError",
+)
 def test_actual_entry_limit(tmp_path):
     skill = write_skill(tmp_path)
     # Count the skill directory and SKILL.md as entries as well.
-    for index in range(sources.MAX_ENTRIES - 2):
+    for index in range(MAX_ENTRIES - 2):
         (skill / str(index)).touch()
     SkillsConfig(roots=[str(tmp_path)])
     (skill / "overflow").touch()
@@ -165,9 +208,14 @@ def test_actual_entry_limit(tmp_path):
         SkillsConfig(roots=[str(tmp_path)])
 
 
+@spec(
+    given="a resource at depth 8 vs depth 9 within a skill",
+    when="constructing SkillsConfig",
+    then="depth 8 succeeds and depth 9 raises ValueError",
+)
 def test_actual_depth_limit(tmp_path):
     skill = write_skill(tmp_path)
-    deepest = skill.joinpath(*(["nested"] * (sources.MAX_DEPTH - 1)))
+    deepest = skill.joinpath(*(["nested"] * (MAX_DEPTH - 1)))
     deepest.mkdir(parents=True)
     (deepest / "text").write_text("depth eight")
     SkillsConfig(roots=[str(tmp_path)])
@@ -177,18 +225,23 @@ def test_actual_depth_limit(tmp_path):
         SkillsConfig(roots=[str(tmp_path)])
 
 
+@spec(
+    given="files at vs over the 1 MiB per-file and 16 MiB total spec byte limits",
+    when="constructing SkillsConfig",
+    then="exact limits succeed and exceeding either raises ValueError",
+)
 def test_actual_single_file_and_total_byte_limits(tmp_path):
     skill = write_skill(tmp_path)
     document_size = (skill / "SKILL.md").stat().st_size
     for index in range(15):
-        (skill / f"data-{index}").write_bytes(b"x" * sources.MAX_FILE_BYTES)
+        (skill / f"data-{index}").write_bytes(b"x" * MAX_FILE_BYTES)
     last = skill / "last"
-    last.write_bytes(b"x" * (sources.MAX_FILE_BYTES - document_size))
+    last.write_bytes(b"x" * (MAX_FILE_BYTES - document_size))
     SkillsConfig(roots=[str(tmp_path)])
     with last.open("ab") as output:
         output.write(b"x")
     with pytest.raises(ValueError, match="16777216 bytes"):
         SkillsConfig(roots=[str(tmp_path)])
-    (skill / "data-0").write_bytes(b"x" * (sources.MAX_FILE_BYTES + 1))
+    (skill / "data-0").write_bytes(b"x" * (MAX_FILE_BYTES + 1))
     with pytest.raises(ValueError, match="1048576 bytes"):
         SkillsConfig(roots=[str(tmp_path)])

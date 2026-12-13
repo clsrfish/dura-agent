@@ -16,9 +16,15 @@ from duraagent.harness.domain import (
     SessionCreatedEvent,
     UserInputEvent,
 )
-from duraagent.harness.runtime._model_input import prepare_model_input
+from duraagent.harness.runtime import prepare_model_context
+from tests._support.spec import spec
 
 
+@spec(
+    given="a config update event",
+    when="validated and round-tripped",
+    then="valid updates survive",
+)
 def test_session_config_updated_event_validation_and_codec_roundtrip():
     with pytest.raises(ValueError, match="at least one"):
         SessionConfigUpdatedEvent(session_id="s1")
@@ -39,6 +45,11 @@ def test_session_config_updated_event_validation_and_codec_roundtrip():
     assert decoded == event
 
 
+@spec(
+    given="a mid-session config update",
+    when="replayed",
+    then="calls keep historical config",
+)
 def test_session_config_replay_and_historical_config_at_fidelity():
     initial_model = ModelSettings(name="p/v/m1", reasoning_effort="low")
     updated_model = ModelSettings(
@@ -74,7 +85,7 @@ def test_session_config_replay_and_historical_config_at_fidelity():
     # Earlier call started before config_update must still resolve initial_model (even on retry)
     assert session_inflight.config_at(call_start.event_id).model == initial_model
     assert session_inflight.config_at(call_start.event_id).max_operations_per_run == 5
-    c1_input = prepare_model_input(call_req, session_inflight, ())
+    c1_input = prepare_model_context(call_req, session_inflight, ())
     assert c1_input.model == initial_model
 
     # Subsequent call started after config_update resolves updated_model
@@ -83,5 +94,5 @@ def test_session_config_replay_and_historical_config_at_fidelity():
     )
     assert session_next.config_at(next_start.event_id).model == updated_model
     assert session_next.config_at(next_start.event_id).max_operations_per_run == 20
-    c2_input = prepare_model_input(next_req, session_next, ())
+    c2_input = prepare_model_context(next_req, session_next, ())
     assert c2_input.model == updated_model

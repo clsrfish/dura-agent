@@ -4,12 +4,18 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 py_files=()
+test_spec_files=()
 web_changed=0
 
 while IFS= read -r -d '' path; do
   case "$path" in
     packages/*.py|tests/*.py|examples/*.py)
       py_files+=("$path")
+      ;;
+  esac
+  case "$path" in
+    tests/*/test_*.py)
+      test_spec_files+=("$path")
       ;;
   esac
   case "$path" in
@@ -22,6 +28,10 @@ done < <(git diff --cached --name-only -z --diff-filter=ACMR)
 if (( ${#py_files[@]} > 0 )); then
   uv run --no-sync ruff format --check "${py_files[@]}"
   uv run --no-sync ruff check "${py_files[@]}"
+fi
+
+if (( ${#test_spec_files[@]} > 0 )); then
+  uv run --no-sync pytest -q --no-header --check-specs "${test_spec_files[@]}"
 fi
 
 md_files=()

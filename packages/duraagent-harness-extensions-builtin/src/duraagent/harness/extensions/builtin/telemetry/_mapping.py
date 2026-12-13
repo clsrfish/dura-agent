@@ -20,7 +20,7 @@ from duraagent.harness.domain.events import CallEvent, CallRequestEvent
 from duraagent.harness.domain.repositories import HistoryEntry
 from duraagent.harness.runtime import (
     InvocationContext,
-    ModelInput,
+    ModelContext,
     ModelInvocation,
     ModelResponse,
     parse_model_selector,
@@ -59,7 +59,7 @@ def invocation(context: InvocationContext) -> tuple[str, SpanKind, Attributes]:
         attributes["duraagent.call.source_id"] = request.origin.call_id
         attributes["duraagent.call.source_point"] = request.origin.point
     if isinstance(context, ModelInvocation):
-        _, vendor, model = parse_model_selector(context.model_input.model.name)
+        _, vendor, model = parse_model_selector(context.model_context.model.name)
         attributes.update(
             {
                 "gen_ai.operation.name": "chat",
@@ -69,9 +69,9 @@ def invocation(context: InvocationContext) -> tuple[str, SpanKind, Attributes]:
                 "duraagent.model.vendor": vendor,
             }
         )
-        if context.model_input.model.reasoning_effort is not None:
+        if context.model_context.model.reasoning_effort is not None:
             attributes["gen_ai.request.reasoning.level"] = (
-                context.model_input.model.reasoning_effort
+                context.model_context.model.reasoning_effort
             )
         return f"chat {model}", SpanKind.CLIENT, attributes
     attributes.update(
@@ -130,7 +130,7 @@ def output_message(report: ModelResponse | ModelResultEvent) -> Attributes:
     return {"role": "assistant", "parts": parts}
 
 
-def input_content(value: ModelInput) -> Attributes:
+def input_content(value: ModelContext) -> Attributes:
     messages: list[AnyValue] = []
     origins = {
         event.call_id: event.origin
@@ -190,7 +190,7 @@ def input_content(value: ModelInput) -> Attributes:
 
 def content(context: InvocationContext, result: InvocationResult | None = None) -> Attributes:
     if isinstance(context, ModelInvocation):
-        attributes = input_content(context.model_input)
+        attributes = input_content(context.model_context)
         if (
             result is not None
             and isinstance(result.report, ModelResponse)

@@ -1,14 +1,24 @@
+"""Builtin skills extension initialization and configuration contracts."""
+
 from dataclasses import asdict
 
 import pytest
 
 from duraagent.harness.extensions.api import ExtensionRegistry, ExtensionSpec, typed_value
 from duraagent.harness.extensions.builtin.skills import SkillsConfig, register, skills
-from duraagent.harness.extensions.builtin.skills import _sources as sources
 from duraagent.harness.runtime import SessionBindingError
 from tests._support.skill_documents import invoke, write_skill
+from tests._support.spec import spec
+
+# Spec-declared root count limit (docs/ubiquitous-language.md).
+MAX_ROOTS = 16
 
 
+@spec(
+    given="a relative skills root",
+    when="registering and resolving builtin.skills",
+    then="config is canonicalized and snapshot pinning is opt-in",
+)
 def test_config_is_typed_canonical_and_snapshot_is_not_saved(tmp_path, monkeypatch):
     write_skill(tmp_path / "collection")
     monkeypatch.chdir(tmp_path)
@@ -23,7 +33,7 @@ def test_config_is_typed_canonical_and_snapshot_is_not_saved(tmp_path, monkeypat
         "pin_snapshot": False,
     }
     configured = typed_value(SkillsConfig, spec.config)
-    assert asdict(configured) == spec.config and configured._catalog is configured._catalog
+    assert asdict(configured) == spec.config
     first = registry.resolve(spec)
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
@@ -44,6 +54,11 @@ def test_config_is_typed_canonical_and_snapshot_is_not_saved(tmp_path, monkeypat
     assert set(pinned.tools[0].definition.binding) == {"catalog_sha256"}
 
 
+@spec(
+    given="invalid SkillsConfig types",
+    when="validating with typed_value",
+    then="raise ValueError",
+)
 @pytest.mark.parametrize(
     "values",
     [
@@ -64,6 +79,11 @@ def test_reject_invalid_configuration_types(values):
         typed_value(SkillsConfig, values)
 
 
+@spec(
+    given="skill text, binary, and scripts",
+    when="loaded",
+    then="read UTF-8 and reject binary",
+)
 async def test_activation_resources_optional_data_binary_and_scripts_are_read_only(tmp_path):
     skill = write_skill(
         tmp_path,
@@ -98,6 +118,11 @@ async def test_activation_resources_optional_data_binary_and_scripts_are_read_on
     }
 
 
+@spec(
+    given="missing or unselected skills",
+    when="invoked or configured",
+    then="raise ValueError",
+)
 async def test_unknown_and_unselected_names_and_missing_resources_are_explicit(tmp_path):
     write_skill(tmp_path, "first")
     write_skill(tmp_path, "second")
@@ -113,9 +138,14 @@ async def test_unknown_and_unselected_names_and_missing_resources_are_explicit(t
         SkillsConfig(roots=[str(tmp_path)], selected=["first", "\uff46\uff49\uff52\uff53\uff54"])
     empty = skills(SkillsConfig(roots=[str(tmp_path)], selected=[]))
     assert "Catalog (JSON):" not in empty.tools[0].definition.description
-    assert len(empty.model_input) == 1
+    assert len(empty.model_context) == 1
 
 
+@spec(
+    given="a pinned skill modified on disk",
+    when="loaded",
+    then="raise SessionBindingError",
+)
 @pytest.mark.parametrize(
     "fault", ["body", "resource", "add", "remove", "replace", "directory", "mode"]
 )
@@ -147,12 +177,17 @@ async def test_bound_version_detects_bytes_entries_provenance_and_permission_cha
     assert newer.tools[0].definition.binding != extension.tools[0].definition.binding
 
 
+@spec(
+    given="unpinned skills",
+    when="edited or symlinked",
+    then="reflect edits and reject symlinks",
+)
 async def test_unpinned_skills_allow_valid_updates_and_reject_unsafe_sources(tmp_path):
-    from duraagent.harness.runtime import ModelInput
+    from duraagent.harness.runtime import ModelContext
 
     extension = skills(SkillsConfig(roots=[str(tmp_path)]))
-    projector = extension.model_input[0]
-    base_input = ModelInput(
+    projector = extension.model_context[0]
+    base_input = ModelContext(
         system_prompt="Base",
         tools=tuple(tool.definition for tool in extension.tools),
     )
@@ -185,8 +220,13 @@ async def test_unpinned_skills_allow_valid_updates_and_reject_unsafe_sources(tmp
         await invoke(extension, "read_skill_resource", name="sample", path="note.txt")
 
 
+@spec(
+    given="16 roots vs 17 roots",
+    when="constructing SkillsConfig",
+    then="16 succeeds and 17 raises ValueError",
+)
 def test_actual_root_count_limit(tmp_path):
-    roots = [tmp_path / f"root-{index}" for index in range(sources.MAX_ROOTS + 1)]
+    roots = [tmp_path / f"root-{index}" for index in range(MAX_ROOTS + 1)]
     for root in roots:
         root.mkdir()
     SkillsConfig(roots=[str(root) for root in roots[:-1]])
@@ -194,6 +234,11 @@ def test_actual_root_count_limit(tmp_path):
         SkillsConfig(roots=[str(root) for root in roots])
 
 
+@spec(
+    given="duplicate skill root paths",
+    when="constructing SkillsConfig",
+    then="raise ValueError",
+)
 def test_duplicate_roots_are_rejected(tmp_path):
     root = tmp_path / "root"
     write_skill(root, "sample")

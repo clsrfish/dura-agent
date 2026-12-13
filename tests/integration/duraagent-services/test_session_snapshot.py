@@ -1,3 +1,5 @@
+"""Service Session snapshot projection and consistent status reporting."""
+
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -11,8 +13,14 @@ from duraagent.harness.runtime import ModelResponse, create_runtime
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.application.runtime import RuntimeEndpoint
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
+from tests._support.spec import spec
 
 
+@spec(
+    given="a concurrent writer consuming input",
+    when="status reads",
+    then="view is consistent",
+)
 async def test_status_does_not_mix_old_history_with_a_newly_consumed_inbox(tmp_path, monkeypatch):
     writer_store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
     provider = MockModelProvider(
@@ -72,6 +80,11 @@ async def test_status_does_not_mix_old_history_with_a_newly_consumed_inbox(tmp_p
     assert len(provider.requests) == 1
 
 
+@spec(
+    given="a leased session",
+    when="inspect_state runs",
+    then="only SELECTs run and lease holds",
+)
 async def test_snapshot_inspection_is_read_only_and_does_not_take_execution_ownership(
     tmp_path, monkeypatch
 ):
@@ -122,6 +135,11 @@ async def test_snapshot_inspection_is_read_only_and_does_not_take_execution_owne
     }
 
 
+@spec(
+    given="a store read fault on status",
+    when="called",
+    then="transaction rolls back cleanly",
+)
 @pytest.mark.parametrize("failing_read", ["_history", "_pending_inputs"])
 async def test_snapshot_read_errors_rollback_transaction_and_remain_faults(
     tmp_path, monkeypatch, failing_read

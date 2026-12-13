@@ -17,6 +17,7 @@ from duraagent.harness.extensions.api import (
     dataclass_json_schema,
     reconcile_extensions,
 )
+from tests._support.spec import spec
 
 
 async def _noop() -> None:
@@ -68,6 +69,11 @@ def _register_required(registry: ExtensionRegistry) -> ExtensionSpec:
     return ExtensionSpec(id="needs-config", version="1")
 
 
+@spec(
+    given="a config dataclass",
+    when="converted to schema",
+    then="types and defaults match",
+)
 def test_dataclass_json_schema_reflects_types_defaults_and_metadata():
     schema = dataclass_json_schema(_SampleConfig)
     assert schema["type"] == "object"
@@ -89,6 +95,11 @@ def test_dataclass_json_schema_reflects_types_defaults_and_metadata():
     assert props["nested"]["required"] == ["name"]
 
 
+@spec(
+    given="extensions and ghost overrides",
+    when="reconciled",
+    then="statuses and warnings match",
+)
 def test_reconcile_extensions_handles_active_disabled_missing_and_required_config(caplog):
     installed = (
         DiscoveredExtension(name="sample", register=_register_sample, entry_point="test:sample"),
@@ -126,6 +137,11 @@ def test_reconcile_extensions_handles_active_disabled_missing_and_required_confi
     assert by_id["needs-config"].config_schema["required"] == ["endpoint"]
 
 
+@spec(
+    given="disable and config overrides",
+    when="reconciled",
+    then="extension states match",
+)
 def test_reconcile_extensions_respects_explicit_disable_and_config_override():
     installed = (
         DiscoveredExtension(name="sample", register=_register_sample, entry_point="test:sample"),
@@ -147,6 +163,11 @@ def test_reconcile_extensions_respects_explicit_disable_and_config_override():
     assert by_id["needs-config"].config == {"endpoint": "https://x"}
 
 
+@spec(
+    given="an invalid explicit config override",
+    when="reconciled",
+    then="ValueError is raised",
+)
 def test_reconcile_extensions_rejects_invalid_explicit_override():
     installed = (
         DiscoveredExtension(name="sample", register=_register_sample, entry_point="test:sample"),
@@ -158,7 +179,13 @@ def test_reconcile_extensions_rejects_invalid_explicit_override():
         reconcile_extensions(installed, overrides)
 
 
+@spec(
+    given="a multi-spec registrar",
+    when="reconciled",
+    then="each spec is registered independently",
+)
 def test_reconcile_extensions_expands_multi_spec_registrar():
+
     def _register_bundle(registry: ExtensionRegistry) -> tuple[ExtensionSpec, ...]:
         return (_register_sample(registry), _register_required(registry))
 

@@ -12,10 +12,15 @@ from pathlib import Path
 import httpx
 import pytest
 
-from duraagent.harness.extensions.api import ExtensionRegistry, ExtensionSpec, ToolContext
-from duraagent.harness.extensions.api._registry import typed_value
+from duraagent.harness.extensions.api import (
+    ExtensionRegistry,
+    ExtensionSpec,
+    ToolContext,
+    typed_value,
+)
 from duraagent.harness.extensions.mcp import (
     MCP_PROTOCOL_VERSION,
+    MCPClient,
     MCPConfig,
     MCPManager,
     MCPProtocolError,
@@ -25,7 +30,7 @@ from duraagent.harness.extensions.mcp import (
     mcp,
     register,
 )
-from duraagent.harness.extensions.mcp._transport import StdioMCPTransport
+from tests._support.spec import spec
 
 
 def _json_rpc_response(request_id: int, result: dict) -> httpx.Response:
@@ -36,6 +41,11 @@ def _json_rpc_response(request_id: int, result: dict) -> httpx.Response:
     )
 
 
+@spec(
+    given="valid and invalid MCP server configs",
+    when="validated",
+    then="rules are enforced",
+)
 def test_server_and_extension_config_validation():
     stdio = MCPServerConfig(
         name="local",
@@ -71,6 +81,11 @@ def test_server_and_extension_config_validation():
         MCPConfig(servers=[stdio, stdio])
 
 
+@spec(
+    given="registered MCP extension",
+    when="resolving config",
+    then="typed lifecycle hooks bind",
+)
 def test_registry_registration_validates_typed_config():
     registry = ExtensionRegistry()
     spec = register(registry)
@@ -102,6 +117,11 @@ def test_registry_registration_validates_typed_config():
     assert ext1.resolve_tools() == ()
 
 
+@spec(
+    given="an HTTP MCP server",
+    when="starting and calling tools",
+    then="SSE and cleanup work",
+)
 async def test_http_handshake_pagination_filtering_sse_and_cleanup():
     seen_requests: list[tuple[str, dict[str, str], dict | None]] = []
 
@@ -244,6 +264,11 @@ async def test_http_handshake_pagination_filtering_sse_and_cleanup():
     assert any(method == "DELETE" for method, _, _ in seen_requests)
 
 
+@spec(
+    given="colliding tool names across servers",
+    when="starting",
+    then="all sessions roll back",
+)
 async def test_duplicate_exposed_tool_names_roll_back_connected_servers():
     closed_sessions: list[str] = []
 
@@ -294,7 +319,13 @@ async def test_duplicate_exposed_tool_names_roll_back_connected_servers():
     assert closed_sessions == ["sid-b", "sid-a"]
 
 
+@spec(
+    given="RPC, HTTP, timeout, or cancel faults",
+    when="calling tools",
+    then="each error raises",
+)
 async def test_http_errors_timeouts_and_cancellation():
+
     async def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "DELETE":
             return httpx.Response(204)
@@ -382,6 +413,11 @@ async def test_http_errors_timeouts_and_cancellation():
         await ext.stop()
 
 
+@spec(
+    given="inline secrets or env refs",
+    when="configuring MCP",
+    then="only env refs are allowed",
+)
 def test_registry_rejects_inline_secrets_and_resolves_env_refs(monkeypatch: pytest.MonkeyPatch):
     registry = ExtensionRegistry()
     register(registry)
@@ -455,7 +491,12 @@ def test_registry_rejects_inline_secrets_and_resolves_env_refs(monkeypatch: pyte
     assert server.resolve_headers() == {"Authorization": "Bearer rotated-token"}
 
 
-async def test_stdio_transport_sends_single_cancel_notification_on_tool_cancellation(
+@spec(
+    given="an in-flight stdio MCP tool call",
+    when="cancelled",
+    then="the client sends notifications/cancelled and raises CancelledError",
+)
+async def test_stdio_client_sends_single_cancel_notification_on_tool_cancellation(
     tmp_path: Path,
 ):
     log_file = tmp_path / "stdin_messages.jsonl"
@@ -467,12 +508,16 @@ async def test_stdio_transport_sends_single_cancel_notification_on_tool_cancella
         "        f.write(line)\n"
         "        f.flush()\n"
         "    msg = json.loads(line)\n"
-        "    if msg.get('method') == 'ping':\n"
-        "        reply = {'jsonrpc': '2.0', 'id': msg['id'], 'result': {}}\n"
+        "    if msg.get('method') == 'initialize':\n"
+        "        reply = {'jsonrpc': '2.0', 'id': msg['id'], 'result': {\n"
+        f"            'protocolVersion': {MCP_PROTOCOL_VERSION!r},\n"
+        "            'capabilities': {'tools': {}},\n"
+        "            'serverInfo': {'name': 'cancel-test', 'version': '1.0'},\n"
+        "        }}\n"
         "        sys.stdout.write(json.dumps(reply) + '\\n')\n"
         "        sys.stdout.flush()\n"
     )
-    transport = StdioMCPTransport(
+    client = MCPClient(
         MCPServerConfig(
             name="cancel-test",
             transport="stdio",
@@ -480,11 +525,8 @@ async def test_stdio_transport_sends_single_cancel_notification_on_tool_cancella
             args=["-u", "-c", script],
         )
     )
-    await transport.start()
+    await client.connect()
     try:
-        # Ensure subprocess is alive and reading stdin.
-        assert await transport.request("ping", timeout=5.0) == {}
-
         cancelled = asyncio.Event()
 
         async def trigger_cancel() -> None:
@@ -494,14 +536,13 @@ async def test_stdio_transport_sends_single_cancel_notification_on_tool_cancella
         canceller = asyncio.create_task(trigger_cancel())
         try:
             with pytest.raises(asyncio.CancelledError):
-                await transport.request("slow_op", timeout=5.0, cancelled=cancelled)
+                await client.call_tool("slow_op", {}, timeout=5.0, cancelled=cancelled)
         finally:
             await canceller
 
-        # Give subprocess a brief moment to flush the received cancellation notification.
         await asyncio.sleep(0.1)
     finally:
-        await transport.close()
+        await client.close()
 
     received = [
         json.loads(line)
@@ -512,19 +553,32 @@ async def test_stdio_transport_sends_single_cancel_notification_on_tool_cancella
         msg for msg in received if msg.get("method") == "notifications/cancelled"
     ]
     assert len(cancel_notifications) == 1
-    assert cancel_notifications[0]["params"] == {"requestId": 2, "reason": "cancelled"}
+    assert cancel_notifications[0]["params"]["reason"] == "cancelled"
 
 
-async def test_stdio_transport_fails_fast_after_stdout_closes():
+@spec(
+    given="a stdio MCP server that closes stdout after initialize",
+    when="a subsequent tool call is made",
+    then="it fails fast with MCPTransportError",
+)
+async def test_stdio_client_fails_fast_after_stdout_closes():
     script = (
         "import json, sys\n"
-        "line = sys.stdin.readline()\n"
-        "msg = json.loads(line)\n"
-        "sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {}}) + '\\n')\n"
-        "sys.stdout.flush()\n"
-        "sys.stdout.close()\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    if msg.get('method') == 'initialize':\n"
+        "        reply = {'jsonrpc': '2.0', 'id': msg['id'], 'result': {\n"
+        f"            'protocolVersion': {MCP_PROTOCOL_VERSION!r},\n"
+        "            'capabilities': {'tools': {}},\n"
+        "            'serverInfo': {'name': 'eof-test', 'version': '1.0'},\n"
+        "        }}\n"
+        "        sys.stdout.write(json.dumps(reply) + '\\n')\n"
+        "        sys.stdout.flush()\n"
+        "    elif msg.get('method') == 'notifications/initialized':\n"
+        "        sys.stdout.close()\n"
+        "        break\n"
     )
-    transport = StdioMCPTransport(
+    client = MCPClient(
         MCPServerConfig(
             name="eof-test",
             transport="stdio",
@@ -532,16 +586,13 @@ async def test_stdio_transport_fails_fast_after_stdout_closes():
             args=["-u", "-c", script],
         )
     )
-    await transport.start()
+    await client.connect()
     try:
-        assert await transport.request("ping", timeout=5.0) == {}
-        assert transport._reader_task is not None
-        await asyncio.wait_for(transport._reader_task, timeout=2.0)
-
+        await asyncio.sleep(0.05)
         started = time.monotonic()
         with pytest.raises(MCPTransportError, match="closed stdout unexpectedly"):
-            await transport.request("after_eof", timeout=30.0)
+            await client.call_tool("after_eof", {}, timeout=30.0)
         elapsed = time.monotonic() - started
         assert elapsed < 1.0
     finally:
-        await transport.close()
+        await client.close()

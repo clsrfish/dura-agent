@@ -32,6 +32,7 @@ from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from tests._support.otlp import attributes, logs, spans
 from tests._support.otlp import collector as collector
 from tests._support.skills import BODY, INVALID_FRONTMATTER_CASES, invalid_frontmatter
+from tests._support.spec import spec
 
 pytestmark = pytest.mark.contract
 TOKEN = "test-only-service-token-not-a-credential"
@@ -94,14 +95,16 @@ async def configured(
 
 
 class SkillProvider(MockModelProvider):
-    async def complete(self, model_input, *, session_id, call_id):
-        completed = [event for event in model_input.events if isinstance(event, ToolResultEvent)]
-        serialized = json.dumps(asdict(model_input), ensure_ascii=False, default=str)
-        catalog = next(tool for tool in model_input.tools if tool.name == "load_skill")
+    async def complete(self, model_context, *, session_id, call_id):
+        completed = [event for event in model_context.events if isinstance(event, ToolResultEvent)]
+        serialized = json.dumps(asdict(model_context), ensure_ascii=False, default=str)
+        catalog = next(tool for tool in model_context.tools if tool.name == "load_skill")
         assert "Use for local sample analysis." not in catalog.description
-        assert "Use for local sample analysis." in model_input.system_prompt
-        assert BODY not in str(model_input.tools) and RESOURCE not in str(model_input.tools)
-        assert BODY not in model_input.system_prompt and RESOURCE not in model_input.system_prompt
+        assert "Use for local sample analysis." in model_context.system_prompt
+        assert BODY not in str(model_context.tools) and RESOURCE not in str(model_context.tools)
+        assert (
+            BODY not in model_context.system_prompt and RESOURCE not in model_context.system_prompt
+        )
         if not completed:
             assert "SKILL_PRIVATE_INSTRUCTIONS" not in serialized
             assert "RESOURCE_PRIVATE_TEXT" not in serialized
@@ -117,7 +120,7 @@ class SkillProvider(MockModelProvider):
                 "path": "references/note.txt",
                 "text": RESOURCE,
             }
-        return await super().complete(model_input, session_id=session_id, call_id=call_id)
+        return await super().complete(model_context, session_id=session_id, call_id=call_id)
 
 
 class EncodingProvider(MockModelProvider):
@@ -125,21 +128,24 @@ class EncodingProvider(MockModelProvider):
         super().__init__(responses)
         self.encoded_inputs = []
 
-    async def complete(self, model_input, *, session_id, call_id):
-        payload = json.loads(json.dumps(asdict(model_input), default=str))
+    async def complete(self, model_context, *, session_id, call_id):
+        payload = json.loads(json.dumps(asdict(model_context), default=str))
         # Construct the real UTF-8 HTTP body without sending a network request.
         request = httpx.Request("POST", "http://127.0.0.1:1/encoding-only", json=payload)
         self.encoded_inputs.append(json.loads(request.content.decode("utf-8")))
-        return await super().complete(model_input, session_id=session_id, call_id=call_id)
+        return await super().complete(model_context, session_id=session_id, call_id=call_id)
 
 
+@spec(
+    given="invalid decoded metadata",
+    when="creating or restoring",
+    then="reject before admission",
+)
 @pytest.mark.parametrize("case", INVALID_FRONTMATTER_CASES)
 @pytest.mark.parametrize("operation", ["create", "restore"])
-@pytest.mark.requirement("SKL-001", "SKL-003", "SVC-001")
 async def test_invalid_decoded_frontmatter_is_rejected_over_http_before_admission(
     tmp_path, make_store, serve, case, operation
 ):
-    """Given invalid decoded metadata, when creating or restoring, then reject before admission."""
     root = tmp_path / "collection"
     skill = write_skill(root)
     store = make_store()
@@ -179,11 +185,14 @@ async def test_invalid_decoded_frontmatter_is_rejected_over_http_before_admissio
         assert view.history == tuple(entry.event for entry in before)
 
 
-@pytest.mark.requirement("SKL-001", "SKL-002", "SVC-001")
+@spec(
+    given="valid decoded Unicode",
+    when="loading through HTTP",
+    then="encode each real model input",
+)
 async def test_unicode_frontmatter_survives_http_creation_and_real_provider_utf8_encoding(
     tmp_path, make_store, serve
 ):
-    """Given valid decoded Unicode, when loading through HTTP, then encode each real model input."""
     root = tmp_path / "collection"
     skill = write_skill(root)
     (skill / "SKILL.md").write_text(
@@ -241,17 +250,14 @@ async def test_unicode_frontmatter_survives_http_creation_and_real_provider_utf8
     assert (await runtime.inspect(session_id="s")).quiescent
 
 
-@pytest.mark.requirement("SKL-001", "SKL-002", "SKL-003", "PRO-001", "RUN-003")
-@pytest.mark.builtin("Agent Skills", "Skill source binding")
-@pytest.mark.diagram(
-    "extensions/builtin/skills.sequence:discovery",
-    "extensions/builtin/skills.sequence:disclosure",
-    "extensions/builtin/skills.sequence:recovery",
+@spec(
+    given="a local skill",
+    when="the model calls tools",
+    then="only their results disclose content",
 )
 async def test_actual_prepared_input_progresses_from_catalog_to_durable_instructions_and_resource(
     tmp_path, make_store
 ):
-    """Given a local skill, when the model calls tools, then only their results disclose content."""
     root = tmp_path / "collection"
     write_skill(root)
     provider = SkillProvider([response("load_skill"), response("read_skill_resource"), response()])
@@ -281,26 +287,28 @@ async def test_actual_prepared_input_progresses_from_catalog_to_durable_instruct
     await restarted.close()
 
 
-@pytest.mark.requirement("SKL-001", "SKL-002", "EXT-001", "SES-001", "PRO-002")
-@pytest.mark.builtin("Agent Skills")
+@spec(
+    given="global and per-Session roots",
+    when="run together",
+    then="use only accepted selections",
+)
 async def test_scoped_roots_selection_and_tool_choices_remain_isolated(tmp_path, make_store):
-    """Given global and per-Session roots, when run together, then use only accepted selections."""
     first, second = tmp_path / "first", tmp_path / "second"
     write_skill(first, "alpha", body="alpha-body", resource="alpha-resource")
     write_skill(first, "unused")
     write_skill(second, "beta", body="beta-body", resource="beta-resource")
 
     class PerSession(MockModelProvider):
-        async def complete(self, model_input, *, session_id, call_id):
-            self.requests.append((session_id, model_input))
-            result = [event for event in model_input.events if isinstance(event, ToolResultEvent)]
+        async def complete(self, model_context, *, session_id, call_id):
+            self.requests.append((session_id, model_context))
+            result = [event for event in model_context.events if isinstance(event, ToolResultEvent)]
             name = "alpha" if session_id == "first" else "beta"
-            catalog = next(tool for tool in model_input.tools if tool.name == "load_skill")
+            catalog = next(tool for tool in model_context.tools if tool.name == "load_skill")
             assert f'"name": "{name}"' not in catalog.description
-            assert f'"name": "{name}"' in model_input.system_prompt
-            assert '"name": "unused"' not in model_input.system_prompt
+            assert f'"name": "{name}"' in model_context.system_prompt
+            assert '"name": "unused"' not in model_context.system_prompt
             other = "beta" if name == "alpha" else "alpha"
-            assert f'"name": "{other}"' not in model_input.system_prompt
+            assert f'"name": "{other}"' not in model_context.system_prompt
             if result:
                 assert result[0].result["instructions"] == f"{name}-body"
             return replace(
@@ -346,12 +354,15 @@ async def test_scoped_roots_selection_and_tool_choices_remain_isolated(tmp_path,
     await resumed.close()
 
 
+@spec(
+    given="explicit tool choices",
+    when="a model requests an excluded tool",
+    then="deny execution",
+)
 @pytest.mark.parametrize("selected_tools", [(), ("load_skill",)])
-@pytest.mark.requirement("SKL-002", "EXT-007")
 async def test_allowed_tools_metadata_does_not_grant_unselected_tools(
     tmp_path, make_runtime, selected_tools
 ):
-    """Given explicit tool choices, when a model requests an excluded tool, then deny execution."""
     root = tmp_path / "collection"
     write_skill(root)
     provider = MockModelProvider(
@@ -376,14 +387,16 @@ async def test_allowed_tools_metadata_does_not_grant_unselected_tools(
     await runtime.close()
 
 
+@spec(
+    given="required approval",
+    when="awaiting inquiry and restarting",
+    then="honor only its answer",
+)
 @pytest.mark.parametrize("approved", [False, True])
 @pytest.mark.parametrize("tool_name", ["load_skill", "read_skill_resource"])
-@pytest.mark.requirement("SKL-002", "EXT-007", "RUN-003")
-@pytest.mark.builtin("Agent Skills", "Tool approval", "Inquiry tool")
 async def test_skill_tools_derive_real_approval_wait_and_resume_across_restart(
     tmp_path, make_runtime, tool_name, approved
 ):
-    """Given required approval, when awaiting inquiry and restarting, then honor only its answer."""
     root = tmp_path / "collection"
     write_skill(root)
     extensions = (skills(SkillsConfig(roots=[str(root)])), builtin(require_approval=(tool_name,)))
@@ -433,13 +446,15 @@ async def test_skill_tools_derive_real_approval_wait_and_resume_across_restart(
     await resumed.close()
 
 
+@spec(
+    given="pinned sources",
+    when="bytes or provenance change",
+    then="reject before admitting input",
+)
 @pytest.mark.parametrize("fault", ["body", "resource", "removed", "replaced", "entry", "escape"])
-@pytest.mark.requirement("SKL-003", "PRO-002", "SVC-001")
-@pytest.mark.builtin("Skill source binding")
 async def test_bound_source_changes_refuse_admission_but_keep_history_readable(
     tmp_path, make_store, fault
 ):
-    """Given pinned sources, when bytes or provenance change, then reject before admitting input."""
     root = tmp_path / "collection"
     skill = write_skill(root)
     provider = MockModelProvider([])
@@ -477,12 +492,14 @@ async def test_bound_source_changes_refuse_admission_but_keep_history_readable(
     await runtime.close()
 
 
-@pytest.mark.requirement("SKL-003", "EXT-003")
-@pytest.mark.builtin("Skill source binding")
+@spec(
+    given="unpinned skills on a persisted Session",
+    when="skill files receive valid vs unsafe edits before resume",
+    then="resume safely on valid updates and fail on unsafe sources",
+)
 async def test_default_skills_resume_safely_across_valid_edits_and_reject_unsafe_changes(
     tmp_path, make_store
 ):
-    """Given unpinned skills, valid updates resume safely while unsafe sources still fail."""
     root = tmp_path / "collection"
     skill = write_skill(root)
     store = make_store()
@@ -516,12 +533,14 @@ async def test_default_skills_resume_safely_across_valid_edits_and_reject_unsafe
     await resumed.close()
 
 
-@pytest.mark.requirement("SKL-003", "MOD-001")
-@pytest.mark.builtin("Skill source binding")
+@spec(
+    given="unpinned skills during a run",
+    when="files are edited or replaced with a symlink",
+    then="reflect valid edits in model_context and reject symlinks",
+)
 async def test_unpinned_skills_project_catalog_reflects_mid_run_edits_and_rejects_symlink(
     tmp_path, make_runtime
 ):
-    """Given unpinned skills, mid-run edits appear in model_input and symlinks fail before call."""
     root = tmp_path / "collection"
     root.mkdir()
     provider = MockModelProvider([response(), response(), response()])
@@ -555,12 +574,14 @@ async def test_unpinned_skills_project_catalog_reflects_mid_run_edits_and_reject
     await runtime.close()
 
 
-@pytest.mark.requirement("SKL-002", "MOD-001", "EXT-002")
-@pytest.mark.builtin("Agent Skills")
+@spec(
+    given="an existing system prompt or excluded load_skill tool",
+    when="the skills projector runs",
+    then="compose the catalog cleanly and omit it when load_skill is disabled",
+)
 async def test_skills_projector_composes_system_prompt_and_respects_tool_selection(
     tmp_path, make_runtime
 ):
-    """Given existing system prompt or excluded load_skill, then project catalog accordingly."""
     root = tmp_path / "collection"
     write_skill(root, "alpha")
     provider = MockModelProvider([response(), response()])
@@ -590,20 +611,23 @@ async def test_skills_projector_composes_system_prompt_and_respects_tool_selecti
     await runtime.close()
 
 
+@spec(
+    given="a model mutating a source after composition",
+    when="its tool runs",
+    then="reject it",
+)
 @pytest.mark.parametrize("timing", ["model", "invocation"])
-@pytest.mark.requirement("SKL-003", "RUN-004")
 async def test_change_after_composition_is_rechecked_before_the_actual_skill_effect(
     tmp_path, make_store, timing
 ):
-    """Given a model mutating a source after composition, when its tool runs, then reject it."""
     root = tmp_path / "collection"
     skill = write_skill(root)
 
     class ChangeDuringModel(MockModelProvider):
-        async def complete(self, model_input, *, session_id, call_id):
+        async def complete(self, model_context, *, session_id, call_id):
             if timing == "model":
                 (skill / "references" / "note.txt").write_text("changed after run composition")
-            return await super().complete(model_input, session_id=session_id, call_id=call_id)
+            return await super().complete(model_context, session_id=session_id, call_id=call_id)
 
     class _Observe:
         id = "observe"
@@ -644,13 +668,15 @@ async def test_change_after_composition_is_rechecked_before_the_actual_skill_eff
     await runtime.close()
 
 
+@spec(
+    given="an interrupted accepted read",
+    when="recovering",
+    then="reuse its bytes and effect ID",
+)
 @pytest.mark.parametrize("boundary", ["staged", "completed"])
-@pytest.mark.requirement("SKL-002", "SKL-003", "RUN-003", "RUN-004")
-@pytest.mark.diagram("extensions/builtin/skills.sequence:recovery")
 async def test_staged_and_completed_skill_results_recover_without_reloading_effects(
     tmp_path, make_runtime, make_store, store_proxy, boundary
 ):
-    """Given an interrupted accepted read, when recovering, then reuse its bytes and effect ID."""
     root = tmp_path / "collection"
     write_skill(root)
     invocations = []
@@ -714,13 +740,15 @@ async def test_staged_and_completed_skill_results_recover_without_reloading_effe
     await resumed.close()
 
 
+@spec(
+    given="skill calls",
+    when="exporting locally",
+    then="never pre-disclose document payloads",
+)
 @pytest.mark.parametrize("capture", ["NO_CONTENT", "SPAN_AND_EVENT"])
-@pytest.mark.requirement("SKL-002", "TEL-001", "TEL-002")
-@pytest.mark.builtin("Agent Skills", "GenAI telemetry", "Content capture")
 async def test_skill_telemetry_records_only_actual_reads_with_explicit_content_capture(
     tmp_path, make_runtime, collector, capture
 ):
-    """Given skill calls, when exporting locally, then never pre-disclose document payloads."""
     requests, _ = collector
     root = tmp_path / "collection"
     skill = write_skill(root)
@@ -759,12 +787,15 @@ async def test_skill_telemetry_records_only_actual_reads_with_explicit_content_c
     await runtime.close()
 
 
+@spec(
+    given="valid configure",
+    when="resolve revalidation fails",
+    then="preserve its category",
+)
 @pytest.mark.parametrize("operation", ["create", "restore"])
-@pytest.mark.requirement("SKL-003", "EXT-001", "EXT-003", "SVC-001")
 async def test_source_loss_in_second_typed_construction_preserves_error_category(
     tmp_path, make_store, serve, operation
 ):
-    """Given valid configure, when resolve revalidation fails, then preserve its category."""
     root = tmp_path / "collection"
     skill = write_skill(root)
 
@@ -806,9 +837,12 @@ async def test_source_loss_in_second_typed_construction_preserves_error_category
         assert await store.pending_inputs(session_id="s") == ()
 
 
-@pytest.mark.requirement("SKL-003", "EXT-001", "SVC-001")
+@spec(
+    given="invalid roots or selection",
+    when="creating",
+    then="persist no Session",
+)
 async def test_bad_skill_override_rejected_before_creation(tmp_path, make_store):
-    """Given invalid roots or selection, when creating, then persist no Session."""
     root = tmp_path / "collection"
     write_skill(root)
     store = make_store()

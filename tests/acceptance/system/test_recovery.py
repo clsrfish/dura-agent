@@ -42,35 +42,19 @@ from tests._support.installed_product import (
 from tests._support.installed_product import installed_product as installed_product
 from tests._support.otlp import attributes, logs, spans
 from tests._support.otlp import collector as collector
+from tests._support.spec import spec
 
 pytestmark = [pytest.mark.contract, pytest.mark.acceptance]
 
 
-@pytest.mark.requirement(
-    "ARC-004",
-    "EXT-003",
-    "MOD-003",
-    "MOD-004",
-    "PRO-002",
-    "RUN-003",
-    "SKL-001",
-    "SKL-002",
-    "SKL-003",
-    "TEL-001",
-    "TEL-002",
-    "WEB-004",
-    "WEB-009",
-)
-@pytest.mark.builtin("Agent Skills", "Skill source binding", "GenAI telemetry")
-@pytest.mark.diagram(
-    "extensions/builtin/skills.sequence:discovery",
-    "extensions/builtin/telemetry.sequence:invocation",
-    "clients/web/browse.sequence:installed-recovery",
+@spec(
+    given="stock composition",
+    when="defaults and hosts change",
+    then="saved work finishes once",
 )
 async def test_installed_combination_preserves_scoped_effects_approval_and_telemetry_on_restart(
     installed_product, tmp_path, browser_page, collector
 ):
-    """Given stock composition, when defaults and hosts change, then saved work finishes once."""
     directory, interpreters = installed_product
     requests, behavior = collector
     page = browser_page
@@ -799,15 +783,15 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
             shutil.copytree(otlp, Path(destination) / otlp.name)
 
 
-@pytest.mark.parametrize("recovery", ["automatic", "explicit"])
-@pytest.mark.requirement(
-    "ARC-004", "RUN-003", "WEB-001", "WEB-002", "WEB-004", "WEB-006", "WEB-007", "WEB-009"
+@spec(
+    given="installed clients and pending approval",
+    when="hosts restart",
+    then="recover once",
 )
-@pytest.mark.diagram("clients/web/browse.sequence:installed-recovery")
+@pytest.mark.parametrize("recovery", ["automatic", "explicit"])
 async def test_installed_browser_and_cli_recover_durable_approval_across_process_restarts(
     installed_product, tmp_path, browser_page, recovery
 ):
-    """Given installed clients and pending approval, when hosts restart, then recover once."""
     directory, interpreters = installed_product
     page = browser_page
     authorized = process_environment(tmp_path, token=TOKEN)

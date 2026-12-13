@@ -64,7 +64,7 @@ else (no)
         :Reselect current evidence within the same budget slot,\nor expose the infrastructure error;\ndo not invoke or manufacture an execution failure;
         stop
       endif
-      :At the terminal model boundary project ModelInput;\nresolve the canonical selector from ""Composition.providers"";\ninvoke provider or fixed tool arguments with stable Session/Call identity;
+      :At the terminal model boundary project ModelContext;\nresolve the canonical selector from ""Composition.providers"";\ninvoke provider or fixed tool arguments with stable Session/Call identity;
     endif
 ' @contract-end
 ' @contract known-output RUN-003 RUN-004 EXT-005 MOD-004

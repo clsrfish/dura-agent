@@ -20,13 +20,17 @@ from duraagent.harness.runtime import (
     SessionSummary,
     create_runtime,
 )
+from tests._support.spec import spec
 
 pytestmark = pytest.mark.contract
 
 
-@pytest.mark.requirement("SES-007", "EVT-002", "SES-003", "SES-004")
+@spec(
+    given="metadata updates",
+    when="replayed or encoded",
+    then="shallow-merge deterministically",
+)
 def test_session_metadata_updated_event_validation_codec_and_replay():
-    """Given metadata updates, when replayed or encoded, then shallow-merge deterministically."""
     raw_patch: dict[str, Any] = {"tags": ["a"], "status": "active", "obsolete": None}
     update = SessionMetadataUpdatedEvent(
         session_id="s1",
@@ -73,9 +77,12 @@ def test_session_metadata_updated_event_validation_codec_and_replay():
     assert replayed.metadata["tags"] == ["a"]
 
 
-@pytest.mark.requirement("RUN-015")
+@spec(
+    given="summaries and subscribers",
+    when="emitting",
+    then="isolate errors",
+)
 def test_session_summary_and_runtime_notification_validation_and_hub():
-    """Given summaries and subscribers, when emitting, then isolate errors."""
     now = datetime(2030, 1, 1, tzinfo=UTC)
     raw_meta: dict[str, Any] = {"nested": [1, 2]}
     summary = SessionSummary(

@@ -8,9 +8,16 @@ from aiohttp.test_utils import TestClient, TestServer
 from duraagent.harness.extensions.api import Extension, ExtensionAction, Json
 from duraagent.harness.extensions.builtin.memory import MemoryConfig, SqliteMemoryStore, memory
 from duraagent.services.bootstrap import create_app, create_service_runtime
+from tests._support.spec import spec
 
 
+@spec(
+    given="a typed extension action",
+    when="invoked over HTTP",
+    then="valid and error paths work",
+)
 async def test_extension_actions_advertised_and_invoked_over_http(tmp_path):
+
     async def ping(arguments: dict[str, Json]) -> Json:
         return {"pong": arguments.get("message", "ok")}
 
@@ -86,6 +93,11 @@ async def test_extension_actions_advertised_and_invoked_over_http(tmp_path):
             assert (await resp.json())["error"]["code"] == "extension_not_found"
 
 
+@spec(
+    given="seeded builtin memory",
+    when="list, search, and delete run via HTTP",
+    then="all work",
+)
 async def test_builtin_memory_control_plane_actions_end_to_end(tmp_path):
     store = SqliteMemoryStore(str(tmp_path / "memory.sqlite3"))
     store.initialize()
@@ -129,7 +141,13 @@ async def test_builtin_memory_control_plane_actions_end_to_end(tmp_path):
             assert (await resp.json())["result"]["count"] == 0
 
 
+@spec(
+    given="duplicate action names on an Extension",
+    when="constructed",
+    then="ValueError is raised",
+)
 def test_extension_rejects_duplicate_action_names():
+
     async def noop(_args: dict[str, Json]) -> Json:
         return None
 

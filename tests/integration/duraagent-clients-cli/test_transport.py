@@ -1,16 +1,20 @@
+"""CLI HTTP and WebSocket transport integration against the Service host."""
+
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from jsonschema import Draft202012Validator, ValidationError
+from jsonschema import ValidationError
 
-from duraagent.clients.cli._wire import (
-    MODELS_SCHEMA,
-    SESSIONS_SCHEMA,
-)
 from duraagent.clients.cli.transport import HttpConnection, ServiceError
 from duraagent.services.protocol import RequestError
+from tests._support.spec import spec
 
 
+@spec(
+    given="HTTP or WS service errors",
+    when="called",
+    then="RequestError preserves code/message",
+)
 @pytest.mark.parametrize("transport", ["http", "websocket"])
 @pytest.mark.parametrize(
     ("code", "status"),
@@ -24,6 +28,7 @@ from duraagent.services.protocol import RequestError
     ],
 )
 async def test_service_errors_survive_each_client_transport(transport, code, status):
+
     async def reject(request):
         error = {"code": code, "message": "Rejected"}
         if transport == "http":
@@ -49,6 +54,11 @@ async def test_service_errors_survive_each_client_transport(transport, code, sta
         assert caught.value.code == code and caught.value.message == "Rejected"
 
 
+@spec(
+    given="an invalid initial checkpoint",
+    when="subscribing to events",
+    then="ServiceError raises",
+)
 @pytest.mark.parametrize(
     "initial",
     [
@@ -61,6 +71,7 @@ async def test_service_errors_survive_each_client_transport(transport, code, sta
     ],
 )
 async def test_live_subscription_requires_a_valid_initial_checkpoint(initial):
+
     async def events(request):
         ws = web.WebSocketResponse()
         await ws.prepare(request)
@@ -78,6 +89,11 @@ async def test_live_subscription_requires_a_valid_initial_checkpoint(initial):
                 pytest.fail("Invalid checkpoint must not establish subscription readiness")
 
 
+@spec(
+    given="a gapped, duplicate, or bad frame",
+    when="reading events",
+    then="ServiceError raises",
+)
 @pytest.mark.parametrize(
     ("kind", "position", "message"),
     [
@@ -89,6 +105,7 @@ async def test_live_subscription_requires_a_valid_initial_checkpoint(initial):
     ],
 )
 async def test_live_client_rejects_gaps_duplicates_and_invalid_checkpoints(kind, position, message):
+
     async def events(request):
         ws = web.WebSocketResponse()
         await ws.prepare(request)
@@ -117,6 +134,11 @@ async def test_live_client_rejects_gaps_duplicates_and_invalid_checkpoints(kind,
                 await anext(stream)
 
 
+@spec(
+    given="malformed model catalog payloads",
+    when="HttpConnection fetches models",
+    then="it rejects them with ValidationError",
+)
 @pytest.mark.parametrize(
     "payload",
     [
@@ -127,8 +149,6 @@ async def test_live_client_rejects_gaps_duplicates_and_invalid_checkpoints(kind,
     ],
 )
 async def test_model_catalog_requires_complete_identity_resources(payload):
-    with pytest.raises(ValidationError):
-        Draft202012Validator(MODELS_SCHEMA).validate(payload)
 
     async def models(request):
         return web.json_response(payload)
@@ -156,6 +176,11 @@ _VALID_SUMMARY = {
 }
 
 
+@spec(
+    given="malformed or duplicate session directory payloads",
+    when="HttpConnection lists sessions",
+    then="it rejects them with ValidationError",
+)
 @pytest.mark.parametrize(
     "payload",
     [
@@ -176,8 +201,6 @@ _VALID_SUMMARY = {
     ],
 )
 async def test_session_directory_requires_unique_summary_resources(payload):
-    with pytest.raises(ValidationError):
-        Draft202012Validator(SESSIONS_SCHEMA).validate(payload)
 
     async def sessions(request):
         return web.json_response(payload)
@@ -190,6 +213,11 @@ async def test_session_directory_requires_unique_summary_resources(payload):
             await connection.sessions()
 
 
+@spec(
+    given="duplicate session IDs with distinct fields",
+    when="listing",
+    then="ValidationError",
+)
 async def test_session_directory_rejects_duplicate_session_ids_with_distinct_fields():
     payload = [_VALID_SUMMARY, {**_VALID_SUMMARY, "waiting_call_count": 1}]
 
@@ -204,6 +232,11 @@ async def test_session_directory_rejects_duplicate_session_ids_with_distinct_fie
             await connection.sessions()
 
 
+@spec(
+    given="a metadata patch",
+    when="update_metadata PATCHes",
+    then="validated summary returns",
+)
 async def test_update_metadata_round_trips_patch_and_validates_summary():
     received = []
 
@@ -230,6 +263,11 @@ async def test_update_metadata_round_trips_patch_and_validates_summary():
         ]
 
 
+@spec(
+    given="an external event",
+    when="submit_external_event POSTs",
+    then="receipt validates",
+)
 async def test_submit_external_event_round_trips_and_validates_receipt():
     received = []
 
@@ -267,7 +305,13 @@ async def test_submit_external_event_round_trips_and_validates_receipt():
         ]
 
 
+@spec(
+    given="ephemeral frames before events",
+    when="streaming",
+    then="cursor stays unadvanced",
+)
 async def test_live_subscription_handles_ephemeral_frames_without_advancing_cursor():
+
     async def events(request):
         ws = web.WebSocketResponse()
         await ws.prepare(request)
@@ -319,8 +363,14 @@ async def test_live_subscription_handles_ephemeral_frames_without_advancing_curs
         assert [item["index"] for item in durable_plain] == [1]
 
 
+@spec(
+    given="an error frame on /v1/events",
+    when="subscribing",
+    then="RequestError propagates",
+)
 @pytest.mark.parametrize("code", ["unauthorized", "invalid_request"])
 async def test_runtime_events_propagates_request_errors(code):
+
     async def reject(request):
         ws = web.WebSocketResponse()
         await ws.prepare(request)
@@ -339,6 +389,11 @@ async def test_runtime_events_propagates_request_errors(code):
         assert caught.value.code == code and caught.value.message == "Rejected"
 
 
+@spec(
+    given="an invalid initial /v1/events frame",
+    when="subscribing",
+    then="ServiceError raises",
+)
 @pytest.mark.parametrize(
     "initial",
     [
@@ -349,6 +404,7 @@ async def test_runtime_events_propagates_request_errors(code):
     ],
 )
 async def test_runtime_events_requires_exact_initial_ready_frame(initial):
+
     async def runtime_events(request):
         ws = web.WebSocketResponse()
         await ws.prepare(request)
@@ -366,6 +422,11 @@ async def test_runtime_events_requires_exact_initial_ready_frame(initial):
                 pytest.fail("Invalid ready frame must not yield")
 
 
+@spec(
+    given="an authenticated /v1/events stream",
+    when="ready arrives",
+    then="observations yield",
+)
 async def test_runtime_events_validates_and_streams_observations():
     observation = {
         "kind": "session_created",
@@ -393,6 +454,11 @@ async def test_runtime_events_validates_and_streams_observations():
         assert items == [observation]
 
 
+@spec(
+    given="malformed or mismatched runtime frames",
+    when="reading",
+    then="ServiceError raises",
+)
 @pytest.mark.parametrize(
     ("frame", "match"),
     [
@@ -413,6 +479,7 @@ async def test_runtime_events_validates_and_streams_observations():
     ],
 )
 async def test_runtime_events_rejects_malformed_or_mismatched_frames(frame, match):
+
     async def runtime_events(request):
         ws = web.WebSocketResponse()
         await ws.prepare(request)

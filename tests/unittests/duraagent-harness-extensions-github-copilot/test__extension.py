@@ -1,3 +1,5 @@
+"""GitHub Copilot extension registration and configuration contracts."""
+
 from dataclasses import replace
 
 import httpx
@@ -6,10 +8,15 @@ import pytest
 from duraagent.harness.extensions.api import (
     ExtensionRegistry,
 )
-from duraagent.harness.extensions.github_copilot import _extension as extension_module
-from duraagent.harness.extensions.github_copilot import register
+from duraagent.harness.extensions.github_copilot import GitHubCopilotProvider, register
+from tests._support.spec import spec
 
 
+@spec(
+    given="invalid provider config",
+    when="resolving",
+    then="it fails before adapter init",
+)
 @pytest.mark.parametrize(
     "config",
     [
@@ -29,10 +36,11 @@ from duraagent.harness.extensions.github_copilot import register
 def test_invalid_provider_configuration_is_rejected_before_any_adapter_construction(
     config, monkeypatch
 ):
-    def forbidden(**kwargs):
+
+    def forbidden(self, **kwargs):
         pytest.fail("Invalid configuration reached an adapter constructor")
 
-    monkeypatch.setattr(extension_module, "GitHubCopilotProvider", forbidden)
+    monkeypatch.setattr(GitHubCopilotProvider, "__init__", forbidden)
     registry = ExtensionRegistry()
     declaration = register(registry)
     with pytest.raises(ValueError) as caught:
@@ -40,7 +48,13 @@ def test_invalid_provider_configuration_is_rejected_before_any_adapter_construct
     assert "not-a-real-token" not in str(caught.value)
 
 
+@spec(
+    given="multi-instance config",
+    when="resolving",
+    then="stateless adapters are built",
+)
 def test_typed_multiple_instance_configuration_constructs_only_stateless_adapters(monkeypatch):
+
     def forbidden(*args, **kwargs):
         pytest.fail("Factory allocated a network client")
 

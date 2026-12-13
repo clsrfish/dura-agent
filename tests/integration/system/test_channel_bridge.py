@@ -37,6 +37,7 @@ from duraagent.services.bootstrap import create_app
 from duraagent.services.config import parse_toml_config
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from tests._support import local_tools
+from tests._support.spec import spec
 
 
 async def _wait_for(predicate: Callable[[], bool], *, timeout: float = 5.0) -> None:
@@ -48,6 +49,11 @@ async def _wait_for(predicate: Callable[[], bool], *, timeout: float = 5.0) -> N
     raise AssertionError("Condition not met before timeout")
 
 
+@spec(
+    given="a webhook bridge and gated tool",
+    when="signed approval arrives",
+    then="replay fails",
+)
 async def test_webhook_bridge_end_to_end_approval_and_replay_protection(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -232,6 +238,11 @@ async def test_webhook_bridge_end_to_end_approval_and_replay_protection(
     await runtime.close()
 
 
+@spec(
+    given="a Telegram bridge with gated tools",
+    when="approving or denying",
+    then="both flows work",
+)
 async def test_telegram_bridge_end_to_end_inline_approve_deny_and_polling(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -460,8 +471,12 @@ async def test_telegram_bridge_end_to_end_inline_approve_deny_and_polling(
     await runtime.close()
 
 
+@spec(
+    given="a shared duraagent.toml containing an optional [bridge] table",
+    when="the Service config parser loads it",
+    then="ignore the [bridge] section and load cleanly",
+)
 def test_duraagent_toml_with_bridge_section_loads_in_service_config() -> None:
-    """Service config parser tolerates optional [bridge] table in shared duraagent.toml."""
     toml_text = """
 [service]
 host = "127.0.0.1"

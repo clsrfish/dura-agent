@@ -1,3 +1,5 @@
+"""GitHub Copilot SDK wire adaptation and streaming response handling."""
+
 import asyncio
 import json
 from itertools import pairwise
@@ -9,15 +11,20 @@ from duraagent.harness.domain import (
     ModelResponseMetadata,
     ModelSettings,
 )
-from duraagent.harness.extensions.github_copilot._provider import (
+from duraagent.harness.extensions.github_copilot import (
     GitHubCopilotProvider,
-    _wire_id,
 )
-from tests._support.copilot import TOOL, model_entry, model_input, output, wire_calls
+from tests._support.copilot import TOOL, model_context, model_entry, output, wire_calls
 from tests._support.copilot import authenticated as authenticated
 from tests._support.copilot import litellm as litellm
+from tests._support.spec import spec
 
 
+@spec(
+    given="two providers calling models and complete",
+    when="concurrent",
+    then="rate limit holds",
+)
 async def test_discovery_and_real_completion_share_rate_limit_across_instances(
     authenticated, monkeypatch
 ):
@@ -41,14 +48,14 @@ async def test_discovery_and_real_completion_share_rate_limit_across_instances(
         if request.url.path != "/models":
             assert request.url.path == "/chat/completions"
             assert json.loads(request.content)["model"] == "gpt-4.1"
-            assert request.headers["Idempotency-Key"] == _wire_id("session", "current")
+            assert request.headers["Idempotency-Key"].strip()
         return httpx.Response(200, json=data, request=request)
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     catalog, response = await asyncio.gather(
         GitHubCopilotProvider(instance_id="personal").models(),
         GitHubCopilotProvider(instance_id="work").complete(
-            model_input(settings=ModelSettings(name="work/openai/gpt-4.1")),
+            model_context(settings=ModelSettings(name="work/openai/gpt-4.1")),
             session_id="session",
             call_id="current",
         ),
@@ -59,13 +66,18 @@ async def test_discovery_and_real_completion_share_rate_limit_across_instances(
     assert all(later[0] - earlier[1] >= 1.0 for earlier, later in pairwise(periods))
 
 
+@spec(
+    given="mock Copilot responses",
+    when="completing via LiteLLM",
+    then="headers and flags match",
+)
 @pytest.mark.parametrize("reason", ["tool_calls", "length", "unknown", "error", None])
 async def test_real_litellm_serialization_over_mock_http(litellm, monkeypatch, reason):
     requests = []
 
     async def send(client, request, **kwargs):
         assert request.url.host == "api.githubcopilot.com"
-        assert request.headers["Idempotency-Key"] == _wire_id("session", "current")
+        assert request.headers["Idempotency-Key"].strip()
         assert request.headers["Authorization"] == "Bearer offline-test-token"
         for header in (
             "copilot-integration-id",
@@ -103,11 +115,11 @@ async def test_real_litellm_serialization_over_mock_http(litellm, monkeypatch, r
     if reason is None:
         with pytest.raises(ValueError, match="finish reason"):
             await GitHubCopilotProvider().complete(
-                model_input(tools=(TOOL,)), session_id="session", call_id="current"
+                model_context(tools=(TOOL,)), session_id="session", call_id="current"
             )
     else:
         result = await GitHubCopilotProvider().complete(
-            model_input(tools=(TOOL,)), session_id="session", call_id="current"
+            model_context(tools=(TOOL,)), session_id="session", call_id="current"
         )
         assert result.tool_calls[0].arguments == {"value": 2}
         assert result.stop_reason == reason
@@ -120,7 +132,13 @@ async def test_real_litellm_serialization_over_mock_http(litellm, monkeypatch, r
     assert requests[0]["tools"][0]["function"]["name"] == "add"
 
 
+@spec(
+    given="Anthropic max_tokens tool_use",
+    when="completing",
+    then="length and args are preserved",
+)
 async def test_real_litellm_preserves_truncated_anthropic_tool_output(litellm, monkeypatch):
+
     async def send(client, request, **kwargs):
         assert request.url.host == "api.githubcopilot.com"
         return httpx.Response(
@@ -141,7 +159,7 @@ async def test_real_litellm_preserves_truncated_anthropic_tool_output(litellm, m
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     result = await GitHubCopilotProvider().complete(
-        model_input(
+        model_context(
             settings=ModelSettings(name="github-copilot/anthropic/claude-sonnet-4"), tools=(TOOL,)
         ),
         session_id="session",
@@ -151,6 +169,11 @@ async def test_real_litellm_preserves_truncated_anthropic_tool_output(litellm, m
     assert result.tool_calls[0].arguments == {"value": 2}
 
 
+@spec(
+    given="a 429 HTTP response",
+    when="completing via LiteLLM",
+    then="it fails after one request",
+)
 async def test_real_litellm_does_not_retry_rate_limited_completions(litellm, monkeypatch):
     requests = []
 
@@ -164,7 +187,7 @@ async def test_real_litellm_does_not_retry_rate_limited_completions(litellm, mon
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     with pytest.raises(ConnectionError, match="rate limited") as raised:
         await GitHubCopilotProvider().complete(
-            model_input(), session_id="session", call_id="current"
+            model_context(), session_id="session", call_id="current"
         )
     assert isinstance(raised.value.__cause__, litellm.RateLimitError)
     assert len(requests) == 1

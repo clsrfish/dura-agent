@@ -14,6 +14,7 @@ from duraagent.harness.domain import SessionConfigUpdatedEvent, TurnLimitReached
 from duraagent.harness.runtime import ModelDescriptor, ModelResponse
 from duraagent.harness.testing import MockModelProvider
 from duraagent.services.protocol import RequestError
+from tests._support.spec import spec
 
 TOKEN = "test-only-service-token-not-a-credential"
 
@@ -77,11 +78,14 @@ async def _run_cli(url: str, *args: str) -> tuple[int, str, str]:
     return process.returncode or 0, out.decode(), err.decode()
 
 
-@pytest.mark.requirement("SVC-001", "SVC-006")
+@spec(
+    given="a live Session",
+    when="session config is updated mid-session",
+    then="apply changes to subsequent turns and persist them across Runtime restarts",
+)
 async def test_live_session_config_update_applies_to_next_turn_and_persists_across_restart(
     make_runtime, make_store, serve
 ):
-    """Mid-session config updates apply to subsequent turns and survive Runtime restarts."""
     shared_store = make_store("live-config-restart")
     provider = MockModelProvider(
         [
@@ -204,9 +208,12 @@ async def test_live_session_config_update_applies_to_next_turn_and_persists_acro
     await restarted.close()
 
 
-@pytest.mark.requirement("SVC-001")
+@spec(
+    given="a live Session",
+    when="invalid models, unsupported reasoning levels, or bad budgets are submitted",
+    then="reject them via dynamic validation",
+)
 async def test_live_session_config_validation_rejects_invalid_capabilities(make_runtime, serve):
-    """Dynamic validation rejects unknown models, unsupported reasoning, and bad budgets."""
     provider = MockModelProvider([], models=CATALOG)
     runtime, _ = await make_runtime(provider)
     url = await serve(runtime)
@@ -248,9 +255,12 @@ async def test_live_session_config_validation_rejects_invalid_capabilities(make_
     assert status["config"]["model"]["reasoning_effort"] == "low"
 
 
-@pytest.mark.requirement("SVC-001")
+@spec(
+    given="a Service Session",
+    when="CLI `session config` updates settings in plain text and JSON modes",
+    then="persist the updates and enforce the new turn budget",
+)
 async def test_live_session_config_cli_plain_text_and_json_and_turn_limit(make_runtime, serve):
-    """CLI `session config` updates settings in plain text and JSON and applies turn budget."""
     provider = MockModelProvider(
         [ModelResponse(session_id="t", call_id="t", content="ok")],
         models=CATALOG,

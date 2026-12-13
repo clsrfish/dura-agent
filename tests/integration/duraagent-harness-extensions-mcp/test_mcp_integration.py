@@ -28,6 +28,7 @@ from duraagent.harness.extensions.mcp import (
 )
 from duraagent.harness.runtime import ModelResponse, SessionConfigurationError, create_runtime
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
+from tests._support.spec import spec
 
 FAKE_STDIO_SERVER = Path(__file__).with_name("_fake_mcp_stdio_server.py")
 
@@ -65,8 +66,12 @@ def _process_exists(pid: int) -> bool:
     return True
 
 
+@spec(
+    given="a real stdio MCP subprocess server",
+    when="connected through Runtime lifecycle",
+    then="discover tools, execute calls, and shut down cleanly",
+)
 async def test_stdio_mcp_lifecycle_and_tool_execution(make_runtime, tmp_path):
-    """Connect a real stdio MCP subprocess via Runtime lifecycle, call tools, and shut down."""
     pid_file = tmp_path / "server.pid"
     ext = mcp(MCPConfig(servers=[_stdio_server_config(pid_file=pid_file)]))
     provider = MockModelProvider(
@@ -118,8 +123,12 @@ async def test_stdio_mcp_lifecycle_and_tool_execution(make_runtime, tmp_path):
     assert not _process_exists(pid)
 
 
+@spec(
+    given="a real local Streamable HTTP MCP server",
+    when="connected via Runtime lifecycle",
+    then="execute tools over SSE and tear down the session cleanly",
+)
 async def test_streamable_http_mcp_server_with_sse_and_session_teardown(make_runtime):
-    """Connect to a real local Streamable HTTP MCP server and execute tools over SSE."""
     terminated_sessions: list[str] = []
 
     async def handle_mcp(request: web.Request) -> web.StreamResponse:
@@ -246,9 +255,13 @@ async def test_streamable_http_mcp_server_with_sse_and_session_teardown(make_run
     assert terminated_sessions == ["http-sess-42"]
 
 
+@spec(
+    given="a mutating MCP tool with builtin ToolApproval enabled",
+    when="the model invokes it",
+    then="pause for approval before executing the MCP tool",
+)
 @pytest.mark.parametrize("approved", [True, False])
 async def test_mcp_tools_integrate_with_builtin_tool_approval(make_runtime, tmp_path, approved):
-    """Require builtin ToolApproval before executing a mutating MCP tool."""
     note_file = tmp_path / "notes.txt"
     ext = mcp(MCPConfig(servers=[_stdio_server_config(note_file=note_file)]))
     provider = MockModelProvider(
@@ -316,8 +329,12 @@ async def test_mcp_tools_integrate_with_builtin_tool_approval(make_runtime, tmp_
         assert not note_file.exists()
 
 
+@spec(
+    given="an existing Session whose MCP server updates a tool description and adds a tool",
+    when="the Session resumes",
+    then="resume cleanly without binding errors",
+)
 async def test_session_resumes_cleanly_when_mcp_tool_metadata_evolves(make_store):
-    """Resume an existing Session after MCP server updates a description and adds a new tool."""
     store = make_store()
     await store.initialize()
 
@@ -408,11 +425,15 @@ async def test_session_resumes_cleanly_when_mcp_tool_metadata_evolves(make_store
     assert extra_results[0].result["structured_content"] == {"doubled": 42}  # type: ignore[index]
 
 
+@spec(
+    given="MCP registered via ExtensionRegistry with secret headers",
+    when="sessions run and secrets rotate",
+    then="omit secrets from SessionBinding and resume cleanly",
+)
 async def test_registered_mcp_extension_works_via_extension_registry(
     make_store,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Register MCP via ExtensionRegistry, omit secrets from binding, and resume on rotation."""
     store = make_store()
     await store.initialize()
 
@@ -511,8 +532,12 @@ async def test_registered_mcp_extension_works_via_extension_registry(
     assert provider1.requests[0].model == MOCK_MODEL
 
 
+@spec(
+    given="a slow stdio MCP tool with a per-server request timeout",
+    when="invoked",
+    then="enforce the timeout and cancel cleanly",
+)
 async def test_stdio_mcp_request_timeout_and_cancellation(make_runtime):
-    """Enforce per-server request timeouts on slow stdio MCP tool calls."""
     ext = mcp(MCPConfig(servers=[_stdio_server_config(request_timeout_seconds=0.15)]))
     provider = MockModelProvider(
         [
@@ -537,11 +562,15 @@ async def test_stdio_mcp_request_timeout_and_cancellation(make_runtime):
             await runtime.wait_idle(session_id="timeout-session")
 
 
+@spec(
+    given="an MCP server connected on Runtime.start()",
+    when="Runtime.composition is inspected and a Session selects tools",
+    then="expose and allow selecting MCP tools",
+)
 async def test_runtime_composition_and_session_tool_selection_include_mcp_tools_after_start(
     make_store,
     tmp_path,
 ):
-    """Refresh Runtime.composition after start so MCP tools are visible and selectable."""
     store = make_store()
     await store.initialize()
 

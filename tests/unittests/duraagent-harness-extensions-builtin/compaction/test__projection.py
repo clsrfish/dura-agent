@@ -1,9 +1,11 @@
-"""Unit tests for atomic boundary splitting, token estimation, and ModelInput projection."""
+"""Behavioral tests for context compaction ModelContext projection and atomic split boundaries."""
+
+from datetime import UTC, datetime
 
 from duraagent.harness.domain import (
     CallOrigin,
     CallStartedEvent,
-    ContributedEvent,
+    ContextCompactedEvent,
     ExternalInputEvent,
     ModelCallRequestEvent,
     ModelResponseMetadata,
@@ -18,20 +20,21 @@ from duraagent.harness.domain import (
     UserInputEvent,
 )
 from duraagent.harness.extensions.api import InterceptorBinding, SessionBinding, ToolDefinition
-from duraagent.harness.extensions.builtin.compaction._projection import (
-    COMPACTION_EVENT_NAME,
-    DERIVATION_KEY,
-    INTERCEPTOR_ID,
-    INTERCEPTOR_VERSION,
-    estimate_active_tokens,
-    latest_compaction_for_request,
-    project_compacted_input,
-    select_compaction_split,
+from duraagent.harness.extensions.builtin.compaction import CompactionConfig, compaction
+from duraagent.harness.runtime import (
+    Await,
+    Continue,
+    ExecutionPoint,
+    ModelContext,
+    ToolResultSpec,
+    prepare_model_context,
 )
-from duraagent.harness.runtime import ModelInput, prepare_model_input
+from tests._support.spec import spec
 
 
 def _tool_exchange(session_id: str, model_call_id: str, tool_call_id: str, name: str):
+    model_req = ModelCallRequestEvent(session_id=session_id, call_id=model_call_id)
+    model_start = CallStartedEvent(session_id=session_id, call_id=model_call_id)
     model_result = ModelResultEvent(
         session_id=session_id,
         call_id=model_call_id,
@@ -49,54 +52,108 @@ def _tool_exchange(session_id: str, model_call_id: str, tool_call_id: str, name:
             key=tool_call_id,
         ),
     )
+    tool_start = CallStartedEvent(
+        session_id=session_id,
+        call_id=tool_req.call_id,
+        result_spec=ToolResultSpec(),
+    )
     tool_res = ToolResultEvent(
         session_id=session_id,
         call_id=tool_req.call_id,
         outcome="succeeded",
         result={"ok": True},
+        received_at=datetime(2026, 1, 1, tzinfo=UTC),
     )
-    return model_result, tool_req, tool_res
+    return model_req, model_start, model_result, tool_req, tool_start, tool_res
 
 
-def test_select_compaction_split_never_splits_tool_call_and_result_group():
-    u1 = UserInputEvent(session_id="s", content="first")
-    m1 = ModelResultEvent(session_id="s", call_id="m1", content="reply")
-    u2 = UserInputEvent(session_id="s", content="run tool")
-    m2, trq, trs = _tool_exchange("s", "m2", "tc-1", "read")
-    events = (u1, m1, u2, m2, trq, trs)
-
-    # Requesting 2 recent events falls inside (m2, trq, trs); must expand to keep the full group.
-    to_compact, to_keep = select_compaction_split(events, keep_recent_events=2)
-    assert to_compact == (u1, m1, u2)
-    assert to_keep == (m2, trq, trs)
-    # Kept suffix must satisfy ModelInput conversation invariants.
-    assert ModelInput(events=to_keep).events == to_keep
-
-
-def test_select_compaction_split_keeps_interleaved_external_input_inside_tool_group():
-    u1 = UserInputEvent(session_id="s", content="start")
-    m1, trq, trs = _tool_exchange("s", "m1", "tc-1", "read")
-    ext = ExternalInputEvent(session_id="s", source="timer", name="tick", value={"n": 1})
-    events = (u1, m1, trq, ext, trs)
-
-    to_compact, to_keep = select_compaction_split(events, keep_recent_events=1)
-    assert to_compact == (u1,)
-    assert to_keep == (m1, trq, ext, trs)
-    assert ModelInput(events=to_keep).events == to_keep
-
-
-def test_project_compacted_input_substitutes_range_and_strips_tools_for_compaction_call():
-    binding = SessionBinding(
+def _compaction_binding(ext) -> SessionBinding:
+    return SessionBinding(
         interceptors=(
             InterceptorBinding(
                 hook="model_call",
-                id=INTERCEPTOR_ID,
-                version=INTERCEPTOR_VERSION,
+                id=ext.model_call[0].id,
+                version=ext.model_call[0].version,
                 phases=("before",),
             ),
         )
     )
-    u1 = UserInputEvent(session_id="s", content="old message")
+
+
+def _before_point(ext) -> ExecutionPoint:
+    interceptor = ext.model_call[0]
+    return ExecutionPoint(
+        origin_id=interceptor.id,
+        origin_version=interceptor.version,
+        hook="model_call",
+        phase="before",
+        point=interceptor.id,
+    )
+
+
+@spec(
+    given="history ending with a tool exchange and interleaved external input",
+    when="compaction triggers with a small keep_recent_events",
+    then="the derived summary call never splits the tool group",
+)
+async def test_compaction_keeps_atomic_tool_group_and_interleaved_external_input():
+    ext = compaction(
+        CompactionConfig(
+            max_context_tokens=100,
+            trigger_ratio=0.1,
+            keep_recent_events=1,
+            chars_per_token=1,
+        )
+    )
+    u1 = UserInputEvent(session_id="s", content="a" * 80)
+    m_req, m_start, m_res, trq, t_start, trs = _tool_exchange("s", "m1", "tc-1", "read")
+    ext_ev = ExternalInputEvent(session_id="s", source="timer", name="tick", value={"n": 1})
+    next_req = ModelCallRequestEvent(session_id="s")
+    session = Session(
+        (
+            SessionCreatedEvent(
+                session_id="s",
+                config=SessionChoices(model=ModelSettings(name="m")),
+                binding=_compaction_binding(ext),
+            ),
+            u1,
+            m_req,
+            m_start,
+            m_res,
+            trq,
+            t_start,
+            ext_ev,
+            trs,
+            next_req,
+        )
+    )
+    decision = await ext.model_call[0].intercept(session, next_req.call_id, _before_point(ext))
+    assert isinstance(decision, Await)
+    assert len(decision.calls) == 1
+    derived_prompt = decision.calls[0].prompt or ""
+    assert "a" * 80 in derived_prompt
+    assert "tick" not in derived_prompt
+    assert ModelContext(events=(m_res, trq, ext_ev, trs)).events == (m_res, trq, ext_ev, trs)
+
+
+@spec(
+    given="a compaction derived call and committed ContextCompactedEvent",
+    when="preparing ModelContext",
+    then=(
+        "the derived call strips tools and core projects compacted history without needing the "
+        "extension"
+    ),
+)
+async def test_compaction_derived_call_strips_tools_and_core_projects_compacted_history():
+    ext = compaction(
+        CompactionConfig(
+            max_context_tokens=100,
+            trigger_ratio=0.1,
+            keep_recent_events=1,
+            chars_per_token=1,
+        )
+    )
+    u1 = UserInputEvent(session_id="s", content="old message " * 10)
     m1_req = ModelCallRequestEvent(session_id="s")
     m1_start = CallStartedEvent(session_id="s", call_id=m1_req.call_id)
     m1_res = ModelResultEvent(session_id="s", call_id=m1_req.call_id, content="old reply")
@@ -107,8 +164,11 @@ def test_project_compacted_input_substitutes_range_and_strips_tools_for_compacti
         (
             SessionCreatedEvent(
                 session_id="s",
-                config=SessionChoices(system_prompt="Base prompt"),
-                binding=binding,
+                config=SessionChoices(
+                    system_prompt="Base prompt",
+                    model=ModelSettings(name="m"),
+                ),
+                binding=_compaction_binding(ext),
             ),
             u1,
             m1_req,
@@ -118,62 +178,54 @@ def test_project_compacted_input_substitutes_range_and_strips_tools_for_compacti
             m2_req,
         )
     )
-    derived = session.derive_call(
-        m2_req.call_id,
-        ModelCallRequestEvent(session_id="s", prompt="Summarize old turns"),
-        point=INTERCEPTOR_ID,
-        key=DERIVATION_KEY,
-    )
+    decision = await ext.model_call[0].intercept(session, m2_req.call_id, _before_point(ext))
+    assert isinstance(decision, Await)
+    derived = decision.calls[0]
+    assert isinstance(derived, ModelCallRequestEvent)
     session = session.accept(derived)
     tools = (ToolDefinition(name="read", description="Read file", input_schema={}),)
 
-    # Compaction derived call gets empty tools and unchanged prompt.
-    derived_input = prepare_model_input(
-        derived, session, tools, projectors=(project_compacted_input,)
-    )
-    assert derived_input.prompt == "Summarize old turns"
-    assert derived_input.events == ()
-    assert derived_input.tools == ()
+    derived_context = prepare_model_context(derived, session, tools, projectors=ext.model_context)
+    assert derived_context.prompt == derived.prompt
+    assert derived_context.events == ()
+    assert derived_context.tools == ()
 
-    # Finish derived call and commit durable compaction ContributedEvent.
     session = session.accept(
         CallStartedEvent(session_id="s", call_id=derived.call_id),
         ModelResultEvent(session_id="s", call_id=derived.call_id, content="Summary of old turns"),
-        ContributedEvent(
+        ContextCompactedEvent(
             session_id="s",
             call_id=m2_req.call_id,
-            origin_id=INTERCEPTOR_ID,
-            origin_version=INTERCEPTOR_VERSION,
-            hook="model_call",
-            phase="before",
-            name=COMPACTION_EVENT_NAME,
-            value={
-                "through_event_id": m1_res.event_id,
-                "summary": "Summary of old turns",
-                "summary_call_id": derived.call_id,
-            },
+            origin_id=ext.model_call[0].id,
+            origin_version=ext.model_call[0].version,
+            through_event_id=m1_res.event_id,
+            summary="Summary of old turns",
+            summary_call_id=derived.call_id,
         ),
         CallStartedEvent(session_id="s", call_id=m2_req.call_id),
     )
 
-    projected = prepare_model_input(m2_req, session, tools, projectors=(project_compacted_input,))
+    # Core projects ContextCompactedEvent without needing any compaction projector installed.
+    projected = prepare_model_context(m2_req, session, tools)
     assert projected.events == (u2,)
     assert "Base prompt" in projected.system_prompt
     assert "Summary of old turns" in projected.system_prompt
     assert projected.tools == tools
-    # Raw Session.history remains intact and unmutated.
     assert u1 in session.history and m1_res in session.history
 
 
-def test_estimate_active_tokens_ignores_pre_compaction_usage_metadata():
-    binding = SessionBinding(
-        interceptors=(
-            InterceptorBinding(
-                hook="model_call",
-                id=INTERCEPTOR_ID,
-                version=INTERCEPTOR_VERSION,
-                phases=("before",),
-            ),
+@spec(
+    given="a prior ContextCompactedEvent after a high-token turn",
+    when="evaluating compaction for a small follow-up turn",
+    then="stale pre-compaction token usage does not re-trigger compaction",
+)
+async def test_compaction_ignores_pre_compaction_usage_metadata():
+    ext = compaction(
+        CompactionConfig(
+            max_context_tokens=1000,
+            trigger_ratio=0.5,
+            keep_recent_events=1,
+            chars_per_token=4,
         )
     )
     u1 = UserInputEvent(session_id="s", content="a" * 400)
@@ -186,19 +238,14 @@ def test_estimate_active_tokens_ignores_pre_compaction_usage_metadata():
     )
     u2 = UserInputEvent(session_id="s", content="next")
     m2_req = ModelCallRequestEvent(session_id="s")
-    compact_event = ContributedEvent(
+    compact_event = ContextCompactedEvent(
         session_id="s",
         call_id=m2_req.call_id,
-        origin_id=INTERCEPTOR_ID,
-        origin_version=INTERCEPTOR_VERSION,
-        hook="model_call",
-        phase="before",
-        name=COMPACTION_EVENT_NAME,
-        value={
-            "through_event_id": u1.event_id,
-            "summary": "concise summary",
-            "summary_call_id": "sum-1",
-        },
+        origin_id=ext.model_call[0].id,
+        origin_version=ext.model_call[0].version,
+        through_event_id=u1.event_id,
+        summary="concise summary",
+        summary_call_id="sum-1",
     )
     m2_res = ModelResultEvent(session_id="s", call_id=m2_req.call_id, content="ok")
     u3 = UserInputEvent(session_id="s", content="follow up")
@@ -208,8 +255,8 @@ def test_estimate_active_tokens_ignores_pre_compaction_usage_metadata():
         (
             SessionCreatedEvent(
                 session_id="s",
-                config=SessionChoices(model=ModelSettings(name="m", context_window_tokens=1000)),
-                binding=binding,
+                config=SessionChoices(model=ModelSettings(name="m")),
+                binding=_compaction_binding(ext),
             ),
             u1,
             m1_req,
@@ -224,13 +271,7 @@ def test_estimate_active_tokens_ignores_pre_compaction_usage_metadata():
             m3_req,
         )
     )
-    prior = latest_compaction_for_request(session, m3_req)
-    assert prior is not None
-    # m1_res occurred BEFORE compact_event, so its stale 9000 input_tokens must be ignored.
-    tokens = estimate_active_tokens(
-        session,
-        (m1_res, u2, m2_res, u3),
-        last_compaction=prior,
-        chars_per_token=4,
+    assert isinstance(
+        await ext.model_call[0].intercept(session, m3_req.call_id, _before_point(ext)),
+        Continue,
     )
-    assert tokens < 100

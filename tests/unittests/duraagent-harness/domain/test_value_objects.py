@@ -1,3 +1,5 @@
+"""Domain value object normalization and validation contracts."""
+
 from dataclasses import replace
 from datetime import timedelta
 
@@ -21,13 +23,17 @@ from duraagent.harness.extensions.api import (
     ToolDefinition,
 )
 from tests._support.model_catalog import contribution, runtime
+from tests._support.spec import spec
 
 
+@spec(
+    given="an invalid source or position",
+    when="accepting a request",
+    then="reject it",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("DEP-001", "DEP-004")
 @pytest.mark.parametrize("fault", ["blank-key"])
 def test_invalid_derivation_cannot_enter_history(policy_session, fault):
-    """Given an invalid source or position, when accepting a request, then reject it."""
     from duraagent.harness.domain import CallOrigin
 
     session, source = policy_session
@@ -42,14 +48,17 @@ def test_invalid_derivation_cannot_enter_history(policy_session, fault):
     assert len(session.calls) == 1
 
 
+@spec(
+    given="nonfinite input",
+    when="submitting it",
+    then="reject it without changing accepted work",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EVT-002", "SES-002", "SES-004")
 @pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
 @pytest.mark.parametrize("kind", ["model-output"])
 def test_invalid_candidate_payload_cannot_advance_a_session(
     policy_session, start_model, number, kind
 ):
-    """Given nonfinite input, when submitting it, then reject it without changing accepted work."""
     session, request = policy_session
     session = session.accept(start_model(request))
     before = session.history
@@ -68,14 +77,17 @@ def test_invalid_candidate_payload_cannot_advance_a_session(
     assert Session.replay(before).history == before
 
 
+@spec(
+    given="an executor failure",
+    when="admitted",
+    then="start and receipt constraints still apply",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("CAL-003", "CAL-004")
 @pytest.mark.parametrize("started", [False, True])
 @pytest.mark.parametrize("timing", ["missing"])
 def test_failed_executor_responses_require_a_start_and_authoritative_time(
     tool_session, receipt_time, started, timing
 ):
-    """Given an executor failure, when admitted, then start and receipt constraints still apply."""
     session, request, start = tool_session
     start = replace(start, result_spec=replace(start.result_spec, expires_at=receipt_time))
     if started:
@@ -96,18 +108,14 @@ def test_failed_executor_responses_require_a_start_and_authoritative_time(
         assert session.call(request.call_id).result is None
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("CAL-003", "CAL-004")
-@pytest.mark.terms("Tool response")
-@pytest.mark.diagram(
-    "harness/domain/records.class:start",
-    "harness/domain/call.state:final",
-    "harness/execution/call-execution.activity:receipt",
-    "harness/execution/call-execution.activity:pending",
+@spec(
+    given="delivery constraints",
+    when="a receipt violates them",
+    then="the Call remains pending",
 )
+@pytest.mark.contract
 @pytest.mark.parametrize("fault", ["missing-time"])
 def test_invalid_receipt_cannot_finish_a_dispatched_tool(tool_session, receipt_time, fault):
-    """Given delivery constraints, when a receipt violates them, then the Call remains pending."""
     session, request, dispatch = tool_session
     dispatch = replace(dispatch, result_spec=replace(dispatch.result_spec, expires_at=receipt_time))
     session = session.accept(dispatch)
@@ -140,12 +148,15 @@ def test_invalid_receipt_cannot_finish_a_dispatched_tool(tool_session, receipt_t
     assert finished.call(final.call_id).request.origin == request.origin
 
 
+@spec(
+    given="nonfinite nested data",
+    when="proposed for persistence",
+    then="it is rejected",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EVT-002")
 @pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
 @pytest.mark.parametrize("location", ["proposal", "receipt"])
 def test_nonfinite_json_is_rejected_before_it_can_become_a_event(number, location):
-    """Given nonfinite nested data, when proposed for persistence, then it is rejected."""
     with pytest.raises(ValueError):
         if location == "proposal":
             ModelToolCall(tool_call_id="tool", name="read", arguments={"nested": [number]})
@@ -153,40 +164,50 @@ def test_nonfinite_json_is_rejected_before_it_can_become_a_event(number, locatio
             ToolResponse(session_id="s", call_id="tool", outcome="succeeded", result=[number])
 
 
+@spec(
+    given="model output",
+    when="a proposed tool lacks identity",
+    then="output is invalid",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EVT-002")
 def test_model_cannot_propose_an_unidentifiable_tool_call():
-    """Given model output, when a proposed tool lacks identity, then output is invalid."""
     with pytest.raises(ValueError):
         ModelToolCall(tool_call_id="", name="read", arguments={})
 
 
+@spec(
+    given="malformed reported usage",
+    when="constructed",
+    then="reject without coercion",
+)
 @pytest.mark.contract
 @pytest.mark.parametrize("name", ["input_tokens", "output_tokens"])
 @pytest.mark.parametrize("value", [True, -1, 1.5, "4", float("inf")])
-@pytest.mark.requirement("MOD-004")
 def test_usage_is_strictly_nonnegative_integer(name, value):
-    """Given malformed reported usage, when constructed, then reject without coercion."""
     with pytest.raises(ValueError):
         ModelResponseMetadata(**{name: value})
 
 
+@spec(
+    given="malformed response identity",
+    when="constructed",
+    then="reject it",
+)
 @pytest.mark.contract
 @pytest.mark.parametrize("name", ["response_id", "model"])
 @pytest.mark.parametrize("value", ["", " ", 5, False])
-@pytest.mark.requirement("MOD-004")
 def test_response_identity_is_nonblank_reported_text(name, value):
-    """Given malformed response identity, when constructed, then reject it."""
     with pytest.raises(ValueError):
         ModelResponseMetadata(**{name: value})
 
 
+@spec(
+    given="instructions and choices",
+    when="defining a Profile",
+    then="no Runtime is needed",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("PRO-001")
-@pytest.mark.terms("Profile")
-@pytest.mark.diagram("harness/domain/model.class:profile")
 def test_profile_is_a_standalone_configuration_template():
-    """Given instructions and choices, when defining a Profile, then no Runtime is needed."""
     profile = Profile(
         name="reviewer",
         system_prompt="Read before changing",
@@ -198,19 +219,25 @@ def test_profile_is_a_standalone_configuration_template():
     assert profile.tools == ("read", "search")
 
 
+@spec(
+    given="repeated tool choices",
+    when="defining a Profile",
+    then="the choice is rejected",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("PRO-001")
 def test_profile_rejects_duplicate_tool_choices():
-    """Given repeated tool choices, when defining a Profile, then the choice is rejected."""
     with pytest.raises(ValueError):
         Profile(name="reviewer", system_prompt="Review", tools=("read", "read"))
 
 
+@spec(
+    given="an execution setting",
+    when="its JSON type changes",
+    then="bindings are incompatible",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("PRO-002")
 @pytest.mark.parametrize("value", [True, 1.0, "1"])
 def test_execution_binding_preserves_json_type_distinctions(value):
-    """Given an execution setting, when its JSON type changes, then bindings are incompatible."""
 
     def binding(setting):
         return SessionBinding(
@@ -225,22 +252,26 @@ def test_execution_binding_preserves_json_type_distinctions(value):
     assert not binding(1).matches(binding(value))
 
 
+@spec(
+    given="an invalid owner identity",
+    when="binding a provider",
+    then="reject the reference",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EXT-003", "MOD-003")
-@pytest.mark.mechanism("ProviderBinding", "SessionBinding")
 @pytest.mark.parametrize("value", ["", " ", None, 1])
 def test_provider_bindings_require_a_nonblank_extension_identity(value):
-    """Given an invalid owner identity, when binding a provider, then reject the reference."""
     with pytest.raises(ValueError, match="extension identity"):
         ProviderBinding(provider_id="work", provider_type="adapter", extension_id=value)
 
 
+@spec(
+    given="an invalid ownership reference",
+    when="binding",
+    then="require its declared capability",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EXT-003", "MOD-003")
-@pytest.mark.mechanism("ProviderBinding", "SessionBinding")
 @pytest.mark.parametrize("fault", ["missing", "optional", "capability"])
 def test_provider_bindings_must_reference_a_required_provider_extension(fault):
-    """Given an invalid ownership reference, when binding, then require its declared capability."""
     binding = runtime(
         Extension(id="models", version="1", providers=(contribution(),))
     ).composition.binding
@@ -256,11 +287,13 @@ def test_provider_bindings_must_reference_a_required_provider_extension(fault):
             replace(binding, extensions=(replace(binding.extensions[0], points=()),))
 
 
+@spec(
+    given="compatible capability evolution",
+    when="checking matches",
+    then="allow safe resume",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EXT-003")
-@pytest.mark.mechanism("SessionBinding")
 def test_session_binding_allows_additive_capabilities_and_nonbreaking_metadata():
-    """Given compatible capability evolution, when checking matches, then allow safe resume."""
     from dataclasses import dataclass
 
     @dataclass(frozen=True)
@@ -312,7 +345,7 @@ def test_session_binding_allows_additive_capabilities_and_nonbreaking_metadata()
             version="1",
             config={"limit": 3, "new_optional": False},
             providers=(contribution(),),
-            model_input=(lambda s, r, m: m,),
+            model_context=(lambda s, r, m: m,),
         ),
         Extension(
             id="tools",
@@ -340,15 +373,18 @@ def test_session_binding_allows_additive_capabilities_and_nonbreaking_metadata()
             id="extra_ext",
             version="1",
             providers=(contribution(identity="extra", provider_type="other"),),
-            model_input=(lambda s, r, m: m,),
+            model_context=(lambda s, r, m: m,),
         ),
     ).composition.binding
     assert saved.matches(evolved)
 
 
+@spec(
+    given="a replay-breaking capability change",
+    when="checking matches",
+    then="reject it",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EXT-003")
-@pytest.mark.mechanism("SessionBinding")
 @pytest.mark.parametrize(
     "mutation",
     [
@@ -374,7 +410,6 @@ def test_session_binding_allows_additive_capabilities_and_nonbreaking_metadata()
     ],
 )
 def test_session_binding_rejects_replay_breaking_changes(mutation):
-    """Given a replay-breaking capability change, when checking matches, then reject it."""
     from dataclasses import dataclass
 
     @dataclass(frozen=True)

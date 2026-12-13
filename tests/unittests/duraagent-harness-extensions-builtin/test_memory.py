@@ -18,6 +18,7 @@ from duraagent.harness.extensions.builtin.memory import (
     render_memory_section,
     resolve_namespace,
 )
+from tests._support.spec import spec
 
 
 class _MutableClock:
@@ -32,6 +33,11 @@ class _MutableClock:
         return self.current
 
 
+@spec(
+    given="default and bad MemoryConfig args",
+    when="built",
+    then="set defaults or raise error",
+)
 def test_memory_config_defaults_and_validation():
     default = MemoryConfig()
     assert default.namespace == DEFAULT_NAMESPACE
@@ -52,6 +58,11 @@ def test_memory_config_defaults_and_validation():
         MemoryConfig(require_session_namespace=True)
 
 
+@spec(
+    given="static or metadata namespace config",
+    when="resolved",
+    then="return or raise error",
+)
 def test_resolve_namespace_static_and_session_metadata():
     static_cfg = MemoryConfig(namespace="personal")
     assert resolve_namespace(static_cfg, {"tenant_id": "ignored"}) == "personal"
@@ -75,6 +86,11 @@ def test_resolve_namespace_static_and_session_metadata():
         resolve_namespace(strict_cfg, {"tenant_id": 123})
 
 
+@spec(
+    given="SqliteMemoryStore",
+    when="upserting and forgetting",
+    then="CRUD works and empty fails",
+)
 def test_store_crud_key_upsert_and_forget():
     clock = _MutableClock(datetime(2026, 12, 1, 10, 0, tzinfo=UTC))
     store = SqliteMemoryStore(":memory:", now=clock)
@@ -129,6 +145,11 @@ def test_store_crud_key_upsert_and_forget():
     store.close()
 
 
+@spec(
+    given="stored memories",
+    when="recalling with filters or FTS punctuation",
+    then="rank safely",
+)
 def test_store_search_ranking_filters_and_fts_punctuation_safety():
     clock = _MutableClock(datetime(2026, 12, 1, 10, 0, tzinfo=UTC))
     store = SqliteMemoryStore(":memory:", now=clock)
@@ -174,6 +195,11 @@ def test_store_search_ranking_filters_and_fts_punctuation_safety():
     store.close()
 
 
+@spec(
+    given="TTL and permanent memories",
+    when="time passes and purged",
+    then="hide and delete TTL",
+)
 def test_store_expiry_and_purge():
     clock = _MutableClock(datetime(2026, 12, 1, 10, 0, tzinfo=UTC))
     store = SqliteMemoryStore(":memory:", now=clock)
@@ -208,6 +234,11 @@ def test_store_expiry_and_purge():
     store.close()
 
 
+@spec(
+    given="shared IDs across namespaces",
+    when="reading or forgetting",
+    then="keep them isolated",
+)
 def test_store_strict_namespace_isolation():
     store = SqliteMemoryStore(":memory:")
     store.initialize()
@@ -246,6 +277,11 @@ def test_store_strict_namespace_isolation():
     store.close()
 
 
+@spec(
+    given="memory entries and budgets",
+    when="rendering section",
+    then="respect item/token caps",
+)
 def test_render_memory_section_respects_item_and_token_budgets():
     store = SqliteMemoryStore(":memory:")
     store.initialize()
@@ -296,6 +332,11 @@ def test_render_memory_section_respects_item_and_token_budgets():
     store.close()
 
 
+@spec(
+    given="memory registry and modes",
+    when="resolved",
+    then="expose scoped tools or projection",
+)
 def test_extension_registration_and_tool_surface():
     registry = ExtensionRegistry()
     spec = register(registry)
@@ -323,4 +364,4 @@ def test_extension_registration_and_tool_surface():
         MemoryConfig(db_path=":memory:", expose_tools=False, inject_context=True)
     )
     assert projection_only.tools == ()
-    assert len(projection_only.model_input) == 1
+    assert len(projection_only.model_context) == 1

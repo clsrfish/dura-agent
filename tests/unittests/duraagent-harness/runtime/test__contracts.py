@@ -1,25 +1,32 @@
+"""Runtime decision and override contract validation."""
+
 from itertools import product
 
 import pytest
 
 from duraagent.harness.runtime import Await, parse_model_selector
 from tests._support.model_catalog import descriptor
+from tests._support.spec import spec
 
 
+@spec(
+    given="a processing decision",
+    when="no work is proposed",
+    then="it cannot suspend progress",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EXT-008", "DEP-003")
 def test_await_requires_at_least_one_derived_request():
-    """Given a processing decision, when no work is proposed, then it cannot suspend progress."""
     with pytest.raises(ValueError):
         Await(calls=())
 
 
+@spec(
+    given="ambiguous components",
+    when="names are formed",
+    then="keep every coordinate distinct",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("MOD-003")
-@pytest.mark.mechanism("ModelDescriptor")
-@pytest.mark.diagram("harness/execution/contracts.class:catalog")
 def test_model_identity_separates_instance_vendor_and_model_without_separator_collisions():
-    """Given ambiguous components, when names are formed, then keep every coordinate distinct."""
     values = ("a", "a/b", "a%2Fb", "a b", "a+b", "\N{GREEK SMALL LETTER ALPHA}")
     models = [
         descriptor(provider_id=provider, vendor=vendor, model_id=model)
@@ -42,19 +49,25 @@ def test_model_identity_separates_instance_vendor_and_model_without_separator_co
         )
 
 
+@spec(
+    given="malformed model coordinates",
+    when="declared",
+    then="reject an unusable identity",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("MOD-003")
-@pytest.mark.mechanism("ModelDescriptor")
 @pytest.mark.parametrize("field", ["provider_id", "provider_type", "vendor", "model_id"])
 @pytest.mark.parametrize("value", ["", " ", None, 7])
 def test_model_coordinates_require_nonblank_text(field, value):
-    """Given malformed model coordinates, when declared, then reject an unusable identity."""
     with pytest.raises(ValueError):
         descriptor(**{field: value})
 
 
+@spec(
+    given="a malformed or alternate spelling",
+    when="decoded",
+    then="reject it rather than alias",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("MOD-003")
 @pytest.mark.parametrize(
     "selector",
     [
@@ -74,17 +87,17 @@ def test_model_coordinates_require_nonblank_text(field, value):
     ],
 )
 def test_noncanonical_model_selectors_are_rejected_without_discovery(selector):
-    """Given a malformed or alternate spelling, when decoded, then reject it rather than alias."""
     with pytest.raises(ValueError):
         parse_model_selector(selector)
 
 
+@spec(
+    given="Retry or Continue decision overrides",
+    when="constructed with malformed timestamps or payloads",
+    then="reject them",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("RUN-013", "EXT-008", "EXT-009")
-@pytest.mark.mechanism("Retry")
-@pytest.mark.diagram("harness/execution/call-execution.activity:retry")
 def test_retry_decision_and_continue_validate_override_values():
-    """Given Retry or Continue overrides, reject malformed timestamps or payloads."""
     from datetime import UTC, datetime
 
     from duraagent.harness.domain import ModelSettings

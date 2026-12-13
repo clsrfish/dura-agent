@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 
-from duraagent.harness.domain._validation import Json
 from duraagent.services.bootstrap import create_service_runtime
 from duraagent.services.config import ConfigError, parse_toml_config
 from duraagent.services.infrastructure.storage import (
@@ -18,6 +17,8 @@ from duraagent.services.infrastructure.storage import (
     open_storage,
     resolve_storage_backend,
 )
+from duraagent.services.protocol import Json
+from tests._support.spec import spec
 
 _captured_options: list[tuple[Path, dict[str, Json]]] = []
 
@@ -32,6 +33,11 @@ def sample_custom_backend(data_dir: Path, options: Mapping[str, Json]) -> Storag
     )
 
 
+@spec(
+    given="the default backend",
+    when="opened",
+    then="a SqliteStore bundle is returned",
+)
 def test_open_storage_defaults_to_sqlite(tmp_path):
     bundle = open_storage(DEFAULT_STORAGE_BACKEND, data_dir=tmp_path / "data")
     assert isinstance(bundle.store, SqliteStore)
@@ -39,6 +45,11 @@ def test_open_storage_defaults_to_sqlite(tmp_path):
     assert bundle.release_stale_leases is not None
 
 
+@spec(
+    given="module specs and registries",
+    when="resolved",
+    then="valid ones load and bad ones fail",
+)
 def test_resolve_storage_backend_supports_custom_registry_and_module_spec(tmp_path):
     _captured_options.clear()
     spec = f"{__name__}:sample_custom_backend"
@@ -57,6 +68,11 @@ def test_resolve_storage_backend_supports_custom_registry_and_module_spec(tmp_pa
         )
 
 
+@spec(
+    given="storage backend and options in TOML",
+    when="parsed",
+    then="valid loads and empty fails",
+)
 def test_toml_config_parses_storage_backend_and_options(tmp_path):
     cfg = parse_toml_config(
         """
@@ -85,6 +101,11 @@ backend = ""
         )
 
 
+@spec(
+    given="a custom storage backend spec",
+    when="runtime is created",
+    then="it opens that backend",
+)
 async def test_create_service_runtime_uses_configured_storage_backend(tmp_path):
     _captured_options.clear()
     spec = f"{__name__}:sample_custom_backend"

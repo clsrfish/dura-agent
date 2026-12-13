@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import pytest
-
 from duraagent.harness.domain import ModelResultEvent, ModelToolCall
 from duraagent.harness.extensions.api import (
     BoundProvider,
@@ -16,12 +14,13 @@ from duraagent.harness.extensions.api import (
 )
 from duraagent.harness.runtime import (
     EphemeralUpdate,
+    ModelContext,
     ModelDescriptor,
-    ModelInput,
     ModelResponse,
     emit_ephemeral,
     has_ephemeral_subscribers,
 )
+from tests._support.spec import spec
 
 
 @dataclass(frozen=True)
@@ -29,11 +28,14 @@ class EchoArgs:
     v: int
 
 
-@pytest.mark.requirement("EXT-012", "SVC-003")
+@spec(
+    given="providers and tools emitting ephemeral updates",
+    when="a turn executes",
+    then="stream updates to observers without persisting them to Session history",
+)
 async def test_ephemeral_updates_flow_from_provider_and_tool_without_persisting_history(
     make_runtime,
 ):
-    """Providers and tools emit ephemeral updates without persisting them to Session history."""
 
     class StreamingProvider:
         def __init__(self) -> None:
@@ -63,7 +65,7 @@ async def test_ephemeral_updates_flow_from_provider_and_tool_without_persisting_
             )
 
         async def complete(
-            self, model_input: ModelInput, *, session_id: str, call_id: str
+            self, model_context: ModelContext, *, session_id: str, call_id: str
         ) -> ModelResponse:
             self.calls += 1
             assert has_ephemeral_subscribers(session_id) is True

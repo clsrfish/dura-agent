@@ -1,3 +1,5 @@
+"""Cross-process crash recovery and lease isolation."""
+
 import json
 import selectors
 import subprocess
@@ -8,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from tests._support.paths import ROOT
+from tests._support.spec import spec
 
 NOW = datetime(2030, 1, 1, tzinfo=UTC)
 TIMEOUT = 20
@@ -74,6 +77,11 @@ def assert_completed(state, root):
     assert len(invocations) == len(set(invocations)) == 2
 
 
+@spec(
+    given="a worker killed at a boundary",
+    when="a new worker runs",
+    then="it finishes once",
+)
 @pytest.mark.parametrize(
     "boundary",
     [
@@ -99,6 +107,11 @@ def test_killed_process_recovers_only_from_durable_evidence(worker, tmp_path, bo
     assert_completed(restored, tmp_path)
 
 
+@spec(
+    given="a live owner holding a lease",
+    when="another process runs",
+    then="it cannot advance",
+)
 def test_second_process_cannot_advance_a_session_with_a_live_owner(worker, tmp_path):
     owner = worker("model-staged")
     wait_ready(owner, "model-staged")

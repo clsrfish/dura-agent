@@ -20,6 +20,7 @@ from duraagent.harness.extensions.workspace import (
     resolve_sandbox_backend,
     workspace,
 )
+from tests._support.spec import spec
 
 
 def _ctx() -> ToolContext:
@@ -55,6 +56,11 @@ def custom_sandbox_factory(options: Mapping[str, Json]) -> _FakeSandboxBackend:
     return _LAST_BACKEND
 
 
+@spec(
+    given="sandbox backend names",
+    when="resolving",
+    then="default works and invalid fail",
+)
 def test_resolve_sandbox_backend_defaults_and_errors():
     default = resolve_sandbox_backend(DEFAULT_SANDBOX_BACKEND)
     assert isinstance(default, LocalSandboxBackend)
@@ -70,6 +76,11 @@ def test_resolve_sandbox_backend_defaults_and_errors():
         )
 
 
+@spec(
+    given="a custom sandbox factory",
+    when="running shell",
+    then="it delegates with options",
+)
 async def test_workspace_run_shell_delegates_to_custom_sandbox_backend(tmp_path):
     spec = f"{__name__}:custom_sandbox_factory"
     ext = workspace(
@@ -95,6 +106,11 @@ async def test_workspace_run_shell_delegates_to_custom_sandbox_backend(tmp_path)
     assert result["exit_code"] == 0
 
 
+@spec(
+    given="macOS sandbox",
+    when="writing files",
+    then="workspace succeeds and outside fails",
+)
 @pytest.mark.skipif(
     sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").exists(),
     reason="requires macOS sandbox-exec",

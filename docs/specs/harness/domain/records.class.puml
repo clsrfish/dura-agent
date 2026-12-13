@@ -118,7 +118,7 @@ note bottom of CallRetryScheduledEvent
   Same Call, request and start; not a new lifecycle status.
   A failure does not itself promise another invocation.
   Retry arrangements are applied without re-running policy.
-  Complete history includes facts excluded from model input.
+  Complete history includes facts excluded from model context.
 end note
 ' @contract-end
 ' @contract request CAL-001 CAL-002

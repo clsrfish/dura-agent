@@ -29,6 +29,7 @@ from tests._support.browser import (
     wait_for_event,
 )
 from tests._support.browser import browser_page as browser_page
+from tests._support.spec import spec
 
 pytestmark = pytest.mark.contract
 
@@ -77,6 +78,11 @@ def inquiry(page, call_id):
     )
 
 
+@spec(
+    given="a started inquiry",
+    when="answered",
+    then="admit exactly one value and continue",
+)
 @pytest.mark.parametrize(
     ("mode", "draft", "answer"),
     [
@@ -87,12 +93,9 @@ def inquiry(page, call_id):
         ("json", "null", None),
     ],
 )
-@pytest.mark.requirement("WEB-007", "WEB-008")
-@pytest.mark.diagram("clients/web/browse.sequence:answer")
 async def test_inquiry_answers_exact_json_and_continues_conversation(
     make_runtime, serve, browser_page, mode, draft, answer
 ):
-    """Given a started inquiry, when answered, then admit exactly one value and continue."""
     runtime, _, provider, calls = await pending_inquiries(
         make_runtime, identity="a/研究%", prompts=(UNSAFE,)
     )
@@ -131,14 +134,16 @@ async def test_inquiry_answers_exact_json_and_continues_conversation(
         assert await row.locator("img,script").count() == 0
 
 
+@spec(
+    given="durable approval work",
+    when="answered after restart",
+    then="only true permits effects",
+)
 @pytest.mark.parametrize("answer", [True, False, "true"])
 @pytest.mark.parametrize("lost", [False, True])
-@pytest.mark.requirement("WEB-007", "WEB-008")
-@pytest.mark.diagram("clients/web/browse.sequence:answer")
 async def test_approval_answers_only_derived_inquiry_after_runtime_service_restart(
     make_runtime, make_store, serve, browser_page, answer, lost
 ):
-    """Given durable approval work, when answered after restart, then only true permits effects."""
     effects = []
 
     @dataclass(frozen=True)
@@ -248,13 +253,15 @@ async def test_approval_answers_only_derived_inquiry_after_runtime_service_resta
         )
 
 
+@spec(
+    given="a lost receipt",
+    when="retry is rejected",
+    then="retain uncertainty and deduplication",
+)
 @pytest.mark.parametrize("rejection", [400, 401, 409])
-@pytest.mark.requirement("WEB-008")
-@pytest.mark.diagram("clients/web/browse.sequence:answer")
 async def test_lost_answer_retry_retains_unknown_across_later_rejection_and_disconnect(
     make_runtime, serve, browser_page, rejection
 ):
-    """Given a lost receipt, when retry is rejected, then retain uncertainty and deduplication."""
     runtime, _, provider, calls = await pending_inquiries(make_runtime)
     page = browser_page
     writes = []
@@ -309,13 +316,15 @@ async def test_lost_answer_retry_retains_unknown_across_later_rejection_and_disc
         await expect(page.locator("#inquiries")).to_have_count(0)
 
 
+@spec(
+    given="ambiguous replies",
+    when="submitting an answer",
+    then="retain uncertainty",
+)
 @pytest.mark.parametrize("case", ["5xx", "malformed", "bad-session", "empty-event", "bad-created"])
-@pytest.mark.requirement("WEB-008")
-@pytest.mark.diagram("clients/web/browse.sequence:answer")
 async def test_ambiguous_answer_receipt_never_claims_admission(
     make_runtime, serve, browser_page, case
 ):
-    """Given ambiguous replies, when submitting an answer, then retain uncertainty."""
     runtime, _, _, calls = await pending_inquiries(make_runtime)
     page = browser_page
 
@@ -354,12 +363,14 @@ async def test_ambiguous_answer_receipt_never_claims_admission(
         assert state.call(calls[0]).result is None
 
 
-@pytest.mark.requirement("WEB-007", "WEB-008")
-@pytest.mark.diagram("clients/web/browse.sequence:answer")
+@spec(
+    given="a draft",
+    when="another client completes its Call",
+    then="hide controls without sending",
+)
 async def test_json_validation_and_other_client_completion_never_send_local_draft(
     make_runtime, serve, browser_page
 ):
-    """Given a draft, when another client completes its Call, then hide controls without sending."""
     runtime, _, _, calls = await pending_inquiries(make_runtime)
     page = browser_page
     writes = []
@@ -391,13 +402,15 @@ async def test_json_validation_and_other_client_completion_never_send_local_draf
         assert writes == []
 
 
+@spec(
+    given="a pending answer",
+    when="selection or observation changes",
+    then="isolate late receipts",
+)
 @pytest.mark.parametrize("change", ["session", "disconnect", "stop"])
-@pytest.mark.requirement("WEB-006", "WEB-008")
-@pytest.mark.diagram("clients/web/browse.sequence:answer", "clients/web/browse.sequence:observe")
 async def test_late_answer_preserves_selection_authority_stop_and_full_catalog(
     make_runtime, serve, browser_page, change
 ):
-    """Given a pending answer, when selection or observation changes, then isolate late receipts."""
     runtime, _, _, calls = await pending_inquiries(make_runtime)
     await runtime.create_session(session_id="other")
     page = browser_page
@@ -456,14 +469,16 @@ async def test_late_answer_preserves_selection_authority_stop_and_full_catalog(
         assert len(writes) == 1
 
 
-@pytest.mark.requirement("WEB-008")
-@pytest.mark.diagram("clients/web/browse.sequence:answer")
+@spec(
+    given="inquiry editing",
+    when="another write refreshes",
+    then="retain focus until completion",
+)
 @pytest.mark.parametrize("operation", ["answer", "send"])
 @pytest.mark.parametrize("completed", [False, True])
 async def test_write_followup_refresh_keeps_inquiry_focus_cursor_and_typing(
     make_runtime, serve, browser_page, operation, completed
 ):
-    """Given inquiry editing, when another write refreshes, then retain focus until completion."""
     runtime, _, _, calls = await pending_inquiries(
         make_runtime, prompts=("One?", "Two?") if operation == "answer" else ("Only?",)
     )
@@ -570,12 +585,14 @@ async def test_write_followup_refresh_keeps_inquiry_focus_cursor_and_typing(
                 await asyncio.wait_for(directory_done.wait(), 5)
 
 
-@pytest.mark.requirement("WEB-008")
-@pytest.mark.diagram("clients/web/browse.sequence:answer")
+@spec(
+    given="multiple inquiries",
+    when="facts and selections change",
+    then="preserve each draft",
+)
 async def test_multiple_inquiry_drafts_focus_and_target_independence_on_live_updates(
     make_runtime, serve, browser_page
 ):
-    """Given multiple inquiries, when facts and selections change, then preserve each draft."""
     runtime, _, _, calls = await pending_inquiries(make_runtime, prompts=("One?", "Two?"))
     await runtime.create_session(session_id="other")
     page = browser_page
@@ -601,6 +618,11 @@ async def test_multiple_inquiry_drafts_focus_and_target_independence_on_live_upd
         await expect(second.get_by_role("button", name="Submit answer")).to_be_visible()
 
 
+@spec(
+    given="unsupported inquiry facts",
+    when="rendered",
+    then="retain JSON without answer controls",
+)
 @pytest.mark.parametrize(
     "fault",
     [
@@ -616,12 +638,9 @@ async def test_multiple_inquiry_drafts_focus_and_target_independence_on_live_upd
         "duplicate",
     ],
 )
-@pytest.mark.requirement("WEB-007")
-@pytest.mark.diagram("clients/web/browse.sequence:answer")
 async def test_unrecognized_or_inconsistent_inquiry_facts_have_no_answer_form(
     make_runtime, serve, browser_page, fault
 ):
-    """Given unsupported inquiry facts, when rendered, then retain JSON without answer controls."""
     runtime, _, _, calls = await pending_inquiries(make_runtime)
     page = browser_page
 
@@ -671,13 +690,15 @@ async def test_unrecognized_or_inconsistent_inquiry_facts_have_no_answer_form(
         await expect(page.get_by_role("button", name="Submit answer")).to_have_count(0)
 
 
+@spec(
+    given="stale or foreign targets",
+    when="submitting",
+    then="reject without overwriting facts",
+)
 @pytest.mark.parametrize("fault", ["conflicting", "foreign", "start-id"])
-@pytest.mark.requirement("WEB-008")
-@pytest.mark.diagram("clients/web/browse.sequence:answer")
 async def test_service_rejects_conflicting_foreign_and_stale_answers_without_overwrite(
     make_runtime, serve, browser_page, fault
 ):
-    """Given stale or foreign targets, when submitting, then reject without overwriting facts."""
     runtime, _, _, calls = await pending_inquiries(make_runtime)
     other, _, _, other_calls = await pending_inquiries(make_runtime, identity="other")
     page = browser_page

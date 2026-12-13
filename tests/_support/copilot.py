@@ -10,10 +10,10 @@ from duraagent.harness.domain import (
 from duraagent.harness.extensions.api import (
     ToolDefinition,
 )
-from duraagent.harness.extensions.github_copilot._provider import (
+from duraagent.harness.extensions.github_copilot import (
     GitHubCopilotProvider,
 )
-from duraagent.harness.runtime import ModelDescriptor, ModelInput
+from duraagent.harness.runtime import ModelContext, ModelDescriptor
 
 MODEL = "github-copilot/openai/gpt-4.1"
 
@@ -132,8 +132,10 @@ def completion(litellm, monkeypatch):
     return calls, responses
 
 
-def model_input(*, events=None, tools=(), settings=None, prompt=None, system="System instructions"):
-    return ModelInput(
+def model_context(
+    *, events=None, tools=(), settings=None, prompt=None, system="System instructions"
+):
+    return ModelContext(
         events=(UserInputEvent(session_id="session", content="Hello"),)
         if events is None
         else events,

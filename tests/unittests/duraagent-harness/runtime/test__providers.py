@@ -1,3 +1,5 @@
+"""Model provider resolution and invocation contract checks."""
+
 import asyncio
 from unittest.mock import Mock
 
@@ -6,14 +8,16 @@ import pytest
 from duraagent.harness.runtime import ModelDescriptor, create_runtime
 from duraagent.harness.testing import MockModelProvider
 from tests._support.model_catalog import descriptor, runtime
+from tests._support.spec import spec
 
 
+@spec(
+    given="two instances of one type",
+    when="querying",
+    then="return both exact independent names",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("MOD-003", "EXT-002")
-@pytest.mark.mechanism("Provider", "ModelDescriptor", "BoundProvider")
-@pytest.mark.diagram("harness/execution/contracts.class:catalog")
 def test_discovery_aggregates_multiple_instances_without_replaying_or_creating_sessions():
-    """Given two instances of one type, when querying, then return both exact independent names."""
     providers = []
     for identity in ("personal", "work"):
         model = ModelDescriptor(
@@ -31,12 +35,13 @@ def test_discovery_aggregates_multiple_instances_without_replaying_or_creating_s
     assert asyncio.run(runtime().models()) == ()
 
 
+@spec(
+    given="a changing catalog",
+    when="queried",
+    then="return current models without Session access",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("MOD-003")
-@pytest.mark.mechanism("Provider", "ModelDescriptor")
-@pytest.mark.diagram("harness/execution/contracts.class:catalog")
 def test_runtime_discovers_current_models_without_storage_or_completion():
-    """Given a changing catalog, when queried, then return current models without Session access."""
     versions = [(descriptor(),), (descriptor(model_id="new-model"),), ()]
 
     class Catalog(MockModelProvider):
@@ -55,8 +60,12 @@ def test_runtime_discovers_current_models_without_storage_or_completion():
     assert provider.requests == []
 
 
+@spec(
+    given="invalid discovery output",
+    when="queried",
+    then="fail rather than select an entry",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("MOD-003")
 @pytest.mark.parametrize(
     "catalog",
     [
@@ -67,7 +76,6 @@ def test_runtime_discovers_current_models_without_storage_or_completion():
     ],
 )
 def test_runtime_rejects_malformed_or_duplicate_catalogs(catalog):
-    """Given invalid discovery output, when queried, then fail rather than select an entry."""
     runtime = create_runtime(
         store=Mock(spec_set=[]),
         tool_executions=Mock(spec_set=[]),
@@ -81,10 +89,13 @@ def test_runtime_rejects_malformed_or_duplicate_catalogs(catalog):
         asyncio.run(runtime.models())
 
 
+@spec(
+    given="a provider discovery failure",
+    when="queried",
+    then="retain the explicit failure",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("MOD-003")
 def test_discovery_failure_is_not_an_empty_catalog():
-    """Given a provider discovery failure, when queried, then retain the explicit failure."""
     failure = ConnectionError("Catalog unavailable")
 
     class Catalog(MockModelProvider):

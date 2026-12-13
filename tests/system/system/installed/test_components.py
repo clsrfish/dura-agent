@@ -21,17 +21,19 @@ from tests._support.installed_product import installed_product as installed_prod
 from tests._support.otlp import attributes, spans
 from tests._support.otlp import collector as collector
 from tests._support.skills import INVALID_FRONTMATTER_CASES, invalid_frontmatter
+from tests._support.spec import spec
 
 pytestmark = pytest.mark.contract
 
 
-@pytest.mark.requirement("ARC-002", "ARC-003", "ARC-004", "WEB-001", "WEB-009")
-@pytest.mark.architecture("Service", "Client")
-@pytest.mark.diagram("architecture/packages.component:dependencies")
+@spec(
+    given="installed commands",
+    when="starting or misconfiguring them",
+    then="fail explicitly",
+)
 async def test_installed_stock_entries_validate_configuration_without_model_credentials(
     installed_product, tmp_path
 ):
-    """Given installed commands, when starting or misconfiguring them, then fail explicitly."""
     _, interpreters = installed_product
     host = command(interpreters["host"], "dura-agent-service")
     cli = command(interpreters["client"], "dura-agent")
@@ -83,16 +85,15 @@ async def test_installed_stock_entries_validate_configuration_without_model_cred
         service.check()
 
 
-@pytest.mark.requirement(
-    "ARC-002", "ARC-003", "ARC-004", "EXT-001", "EXT-003", "MOD-003", "PRO-002"
+@spec(
+    given="installed providers",
+    when="hosts restart offline",
+    then="old bindings survive",
 )
-@pytest.mark.architecture("Service", "Concrete extension", "Client")
-@pytest.mark.diagram("architecture/packages.component:dependencies")
 async def test_installed_copilot_registration_and_saved_configuration_restore_without_credentials(
     installed_product,
     tmp_path,
 ):
-    """Given installed providers, when hosts restart offline, then old bindings survive."""
     _, interpreters = installed_product
     host = command(interpreters["host"], "dura-agent-service")
     cli = command(interpreters["client"], "dura-agent")
@@ -194,13 +195,16 @@ instances = [
         service.check()
 
 
-@pytest.mark.requirement("ARC-004", "TEL-001", "TEL-002", "MOD-004")
+@spec(
+    given="installed registrations",
+    when="execution restarts",
+    then="export with saved settings",
+)
 async def test_installed_stock_telemetry_registration_exports_and_restores_scoped_settings(
     installed_product,
     tmp_path,
     collector,
 ):
-    """Given installed registrations, when execution restarts, then export with saved settings."""
     requests, _ = collector
     directory, interpreters = installed_product
     host = command(interpreters["host"], "dura-agent-service")
@@ -345,13 +349,14 @@ async def test_installed_stock_telemetry_registration_exports_and_restores_scope
         service.check()
 
 
-@pytest.mark.requirement("ARC-004", "SKL-001", "SKL-002", "SKL-003", "PRO-002")
-@pytest.mark.builtin("Agent Skills", "Skill source binding")
-@pytest.mark.diagram("extensions/builtin/skills.sequence:discovery")
+@spec(
+    given="installed Skills",
+    when="stock hosts restart",
+    then="retain bound tool results",
+)
 async def test_installed_stock_skills_registration_calls_tools_and_restores_accepted_sources(
     installed_product, tmp_path
 ):
-    """Given installed Skills, when stock hosts restart, then retain bound tool results."""
     directory, interpreters = installed_product
     host = command(interpreters["host"], "dura-agent-service")
     cli = command(interpreters["client"], "dura-agent")

@@ -35,6 +35,7 @@ from duraagent.harness.runtime import (
     prepare_fork_history,
     session_fork_source,
 )
+from tests._support.spec import spec
 
 T0 = datetime(2026, 4, 1, 12, 0, tzinfo=UTC)
 
@@ -78,6 +79,11 @@ def _base_events(session_id: str = "src-1") -> list:
     ]
 
 
+@spec(
+    given="a valid fork boundary",
+    when="forked",
+    then="events rebind and record fork lineage",
+)
 def test_prepare_fork_history_at_valid_boundary_rebinds_and_records_lineage():
     history = _entries(_base_events("src-1"))
 
@@ -110,6 +116,11 @@ def test_prepare_fork_history_at_valid_boundary_rebinds_and_records_lineage():
     }
 
 
+@spec(
+    given="an unfinished call or bad index",
+    when="forked",
+    then="InvalidForkBoundaryError fires",
+)
 def test_prepare_fork_history_rejects_unfinished_call_and_out_of_range():
     history = _entries(_base_events("src-1"))
 
@@ -139,6 +150,11 @@ def test_prepare_fork_history_rejects_unfinished_call_and_out_of_range():
             )
 
 
+@spec(
+    given="pending tool calls",
+    when="forked",
+    then="it fails until after the tool result",
+)
 def test_prepare_fork_history_rejects_unaccepted_tool_calls_and_allows_after_tool_result():
     events = [
         SessionCreatedEvent(
@@ -230,6 +246,11 @@ def test_prepare_fork_history_rejects_unaccepted_tool_calls_and_allows_after_too
     assert replayed.calls["t-1"].finished
 
 
+@spec(
+    given="an archived source and transformed report",
+    when="forked",
+    then="it rebinds cleanly",
+)
 def test_prepare_fork_history_rebinds_transformed_report_and_unarchives_archived_source():
     base = _base_events("src-3")
     created_with_binding = SessionCreatedEvent(

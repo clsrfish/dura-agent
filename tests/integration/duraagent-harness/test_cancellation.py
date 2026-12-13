@@ -15,6 +15,7 @@ from duraagent.harness.domain import (
 from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
 from duraagent.harness.runtime import ModelResponse
 from duraagent.harness.testing import MockModelProvider
+from tests._support.spec import spec
 
 
 @dataclass(frozen=True)
@@ -32,7 +33,7 @@ class GatedProvider(MockModelProvider):
         self.calls = 0
         self._followup_text = followup_text
 
-    async def complete(self, model_input, *, session_id: str, call_id: str) -> ModelResponse:
+    async def complete(self, model_context, *, session_id: str, call_id: str) -> ModelResponse:
         self.calls += 1
         if self.calls == 1:
             self.started.set()
@@ -48,8 +49,12 @@ class GatedProvider(MockModelProvider):
         )
 
 
+@spec(
+    given="an in-flight model call",
+    when="cancellation is requested",
+    then="interrupt the provider, commit TurnCancelledEvent, and keep the Session reusable",
+)
 async def test_cancel_mid_model_call_records_durable_interrupt_and_allows_next_turn(make_runtime):
-    """Mid-model cancel interrupts the provider, commits TurnCancelledEvent, and stays reusable."""
     provider = GatedProvider()
     runtime, _ = await make_runtime(provider)
     await runtime.start()
@@ -94,10 +99,14 @@ async def test_cancel_mid_model_call_records_durable_interrupt_and_allows_next_t
         await runtime.close()
 
 
+@spec(
+    given="an in-flight tool call batch",
+    when="cancellation is requested",
+    then="signal context.cancelled, settle all batch tool calls, and allow subsequent turns",
+)
 async def test_cancel_mid_tool_call_signals_tool_settles_unaccepted_batch_and_allows_next_turn(
     make_runtime,
 ):
-    """Cancelling mid-tool signals context.cancelled, settles all batch tool calls, and recovers."""
     tool_started = asyncio.Event()
     tool_saw_cancel = asyncio.Event()
 
@@ -181,8 +190,12 @@ async def test_cancel_mid_tool_call_signals_tool_settles_unaccepted_batch_and_al
         await runtime.close()
 
 
+@spec(
+    given="an idle or already-cancelled Session",
+    when="cancel is called repeatedly",
+    then="treat repeated cancellations as safe no-ops",
+)
 async def test_cancel_idempotent_on_idle_and_already_cancelled_session(make_runtime):
-    """Repeated cancellations on an idle or already-cancelled Session are safe no-ops."""
     provider = GatedProvider()
     runtime, _ = await make_runtime(provider)
     await runtime.start()

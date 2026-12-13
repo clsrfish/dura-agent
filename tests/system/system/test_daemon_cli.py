@@ -13,6 +13,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from tests._support.spec import spec
+
 TOKEN = "test-only-daemon-service-token-not-a-credential"
 
 
@@ -49,6 +51,11 @@ def _wait_for_healthz(base_url: str, proc: subprocess.Popen[str], timeout: float
     raise AssertionError(f"Service did not become healthy at {base_url}/healthz: {last_error}")
 
 
+@spec(
+    given="valid TOML config",
+    when="booting the daemon",
+    then="probes pass and SIGTERM exits 0",
+)
 def test_daemon_cli_boots_from_toml_probes_endpoints_and_exits_cleanly_on_sigterm(tmp_path: Path):
     port = _free_port()
     workspace_dir = tmp_path / "workspace"
@@ -140,6 +147,11 @@ models = ["daemon-test-model"]
             proc.wait(timeout=5)
 
 
+@spec(
+    given="TOML with a plaintext secret",
+    when="starting",
+    then="it fails without leaking it",
+)
 def test_daemon_cli_fails_fast_on_invalid_toml_config(tmp_path: Path):
     bad_config = tmp_path / "invalid.toml"
     bad_config.write_text(
@@ -166,6 +178,11 @@ api_key = "sk-plaintext-must-be-rejected"
     assert not (tmp_path / "should-not-exist").exists()
 
 
+@spec(
+    given="a configured web dir",
+    when="serving",
+    then="SPA is public and API enforces auth",
+)
 def test_daemon_cli_serves_integrated_web_ui_with_spa_fallback_and_auth_boundary(tmp_path: Path):
     port = _free_port()
     web_dir = tmp_path / "web-dist"

@@ -24,10 +24,15 @@ from duraagent.harness.extensions.providers import (
     OpenAIProvider,
     ProviderHTTPError,
 )
-from duraagent.harness.runtime import ModelInput
+from duraagent.harness.runtime import ModelContext
+from tests._support.spec import spec
 
 
-@pytest.mark.requirement("MOD-003")
+@spec(
+    given="static or dynamic config",
+    when="listing models",
+    then="OpenAI resolves both",
+)
 async def test_openai_models_discovery_static_and_dynamic():
     static_provider = OpenAIProvider(
         OpenAIConfig(provider_id="my-openai", api_key="sk-test", models=["gpt-4o", "gpt-4.1"]),
@@ -53,7 +58,11 @@ async def test_openai_models_discovery_static_and_dynamic():
     assert [m.name for m in discovered] == ["openai/openai/gpt-4o-mini"]
 
 
-@pytest.mark.requirement("MOD-001", "MOD-002", "MOD-003", "MOD-004")
+@spec(
+    given="tools and interleaved input",
+    when="OpenAI completes",
+    then="order and usage match",
+)
 async def test_openai_complete_handles_tools_interleaved_inputs_and_metadata():
     captured: list[dict] = []
 
@@ -107,7 +116,7 @@ async def test_openai_complete_handles_tools_interleaved_inputs_and_metadata():
         },
     )
     origin = CallOrigin(call_id="m1", status="completed", point="result", key="t1")
-    model_input = ModelInput(
+    model_context = ModelContext(
         system_prompt="Be concise.",
         model=ModelSettings(name="openai/openai/gpt-4o", reasoning_effort="low"),
         tools=(tool,),
@@ -134,7 +143,7 @@ async def test_openai_complete_handles_tools_interleaved_inputs_and_metadata():
         ),
     )
 
-    response = await provider.complete(model_input, session_id="s1", call_id="m2")
+    response = await provider.complete(model_context, session_id="s1", call_id="m2")
     assert response.outcome == "succeeded"
     assert response.stop_reason == "tool_calls"
     assert response.metadata.response_id == "chatcmpl-123"
@@ -150,8 +159,13 @@ async def test_openai_complete_handles_tools_interleaved_inputs_and_metadata():
     assert captured[0]["reasoning_effort"] == "low"
 
 
-@pytest.mark.requirement("MOD-003")
+@spec(
+    given="keyless compatible config",
+    when="completing",
+    then="custom headers pass through",
+)
 async def test_openai_compatible_works_without_api_key_and_custom_headers():
+
     def handler(request: httpx.Request) -> httpx.Response:
         assert str(request.url) == "http://127.0.0.1:11434/v1/chat/completions"
         assert "authorization" not in request.headers
@@ -182,17 +196,23 @@ async def test_openai_compatible_works_without_api_key_and_custom_headers():
         require_api_key=False,
         transport=httpx.MockTransport(handler),
     )
-    model_input = ModelInput(
+    model_context = ModelContext(
         model=ModelSettings(name="local-ollama/ollama/llama3.2"),
         events=(UserInputEvent(session_id="s1", content="Hi"),),
     )
-    response = await provider.complete(model_input, session_id="s1", call_id="m1")
+    response = await provider.complete(model_context, session_id="s1", call_id="m1")
     assert response.content == "Hello from local"
     assert response.metadata.input_tokens is None
     assert response.metadata.output_tokens is None
 
 
+@spec(
+    given="HTTP 429 or read timeout",
+    when="completing",
+    then="structured errors are raised",
+)
 async def test_openai_raises_structured_http_error_and_transport_errors():
+
     def rate_limit(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             429,
@@ -204,12 +224,12 @@ async def test_openai_raises_structured_http_error_and_transport_errors():
         OpenAIConfig(api_key="sk-test", models=["gpt-4o"]),
         transport=httpx.MockTransport(rate_limit),
     )
-    model_input = ModelInput(
+    model_context = ModelContext(
         model=ModelSettings(name="openai/openai/gpt-4o"),
         events=(UserInputEvent(session_id="s1", content="Hi"),),
     )
     with pytest.raises(ProviderHTTPError) as exc_info:
-        await provider.complete(model_input, session_id="s1", call_id="m1")
+        await provider.complete(model_context, session_id="s1", call_id="m1")
     assert exc_info.value.status_code == 429
     assert exc_info.value.retry_after == "7"
     assert "Rate limit exceeded" in str(exc_info.value)
@@ -222,20 +242,24 @@ async def test_openai_raises_structured_http_error_and_transport_errors():
         transport=httpx.MockTransport(timeout_handler),
     )
     with pytest.raises(TimeoutError):
-        await timeout_provider.complete(model_input, session_id="s1", call_id="m1")
+        await timeout_provider.complete(model_context, session_id="s1", call_id="m1")
 
 
-@pytest.mark.requirement("MOD-003")
+@spec(
+    given="wrong provider or unknown model",
+    when="completing",
+    then="ValueError is raised",
+)
 async def test_openai_rejects_mismatched_selector_and_unavailable_model():
     provider = OpenAIProvider(OpenAIConfig(api_key="sk-test", models=["gpt-4o"]))
-    wrong_provider = ModelInput(
+    wrong_provider = ModelContext(
         model=ModelSettings(name="other/openai/gpt-4o"),
         events=(UserInputEvent(session_id="s1", content="Hi"),),
     )
     with pytest.raises(ValueError, match="provider instance"):
         await provider.complete(wrong_provider, session_id="s1", call_id="m1")
 
-    missing_model = ModelInput(
+    missing_model = ModelContext(
         model=ModelSettings(name="openai/openai/gpt-unknown"),
         events=(UserInputEvent(session_id="s1", content="Hi"),),
     )
@@ -243,7 +267,11 @@ async def test_openai_rejects_mismatched_selector_and_unavailable_model():
         await provider.complete(missing_model, session_id="s1", call_id="m1")
 
 
-@pytest.mark.requirement("MOD-001")
+@spec(
+    given="file and image blocks",
+    when="OpenAI completes",
+    then="they translate to messages",
+)
 async def test_openai_complete_translates_user_content_blocks():
     from duraagent.harness.domain import ContentBlock
 
@@ -269,7 +297,7 @@ async def test_openai_complete_translates_user_content_blocks():
         OpenAIConfig(api_key="sk-test", models=["gpt-4o"]),
         transport=httpx.MockTransport(handler),
     )
-    model_input = ModelInput(
+    model_context = ModelContext(
         model=ModelSettings(name="openai/openai/gpt-4o"),
         events=(
             UserInputEvent(
@@ -282,7 +310,7 @@ async def test_openai_complete_translates_user_content_blocks():
             ),
         ),
     )
-    result = await provider.complete(model_input, session_id="s1", call_id="m1")
+    result = await provider.complete(model_context, session_id="s1", call_id="m1")
     assert result.content == "Got it."
     user_msg = captured[0]["messages"][0]
     assert user_msg["role"] == "user"

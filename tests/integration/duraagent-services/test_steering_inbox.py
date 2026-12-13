@@ -14,6 +14,7 @@ from duraagent.harness.runtime import ModelResponse, create_runtime
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.bootstrap import create_app
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
+from tests._support.spec import spec
 
 TOKEN = "test-only-steering-token-1234567890abcdef"
 
@@ -26,9 +27,9 @@ class GatedSteeringProvider(MockModelProvider):
         self.recorded_inputs: list[tuple[object, ...]] = []
         self.calls = 0
 
-    async def complete(self, model_input, *, session_id: str, call_id: str) -> ModelResponse:
+    async def complete(self, model_context, *, session_id: str, call_id: str) -> ModelResponse:
         self.calls += 1
-        self.recorded_inputs.append(model_input.events)
+        self.recorded_inputs.append(model_context.events)
         if self.calls == 1:
             self.first_started.set()
             await self.release_first.wait()
@@ -44,9 +45,12 @@ class GatedSteeringProvider(MockModelProvider):
         )
 
 
+@spec(
+    given="a running Service Session with WebSocket subscribers",
+    when="POST /v1/sessions/{id}/messages arrives mid-run",
+    then="return disposition='queued' immediately and emit live pending_input_count transitions",
+)
 async def test_service_http_and_ws_mid_run_steering_queue_and_live_consumption(tmp_path):
-    """POST /v1/sessions/{id}/messages returns immediately while running with disposition='queued',
-    and /v1/events emits live pending_input_count transitions when queued and consumed."""
     provider = GatedSteeringProvider()
     store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
     await store.initialize()
@@ -108,7 +112,7 @@ async def test_service_http_and_ws_mid_run_steering_queue_and_live_consumption(t
         assert 1 in observed_counts
         assert observed_counts[-1] == 0
 
-        # Verify both turns completed in order with clean ModelInput ordering.
+        # Verify both turns completed in order with clean ModelContext ordering.
         assert provider.calls == 2
         second_events = provider.recorded_inputs[1]
         assert [type(e) for e in second_events] == [
@@ -120,9 +124,12 @@ async def test_service_http_and_ws_mid_run_steering_queue_and_live_consumption(t
         assert status_idle["pending_inputs"] == []
 
 
+@spec(
+    given="a queued follow-up persisted in SQLite",
+    when="the Runtime restarts",
+    then="replay and deliver it exactly once without duplication",
+)
 async def test_durable_sqlite_queued_followup_replays_after_restart(tmp_path):
-    """A queued follow-up persisted in SQLite survives a Runtime restart and is delivered
-    exactly once without duplication."""
     db_path = tmp_path
     store1 = SqliteStore(location=db_path, now=lambda: datetime.now(UTC))
     await store1.initialize()
@@ -172,9 +179,15 @@ async def test_durable_sqlite_queued_followup_replays_after_restart(tmp_path):
         await runtime2.close()
 
 
+@spec(
+    given="pending and consumed Inbox entries",
+    when="PATCH and DELETE /v1/sessions/{id}/inbox/{event_id} are called",
+    then=(
+        "mutate unconsumed entries and return 409 Conflict once consumed or 404 Not Found when "
+        "absent"
+    ),
+)
 async def test_service_http_patch_and_delete_pending_inbox_entries(tmp_path):
-    """PATCH and DELETE /v1/sessions/{id}/inbox/{event_id} mutate unconsumed entries and return
-    409 Conflict once consumed or 404 Not Found when absent."""
     provider = GatedSteeringProvider()
     store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
     await store.initialize()

@@ -1,3 +1,5 @@
+"""CLI tool approval workflow across separate processes."""
+
 import asyncio
 import json
 import os
@@ -17,6 +19,7 @@ from duraagent.harness.domain import (
 )
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from tests._support.paths import ROOT
+from tests._support.spec import spec
 
 FACTORY = "_cli_example_worker:approval"
 
@@ -79,6 +82,11 @@ def create(command):
     )
 
 
+@spec(
+    given="an inquiry across CLI runs",
+    when="answered",
+    then="only true runs the tool once",
+)
 @pytest.mark.parametrize("answer", ["true", "false", '"false"', "1", "null", '{"approved":true}'])
 def test_approval_workflow_survives_separate_cli_processes(application, answer):
     command, session, effects = application
@@ -177,6 +185,11 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
     assert session().history == before and effects() == calls
 
 
+@spec(
+    given="an approved tool call",
+    when="the same tool runs again",
+    then="a new inquiry is made",
+)
 def test_approval_is_scoped_to_each_tool_call_not_the_whole_session(application):
     command, session, effects = application
     create(command)

@@ -26,7 +26,7 @@ from duraagent.harness.domain.repositories import HistoryEntry
 from duraagent.harness.domain.value_objects import ModelResponse as ModelResponse
 from duraagent.harness.domain.value_objects import ModelSettings, ToolDefinition
 
-from ._model_input import ModelInput
+from ._model_context import ModelContext
 
 type Report = ModelResponse | ToolResponse
 type EphemeralKind = Literal["model_delta", "tool_progress"]
@@ -253,7 +253,7 @@ class RunContext:
 @dataclass(frozen=True, kw_only=True)
 class ModelInvocation:
     request: ModelCallRequestEvent
-    model_input: ModelInput
+    model_context: ModelContext
     provider_id: str
     provider_type: str
 
@@ -433,7 +433,7 @@ class Provider(Protocol):
     async def models(self) -> tuple[ModelDescriptor, ...]: ...
 
     async def complete(
-        self, model_input: ModelInput, *, session_id: str, call_id: str
+        self, model_context: ModelContext, *, session_id: str, call_id: str
     ) -> ModelResponse: ...
 
 

@@ -27,6 +27,7 @@ from duraagent.harness.runtime import (
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.application.runtime import RuntimeEndpoint
 from duraagent.services.protocol import RequestError
+from tests._support.spec import spec
 
 pytestmark = pytest.mark.contract
 TOKEN = "test-only-service-token-not-a-credential"
@@ -116,9 +117,12 @@ async def answer(runtime, identity):
     )
 
 
-@pytest.mark.requirement("SES-001", "PRO-002", "EXT-001", "EXT-003")
+@spec(
+    given="global values and overrides",
+    when="Sessions run together",
+    then="each uses its own",
+)
 async def test_global_session_overrides_isolate_concurrent_execution_and_replace_fields(make_store):
-    """Given global values and overrides, when Sessions run together, then each uses its own."""
     values = {
         "limit": 7,
         "label": "global",
@@ -163,11 +167,14 @@ async def test_global_session_overrides_isolate_concurrent_execution_and_replace
     assert not runtime.composition.providers
 
 
-@pytest.mark.requirement("SES-001", "PRO-002", "EXT-001", "EXT-003")
+@spec(
+    given="saved settings",
+    when="globals and schema defaults change",
+    then="old work keeps them",
+)
 async def test_runtime_reconstruction_uses_accepted_settings_not_new_global_or_schema_defaults(
     make_store,
 ):
-    """Given saved settings, when globals and schema defaults change, then old work keeps them."""
     store = make_store()
     runtime = await configured(store, values={"limit": 7})
     original = await runtime.create_session(
@@ -193,12 +200,15 @@ async def test_runtime_reconstruction_uses_accepted_settings_not_new_global_or_s
     assert (await answer(resumed, "new"))["optional"] == "changed"
 
 
+@spec(
+    given="incompatible required behavior",
+    when="restored",
+    then="no input or effect is accepted",
+)
 @pytest.mark.parametrize("fault", ["missing", "version", "required-field", "points"])
-@pytest.mark.requirement("PRO-002", "EXT-003")
 async def test_required_extension_incompatibility_fails_before_admission_or_effect(
     make_store, fault
 ):
-    """Given incompatible required behavior, when restored, then no input or effect is accepted."""
     store = make_store()
     original = await configured(store)
     session = await original.create_session(session_id="saved")
@@ -231,13 +241,16 @@ async def test_required_extension_incompatibility_fails_before_admission_or_effe
     assert not resumed.composition.providers
 
 
+@spec(
+    given="a later invalid requirement",
+    when="restoring",
+    then="no earlier factory runs",
+)
 @pytest.mark.parametrize("fault", ["missing", "version", "required-field"])
 @pytest.mark.parametrize("leading_observer", [False, True])
-@pytest.mark.requirement("EXT-001", "EXT-003", "PRO-002")
 async def test_restore_validates_all_required_declarations_before_any_factory(
     make_store, fault, leading_observer
 ):
-    """Given a later invalid requirement, when restoring, then no earlier factory runs."""
     builds = []
 
     async def forward(context, call_next):
@@ -304,13 +317,16 @@ async def test_restore_validates_all_required_declarations_before_any_factory(
         await resumed.close()
 
 
+@spec(
+    given="valid settings and a faulty factory",
+    when="requested",
+    then="preserve the host fault",
+)
 @pytest.mark.parametrize("operation", ["create", "restore"])
 @pytest.mark.parametrize("error_type", [ValueError, LookupError, TypeError, RuntimeError])
-@pytest.mark.requirement("EXT-001", "EXT-003", "SVC-001")
 async def test_factory_fault_is_an_internal_failure_not_a_configuration_rejection(
     make_store, serve, caplog, operation, error_type
 ):
-    """Given valid settings and a faulty factory, when requested, then preserve the host fault."""
     failing = False
     failure = error_type("host factory implementation failure")
     selected = ExtensionRegistry()
@@ -352,12 +368,15 @@ async def test_factory_fault_is_an_internal_failure_not_a_configuration_rejectio
     assert not runtime.composition.providers
 
 
+@spec(
+    given="an optional factory fault",
+    when="restoring",
+    then="diagnose the cause and continue",
+)
 @pytest.mark.parametrize("error_type", [ValueError, LookupError, TypeError, RuntimeError])
-@pytest.mark.requirement("EXT-003", "EXT-006")
 async def test_optional_factory_fault_retains_its_diagnostic_without_blocking_recovery(
     make_store, caplog, error_type
 ):
-    """Given an optional factory fault, when restoring, then diagnose the cause and continue."""
     failing = False
     failure = error_type("observer backend initialization defect")
     selected = ExtensionRegistry()
@@ -393,11 +412,14 @@ async def test_optional_factory_fault_retains_its_diagnostic_without_blocking_re
         await resumed.close()
 
 
-@pytest.mark.requirement("EXT-001", "EXT-003", "EXT-006")
+@spec(
+    given="optional revalidation failure",
+    when="restoring",
+    then="skip only that observer",
+)
 async def test_optional_second_typed_validation_failure_is_diagnosed_as_configuration(
     make_store, caplog
 ):
-    """Given optional revalidation failure, when restoring, then skip only that observer."""
     in_resolve = failing = False
     built = []
 
@@ -440,12 +462,15 @@ async def test_optional_second_typed_validation_failure_is_diagnosed_as_configur
         await runtime.close()
 
 
+@spec(
+    given="colliding saved/current tools",
+    when="admitting input",
+    then="reject before admission",
+)
 @pytest.mark.parametrize("operation", ["create", "restore"])
-@pytest.mark.requirement("EXT-002", "EXT-003", "SVC-001")
 async def test_saved_capability_collision_is_an_explicit_binding_mismatch(
     make_store, serve, operation
 ):
-    """Given colliding saved/current tools, when admitting input, then reject before admission."""
 
     @dataclass(frozen=True)
     class Arguments:
@@ -517,6 +542,11 @@ async def test_saved_capability_collision_is_an_explicit_binding_mismatch(
     assert not resumed.composition.providers
 
 
+@spec(
+    given="invalid Session overrides",
+    when="submitted",
+    then="reject without admission",
+)
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -530,13 +560,11 @@ async def test_saved_capability_collision_is_an_explicit_binding_mismatch(
         {"configured": {"limit": float("inf")}},
     ],
 )
-@pytest.mark.requirement("EXT-001", "SES-001")
 async def test_invalid_session_overrides_never_create_a_session_or_build_effects(
     make_store,
     overrides,
     caplog,
 ):
-    """Given invalid Session overrides, when submitted, then reject without admission."""
     built = []
     store = make_store()
     runtime = await configured(store, selected=registry(builds=built))
@@ -547,12 +575,15 @@ async def test_invalid_session_overrides_never_create_a_session_or_build_effects
     assert "test-secret-not-a-credential" not in caplog.text
 
 
-@pytest.mark.requirement("EXT-003", "EXT-006")
+@spec(
+    given="optional observation",
+    when="availability changes",
+    then="execution can still restore",
+)
 async def test_observer_settings_restore_but_missing_or_incompatible_observation_is_optional(
     make_store,
     caplog,
 ):
-    """Given optional observation, when availability changes, then execution can still restore."""
     store = make_store()
     observed = []
     runtime = await configured(store, selected=registry(observed=observed), values={"label": "old"})
@@ -584,9 +615,12 @@ async def test_observer_settings_restore_but_missing_or_incompatible_observation
     assert "Skipping incompatible optional extension configured" in caplog.text
 
 
-@pytest.mark.requirement("EXT-001", "EXT-007", "PRO-002")
+@spec(
+    given="different approval settings",
+    when="a tool runs",
+    then="only the guarded Session waits",
+)
 async def test_builtin_approval_configuration_changes_actual_session_effects(make_store):
-    """Given different approval settings, when a tool runs, then only the guarded Session waits."""
 
     @dataclass(frozen=True)
     class Arguments:
@@ -661,15 +695,18 @@ async def test_builtin_approval_configuration_changes_actual_session_effects(mak
     await runtime.close()
 
 
+@spec(
+    given="global settings",
+    when="using public inputs",
+    then="absence means inheritance",
+)
 @pytest.mark.parametrize("entrypoint", ["service", "http", "cli"])
-@pytest.mark.requirement("SVC-001", "EXT-001", "SES-001", "PRO-002")
 async def test_public_creation_inherits_omitted_globals_and_preserves_explicit_empty_values(
     make_store,
     serve,
     entrypoint,
     capsys,
 ):
-    """Given global settings, when using public inputs, then absence means inheritance."""
     store = make_store()
     selected = ExtensionRegistry()
     register_builtin(selected)
@@ -728,6 +765,11 @@ async def test_public_creation_inherits_omitted_globals_and_preserves_explicit_e
     capsys.readouterr()
 
 
+@spec(
+    given="invalid public configuration",
+    when="creating",
+    then="no Session or effect is accepted",
+)
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -738,14 +780,12 @@ async def test_public_creation_inherits_omitted_globals_and_preserves_explicit_e
         {"max_operations_per_run": True},
     ],
 )
-@pytest.mark.requirement("SVC-001", "EXT-001", "SES-001")
 async def test_service_rejects_configuration_before_creating_history(
     make_store,
     serve,
     overrides,
     caplog,
 ):
-    """Given invalid public configuration, when creating, then no Session or effect is accepted."""
     store = make_store()
     selected = ExtensionRegistry()
     declarations = register_builtin(selected)
@@ -773,9 +813,15 @@ async def test_service_rejects_configuration_before_creating_history(
     assert "test-secret-not-a-credential" not in caplog.text
 
 
-@pytest.mark.requirement("EXT-003", "SES-001", "SES-004")
+@spec(
+    given=(
+        "a persisted Session with additive capabilities, description edits, and optional config "
+        "fields"
+    ),
+    when="the Runtime resumes it",
+    then="resume safely without binding errors",
+)
 async def test_session_resumes_safely_across_compatible_host_capability_evolution(make_store):
-    """Given additive capabilities, description edits and optional config fields, resume safely."""
 
     @dataclass(frozen=True)
     class Arguments:

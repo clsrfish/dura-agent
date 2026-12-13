@@ -1,4 +1,4 @@
-"""Bounded ModelInput projection for automatic cross-session Memory context injection."""
+"""Bounded ModelContext projection for automatic cross-session Memory context injection."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from duraagent.harness.domain import (
     Session,
     UserInputEvent,
 )
-from duraagent.harness.runtime import ModelInput
+from duraagent.harness.runtime import ModelContext
 
 from ._models import MemoryConfig, MemoryEntry, resolve_namespace
 from ._store import SqliteMemoryStore
@@ -24,8 +24,8 @@ def estimate_tokens(text: str, *, chars_per_token: int) -> int:
     return max(1, math.ceil(len(text) / chars_per_token))
 
 
-def _latest_query_text(model_input: ModelInput) -> str | None:
-    for event in reversed(model_input.events):
+def _latest_query_text(model_context: ModelContext) -> str | None:
+    for event in reversed(model_context.events):
         if isinstance(event, UserInputEvent) and event.content.strip():
             return event.content.strip()[:500]
         if isinstance(event, ExternalInputEvent):
@@ -89,20 +89,20 @@ def render_memory_section(
 
 
 def build_memory_projector(store: SqliteMemoryStore, config: MemoryConfig):
-    """Build a ModelInputProjector that injects bounded namespace-scoped memories."""
+    """Build a ModelContextProjector that injects bounded namespace-scoped memories."""
 
     def project_memory_context(
         session: Session,
         request: ModelCallRequestEvent,
-        model_input: ModelInput,
-    ) -> ModelInput:
+        model_context: ModelContext,
+    ) -> ModelContext:
         del request
         # Never inject conversation memory into processing-local derived calls (e.g. compaction).
-        if not config.inject_context or model_input.prompt is not None:
-            return model_input
+        if not config.inject_context or model_context.prompt is not None:
+            return model_context
 
         namespace = resolve_namespace(config, session.metadata)
-        query = _latest_query_text(model_input)
+        query = _latest_query_text(model_context)
         selected: list[MemoryEntry] = []
         seen_ids: set[str] = set()
 
@@ -136,11 +136,13 @@ def build_memory_projector(store: SqliteMemoryStore, config: MemoryConfig):
             chars_per_token=config.chars_per_token,
         )
         if section is None:
-            return model_input
+            return model_context
 
         system_prompt = (
-            f"{model_input.system_prompt}\n\n{section}" if model_input.system_prompt else section
+            f"{model_context.system_prompt}\n\n{section}"
+            if model_context.system_prompt
+            else section
         )
-        return replace(model_input, system_prompt=system_prompt)
+        return replace(model_context, system_prompt=system_prompt)
 
     return project_memory_context

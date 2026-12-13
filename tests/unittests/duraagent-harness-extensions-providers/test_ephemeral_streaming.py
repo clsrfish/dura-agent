@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 
 import httpx
 import pytest
 
-from duraagent.harness.domain import ModelSettings, UserInputEvent
+from duraagent.harness.domain import ModelResultEvent, ModelSettings, SessionChoices
+from duraagent.harness.extensions.api import BoundProvider, Extension
 from duraagent.harness.extensions.providers import (
     AnthropicConfig,
     AnthropicProvider,
@@ -15,8 +17,53 @@ from duraagent.harness.extensions.providers import (
     OpenAIProvider,
     ProviderHTTPError,
 )
-from duraagent.harness.runtime import EphemeralUpdate, ModelInput
-from duraagent.harness.runtime._ephemeral import _bind_ephemeral_hub, _EphemeralHub
+from duraagent.harness.runtime import EphemeralUpdate, create_runtime
+from duraagent.services.testing import create_store
+from tests._support.spec import spec
+
+
+async def _run_turn(
+    tmp_path,
+    *,
+    provider_id: str,
+    provider,
+    model_name: str,
+    session_id: str,
+    prompt: str,
+    subscribe: bool = True,
+) -> tuple[list[EphemeralUpdate], ModelResultEvent | None]:
+    ext = Extension(
+        id="test.streaming-provider",
+        version="1",
+        providers=(
+            BoundProvider(
+                provider_id=provider_id,
+                provider_type=provider_id,
+                provider=provider,
+            ),
+        ),
+    )
+    store = create_store(location=tmp_path / session_id, now=lambda: datetime.now(UTC))
+    await store.initialize()
+    runtime = create_runtime(store=store, tool_executions=store, extensions=(ext,))
+    deltas: list[EphemeralUpdate] = []
+    unsub = runtime.subscribe_ephemeral(session_id, deltas.append) if subscribe else None
+    try:
+        await runtime.create_session(
+            session_id=session_id,
+            config=SessionChoices(model=ModelSettings(name=model_name), max_operations_per_run=4),
+        )
+        await runtime.submit_message(session_id=session_id, content=prompt)
+        await runtime.run(session_id=session_id)
+    finally:
+        if unsub is not None:
+            unsub()
+    session = await runtime.restore(session_id=session_id)
+    result = next(
+        (e for e in reversed(session.history) if isinstance(e, ModelResultEvent)),
+        None,
+    )
+    return deltas, result
 
 
 def _sse_body(*events: tuple[str | None, str]) -> bytes:
@@ -29,7 +76,15 @@ def _sse_body(*events: tuple[str | None, str]) -> bytes:
     return "\n".join(lines).encode("utf-8")
 
 
-async def test_openai_provider_streams_sse_deltas_when_subscribed_and_assembles_result():
+@spec(
+    given="an ephemeral subscriber on Runtime",
+    when="OpenAIProvider completes a turn",
+    then=(
+        "it requests stream=True and emits model_delta updates; without subscribers it uses "
+        "stream=False"
+    ),
+)
+async def test_openai_provider_streams_sse_deltas_when_subscribed_and_assembles_result(tmp_path):
     seen_requests: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -98,40 +153,48 @@ async def test_openai_provider_streams_sse_deltas_when_subscribed_and_assembles_
         ),
         transport=httpx.MockTransport(handler),
     )
-    model_input = ModelInput(
-        system_prompt="",
-        model=ModelSettings(name="openai/openai/gpt-4o"),
-        tools=(),
-        events=(UserInputEvent(session_id="s1", content="say hi"),),
+    deltas, response = await _run_turn(
+        tmp_path,
+        provider_id="openai",
+        provider=provider,
+        model_name="openai/openai/gpt-4o",
+        session_id="s1",
+        prompt="say hi",
+        subscribe=True,
     )
-
-    hub = _EphemeralHub()
-    deltas: list[EphemeralUpdate] = []
-    unsub = hub.subscribe("s1", deltas.append)
-    try:
-        with _bind_ephemeral_hub(hub):
-            response = await provider.complete(model_input, session_id="s1", call_id="c1")
-    finally:
-        unsub()
 
     assert seen_requests[0]["stream"] is True
     assert [u.text for u in deltas] == ["Hel", "lo!"]
-    assert all(
-        u.kind == "model_delta" and u.session_id == "s1" and u.call_id == "c1" for u in deltas
-    )
+    assert all(u.kind == "model_delta" and u.session_id == "s1" for u in deltas)
+    assert response is not None
     assert response.content == "Hello!"
     assert response.metadata is not None
     assert response.metadata.input_tokens == 5
     assert response.metadata.output_tokens == 2
 
     # Without an ephemeral subscriber, OpenAIProvider keeps stream=False
-    with _bind_ephemeral_hub(hub):
-        plain = await provider.complete(model_input, session_id="s1", call_id="c2")
+    _, plain = await _run_turn(
+        tmp_path,
+        provider_id="openai",
+        provider=provider,
+        model_name="openai/openai/gpt-4o",
+        session_id="s1-plain",
+        prompt="say hi",
+        subscribe=False,
+    )
     assert seen_requests[1]["stream"] is False
-    assert plain.content == "plain"
+    assert plain is not None and plain.content == "plain"
 
 
-async def test_anthropic_provider_streams_sse_deltas_when_subscribed_and_assembles_result():
+@spec(
+    given="an ephemeral subscriber on Runtime",
+    when="AnthropicProvider completes a turn",
+    then=(
+        "it requests stream=True and emits model_delta updates; without subscribers it stays non- "
+        "streaming"
+    ),
+)
+async def test_anthropic_provider_streams_sse_deltas_when_subscribed_and_assembles_result(tmp_path):
     seen_requests: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -220,36 +283,44 @@ async def test_anthropic_provider_streams_sse_deltas_when_subscribed_and_assembl
         ),
         transport=httpx.MockTransport(handler),
     )
-    model_input = ModelInput(
-        system_prompt="",
-        model=ModelSettings(name="anthropic/anthropic/claude-3-7-sonnet"),
-        tools=(),
-        events=(UserInputEvent(session_id="s2", content="greet me"),),
+    deltas, response = await _run_turn(
+        tmp_path,
+        provider_id="anthropic",
+        provider=provider,
+        model_name="anthropic/anthropic/claude-3-7-sonnet",
+        session_id="s2",
+        prompt="greet me",
+        subscribe=True,
     )
-
-    hub = _EphemeralHub()
-    deltas: list[EphemeralUpdate] = []
-    unsub = hub.subscribe("s2", deltas.append)
-    try:
-        with _bind_ephemeral_hub(hub):
-            response = await provider.complete(model_input, session_id="s2", call_id="c1")
-    finally:
-        unsub()
 
     assert seen_requests[0]["stream"] is True
     assert [u.text for u in deltas] == ["Bon", "jour"]
+    assert response is not None
     assert response.content == "Bonjour"
     assert response.metadata is not None
     assert response.metadata.input_tokens == 7
     assert response.metadata.output_tokens == 4
 
-    with _bind_ephemeral_hub(hub):
-        plain = await provider.complete(model_input, session_id="s2", call_id="c2")
+    _, plain = await _run_turn(
+        tmp_path,
+        provider_id="anthropic",
+        provider=provider,
+        model_name="anthropic/anthropic/claude-3-7-sonnet",
+        session_id="s2-plain",
+        prompt="greet me",
+        subscribe=False,
+    )
     assert seen_requests[1].get("stream") is not True
-    assert plain.content == "plain"
+    assert plain is not None and plain.content == "plain"
 
 
-async def test_openai_provider_gracefully_handles_json_fallback_when_stream_requested():
+@spec(
+    given="an ephemeral subscriber",
+    when="OpenAI returns JSON instead of SSE",
+    then="OpenAIProvider parses it cleanly",
+)
+async def test_openai_provider_gracefully_handles_json_fallback_when_stream_requested(tmp_path):
+
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
@@ -275,27 +346,25 @@ async def test_openai_provider_gracefully_handles_json_fallback_when_stream_requ
         ),
         transport=httpx.MockTransport(handler),
     )
-    model = ModelSettings(name="openai/openai/gpt-4o")
-    hub = _EphemeralHub()
-    unsub = hub.subscribe("s3", lambda _u: None)
-    try:
-        with _bind_ephemeral_hub(hub):
-            response = await provider.complete(
-                ModelInput(
-                    system_prompt="",
-                    model=model,
-                    tools=(),
-                    events=(UserInputEvent(session_id="s3", content="hi"),),
-                ),
-                session_id="s3",
-                call_id="c1",
-            )
-    finally:
-        unsub()
-    assert response.content == "fallback ok"
+    _, response = await _run_turn(
+        tmp_path,
+        provider_id="openai",
+        provider=provider,
+        model_name="openai/openai/gpt-4o",
+        session_id="s3",
+        prompt="hi",
+        subscribe=True,
+    )
+    assert response is not None and response.content == "fallback ok"
 
 
-async def test_openai_provider_raises_on_mid_stream_sse_error_frame():
+@spec(
+    given="an OpenAI SSE stream containing an error frame",
+    when="the provider streams it",
+    then="it raises ProviderHTTPError",
+)
+async def test_openai_provider_raises_on_mid_stream_sse_error_frame(tmp_path):
+
     def handler(request: httpx.Request) -> httpx.Response:
         sse = _sse_body(
             (
@@ -335,28 +404,30 @@ async def test_openai_provider_raises_on_mid_stream_sse_error_frame():
         ),
         transport=httpx.MockTransport(handler),
     )
-    model_input = ModelInput(
-        system_prompt="",
-        model=ModelSettings(name="openai/openai/gpt-4o"),
-        tools=(),
-        events=(UserInputEvent(session_id="s-err", content="hi"),),
-    )
-
-    hub = _EphemeralHub()
-    unsub = hub.subscribe("s-err", lambda _u: None)
-    try:
-        with _bind_ephemeral_hub(hub), pytest.raises(ProviderHTTPError) as exc_info:
-            await provider.complete(model_input, session_id="s-err", call_id="c1")
-    finally:
-        unsub()
-
-    assert exc_info.value.status_code == 429
-    assert exc_info.value.provider_id == "openai"
-    assert "rate_limit_error" in str(exc_info.value)
-    assert "Rate limit exceeded mid-stream" in str(exc_info.value)
+    with pytest.raises(ProviderHTTPError) as exc_info:
+        await _run_turn(
+            tmp_path,
+            provider_id="openai",
+            provider=provider,
+            model_name="openai/openai/gpt-4o",
+            session_id="s-err",
+            prompt="hi",
+            subscribe=True,
+        )
+    exc = exc_info.value
+    assert exc.status_code == 429
+    assert exc.provider_id == "openai"
+    assert "rate_limit_error" in str(exc)
+    assert "Rate limit exceeded mid-stream" in str(exc)
 
 
-async def test_anthropic_provider_raises_on_mid_stream_sse_error_frame():
+@spec(
+    given="an Anthropic SSE stream containing an error frame",
+    when="the provider streams it",
+    then="it raises ProviderHTTPError",
+)
+async def test_anthropic_provider_raises_on_mid_stream_sse_error_frame(tmp_path):
+
     def handler(request: httpx.Request) -> httpx.Response:
         sse = _sse_body(
             (
@@ -401,22 +472,18 @@ async def test_anthropic_provider_raises_on_mid_stream_sse_error_frame():
         ),
         transport=httpx.MockTransport(handler),
     )
-    model_input = ModelInput(
-        system_prompt="",
-        model=ModelSettings(name="anthropic/anthropic/claude-3-7-sonnet"),
-        tools=(),
-        events=(UserInputEvent(session_id="s-err2", content="hi"),),
-    )
-
-    hub = _EphemeralHub()
-    unsub = hub.subscribe("s-err2", lambda _u: None)
-    try:
-        with _bind_ephemeral_hub(hub), pytest.raises(ProviderHTTPError) as exc_info:
-            await provider.complete(model_input, session_id="s-err2", call_id="c1")
-    finally:
-        unsub()
-
-    assert exc_info.value.status_code == 529
-    assert exc_info.value.provider_id == "anthropic"
-    assert "overloaded_error" in str(exc_info.value)
-    assert "Overloaded" in str(exc_info.value)
+    with pytest.raises(ProviderHTTPError) as exc_info:
+        await _run_turn(
+            tmp_path,
+            provider_id="anthropic",
+            provider=provider,
+            model_name="anthropic/anthropic/claude-3-7-sonnet",
+            session_id="s-err2",
+            prompt="hi",
+            subscribe=True,
+        )
+    exc = exc_info.value
+    assert exc.status_code == 529
+    assert exc.provider_id == "anthropic"
+    assert "overloaded_error" in str(exc)
+    assert "Overloaded" in str(exc)

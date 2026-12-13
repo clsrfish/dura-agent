@@ -4,6 +4,7 @@ import pytest
 from aiohttp import ClientSession, WSServerHandshakeError
 
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
+from tests._support.spec import spec
 
 TOKEN = "test-only-service-token-not-a-credential"
 ALLOWED_ORIGIN = "http://127.0.0.1:5173"
@@ -17,6 +18,11 @@ def _auth(origin: str | None = None) -> dict[str, str]:
     return headers
 
 
+@spec(
+    given="no CORS allowlist",
+    when="foreign origins hit HTTP or WS routes",
+    then="401 is returned",
+)
 async def test_default_deny_preserves_existing_origin_behavior(make_runtime, serve):
     runtime, _ = await make_runtime(MockModelProvider([]))
     url = await serve(runtime)
@@ -49,6 +55,11 @@ async def test_default_deny_preserves_existing_origin_behavior(make_runtime, ser
         assert exc_info.value.status == 401
 
 
+@spec(
+    given="allowlisted origins",
+    when="OPTIONS omits auth",
+    then="204 returns CORS headers",
+)
 async def test_preflight_options_allows_allowlisted_origin_without_bearer(make_runtime, serve):
     runtime, _ = await make_runtime(MockModelProvider([]))
     url = await serve(
@@ -92,6 +103,11 @@ async def test_preflight_options_allows_allowlisted_origin_without_bearer(make_r
             assert "Access-Control-Allow-Origin" not in reply.headers
 
 
+@spec(
+    given="an allowlisted origin",
+    when="HTTP requests succeed or fail",
+    then="CORS applies",
+)
 async def test_allowlisted_http_methods_and_errors_include_cors_headers(
     make_runtime, serve, monkeypatch
 ):
@@ -191,6 +207,11 @@ async def test_allowlisted_http_methods_and_errors_include_cors_headers(
             assert "Access-Control-Allow-Origin" not in reply.headers
 
 
+@spec(
+    given="an allowlisted origin",
+    when="upgrading WS",
+    then="allowed passes and unlisted 401s",
+)
 async def test_allowlisted_websocket_upgrades_and_rejects_unlisted_origins(make_runtime, serve):
     runtime, _ = await make_runtime(MockModelProvider([]))
     url = await serve(runtime, allowed_origins=(ALLOWED_ORIGIN,))

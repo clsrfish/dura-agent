@@ -10,4 +10,5 @@ HARNESS_SUPPORT = (
     "_support/extension_contracts.py",
     "_support/harness.py",
     "_support/model_catalog.py",
+    "_support/spec.py",
 )

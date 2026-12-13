@@ -37,18 +37,20 @@ from tests._support.provider_extensions import (
     configured,
     registration,
 )
+from tests._support.spec import spec
 
 pytestmark = pytest.mark.contract
 TOKEN = "test-only-service-token-not-a-credential"
 
 
-@pytest.mark.requirement("MOD-002", "MOD-003", "EXT-001", "EXT-003", "SES-001", "PRO-002")
-@pytest.mark.mechanism("BoundProvider", "Provider", "Composition", "SessionBinding")
-@pytest.mark.diagram("harness/extensions/composition.activity:bind")
+@spec(
+    given="scoped providers",
+    when="concurrent Sessions run",
+    then="isolate their settings",
+)
 async def test_two_provider_instances_use_global_and_session_settings_without_cross_session_leaks(
     make_store,
 ):
-    """Given scoped providers, when concurrent Sessions run, then isolate their settings."""
     attempts, catalogs = [], []
     global_config = {
         "instances": [
@@ -106,12 +108,14 @@ async def test_two_provider_instances_use_global_and_session_settings_without_cr
     assert runtime.defaults.model.name == "work/vendor/model"
 
 
-@pytest.mark.requirement("MOD-003", "EXT-003", "PRO-002", "RUN-010")
-@pytest.mark.diagram("harness/execution/contracts.class:provider")
+@spec(
+    given="changed defaults",
+    when="retrying a failed request",
+    then="retain its provider and IDs",
+)
 async def test_restoration_and_retry_keep_the_accepted_instance_config_input_and_call_identity(
     make_store,
 ):
-    """Given changed defaults, when retrying a failed request, then retain its provider and IDs."""
     attempts, catalogs = [], []
     store = make_store()
     first = await configured(
@@ -146,9 +150,12 @@ async def test_restoration_and_retry_keep_the_accepted_instance_config_input_and
     assert fresh.binding.extensions[0].config["instances"][0]["label"] == "new-default"
 
 
-@pytest.mark.requirement("MOD-003", "EXT-002")
+@spec(
+    given="encoded coordinates",
+    when="executing",
+    then="route by instance, not adapter type",
+)
 async def test_percent_encoded_selector_routes_the_exact_provider_not_its_adapter_type(make_store):
-    """Given encoded coordinates, when executing, then route by instance, not adapter type."""
     attempts = []
     identity = ModelDescriptor(
         provider_id="work/team", provider_type="same", vendor="v/%", model_id="model/%"
@@ -183,6 +190,11 @@ async def test_percent_encoded_selector_routes_the_exact_provider_not_its_adapte
     assert len(attempts) == 1 and attempts[0][0].provider_id == identity.provider_id
 
 
+@spec(
+    given="an invalid selection",
+    when="executed",
+    then="fail without choosing another provider",
+)
 @pytest.mark.parametrize(
     "selection,invocations",
     [
@@ -194,11 +206,9 @@ async def test_percent_encoded_selector_routes_the_exact_provider_not_its_adapte
         ("work/vendor/unknown", 1),
     ],
 )
-@pytest.mark.requirement("MOD-003", "SES-001", "RUN-010")
 async def test_unavailable_or_malformed_selectors_fail_at_execution_without_fallback(
     make_store, selection, invocations
 ):
-    """Given an invalid selection, when executed, then fail without choosing another provider."""
     attempts, catalogs = [], []
     runtime = await configured(
         make_store(), registry=registration(attempts=attempts, catalogs=catalogs)
@@ -219,12 +229,15 @@ async def test_unavailable_or_malformed_selectors_fail_at_execution_without_fall
     assert session.config.model.name == selection
 
 
+@spec(
+    given="incompatible providers",
+    when="resuming",
+    then="reject before input or effects",
+)
 @pytest.mark.parametrize("fault", ["missing", "version", "provider-type", "identity", "capability"])
-@pytest.mark.requirement("EXT-003", "PRO-002", "MOD-003")
 async def test_required_provider_binding_is_checked_before_input_admission_or_execution(
     make_store, fault
 ):
-    """Given incompatible providers, when resuming, then reject before input or effects."""
     store = make_store()
     initial = await configured(store)
     saved = await initial.create_session(session_id="saved")
@@ -276,14 +289,15 @@ async def test_required_provider_binding_is_checked_before_input_admission_or_ex
     assert error.value.code == "binding_mismatch"
 
 
-@pytest.mark.requirement("EXT-003", "MOD-003", "PRO-002", "SVC-004")
-@pytest.mark.mechanism("ProviderBinding", "SessionBinding", "Composition")
-@pytest.mark.diagram("harness/extensions/composition.activity:bind")
+@spec(
+    given="unchanged provider order",
+    when="restoring",
+    then="enforce ownership or route unchanged",
+)
 @pytest.mark.parametrize("move_owner", [False, True])
 async def test_provider_ownership_is_preserved_before_restoration_admission_and_effects(
     make_store, serve, move_owner
 ):
-    """Given unchanged provider order, when restoring, then enforce ownership or route unchanged."""
     store = make_store()
     attempts, catalogs = [], []
 
@@ -373,9 +387,12 @@ async def test_provider_ownership_is_preserved_before_restoration_admission_and_
         await resumed.close()
 
 
-@pytest.mark.requirement("MOD-003", "EXT-001", "EXT-003", "SVC-004")
+@spec(
+    given="collisions",
+    when="creating or restoring",
+    then="keep the appropriate error category",
+)
 async def test_provider_collisions_keep_creation_and_restoration_error_categories(make_store):
-    """Given collisions, when creating or restoring, then keep the appropriate error category."""
     extra = Extension(
         id="extra",
         version="1",
@@ -415,12 +432,14 @@ async def test_provider_collisions_keep_creation_and_restoration_error_categorie
     assert (await resumed.inspect(session_id="saved")).history == accepted.history
 
 
-@pytest.mark.requirement("MOD-003", "EXT-001", "SVC-001", "SVC-002", "ARC-003")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:catalog")
+@spec(
+    given="a Service",
+    when="CLI selects and configures a provider",
+    then="execute that instance",
+)
 async def test_public_cli_catalog_and_creation_use_typed_multi_instance_contributions(
     make_store, serve, capsys
 ):
-    """Given a Service, when CLI selects and configures a provider, then execute that instance."""
     attempts = []
     runtime = await configured(
         make_store(),

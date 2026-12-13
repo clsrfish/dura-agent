@@ -27,6 +27,7 @@ from duraagent.harness.runtime import (
     create_runtime,
 )
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
+from tests._support.spec import spec
 
 pytestmark = pytest.mark.contract
 
@@ -51,11 +52,14 @@ async def _eventually(read, predicate):
             await asyncio.sleep(0.01)
 
 
-@pytest.mark.requirement("SES-007", "EXT-006")
+@spec(
+    given="a Session",
+    when="metadata is updated",
+    then="persist durably without waking execution",
+)
 async def test_update_session_metadata_is_durable_idempotent_and_does_not_wake_execution(
     make_runtime, storage_clock
 ):
-    """Given a Session, when metadata is updated, then persist durably without waking execution."""
     observed_events = []
 
     async def observe_commit(entry, call_next):
@@ -114,9 +118,12 @@ async def test_update_session_metadata_is_durable_idempotent_and_does_not_wake_e
     assert sum(isinstance(e, SessionMetadataUpdatedEvent) for e in observed_events) == 2
 
 
-@pytest.mark.requirement("SES-007")
+@spec(
+    given="a Session created with a mode",
+    when="creation or metadata updates run",
+    then="validate mode at creation and reject later mode mutations",
+)
 async def test_session_mode_is_validated_at_creation_and_immutable_afterward(make_runtime):
-    """Given a Session, mode is validated at creation and cannot change via metadata updates."""
     runtime, _ = await make_runtime(MockModelProvider([]))
 
     for bad_mode in (None, "", "headless", 123, True):
@@ -152,9 +159,12 @@ async def test_session_mode_is_validated_at_creation_and_immutable_afterward(mak
     }
 
 
-@pytest.mark.requirement("SES-007", "RUN-015")
+@spec(
+    given="an active tool execution",
+    when="metadata is updated concurrently",
+    then="both succeed",
+)
 async def test_concurrent_metadata_update_and_tool_runtime_handle_during_active_run(make_runtime):
-    """Given an active tool execution, when metadata is updated concurrently, then both succeed."""
     started = asyncio.Event()
     proceed = asyncio.Event()
     observed_summaries = []
@@ -223,11 +233,14 @@ async def test_concurrent_metadata_update_and_tool_runtime_handle_during_active_
         await runtime.close()
 
 
-@pytest.mark.requirement("RUN-015", "RUN-009")
+@spec(
+    given="multiple Sessions",
+    when="states evolve",
+    then="summaries and notifications stay exact",
+)
 async def test_session_summaries_and_live_runtime_notifications(
     make_runtime, external_tool, storage_clock
 ):
-    """Given multiple Sessions, when states evolve, then summaries and notifications stay exact."""
     provider = MockModelProvider(
         [
             _response(
@@ -319,9 +332,12 @@ async def test_session_summaries_and_live_runtime_notifications(
     assert all(type(entry.event).__name__ != "RuntimeNotification" for entry in snapshot.history)
 
 
-@pytest.mark.requirement("RUN-015")
+@spec(
+    given="user, external, subagent, and waiting Session states",
+    when="SessionSummary is queried",
+    then="attribute wake source and attention accurately",
+)
 async def test_session_summary_wake_source_and_attention_attribution(make_runtime, external_tool):
-    """Given user, external, subagent, and waiting states, summary attributes wake and attention."""
     provider = MockModelProvider(
         [
             _response("from user"),
@@ -427,9 +443,12 @@ async def test_session_summary_wake_source_and_attention_attribution(make_runtim
         await runtime.close()
 
 
-@pytest.mark.requirement("SES-007", "RUN-015")
+@spec(
+    given="Runtime lifecycle methods",
+    when="Sessions are renamed, archived, unarchived, and searched",
+    then="persist updates and filter results cleanly",
+)
 async def test_session_lifecycle_rename_archive_and_search(make_runtime):
-    """Given Runtime lifecycle methods, rename/archive/unarchive persist and filter cleanly."""
     provider = MockModelProvider([])
     runtime, store = await make_runtime(provider)
 

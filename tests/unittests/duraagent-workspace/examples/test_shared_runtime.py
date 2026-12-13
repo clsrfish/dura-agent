@@ -1,11 +1,19 @@
+"""Shared runtime example configuration and contract checks."""
+
 import logging
 from unittest.mock import AsyncMock
 
 import pytest
 
 from tests._support.shared_runtime_example import shared_runtime
+from tests._support.spec import spec
 
 
+@spec(
+    given="a failure in shared_runtime.run",
+    when="main runs",
+    then="it logs and returns its code",
+)
 @pytest.mark.parametrize(
     ("failure", "level", "message", "code"),
     [
@@ -25,6 +33,11 @@ def test_example_failures_are_logged_with_original_exit_codes(
     run.assert_awaited_once_with({"left": tmp_path})
 
 
+@spec(
+    given="invalid or duplicate --runtime args",
+    when="main runs",
+    then="it exits 2 before startup",
+)
 @pytest.mark.parametrize(
     "arguments",
     [

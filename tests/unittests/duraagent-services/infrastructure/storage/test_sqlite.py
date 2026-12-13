@@ -1,3 +1,5 @@
+"""SQLite store schema initialization, migrations, and WAL connection reuse."""
+
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
@@ -24,12 +26,17 @@ from duraagent.services.infrastructure.storage.sqlite import (
     SchemaMigration,
     SqliteStore,
 )
+from tests._support.spec import spec
 
 
+@spec(
+    given="a fresh SQLite database",
+    when="initialize() runs once and again",
+    then="stamp CURRENT_SCHEMA_VERSION and treat repeated calls as idempotent no-ops",
+)
 async def test_sqlite_store_initialize_creates_current_schema_version_and_is_idempotent(
     tmp_path: Path,
 ):
-    """Fresh DB initializes to CURRENT_SCHEMA_VERSION and repeated initialize() is a no-op."""
     ticks = iter(
         [
             datetime(2030, 1, 1, 0, 0, 0, tzinfo=UTC),
@@ -62,11 +69,15 @@ async def test_sqlite_store_initialize_creates_current_schema_version_and_is_ide
     assert rows_after == rows_before
 
 
+@spec(
+    given="a SQLite database stamped with a future schema version",
+    when="initialize() runs",
+    then="fail fast with IncompatibleSchemaVersionError",
+)
 @pytest.mark.parametrize("mode", ["table_only", "pragma_only", "both"])
 async def test_sqlite_store_initialize_fails_fast_on_future_schema_version(
     tmp_path: Path, mode: str
 ):
-    """Opening a DB from a newer schema version fails fast with IncompatibleSchemaVersionError."""
     clock = lambda: datetime(2030, 1, 1, tzinfo=UTC)  # noqa: E731
     store = SqliteStore(location=tmp_path, now=clock)
     await store.initialize()
@@ -91,8 +102,12 @@ async def test_sqlite_store_initialize_fails_fast_on_future_schema_version(
     assert str(CURRENT_SCHEMA_VERSION) in str(caught.value)
 
 
+@spec(
+    given="a SQLite migration that fails midway",
+    when="initialize() aborts",
+    then="roll back DDL and DML changes and leave the recorded schema version intact",
+)
 async def test_sqlite_store_initialize_rolls_back_failed_migration(tmp_path: Path):
-    """A mid-migration failure rolls back DDL/DML and leaves the recorded schema version intact."""
     clock = lambda: datetime(2030, 1, 1, tzinfo=UTC)  # noqa: E731
     store = SqliteStore(location=tmp_path, now=clock)
     await store.initialize()
@@ -137,8 +152,12 @@ async def test_sqlite_store_initialize_rolls_back_failed_migration(tmp_path: Pat
         assert idle == 0
 
 
+@spec(
+    given="a legacy v1 SQLite database containing sessions.inflight_call_id",
+    when="initialize() runs",
+    then="upgrade and backfill inflight_calls idempotently",
+)
 async def test_sqlite_store_initialize_backfills_legacy_inflight_call_id(tmp_path: Path):
-    """Opening a legacy v1 DB with sessions.inflight_call_id upgrades and backfills idempotently."""
     clock = lambda: datetime(2030, 1, 1, tzinfo=UTC)  # noqa: E731
     store = SqliteStore(location=tmp_path, now=clock)
     await store.initialize()
@@ -233,10 +252,14 @@ async def test_sqlite_store_initialize_backfills_legacy_inflight_call_id(tmp_pat
     assert turn_after.operations == 2
 
 
+@spec(
+    given="an unversioned SQLite database that already has inflight_calls",
+    when="initialize() runs",
+    then="stamp the schema version without losing existing rows",
+)
 async def test_sqlite_store_initialize_stamps_legacy_unversioned_db_with_inflight_calls(
     tmp_path: Path,
 ):
-    """A pre-versioning DB that already has inflight_calls upgrades without losing rows."""
     clock = lambda: datetime(2030, 1, 1, tzinfo=UTC)  # noqa: E731
     store = SqliteStore(location=tmp_path, now=clock)
     await store.initialize()
@@ -267,8 +290,12 @@ async def test_sqlite_store_initialize_stamps_legacy_unversioned_db_with_infligh
     assert turn.inflight_call_ids == ("c-1", "c-2")
 
 
+@spec(
+    given="repeated idle reads on SqliteStore",
+    when="queries execute",
+    then="reuse one persistent WAL connection instead of recreating -shm/-wal files",
+)
 async def test_sqlite_store_reuses_persistent_connection_without_wal_churn(tmp_path: Path):
-    """Repeated idle reads reuse one WAL connection instead of recreating -shm/-wal files."""
     clock = lambda: datetime(2030, 1, 1, tzinfo=UTC)  # noqa: E731
     store = SqliteStore(location=tmp_path, now=clock)
     await store.initialize()

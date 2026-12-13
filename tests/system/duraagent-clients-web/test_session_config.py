@@ -15,6 +15,7 @@ from tests._support.browser import (
     select_session,
     wait_for_event,
 )
+from tests._support.spec import spec
 
 pytestmark = pytest.mark.contract
 
@@ -43,11 +44,14 @@ MODEL_ALPHA = CATALOG[0].name
 MODEL_BETA = CATALOG[1].name
 
 
-@pytest.mark.requirement("WEB-001", "WEB-002", "WEB-004")
+@spec(
+    given="an existing foreground session",
+    when="changing the model and reasoning effort via the live ModelPicker",
+    then="the configuration persists on the session while preserving strict CSP and zero overflow",
+)
 async def test_web_live_mid_session_model_and_reasoning_picker_csp_and_overflow(
     make_runtime, serve, browser_page
 ):
-    """Existing foreground session exposes live ModelPicker, persists switches, and respects CSP."""
     provider = MockModelProvider(
         [
             ModelResponse(session_id="t", call_id="t", content="Turn 1 with Alpha"),

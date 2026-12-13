@@ -8,13 +8,19 @@ from duraagent.harness.extensions.builtin.compaction import (
     compaction,
     register,
 )
+from tests._support.spec import spec
 
 
+@spec(
+    given="compaction factory and registry",
+    when="resolving it",
+    then="wiring and config match",
+)
 def test_compaction_extension_registration_and_wiring():
     extension = compaction()
     assert extension.id == "builtin.compaction"
     assert extension.version == "1"
-    assert len(extension.model_input) == 1
+    assert len(extension.model_context) == 1
     (interceptor,) = extension.model_call
     assert interceptor.id == "context-compaction"
     assert interceptor.phases == ("before",)
@@ -35,6 +41,11 @@ def test_compaction_extension_registration_and_wiring():
     assert built.config["keep_recent_events"] == 2
 
 
+@spec(
+    given="invalid compaction config",
+    when="building CompactionConfig",
+    then="raise ValueError",
+)
 @pytest.mark.parametrize(
     "kwargs",
     [

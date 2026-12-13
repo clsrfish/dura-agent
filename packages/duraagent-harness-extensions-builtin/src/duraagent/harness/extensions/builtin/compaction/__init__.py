@@ -12,10 +12,9 @@ from duraagent.harness.extensions.api import (
 
 from ._config import DEFAULT_SUMMARY_PROMPT, CompactionConfig
 from ._interceptor import ContextCompaction
-from ._projection import COMPACTION_EVENT_NAME, project_compacted_input
+from ._projection import project_compacted_input
 
 __all__ = [
-    "COMPACTION_EVENT_NAME",
     "DEFAULT_SUMMARY_PROMPT",
     "CompactionConfig",
     "compaction",
@@ -24,14 +23,14 @@ __all__ = [
 
 
 def compaction(config: CompactionConfig | None = None) -> Extension:
-    """Compact older conversation history via durable derived calls and ModelInput projection."""
+    """Compact older conversation history via durable derived calls and ModelContext projection."""
     settings = CompactionConfig() if config is None else config
     settings.__post_init__()
     return Extension(
         id="builtin.compaction",
         version="1",
         config=asdict(settings),
-        model_input=(project_compacted_input,),
+        model_context=(project_compacted_input,),
         model_call=(ContextCompaction(settings),),
     )
 

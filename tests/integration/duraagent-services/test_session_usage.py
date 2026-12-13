@@ -7,11 +7,12 @@ from dataclasses import dataclass
 from datetime import timedelta
 
 from duraagent.clients.cli.transport import HttpConnection
-from duraagent.harness.domain import ModelResponseMetadata, ModelToolCall
+from duraagent.harness.domain import ContextCompactedEvent, ModelResponseMetadata, ModelToolCall
 from duraagent.harness.domain.value_objects import ToolDefinition
 from duraagent.harness.extensions.api import BoundTool, Extension
-from duraagent.harness.runtime import ModelDescriptor, ModelResponse
+from duraagent.harness.runtime import Continue, ModelDescriptor, ModelResponse
 from duraagent.harness.testing import MockModelProvider
+from tests._support.spec import spec
 
 TOKEN = "test-only-service-token-not-a-credential"
 
@@ -42,6 +43,11 @@ async def _wait_until_idle(client: HttpConnection, session_id: str, timeout: flo
     raise AssertionError(f"Session {session_id} did not become idle within {timeout}s")
 
 
+@spec(
+    given="model turns, tool timing, and compaction",
+    when="restarted",
+    then="usage persists",
+)
 async def test_session_usage_metrics_aggregate_tokens_tool_durations_and_survive_restart(
     make_runtime, make_store, serve, storage_clock
 ):
@@ -51,9 +57,37 @@ async def test_session_usage_metrics_aggregate_tokens_tool_durations_and_survive
         storage_clock.current += timedelta(milliseconds=125)
         return {"echoed": arguments.text}
 
+    class _CompactOnce:
+        id = "usage-compaction"
+        version = "1"
+        phases = ("before",)
+
+        @property
+        def binding(self):
+            return {}
+
+        async def intercept(self, session, call_id, point, *, report=None):
+            if any(isinstance(event, ContextCompactedEvent) for event in session.history):
+                return Continue()
+            if len(session.history) < 6:
+                return Continue()
+            return Continue(
+                events=(
+                    ContextCompactedEvent(
+                        session_id=session.session_id,
+                        call_id=call_id,
+                        origin_id=point.origin_id,
+                        origin_version=point.origin_version,
+                        through_event_id=session.history[0].event_id,
+                        summary="compacted",
+                    ),
+                )
+            )
+
     tool_ext = Extension(
         id="usage-tools",
         version="1",
+        model_call=(_CompactOnce(),),
         tools=(
             BoundTool(
                 definition=ToolDefinition(
@@ -109,13 +143,8 @@ async def test_session_usage_metrics_aggregate_tokens_tool_durations_and_survive
     await client.send(session_id="usage-1", content="Run slow_echo")
     snapshot = await _wait_until_idle(client, "usage-1")
 
-    # Also record a context_compacted external event and verify compaction_count increments
-    await client.submit_external_event(
-        session_id="usage-1",
-        source="builtin.compaction",
-        name="context_compacted",
-        value={"summary": "compacted"},
-    )
+    # Trigger a follow-up turn where the before-interceptor emits ContextCompactedEvent
+    await client.send(session_id="usage-1", content="Follow up after compaction")
     snapshot = await _wait_until_idle(client, "usage-1")
 
     usage = snapshot["usage"]

@@ -1,11 +1,19 @@
+"""Builtin OpenTelemetry configuration parsing and validation."""
+
 from dataclasses import replace
 
 import pytest
 
 from duraagent.harness.extensions.api import ExtensionRegistry
 from duraagent.harness.extensions.builtin.telemetry import register
+from tests._support.spec import spec
 
 
+@spec(
+    given="invalid observation configuration",
+    when="resolved",
+    then="reject before construction",
+)
 @pytest.mark.contract
 @pytest.mark.parametrize(
     "config",
@@ -20,9 +28,7 @@ from duraagent.harness.extensions.builtin.telemetry import register
         {"endpoint": "https://secret@example.com"},
     ],
 )
-@pytest.mark.requirement("TEL-001", "TEL-002")
 def test_typed_telemetry_config_rejects_credentials_and_invalid_values(config):
-    """Given invalid observation configuration, when resolved, then reject before construction."""
     registry = ExtensionRegistry()
     spec = register(registry)
     with pytest.raises(ValueError) as caught:

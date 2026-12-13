@@ -20,6 +20,7 @@ from duraagent.harness.extensions.builtin.retry import (
     parse_retry_after,
 )
 from duraagent.harness.runtime import Continue, ExecutionPoint, Reject, Retry
+from tests._support.spec import spec
 
 
 def _point() -> ExecutionPoint:
@@ -61,6 +62,11 @@ class _FakeHTTPError(RuntimeError):
             self.headers = headers
 
 
+@spec(
+    given="Retry-After numbers, dates, or bad input",
+    when="parsed",
+    then="return seconds or None",
+)
 def test_parse_retry_after_handles_seconds_http_date_and_invalid_values():
     now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
     assert parse_retry_after("5", now=now) == 5.0
@@ -76,6 +82,11 @@ def test_parse_retry_after_handles_seconds_http_date_and_invalid_values():
     assert parse_retry_after("", now=now) is None
 
 
+@spec(
+    given="repeated 503 errors",
+    when="backing off",
+    then="cap delay and reject at max_attempts",
+)
 @pytest.mark.asyncio
 async def test_backoff_policy_applies_exponential_backoff_and_max_attempts():
     now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
@@ -110,6 +121,11 @@ async def test_backoff_policy_applies_exponential_backoff_and_max_attempts():
     assert isinstance(d4, Reject)
 
 
+@spec(
+    given="429 errors with Retry-After",
+    when="backing off",
+    then="honor and cap the delay",
+)
 @pytest.mark.asyncio
 async def test_backoff_policy_respects_retry_after_header_and_cap():
     now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
@@ -135,6 +151,11 @@ async def test_backoff_policy_respects_retry_after_header_and_cap():
     assert d_capped.retry_at == now + timedelta(seconds=30.0)
 
 
+@spec(
+    given="non-retryable 4xx errors",
+    when="backing off",
+    then="reject immediately",
+)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status_code", [400, 401, 403, 404, 422])
 async def test_backoff_policy_marks_non_retryable_client_errors(status_code):
@@ -148,6 +169,11 @@ async def test_backoff_policy_marks_non_retryable_client_errors(status_code):
     assert isinstance(decision, Reject)
 
 
+@spec(
+    given="transport or unknown errors",
+    when="backing off",
+    then="retry transport and continue",
+)
 @pytest.mark.asyncio
 async def test_backoff_policy_handles_transport_errors_and_defers_unknown_errors():
     now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)

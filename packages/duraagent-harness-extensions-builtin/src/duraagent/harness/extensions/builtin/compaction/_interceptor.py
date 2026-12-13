@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict
 
 from duraagent.harness.domain import (
-    ContributedEvent,
+    ContextCompactedEvent,
     ModelCallRequestEvent,
     ModelResultEvent,
     Session,
@@ -16,7 +16,6 @@ from duraagent.harness.runtime import Await, Continue, ExecutionPoint, ModelResp
 
 from ._config import CompactionConfig
 from ._projection import (
-    COMPACTION_EVENT_NAME,
     DERIVATION_KEY,
     INTERCEPTOR_ID,
     INTERCEPTOR_VERSION,
@@ -126,21 +125,16 @@ class ContextCompaction:
         ):
             return Continue()
 
-        compaction_event = ContributedEvent(
+        compaction_event = ContextCompactedEvent(
             session_id=session.session_id,
             call_id=call_id,
             origin_id=point.origin_id,
             origin_version=point.origin_version,
-            hook=point.hook,
-            phase=point.phase,
-            name=COMPACTION_EVENT_NAME,
-            value={
-                "through_event_id": to_compact[-1].event_id,
-                "summary": result.content.strip(),
-                "summary_call_id": summary_request.call_id,
-                "compacted_event_count": len(to_compact),
-                "estimated_tokens_before": estimated_tokens,
-                "context_window_tokens": context_window,
-            },
+            through_event_id=to_compact[-1].event_id,
+            summary=result.content.strip(),
+            summary_call_id=summary_request.call_id,
+            compacted_event_count=len(to_compact),
+            estimated_tokens_before=estimated_tokens,
+            context_window_tokens=context_window,
         )
         return Continue(events=(compaction_event,))

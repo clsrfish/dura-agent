@@ -13,6 +13,7 @@ from duraagent.harness.runtime import ModelResponse, create_runtime
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.bootstrap import create_app
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
+from tests._support.spec import spec
 
 TOKEN = "test-only-cancel-token-1234567890abcdef"
 
@@ -25,7 +26,7 @@ class GatedProvider(MockModelProvider):
         self.calls = 0
         self._followup_text = followup_text
 
-    async def complete(self, model_input, *, session_id: str, call_id: str) -> ModelResponse:
+    async def complete(self, model_context, *, session_id: str, call_id: str) -> ModelResponse:
         self.calls += 1
         if self.calls == 1:
             self.started.set()
@@ -41,8 +42,12 @@ class GatedProvider(MockModelProvider):
         )
 
 
+@spec(
+    given="a cancelled turn persisted in SQLite",
+    when="the Runtime restarts and a new turn runs",
+    then="replay as idle and resume cleanly",
+)
 async def test_sqlite_replay_recovery_after_cancellation_and_subsequent_turn(tmp_path):
-    """TurnCancelledEvent persists in SQLite, replays as idle on restart, and resumes cleanly."""
     db_path = tmp_path
     provider1 = GatedProvider()
     store1 = SqliteStore(location=db_path, now=lambda: datetime.now(UTC))
@@ -102,8 +107,12 @@ async def test_sqlite_replay_recovery_after_cancellation_and_subsequent_turn(tmp
         await runtime2.close()
 
 
+@spec(
+    given="a running turn with WebSocket subscribers",
+    when="POST /v1/sessions/{id}/cancel is called",
+    then="interrupt execution, notify subscribers, and stay idempotent",
+)
 async def test_http_cancel_interrupts_running_turn_and_notifies_websockets(make_runtime):
-    """POST /v1/sessions/{id}/cancel interrupts execution, emits WS updates, and is idempotent."""
     provider = GatedProvider(followup_text="HTTP followup")
     runtime, _ = await make_runtime(provider)
     await runtime.create_session(session_id="http-cancel")

@@ -1,3 +1,5 @@
+"""GitHub Copilot model provider request mapping and response translation."""
+
 import asyncio
 import json
 from copy import deepcopy
@@ -15,14 +17,14 @@ from duraagent.harness.domain import (
     ToolResultEvent,
     UserInputEvent,
 )
-from duraagent.harness.extensions.github_copilot._provider import (
+from duraagent.harness.extensions.github_copilot import (
     GitHubCopilotProvider,
 )
 from tests._support.copilot import (
     MODEL,
     TOOL,
+    model_context,
     model_entry,
-    model_input,
     observed,
     output,
     wire_calls,
@@ -30,6 +32,7 @@ from tests._support.copilot import (
 from tests._support.copilot import authenticated as authenticated
 from tests._support.copilot import completion as completion
 from tests._support.copilot import litellm as litellm
+from tests._support.spec import spec
 
 
 @pytest.fixture
@@ -49,6 +52,11 @@ def catalog_http(authenticated, monkeypatch):
     return requests, responses
 
 
+@spec(
+    given="authenticated catalog HTTP",
+    when="listing models",
+    then="it queries without invoking",
+)
 async def test_catalog_queries_authenticated_endpoint_and_refreshes_without_invocation(
     catalog_http, authenticated, monkeypatch
 ):
@@ -76,6 +84,11 @@ async def test_catalog_queries_authenticated_endpoint_and_refreshes_without_invo
     assert all("copilot-integration-id" in request.headers for request in requests)
 
 
+@spec(
+    given="mixed catalog entries",
+    when="listing per instance",
+    then="chat models stay scoped",
+)
 async def test_catalog_separates_instances_and_keeps_non_picker_chat_models(catalog_http):
     _, responses = catalog_http
     data = [
@@ -92,6 +105,11 @@ async def test_catalog_separates_instances_and_keeps_non_picker_chat_models(cata
     assert work[0].provider_type == personal[0].provider_type == "github-copilot"
 
 
+@spec(
+    given="empty or endpoint-omitted catalog data",
+    when="listing models",
+    then="both succeed",
+)
 async def test_catalog_allows_empty_availability_and_optional_endpoint_metadata(catalog_http):
     _, responses = catalog_http
     entry = model_entry()
@@ -104,6 +122,11 @@ async def test_catalog_allows_empty_availability_and_optional_endpoint_metadata(
     assert [model.name for model in await provider.models()] == [MODEL]
 
 
+@spec(
+    given="rich catalog metadata",
+    when="listing models",
+    then="limits and efforts are parsed",
+)
 async def test_catalog_extracts_display_name_reasoning_efforts_and_token_limits(catalog_http):
     _, responses = catalog_http
     data = [
@@ -149,6 +172,11 @@ async def test_catalog_extracts_display_name_reasoning_efforts_and_token_limits(
     assert gpt4o.max_output_tokens is None
 
 
+@spec(
+    given="malformed or duplicate catalog entries",
+    when="listing models",
+    then="ValueError raises",
+)
 @pytest.mark.parametrize(
     "data",
     [
@@ -173,6 +201,11 @@ async def test_malformed_or_duplicate_catalog_fails_explicitly(catalog_http, dat
     assert len(requests) == 1
 
 
+@spec(
+    given="invalid JSON catalog bodies",
+    when="listing models",
+    then="ValueError is raised",
+)
 @pytest.mark.parametrize("body", ['{"data":[],"data":[]}', '{"data": NaN}', "not json", "{}"])
 async def test_catalog_rejects_invalid_json_without_fallback(catalog_http, body):
     _, responses = catalog_http
@@ -181,6 +214,11 @@ async def test_catalog_rejects_invalid_json_without_fallback(catalog_http, body)
         await GitHubCopilotProvider().models()
 
 
+@spec(
+    given="catalog HTTP error statuses",
+    when="listing models",
+    then="matching errors raise once",
+)
 @pytest.mark.parametrize(
     ("status", "error"),
     [
@@ -200,6 +238,11 @@ async def test_catalog_http_failures_are_not_empty_success_or_retried(catalog_ht
     assert len(requests) == 1
 
 
+@spec(
+    given="catalog transport errors",
+    when="listing models",
+    then="typed errors keep their cause",
+)
 @pytest.mark.parametrize(
     ("failure", "error"),
     [
@@ -216,6 +259,11 @@ async def test_catalog_transport_failures_keep_their_cause(catalog_http, failure
     assert len(requests) == 1
 
 
+@spec(
+    given="an untrusted API endpoint",
+    when="listing models",
+    then="it fails before any request",
+)
 @pytest.mark.parametrize(
     "endpoint",
     [
@@ -240,6 +288,11 @@ async def test_catalog_does_not_send_credentials_to_an_invalid_endpoint(
     assert requests == []
 
 
+@spec(
+    given="a mismatched model identity",
+    when="completing",
+    then="ValueError raises without remap",
+)
 @pytest.mark.parametrize(
     "identity", ["personal/openai/gpt-4.1", "work/anthropic/gpt-4.1", "work/openai/missing"]
 )
@@ -255,13 +308,18 @@ async def test_invocation_never_remaps_instance_vendor_or_model(
     monkeypatch.setattr(authenticated, "acompletion", no_completion)
     with pytest.raises(ValueError):
         await GitHubCopilotProvider(instance_id="work").complete(
-            model_input(settings=ModelSettings(name=identity)),
+            model_context(settings=ModelSettings(name=identity)),
             session_id="session",
             call_id="call",
         )
     assert len(requests) == (0 if identity.startswith("personal/") else 1)
 
 
+@spec(
+    given="a 429 Retry-After on one instance",
+    when="another lists models",
+    then="it throttles",
+)
 async def test_catalog_retry_after_throttles_another_instance(catalog_http):
     requests, responses = catalog_http
     responses.extend(
@@ -275,16 +333,26 @@ async def test_catalog_retry_after_throttles_another_instance(catalog_http):
     assert len(requests) == 2
 
 
+@spec(
+    given="blank or None instance_id",
+    when="constructing provider",
+    then="ValueError is raised",
+)
 @pytest.mark.parametrize("instance_id", ["", " ", None])
 def test_provider_instance_identity_must_be_nonblank(instance_id):
     with pytest.raises(ValueError):
         GitHubCopilotProvider(instance_id=instance_id)
 
 
+@spec(
+    given="a plain completion request",
+    when="completing",
+    then="inputs stay intact and direct",
+)
 async def test_plain_completion_preserves_input_and_has_no_hidden_execution(litellm, completion):
     calls, responses = completion
     responses.append(output(litellm))
-    request = model_input(
+    request = model_context(
         settings=ModelSettings(name=MODEL, reasoning_effort="high"), tools=(TOOL,)
     )
     result = await GitHubCopilotProvider().complete(
@@ -307,11 +375,16 @@ async def test_plain_completion_preserves_input_and_has_no_hidden_execution(lite
     assert litellm.disable_copilot_system_to_assistant is True
 
 
+@spec(
+    given="a standalone prompt without events",
+    when="completing",
+    then="only that prompt sends",
+)
 async def test_child_prompt_is_sent_without_root_conversation(litellm, completion):
     calls, responses = completion
     responses.append(output(litellm))
     await GitHubCopilotProvider().complete(
-        model_input(events=(), prompt="Only this task", system=""),
+        model_context(events=(), prompt="Only this task", system=""),
         session_id="session",
         call_id="current",
     )
@@ -319,10 +392,15 @@ async def test_child_prompt_is_sent_without_root_conversation(litellm, completio
     assert calls[0]["tools"] is None
 
 
+@spec(
+    given="same or different sessions",
+    when="completing",
+    then="idempotency is session-scoped",
+)
 async def test_idempotency_uses_session_scoped_call_identity(litellm, completion):
     calls, responses = completion
     responses.extend(output(litellm) for _ in range(3))
-    original = model_input(events=(), prompt="Work")
+    original = model_context(events=(), prompt="Work")
     for session_id in ("session", "session", "other"):
         await GitHubCopilotProvider().complete(
             deepcopy(original), session_id=session_id, call_id="current"
@@ -331,16 +409,26 @@ async def test_idempotency_uses_session_scoped_call_identity(litellm, completion
     assert keys[0] == keys[1] and keys[0] != keys[2]
 
 
+@spec(
+    given="blank session_id or call_id",
+    when="completing",
+    then="ValueError raises before calls",
+)
 @pytest.mark.parametrize("fault", ["session_id", "call_id"])
 async def test_provider_requires_nonblank_execution_identity(completion, fault):
     calls, _ = completion
     identities = {"session_id": "session", "call_id": "current"}
     identities[fault] = ""
     with pytest.raises(ValueError, match="nonblank"):
-        await GitHubCopilotProvider().complete(model_input(), **identities)
+        await GitHubCopilotProvider().complete(model_context(), **identities)
     assert calls == []
 
 
+@spec(
+    given="repeated tool call IDs and failures",
+    when="completing",
+    then="IDs pair and errors stay",
+)
 async def test_history_pairs_response_scoped_ids_and_preserves_failures(litellm, completion):
     calls, responses = completion
     responses.append(output(litellm))
@@ -379,7 +467,7 @@ async def test_history_pairs_response_scoped_ids_and_preserves_failures(litellm,
         )
     )
     await GitHubCopilotProvider().complete(
-        model_input(events=tuple(events)), session_id="session", call_id="current"
+        model_context(events=tuple(events)), session_id="session", call_id="current"
     )
     messages = calls[0]["messages"]
     first, second = messages[2]["tool_calls"][0]["id"], messages[4]["tool_calls"][0]["id"]
@@ -389,6 +477,11 @@ async def test_history_pairs_response_scoped_ids_and_preserves_failures(litellm,
     assert json.loads(messages[6]["content"]) == {"outcome": "failed", "error": "Previous failure"}
 
 
+@spec(
+    given="an ExternalInputEvent",
+    when="completing",
+    then="it projects as JSON user content",
+)
 async def test_external_input_event_projects_as_deterministic_user_message(litellm, completion):
     from duraagent.harness.domain import ExternalInputEvent
 
@@ -401,7 +494,7 @@ async def test_external_input_event_projects_as_deterministic_user_message(litel
         value={"ok": True, "count": 2},
     )
     await GitHubCopilotProvider().complete(
-        model_input(events=(external,)), session_id="session", call_id="current"
+        model_context(events=(external,)), session_id="session", call_id="current"
     )
     messages = calls[0]["messages"]
     user_messages = [message for message in messages if message["role"] == "user"]
@@ -413,6 +506,11 @@ async def test_external_input_event_projects_as_deterministic_user_message(litel
     }
 
 
+@spec(
+    given="inputs during open tool calls",
+    when="completing",
+    then="they defer after tool results",
+)
 async def test_interleaved_inputs_during_open_tool_calls_are_deferred_after_tool_results(
     litellm, completion
 ):
@@ -456,7 +554,7 @@ async def test_interleaved_inputs_during_open_tool_calls_are_deferred_after_tool
         ToolResultEvent(session_id="session", call_id="tool-2", outcome="succeeded", result=2),
     )
     await GitHubCopilotProvider().complete(
-        model_input(events=events), session_id="session", call_id="current"
+        model_context(events=events), session_id="session", call_id="current"
     )
     messages = calls[0]["messages"]
     roles = [message["role"] for message in messages]
@@ -472,11 +570,16 @@ async def test_interleaved_inputs_during_open_tool_calls_are_deferred_after_tool
     assert messages[6]["content"] == "Also check logs"
 
 
+@spec(
+    given="a tool_calls response",
+    when="completing",
+    then="tool calls return as proposals",
+)
 async def test_tool_calls_are_proposals_not_effects(litellm, completion):
     _, responses = completion
     responses.append(output(litellm, content=None, reason="tool_calls", calls=wire_calls()))
     result = await GitHubCopilotProvider().complete(
-        model_input(tools=(TOOL,)), session_id="session", call_id="current"
+        model_context(tools=(TOOL,)), session_id="session", call_id="current"
     )
     assert result.definitive and result.content == ""
     assert result.tool_calls == (
@@ -484,12 +587,17 @@ async def test_tool_calls_are_proposals_not_effects(litellm, completion):
     )
 
 
+@spec(
+    given="a non-stop finish reason",
+    when="completing",
+    then="the result is non-definitive",
+)
 @pytest.mark.parametrize("reason", ["length", "content_filter", "unknown"])
 async def test_incomplete_response_never_becomes_a_definitive_result(litellm, completion, reason):
     _, responses = completion
     responses.append(output(litellm, content="Partial", reason=reason))
     result = await GitHubCopilotProvider().complete(
-        model_input(), session_id="session", call_id="current"
+        model_context(), session_id="session", call_id="current"
     )
     assert result.content == "Partial" and result.stop_reason == reason
     assert not result.definitive
@@ -497,6 +605,11 @@ async def test_incomplete_response_never_becomes_a_definitive_result(litellm, co
         result.final_result()
 
 
+@spec(
+    given="invalid tool call arguments",
+    when="completing",
+    then="ValueError is raised",
+)
 @pytest.mark.parametrize(
     "arguments",
     [
@@ -513,10 +626,15 @@ async def test_invalid_tool_arguments_are_rejected(litellm, completion, argument
     responses.append(output(litellm, reason="tool_calls", calls=wire_calls(arguments=arguments)))
     with pytest.raises(ValueError):
         await GitHubCopilotProvider().complete(
-            model_input(tools=(TOOL,)), session_id="session", call_id="current"
+            model_context(tools=(TOOL,)), session_id="session", call_id="current"
         )
 
 
+@spec(
+    given="malformed completion payloads",
+    when="completing",
+    then="ValueError is raised",
+)
 @pytest.mark.parametrize(
     "fault",
     [
@@ -552,19 +670,29 @@ async def test_malformed_responses_are_not_success_shaped(litellm, completion, f
     responses.append(result)
     with pytest.raises(ValueError):
         await GitHubCopilotProvider().complete(
-            model_input(tools=(TOOL,)), session_id="session", call_id="current"
+            model_context(tools=(TOOL,)), session_id="session", call_id="current"
         )
 
 
+@spec(
+    given="a model refusal response",
+    when="completing",
+    then="outcome is failed with reason",
+)
 async def test_refusal_is_an_explicit_failure(litellm, completion):
     _, responses = completion
     responses.append(output(litellm, content=None, refusal="Cannot comply"))
     result = await GitHubCopilotProvider().complete(
-        model_input(), session_id="session", call_id="current"
+        model_context(), session_id="session", call_id="current"
     )
     assert result.outcome == "failed" and result.error == "Cannot comply"
 
 
+@spec(
+    given="unsupported model settings",
+    when="completing",
+    then="ValueError raises before calls",
+)
 @pytest.mark.parametrize(
     "settings",
     [
@@ -578,17 +706,27 @@ async def test_unsupported_configuration_fails_before_network(completion, settin
     calls, _ = completion
     with pytest.raises(ValueError):
         await GitHubCopilotProvider().complete(
-            model_input(settings=settings), session_id="session", call_id="current"
+            model_context(settings=settings), session_id="session", call_id="current"
         )
     assert calls == []
 
 
+@spec(
+    given="invalid timeout values",
+    when="constructing provider",
+    then="ValueError is raised",
+)
 @pytest.mark.parametrize("timeout", [0, -1, True, float("inf"), float("nan")])
 def test_invalid_timeout_is_rejected(timeout):
     with pytest.raises(ValueError):
         GitHubCopilotProvider(timeout=timeout)
 
 
+@spec(
+    given="LiteLLM errors",
+    when="completing",
+    then="mapped errors raise once without retry",
+)
 @pytest.mark.parametrize(
     "error_type",
     [
@@ -617,7 +755,7 @@ async def test_litellm_errors_have_explicit_retryability_without_retry(
     )
     with pytest.raises(expected) as raised:
         await GitHubCopilotProvider().complete(
-            model_input(), session_id="session", call_id="current"
+            model_context(), session_id="session", call_id="current"
         )
     if error_type == "AuthenticationError":
         assert raised.value is error
@@ -627,6 +765,11 @@ async def test_litellm_errors_have_explicit_retryability_without_retry(
     assert len(calls) == 1
 
 
+@spec(
+    given="a 429 Retry-After",
+    when="completing again",
+    then="cooldown applies without retry",
+)
 async def test_rate_limit_cooldown_is_shared_without_automatic_retry(litellm, completion):
     calls, responses = completion
     responses.extend(
@@ -643,14 +786,19 @@ async def test_rate_limit_cooldown_is_shared_without_automatic_retry(litellm, co
     start = asyncio.get_running_loop().time()
     with pytest.raises(ConnectionError, match="rate limited"):
         await GitHubCopilotProvider().complete(
-            model_input(), session_id="session", call_id="current"
+            model_context(), session_id="session", call_id="current"
         )
     assert len(calls) == 1
-    await GitHubCopilotProvider().complete(model_input(), session_id="session", call_id="current")
+    await GitHubCopilotProvider().complete(model_context(), session_id="session", call_id="current")
     assert asyncio.get_running_loop().time() - start >= 2.0
     assert len(calls) == 2
 
 
+@spec(
+    given="concurrent provider calls",
+    when="completing",
+    then="execution is serial and paced",
+)
 async def test_instances_share_copilot_rate_limit_and_serial_execution(litellm, monkeypatch):
     running = 0
     maximum = 0
@@ -670,7 +818,9 @@ async def test_instances_share_copilot_rate_limit_and_serial_execution(litellm, 
     monkeypatch.setattr(litellm, "acompletion", complete)
     await asyncio.gather(
         *(
-            GitHubCopilotProvider().complete(model_input(), session_id="session", call_id="current")
+            GitHubCopilotProvider().complete(
+                model_context(), session_id="session", call_id="current"
+            )
             for _ in range(3)
         )
     )
@@ -678,6 +828,11 @@ async def test_instances_share_copilot_rate_limit_and_serial_execution(litellm, 
     assert all(later[0] - earlier[1] >= 1.0 for earlier, later in pairwise(periods))
 
 
+@spec(
+    given="a queued call that times out",
+    when="waiting",
+    then="the active request stays running",
+)
 async def test_waiting_timeout_does_not_cancel_the_active_request(litellm, monkeypatch):
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -688,13 +843,13 @@ async def test_waiting_timeout_does_not_cancel_the_active_request(litellm, monke
 
     monkeypatch.setattr(litellm, "acompletion", complete)
     active = asyncio.create_task(
-        GitHubCopilotProvider().complete(model_input(), session_id="session", call_id="current")
+        GitHubCopilotProvider().complete(model_context(), session_id="session", call_id="current")
     )
     try:
         await asyncio.wait_for(entered.wait(), 2)
         with pytest.raises(TimeoutError):
             await GitHubCopilotProvider(timeout=0.01).complete(
-                model_input(), session_id="session", call_id="current"
+                model_context(), session_id="session", call_id="current"
             )
         assert not active.done()
     finally:
@@ -702,6 +857,11 @@ async def test_waiting_timeout_does_not_cancel_the_active_request(litellm, monke
         await active
 
 
+@spec(
+    given="a hung completion",
+    when="timing out",
+    then="transport cancels and the gate releases",
+)
 async def test_timeout_cancels_transport_and_releases_gate(litellm, monkeypatch):
     cancelled = asyncio.Event()
 
@@ -714,7 +874,7 @@ async def test_timeout_cancels_transport_and_releases_gate(litellm, monkeypatch)
     monkeypatch.setattr(litellm, "acompletion", complete)
     with pytest.raises(TimeoutError):
         await GitHubCopilotProvider(timeout=0.01).complete(
-            model_input(), session_id="session", call_id="current"
+            model_context(), session_id="session", call_id="current"
         )
     assert cancelled.is_set()
 
@@ -724,11 +884,16 @@ async def test_timeout_cancels_transport_and_releases_gate(litellm, monkeypatch)
     monkeypatch.setattr(litellm, "acompletion", recovered)
     assert (
         await GitHubCopilotProvider(timeout=2).complete(
-            model_input(), session_id="session", call_id="current"
+            model_context(), session_id="session", call_id="current"
         )
     ).definitive
 
 
+@spec(
+    given="raw provider payloads",
+    when="completing",
+    then="metadata comes from raw responses",
+)
 @pytest.mark.parametrize(
     "original",
     [
@@ -755,6 +920,7 @@ async def test_timeout_cancels_transport_and_releases_gate(litellm, monkeypatch)
 async def test_metadata_comes_from_original_provider_response_not_sdk_defaults(
     litellm, monkeypatch, original
 ):
+
     async def complete(**kwargs):
         kwargs["logger_fn"](
             {"log_event_type": "post_api_call", "original_response": json.dumps(original)}
@@ -763,7 +929,7 @@ async def test_metadata_comes_from_original_provider_response_not_sdk_defaults(
 
     monkeypatch.setattr(litellm, "acompletion", complete)
     result = await GitHubCopilotProvider().complete(
-        model_input(), session_id="session", call_id="current"
+        model_context(), session_id="session", call_id="current"
     )
     assert result.metadata.response_id == original.get("id")
     assert result.metadata.model == original.get("model")
@@ -775,6 +941,11 @@ async def test_metadata_comes_from_original_provider_response_not_sdk_defaults(
         assert result.metadata.input_tokens == 0 and result.metadata.output_tokens == 9
 
 
+@spec(
+    given="malformed raw response metadata",
+    when="completing",
+    then="ValueError is raised",
+)
 @pytest.mark.parametrize(
     "metadata",
     [
@@ -789,6 +960,7 @@ async def test_metadata_comes_from_original_provider_response_not_sdk_defaults(
 async def test_malformed_provider_metadata_is_rejected_without_coercion(
     litellm, monkeypatch, metadata
 ):
+
     async def complete(**kwargs):
         original = {"choices": [{"finish_reason": "stop"}], **metadata}
         kwargs["logger_fn"]({"log_event_type": "post_api_call", "original_response": original})
@@ -797,25 +969,36 @@ async def test_malformed_provider_metadata_is_rejected_without_coercion(
     monkeypatch.setattr(litellm, "acompletion", complete)
     with pytest.raises(ValueError):
         await GitHubCopilotProvider().complete(
-            model_input(), session_id="session", call_id="current"
+            model_context(), session_id="session", call_id="current"
         )
 
 
+@spec(
+    given="context events from another session",
+    when="completing",
+    then="ValueError raises",
+)
 async def test_context_cannot_mix_session_owners(completion):
     calls, _ = completion
     with pytest.raises(ValueError):
         await GitHubCopilotProvider().complete(
-            model_input(), session_id="another", call_id="current"
+            model_context(), session_id="another", call_id="current"
         )
     assert calls == []
 
 
+@spec(
+    given="no raw provider response logged",
+    when="completing",
+    then="ValueError is raised",
+)
 async def test_litellm_missing_original_response_is_rejected(litellm, monkeypatch):
+
     async def complete(**kwargs):
         return output(litellm)
 
     monkeypatch.setattr(litellm, "acompletion", complete)
     with pytest.raises(ValueError, match="original execution response"):
         await GitHubCopilotProvider().complete(
-            model_input(), session_id="session", call_id="current"
+            model_context(), session_id="session", call_id="current"
         )

@@ -1,3 +1,5 @@
+"""Execution-point ordering, policy composition, and lifecycle boundaries."""
+
 from dataclasses import replace
 from datetime import UTC, datetime
 
@@ -16,6 +18,7 @@ from duraagent.harness.runtime import Await, Continue, ModelResponse, create_run
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from tests._support import local_tools
+from tests._support.spec import spec
 
 
 def response(content="", *, tool=False):
@@ -31,6 +34,11 @@ def response(content="", *, tool=False):
     )
 
 
+@spec(
+    given="two before-interceptors sharing a key",
+    when="restarted",
+    then="results stay isolated",
+)
 @pytest.mark.parametrize("family", ["model", "tool"])
 async def test_interceptor_points_keep_same_keys_and_results_independent_across_restart(
     tmp_path, family
@@ -116,7 +124,13 @@ async def test_interceptor_points_keep_same_keys_and_results_independent_across_
     assert all(not points or points == (point,) for point, points in visits)
 
 
+@spec(
+    given="an interceptor targeting another point",
+    when="run",
+    then="ValueError fails the call",
+)
 async def test_interceptor_cannot_impersonate_another_bound_point(tmp_path):
+
     class _Impersonate:
         id = "check-0"
         version = "1"
@@ -181,7 +195,13 @@ async def test_interceptor_cannot_impersonate_another_bound_point(tmp_path):
     )
 
 
+@spec(
+    given="an after-interceptor mutating report",
+    when="retried",
+    then="original output commits",
+)
 async def test_after_interceptor_corruption_cannot_replace_staged_output(tmp_path):
+
     class CorruptResult:
         id = "corrupt"
         version = "1"
@@ -221,6 +241,11 @@ async def test_after_interceptor_corruption_cannot_replace_staged_output(tmp_pat
     assert len(provider.requests) == 1
 
 
+@spec(
+    given="an observer mutating and raising",
+    when="run",
+    then="committed output stays intact",
+)
 async def test_observer_corruption_and_failure_cannot_replace_committed_output(tmp_path, caplog):
     observed = []
 
@@ -252,6 +277,11 @@ async def test_observer_corruption_and_failure_cannot_replace_committed_output(t
     assert len(provider.requests) == 1
 
 
+@spec(
+    given="explicit add and inquire tools",
+    when="approved",
+    then="tool runs cleanly",
+)
 async def test_approval_works_with_an_explicit_inquiry_capability_selection(tmp_path):
     store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
     provider = MockModelProvider([response(tool=True), response("5")])

@@ -1,3 +1,5 @@
+"""Service repository persistence and Session state projection."""
+
 from contextlib import suppress
 
 import pytest
@@ -5,15 +7,17 @@ import pytest
 from duraagent.harness.domain import Session, SessionCreatedEvent, SessionRepository, UserInputEvent
 from duraagent.harness.runtime import ModelResponse
 from duraagent.harness.testing import MockModelProvider
+from tests._support.spec import spec
 
 pytestmark = pytest.mark.contract
 
 
-@pytest.mark.requirement("ARC-001", "RUN-008", "SES-004", "SES-003")
-@pytest.mark.architecture("Session repository")
-@pytest.mark.diagram("architecture/layers.component:repository")
+@spec(
+    given="a repository",
+    when="reopened",
+    then="creation is unique and history rebuilds its owner",
+)
 async def test_repository_preserves_aggregate_identity_and_detached_replay(make_store):
-    """Given a repository, when reopened, then creation is unique and history rebuilds its owner."""
     store = make_store()
     await store.initialize()
     repository: SessionRepository = store
@@ -41,11 +45,12 @@ async def test_repository_preserves_aggregate_identity_and_detached_replay(make_
     assert session.calls == {}
 
 
-@pytest.mark.requirement("ARC-001", "RUN-001", "SES-004")
-@pytest.mark.architecture("Session repository")
-@pytest.mark.diagram("architecture/layers.component:repository")
+@spec(
+    given="queued input and a lease",
+    when="reading history",
+    then="only committed events show",
+)
 async def test_repository_reads_committed_history_without_admitting_or_executing_work(make_runtime):
-    """Given queued input and a lease, when reading history, then only committed events show."""
     provider = MockModelProvider(
         [ModelResponse(session_id="template", call_id="template", content="done")]
     )

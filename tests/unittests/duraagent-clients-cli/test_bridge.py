@@ -44,6 +44,7 @@ from duraagent.services.protocol import (
     SessionResource,
     SessionSummary,
 )
+from tests._support.spec import spec
 
 
 class FakeConnection:
@@ -184,6 +185,11 @@ def _make_waiting_approval_call(
 
 
 class TestSignatures:
+    @spec(
+        given="an HMAC signature",
+        when="verified with or without prefix",
+        then="only valid pass",
+    )
     def test_hmac_sign_and_verify_with_and_without_prefix(self) -> None:
         secret = "top-secret-key"
         body = b'{"action":"approve","correlation_id":"corr-1"}'
@@ -217,6 +223,11 @@ class TestSignatures:
         )
         assert verify_hmac_signature(secret=secret, payload=body, headers={}) is False
 
+    @spec(
+        given="a Telegram secret header",
+        when="verified",
+        then="only exact matches pass",
+    )
     def test_telegram_secret_token_verification(self) -> None:
         assert (
             verify_telegram_secret_token(
@@ -241,6 +252,11 @@ class TestSignatures:
             is False
         )
 
+    @spec(
+        given="a timestamp and skew limit",
+        when="validated",
+        then="in-window or None passes",
+    )
     def test_timestamp_window_validation(self) -> None:
         now = 1_700_000_000.0
         assert verify_timestamp_window(str(int(now)), max_skew_seconds=300, now=now) is True
@@ -257,6 +273,11 @@ class TestSignatures:
 
 
 class TestTelegramParsingAndFormatting:
+    @spec(
+        given="approve and deny callbacks",
+        when="parsed",
+        then="structured actions return",
+    )
     def test_parse_callback_query_approve_and_deny(self) -> None:
         approve_update = {
             "update_id": 1001,
@@ -290,6 +311,11 @@ class TestTelegramParsingAndFormatting:
         assert deny_action.action == "deny"
         assert deny_action.correlation_id == "corr-abc"
 
+    @spec(
+        given="Telegram commands and plain text",
+        when="parsed",
+        then="actions match each kind",
+    )
     def test_parse_text_commands_and_plain_message(self) -> None:
         cases = [
             ("/approve corr-1", "approve", "corr-1", None, None),
@@ -317,6 +343,11 @@ class TestTelegramParsingAndFormatting:
             assert action.text == content
             assert action.delivery_id == f"upd:{2000 + idx}"
 
+    @spec(
+        given="long text and an alert",
+        when="formatted",
+        then="chunks fit and alert renders",
+    )
     def test_chunk_text_and_format_needs_attention(self) -> None:
         chunks = format_reply_chunks("a" * 10 + "\n" + "b" * 10, max_length=12)
         assert len(chunks) == 2
@@ -347,6 +378,11 @@ class TestTelegramParsingAndFormatting:
 
 
 class TestBridgeConfig:
+    @spec(
+        given="shared bridge TOML with env vars",
+        when="parsed",
+        then="all settings resolve",
+    )
     def test_parse_shared_duraagent_toml_with_env_expansion(self) -> None:
         toml_text = """
 [service]
@@ -399,6 +435,11 @@ polling_enabled = true
         assert cfg.telegram[0].allowed_user_ids == (12345,)
         assert cfg.telegram[0].polling_enabled is True
 
+    @spec(
+        given="bridge TOML with plaintext secrets",
+        when="parsed",
+        then="config error raises",
+    )
     @pytest.mark.parametrize(
         "bad_toml",
         [
@@ -412,6 +453,11 @@ polling_enabled = true
         with pytest.raises(BridgeConfigError, match="Plaintext secret"):
             parse_bridge_toml(bad_toml, base_dir=Path("/tmp"), env={})
 
+    @spec(
+        given="valid and bad bridge TOML",
+        when="validating JSON",
+        then="exit code matches",
+    )
     async def test_cli_bridge_validate_json_output(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -457,6 +503,11 @@ allowed_senders = ["ops-bot"]
 
 
 class TestBridgeStore:
+    @spec(
+        given="saved bridge state across namespaces",
+        when="reloaded",
+        then="isolation holds",
+    )
     def test_json_store_persists_across_restarts_and_isolates_namespaces(
         self, tmp_path: Path
     ) -> None:
@@ -517,6 +568,11 @@ class TestBridgeStore:
 
 
 class TestBridgeSecurityAndRouting:
+    @spec(
+        given="a webhook channel",
+        when="invalid or replayed",
+        then="only valid once mutates",
+    )
     async def test_webhook_rejects_bad_signature_unauthorized_sender_and_replay(self) -> None:
         secret = "webhook-secret-value"
         env = {"WH_SECRET": secret}
@@ -619,6 +675,11 @@ class TestBridgeSecurityAndRouting:
         assert res.status == "replayed_delivery"
         assert len(conn.tool_results) == 1
 
+    @spec(
+        given="a Telegram account",
+        when="unauthorized or cross-namespace",
+        then="it rejects",
+    )
     async def test_telegram_rejects_unauthorized_user_and_cross_namespace_session(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -694,6 +755,11 @@ class TestBridgeSecurityAndRouting:
             for record in caplog.records:
                 assert "SUPER_SECRET_BOT_TOKEN" not in record.getMessage()
 
+    @spec(
+        given="a WebhookAdapter with a secret",
+        when="repr runs",
+        then="the secret is hidden",
+    )
     def test_webhook_adapter_repr_does_not_leak_secret(self) -> None:
         cfg = WebhookChannelConfig(
             channel_id="ops",

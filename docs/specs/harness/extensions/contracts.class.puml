@@ -22,7 +22,7 @@ class Extension <<bundle>> {
   config: dict[str, Json]
   tools: tuple[BoundTool, ...]
   providers: tuple[BoundProvider, ...]
-  model_input: tuple[ModelInputProjector, ...]
+  model_context: tuple[ModelContextProjector, ...]
   model_call: tuple[Interceptor, ...]
   tool_call: tuple[Interceptor, ...]
   run: tuple[Wrapper, ...]
@@ -33,7 +33,7 @@ class Extension <<bundle>> {
 class Composition {
   tools: dict[str, BoundTool]
   providers: dict[str, BoundProvider]
-  model_input_projectors: list[ModelInputProjector]
+  model_context_projectors: list[ModelContextProjector]
   interceptors: dict[str, list[Interceptor]]
   wrappers: dict[str, list[tuple[str, Wrapper]]]
   binding: SessionBinding
@@ -97,7 +97,7 @@ class Interceptor <<protocol>> {
 }
 class Wrapper <<callable type alias>> {
 }
-class ModelInputProjector <<callable type alias>> {
+class ModelContextProjector <<callable type alias>> {
 }
 class RunContext {
   session_id: str
@@ -164,11 +164,11 @@ end note
 ' @contract-end
 
 ' @contract projection EXT-002 MOD-001 MOD-002
-Extension "1" o-- "0..*" ModelInputProjector : model_input
-ModelInputProjector ..> Session : reads detached accepted facts
-ModelInputProjector ..> ModelInput : projects in declaration order
-note right of ModelInputProjector
-  Synchronous pure projection: (session, request, model_input) -> ModelInput.
+Extension "1" o-- "0..*" ModelContextProjector : model_context
+ModelContextProjector ..> Session : reads detached accepted facts
+ModelContextProjector ..> ModelContext : projects in declaration order
+note right of ModelContextProjector
+  Synchronous pure projection: (session, request, model_context) -> ModelContext.
   Supports system prompt composition, history projection and tool disclosure.
   Cannot mutate persisted Session.history or violate post-projection invariants.
   Bound to SessionBinding by default in declaration order.

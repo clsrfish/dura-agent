@@ -17,6 +17,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from tests._support.spec import spec
+
 TOKEN = "test-only-crash-recovery-token-not-a-credential"
 
 
@@ -243,6 +245,11 @@ def _wait_session_condition(
     )
 
 
+@spec(
+    given="SIGKILL during a model call",
+    when="the daemon restarts",
+    then="continuation finishes",
+)
 def test_sigkill_mid_model_call_recovers_after_daemon_restart(tmp_path: Path):
     first_request_arrived = threading.Event()
     release_first_request = threading.Event()
@@ -331,6 +338,11 @@ def test_sigkill_mid_model_call_recovers_after_daemon_restart(tmp_path: Path):
         mock_server.stop()
 
 
+@spec(
+    given="SIGKILL during tool execution",
+    when="the daemon restarts",
+    then="the turn completes",
+)
 def test_sigkill_mid_tool_execution_recovers_after_daemon_restart(tmp_path: Path):
     marker_file = tmp_path / "workspace" / "tool_started.marker"
 
@@ -431,7 +443,13 @@ def test_sigkill_mid_tool_execution_recovers_after_daemon_restart(tmp_path: Path
         mock_server.stop()
 
 
+@spec(
+    given="SIGKILL while awaiting approval",
+    when="restarted and approved",
+    then="the tool runs",
+)
 def test_sigkill_pending_approval_preserves_inquiry_and_executes_after_restart(tmp_path: Path):
+
     def handle_model(index: int, _payload: dict[str, Any]) -> dict[str, Any]:
         if index == 0:
             return _openai_tool_call_response(

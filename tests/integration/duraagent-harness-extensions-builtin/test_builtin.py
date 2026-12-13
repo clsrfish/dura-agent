@@ -9,6 +9,7 @@ from duraagent.harness.domain import ModelToolCall, ToolCallRequestEvent, ToolRe
 from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
 from duraagent.harness.runtime import Continue, ModelResponse
 from duraagent.harness.testing import MockModelProvider
+from tests._support.spec import spec
 
 
 @dataclass(frozen=True)
@@ -19,16 +20,10 @@ class DeleteArguments:
 pytestmark = pytest.mark.contract
 
 
-@pytest.mark.requirement("ARC-005", "EXT-007", "DEP-003", "DEP-005", "EXT-008", "CAL-005")
-@pytest.mark.architecture("Builtin extension")
-@pytest.mark.builtin("Inquiry tool", "Tool approval")
-@pytest.mark.diagram(
-    "architecture/packages.component:builtin",
-    "extensions/builtin/tool-approval.sequence:approval",
-    "extensions/builtin/tool-approval.sequence:derive",
-    "extensions/builtin/tool-approval.sequence:inquiry",
-    "extensions/builtin/tool-approval.sequence:resume",
-    "harness/domain/call.state:rejection",
+@spec(
+    given="guarded work",
+    when="inquiry finishes",
+    then="only the approval rule can permit effects",
 )
 @pytest.mark.parametrize(
     "reply",
@@ -47,7 +42,6 @@ pytestmark = pytest.mark.contract
 async def test_approval_derives_one_inquiry_and_interprets_its_result_after_restart(
     make_runtime, reply
 ):
-    """Given guarded work, when inquiry finishes, then only the approval rule can permit effects."""
     from duraagent.harness.extensions.builtin import builtin
 
     effects = []
@@ -185,16 +179,17 @@ async def test_approval_derives_one_inquiry_and_interprets_its_result_after_rest
     )
 
 
-@pytest.mark.requirement("DEP-005", "EXT-007", "MOD-001", "RUN-007")
-@pytest.mark.builtin("Inquiry tool")
-@pytest.mark.diagram("extensions/builtin/tool-approval.sequence:inquiry")
+@spec(
+    given="inquiry work",
+    when="receipt identity is wrong",
+    then="reject without completion",
+)
 @pytest.mark.parametrize(
     "fault", ["session", "call", "start-event", "schema", "missing-answer", "extra-field"]
 )
 async def test_model_proposed_inquiry_uses_receipts_and_returns_to_conversation(
     make_runtime, fault
 ):
-    """Given inquiry work, when receipt identity is wrong, then reject without completion."""
     from duraagent.harness.extensions.builtin import builtin
 
     provider = MockModelProvider(
@@ -260,9 +255,12 @@ async def test_model_proposed_inquiry_uses_receipts_and_returns_to_conversation(
     assert len(provider.requests) == 2
 
 
-@pytest.mark.requirement("EXT-003", "EXT-007")
+@spec(
+    given="bound approval rules",
+    when="configuration changes",
+    then="restoration rejects it",
+)
 async def test_builtin_approval_selection_cannot_change_when_restoring_session(make_runtime):
-    """Given bound approval rules, when configuration changes, then restoration rejects it."""
     from duraagent.harness.extensions.builtin import builtin
     from duraagent.harness.runtime import SessionBindingError
 

@@ -24,6 +24,7 @@ from duraagent.harness.runtime import (
     PendingInputNotFoundError,
 )
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
+from tests._support.spec import spec
 
 
 @dataclass(frozen=True)
@@ -32,7 +33,7 @@ class GateArgs:
 
 
 class GatedSteeringProvider(MockModelProvider):
-    """Provider that gates call 1 until released and records every ModelInput event sequence."""
+    """Provider that gates call 1 until released and records every ModelContext event sequence."""
 
     def __init__(self, responses: list[ModelResponse] | None = None) -> None:
         super().__init__([])
@@ -42,9 +43,9 @@ class GatedSteeringProvider(MockModelProvider):
         self._responses = list(responses or [])
         self.calls = 0
 
-    async def complete(self, model_input, *, session_id: str, call_id: str) -> ModelResponse:
+    async def complete(self, model_context, *, session_id: str, call_id: str) -> ModelResponse:
         self.calls += 1
-        self.recorded_inputs.append(model_input.events)
+        self.recorded_inputs.append(model_context.events)
         if self.calls == 1:
             self.first_started.set()
             await self.release_first.wait()
@@ -63,9 +64,15 @@ class GatedSteeringProvider(MockModelProvider):
         )
 
 
+@spec(
+    given="an in-flight model call",
+    when="follow-up messages are sent",
+    then=(
+        "queue them in FIFO order and consume them atomically at the next model step without extra "
+        "calls"
+    ),
+)
 async def test_mid_model_followups_queue_consume_atomically_and_preserve_fifo_order(make_runtime):
-    """Messages sent during an in-flight model call queue as 'queued', preserve FIFO order,
-    and are consumed atomically when the next model step begins without spurious extra calls."""
     provider = GatedSteeringProvider()
     runtime, _ = await make_runtime(provider)
     await runtime.start()
@@ -119,9 +126,15 @@ async def test_mid_model_followups_queue_consume_atomically_and_preserve_fifo_or
         await runtime.close()
 
 
+@spec(
+    given="an in-flight tool call",
+    when="a steering follow-up is sent",
+    then=(
+        "keep it queued until the tool finishes and deliver it after ToolResultEvent in the next "
+        "model step"
+    ),
+)
 async def test_mid_tool_steering_delivers_after_tool_result_in_next_model_step(make_runtime):
-    """A follow-up sent during an in-flight tool call remains queued until the tool finishes,
-    then is delivered after ToolResultEvent in the next model step."""
     tool_started = asyncio.Event()
     release_tool = asyncio.Event()
 
@@ -196,9 +209,12 @@ async def test_mid_tool_steering_delivers_after_tool_result_in_next_model_step(m
         await runtime.close()
 
 
+@spec(
+    given="max_operations_per_run exhausted while a follow-up is queued",
+    when="TurnLimitReachedEvent is emitted",
+    then="preserve the queued follow-up for the next turn",
+)
 async def test_turn_limit_preserves_queued_followup_for_next_turn(make_runtime):
-    """Per RUN-006, if max_operations_per_run is exhausted while a follow-up is queued,
-    TurnLimitReachedEvent does not consume the follow-up; it remains eligible for a new turn."""
     provider = GatedSteeringProvider()
     runtime, _ = await make_runtime(provider)
     await runtime.start()
@@ -237,9 +253,15 @@ async def test_turn_limit_preserves_queued_followup_for_next_turn(make_runtime):
         await runtime.close()
 
 
+@spec(
+    given="unconsumed steering inputs in the Inbox",
+    when="amended or deleted before vs after consumption",
+    then=(
+        "allow pre-consumption edits and reject post-consumption mutations with "
+        "InputAlreadyConsumedError"
+    ),
+)
 async def test_pending_inbox_inputs_can_be_updated_and_deleted_before_consumption(make_runtime):
-    """Unconsumed steering inputs can be amended or deleted before the loop consumes them;
-    once consumed, edits and deletions are rejected with InputAlreadyConsumedError."""
     provider = GatedSteeringProvider()
     runtime, _ = await make_runtime(provider)
     await runtime.start()
@@ -290,9 +312,12 @@ async def test_pending_inbox_inputs_can_be_updated_and_deleted_before_consumptio
         await runtime.close()
 
 
+@spec(
+    given="a single queued follow-up during turn 1",
+    when="it is deleted before turn 1 ends",
+    then="return the Session to idle without triggering an extra model call",
+)
 async def test_deleting_only_queued_followup_avoids_extra_model_call(make_runtime):
-    """Deleting the sole queued follow-up before turn 1 ends returns the session to idle
-    without triggering a second model call."""
     provider = GatedSteeringProvider()
     runtime, _ = await make_runtime(provider)
     await runtime.start()

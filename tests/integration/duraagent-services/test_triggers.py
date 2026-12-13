@@ -20,13 +20,17 @@ from duraagent.harness.runtime import ModelResponse, create_runtime
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.bootstrap import create_app
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
+from tests._support.spec import spec
 
 TOKEN = "test-only-triggers-token-1234567890abcdef"
 
 
+@spec(
+    given="builtin.triggers auto-discovered by the Service",
+    when="CRUD, webhook, and CLI trigger commands run across namespaces",
+    then="execute triggers and isolate namespaces",
+)
 async def test_service_and_cli_trigger_crud_webhook_and_namespace_isolation(tmp_path, capsys):
-    """Service auto-discovers builtin.triggers, exposes CRUD + webhook endpoints,
-    supports CLI trigger commands, and isolates namespaces."""
     provider = MockModelProvider(
         [ModelResponse(session_id="mock", call_id="mock", content="Webhook processed")]
     )

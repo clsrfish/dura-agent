@@ -1,3 +1,5 @@
+"""Transport-independent Service protocol input, output, and error contracts."""
+
 from duraagent.services.protocol import (
     CreateSessionInput,
     RequestError,
@@ -8,8 +10,14 @@ from duraagent.services.protocol import (
     SubmitExternalEventInput,
     UpdateSessionMetadataInput,
 )
+from tests._support.spec import spec
 
 
+@spec(
+    given="a RequestError",
+    when="its dict view is mutated",
+    then="the error stays unchanged",
+)
 def test_error_data_is_detached_and_has_a_stable_code():
     error = RequestError(code="invalid_request", message="Invalid value")
     view = error.as_dict()
@@ -18,6 +26,11 @@ def test_error_data_is_detached_and_has_a_stable_code():
     assert str(error) == "[invalid_request] Invalid value"
 
 
+@spec(
+    given="session input and summary mappings",
+    when="created",
+    then="all contract fields match",
+)
 def test_session_summary_and_metadata_contracts_are_plain_mappings():
     state: SessionExecutionState = "waiting"
     create_input: CreateSessionInput = {
@@ -60,6 +73,11 @@ def test_session_summary_and_metadata_contracts_are_plain_mappings():
     assert summary["needs_attention"] is True
 
 
+@spec(
+    given="a RuntimeObservationItem mapping",
+    when="created",
+    then="kind and summary fields match",
+)
 def test_runtime_observation_contract_is_a_plain_mapping():
     kind: RuntimeObservationKind = "session_state_changed"
     summary: SessionSummary = {

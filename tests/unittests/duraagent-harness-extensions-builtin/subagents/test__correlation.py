@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from duraagent.harness.domain import (
@@ -28,9 +30,18 @@ from duraagent.harness.extensions.builtin.subagents import (
     is_outcome_delivered,
     session_depth,
 )
-from duraagent.harness.runtime._contracts import Activation
+from tests._support.spec import spec
 
 
+def _activation(state: str):
+    return SimpleNamespace(state=state)
+
+
+@spec(
+    given="parent and call IDs",
+    when="deriving IDs",
+    then="results are stable and distinct",
+)
 def test_deterministic_identities_are_stable_and_distinct():
     child_a = derive_child_session_id("parent-1", "call-1")
     child_a_again = derive_child_session_id("parent-1", "call-1")
@@ -53,6 +64,11 @@ def test_deterministic_identities_are_stable_and_distinct():
     )
 
 
+@spec(
+    given="subagent link metadata",
+    when="roundtripped",
+    then="preserve link and compute depth",
+)
 def test_subagent_link_roundtrip_and_depth():
     link = SubagentLink(
         parent_session_id="parent-1",
@@ -67,6 +83,11 @@ def test_subagent_link_roundtrip_and_depth():
     assert SubagentLink.from_session_metadata({SUBAGENT_METADATA_KEY: {"bad": True}}) is None
 
 
+@spec(
+    given="child lifecycle states",
+    when="classified",
+    then="return matching state and details",
+)
 def test_classify_child_status_covers_lifecycle_states():
     link = SubagentLink(parent_session_id="parent-1", spawn_call_id="call-1", depth=1, name="w")
     created = SessionCreatedEvent(
@@ -76,18 +97,17 @@ def test_classify_child_status_covers_lifecycle_states():
     idle_session = Session.replay([created])
 
     assert (
-        classify_child_status(idle_session, (), Activation(state="absent"), link=link).status
-        == "idle"
+        classify_child_status(idle_session, (), _activation("absent"), link=link).status == "idle"
     )
     assert (
-        classify_child_status(idle_session, (), Activation(state="active"), link=link).status
+        classify_child_status(idle_session, (), _activation("active"), link=link).status
         == "running"
     )
     assert (
         classify_child_status(
             idle_session,
             (UserInputEvent(session_id="child-1", content="go"),),
-            Activation(state="idle"),
+            _activation("idle"),
             link=link,
         ).status
         == "running"
@@ -104,7 +124,7 @@ def test_classify_child_status_covers_lifecycle_states():
             ModelResultEvent(session_id="child-1", call_id="m1", content="done"),
         ]
     )
-    done_status = classify_child_status(completed, (), Activation(state="idle"), link=link)
+    done_status = classify_child_status(completed, (), _activation("idle"), link=link)
     assert done_status.status == "completed"
     assert done_status.output == "done"
     assert done_status.error is None
@@ -118,11 +138,16 @@ def test_classify_child_status_covers_lifecycle_states():
             CallAttemptFailedEvent(session_id="child-1", call_id="m1", reason="provider crashed"),
         ]
     )
-    failed_status = classify_child_status(failed_attempt, (), Activation(state="idle"), link=link)
+    failed_status = classify_child_status(failed_attempt, (), _activation("idle"), link=link)
     assert failed_status.status == "failed"
     assert failed_status.error == "provider crashed"
 
 
+@spec(
+    given="subagent statuses",
+    when="building outcomes",
+    then="emit events and check delivery",
+)
 def test_build_outcome_event_and_delivery_check():
     status = SubagentStatus(
         child_session_id="child-1",

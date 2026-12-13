@@ -23,6 +23,7 @@ from duraagent.services.application.extensions import (
     ExtensionCatalog,
 )
 from duraagent.services.bootstrap import create_app
+from tests._support.spec import spec
 
 TOKEN = "extensions-api-test-token-0123456789abcdef"
 
@@ -50,6 +51,11 @@ def _register_policy(registry: ExtensionRegistry) -> ExtensionSpec:
     return ExtensionSpec(id="policy", version="1")
 
 
+@spec(
+    given="active and missing extensions",
+    when="calling /v1/extensions",
+    then="CRUD works",
+)
 async def test_extensions_http_api_lists_validates_persists_and_prunes_missing(
     make_store, tmp_path
 ):

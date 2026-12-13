@@ -1,3 +1,5 @@
+"""CLI command parsing, help text, and plain-text/JSON output contracts."""
+
 import argparse
 import asyncio
 import io
@@ -22,6 +24,7 @@ from duraagent.services.protocol import (
     SessionSummary,
 )
 from tests._support.cli_resources import snapshot as snapshot
+from tests._support.spec import spec
 
 
 def _summary(
@@ -47,6 +50,11 @@ def _summary(
     }
 
 
+@spec(
+    given="a CLI command",
+    when="executed",
+    then="only the matching protocol method is called",
+)
 @pytest.mark.parametrize(
     ("arguments", "method", "parameters"),
     [
@@ -180,6 +188,11 @@ async def test_cli_uses_only_protocol_operations(arguments, method, parameters, 
     assert len(connection.mock_calls) == 1
 
 
+@spec(
+    given="session create without --session-id",
+    when="run",
+    then="a UUID4 session ID is used",
+)
 async def test_session_create_generates_uuid4_when_id_omitted(snapshot, capsys):
     connection = Mock(spec_set=Connection)
     connection.create.return_value = snapshot
@@ -191,12 +204,22 @@ async def test_session_create_generates_uuid4_when_id_omitted(snapshot, capsys):
     assert json.loads(capsys.readouterr().out) == snapshot
 
 
+@spec(
+    given="a positional session ID on session create",
+    when="parsed",
+    then="it exits with 2",
+)
 def test_session_create_rejects_positional_session_id():
     with pytest.raises(SystemExit) as caught:
         cli.parser().parse_args(["session", "create", "pos-id", "--model", "m/v/x"])
     assert caught.value.code == 2
 
 
+@spec(
+    given="session send without --event-id",
+    when="run",
+    then="a UUID4 input_id is generated",
+)
 async def test_session_send_generates_uuid4_event_id_when_omitted(capsys):
     connection = Mock(spec_set=Connection)
     connection.send.return_value = {"session_id": "s1", "event_id": "generated", "created": True}
@@ -206,6 +229,11 @@ async def test_session_send_generates_uuid4_event_id_when_omitted(capsys):
     assert uuid.UUID(called_event_id).version == 4
 
 
+@spec(
+    given="session update without metadata flags",
+    when="run",
+    then="invalid_request is raised",
+)
 async def test_session_update_requires_at_least_one_metadata_field():
     connection = Mock(spec_set=Connection)
     args = cli.parser().parse_args(["session", "update", "s1"])
@@ -215,12 +243,22 @@ async def test_session_update_requires_at_least_one_metadata_field():
     assert connection.mock_calls == []
 
 
+@spec(
+    given="--mode on session update",
+    when="parsed",
+    then="argparse exits with code 2",
+)
 def test_session_update_rejects_mode_flag():
     with pytest.raises(SystemExit) as caught:
         cli.parser().parse_args(["session", "update", "s1", "--mode", "background"])
     assert caught.value.code == 2
 
 
+@spec(
+    given="--mode or --system-prompt on session create",
+    when="parsed",
+    then="it exits with 2",
+)
 @pytest.mark.parametrize(
     "extra",
     [
@@ -234,6 +272,11 @@ def test_session_create_rejects_mode_and_system_prompt_flags(extra):
     assert caught.value.code == 2
 
 
+@spec(
+    given="models from the connection",
+    when="listing models",
+    then="plain text or JSON prints",
+)
 async def test_model_list_outputs_plain_text_by_default_and_json_when_requested(capsys):
     models = [
         {
@@ -263,6 +306,11 @@ async def test_model_list_outputs_plain_text_by_default_and_json_when_requested(
     assert json.loads(capsys.readouterr().out) == models
 
 
+@spec(
+    given="nested sessions",
+    when="listing with tree or filter flags",
+    then="output matches",
+)
 async def test_session_list_filters_and_renders_plain_text_and_tree(capsys):
     root = _summary(
         "root-1",
@@ -351,6 +399,11 @@ async def test_session_list_filters_and_renders_plain_text_and_tree(capsys):
     assert [item["session_id"] for item in attn] == ["child-1"]
 
 
+@spec(
+    given="runtime observations",
+    when="running runtime watch",
+    then="plain text or NDJSON prints",
+)
 async def test_runtime_watch_renders_plain_text_and_ndjson(capsys):
     observations: list[RuntimeObservationItem] = [
         {
@@ -412,6 +465,11 @@ async def test_runtime_watch_renders_plain_text_and_ndjson(capsys):
     assert ndjson == observations
 
 
+@spec(
+    given="a pending inquiry",
+    when="chatting inline",
+    then="replies resolve it then send input",
+)
 async def test_session_chat_handles_inline_inquiry_and_messages(snapshot):
     waiting_snapshot = deepcopy(snapshot)
     waiting_snapshot["calls"] = [
@@ -506,6 +564,11 @@ async def test_session_chat_handles_inline_inquiry_and_messages(snapshot):
     assert uuid.UUID(connection.send.await_args.kwargs["input_id"]).version == 4
 
 
+@spec(
+    given="inflight and live inquiries",
+    when="chatting",
+    then="events subscribe first and resolve",
+)
 async def test_session_chat_handles_live_and_inflight_inquiries(snapshot):
     call_order: list[str] = []
     inflight_snapshot = deepcopy(snapshot)
@@ -622,6 +685,11 @@ async def test_session_chat_handles_live_and_inflight_inquiries(snapshot):
     }
 
 
+@spec(
+    given="session resume",
+    when="executed",
+    then="the receipt prints without extra calls",
+)
 @pytest.mark.parametrize("created", [False, True])
 async def test_client_reports_admission_without_querying_or_waiting(created, capsys):
     connection = Mock(spec_set=Connection)
@@ -635,6 +703,11 @@ async def test_client_reports_admission_without_querying_or_waiting(created, cap
     assert len(connection.mock_calls) == 1
 
 
+@spec(
+    given="two protocol connections",
+    when="switching endpoints",
+    then="each call uses its target",
+)
 async def test_client_can_change_protocol_endpoints_without_a_core(snapshot, capsys):
     first, second = Mock(spec_set=Connection), Mock(spec_set=Connection)
     first.status.return_value = deepcopy(snapshot)
@@ -647,6 +720,11 @@ async def test_client_can_change_protocol_endpoints_without_a_core(snapshot, cap
     assert first.status.await_count == 2 and second.status.await_count == 1
 
 
+@spec(
+    given="a connection raising LookupError",
+    when="executed",
+    then="it raises with no stdout",
+)
 async def test_protocol_errors_are_not_replaced_by_success_output(capsys):
     connection = Mock(spec_set=Connection)
     connection.resume.side_effect = LookupError("Unknown Session")
@@ -655,6 +733,11 @@ async def test_protocol_errors_are_not_replaced_by_success_output(capsys):
     assert capsys.readouterr().out == ""
 
 
+@spec(
+    given="a request failure in cli.run",
+    when="run",
+    then="it logs the error and returns 1",
+)
 @pytest.mark.parametrize(
     "failure",
     [
@@ -681,6 +764,11 @@ async def test_cli_request_failures_are_logged_without_success_output(
     connection.models.assert_awaited_once_with()
 
 
+@spec(
+    given="cli.run raises KeyboardInterrupt",
+    when="cli.main runs",
+    then="it returns 130",
+)
 def test_cli_interrupt_preserves_exit_code(monkeypatch, capsys):
     run = AsyncMock(side_effect=KeyboardInterrupt)
     monkeypatch.setattr(cli, "run", run)
@@ -689,6 +777,11 @@ def test_cli_interrupt_preserves_exit_code(monkeypatch, capsys):
     assert capsys.readouterr() == ("", "")
 
 
+@spec(
+    given="an unsupported command namespace",
+    when="executed",
+    then="RequestError is raised",
+)
 @pytest.mark.parametrize("resource,action", [("login", None), ("session", "unsupported")])
 async def test_non_protocol_commands_cannot_trigger_execution(resource, action, capsys):
     connection = Mock(spec_set=Connection)
@@ -698,6 +791,11 @@ async def test_non_protocol_commands_cannot_trigger_execution(resource, action, 
     assert capsys.readouterr().out == ""
 
 
+@spec(
+    given="extension list and update commands",
+    when="run",
+    then="output formats and empty fails",
+)
 async def test_extension_list_and_update_commands(capsys):
     connection = Mock(spec_set=Connection)
     connection.list_extensions.return_value = [
@@ -770,6 +868,11 @@ async def test_extension_list_and_update_commands(capsys):
         )
 
 
+@spec(
+    given="binding and inbox-update commands",
+    when="run",
+    then="params forward and print cleanly",
+)
 async def test_session_binding_and_inbox_commands(snapshot, capsys):
     connection = Mock(spec_set=Connection)
     updated = deepcopy(snapshot)

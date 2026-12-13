@@ -6,8 +6,14 @@ import pytest
 
 from duraagent.harness.extensions.api import ExtensionRegistry, ExtensionSpec
 from duraagent.harness.extensions.builtin.retry import RetryConfig, register, retry
+from tests._support.spec import spec
 
 
+@spec(
+    given="retry factory and registry",
+    when="resolving custom config",
+    then="wire interceptors",
+)
 def test_retry_extension_factory_and_registry():
     ext = retry()
     assert ext.id == "builtin.retry"
@@ -36,6 +42,11 @@ def test_retry_extension_factory_and_registry():
     assert len(resolved.tool_call) == 1
 
 
+@spec(
+    given="invalid retry config values",
+    when="building RetryConfig",
+    then="raise ValueError",
+)
 @pytest.mark.parametrize(
     "kwargs",
     [

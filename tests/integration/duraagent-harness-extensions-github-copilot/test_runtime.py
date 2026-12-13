@@ -1,3 +1,5 @@
+"""GitHub Copilot provider integration within the Harness Runtime."""
+
 import json
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -26,6 +28,7 @@ from tests._support.copilot import MODEL, TOOL, output, wire_calls
 from tests._support.copilot import authenticated as authenticated
 from tests._support.copilot import completion as completion
 from tests._support.copilot import litellm as litellm
+from tests._support.spec import spec
 
 
 @dataclass(frozen=True)
@@ -33,6 +36,11 @@ class Arguments:
     value: int
 
 
+@spec(
+    given="definitive or truncated tool responses",
+    when="restored",
+    then="runtime owns recovery",
+)
 @pytest.mark.parametrize("incomplete", [False, True])
 async def test_runtime_keeps_tool_execution_and_recovery_ownership(
     litellm, completion, tmp_path, incomplete
@@ -98,6 +106,11 @@ async def test_runtime_keeps_tool_execution_and_recovery_ownership(
         }
 
 
+@spec(
+    given="stop or non-definitive LiteLLM responses",
+    when="rebuilt",
+    then="evidence survives",
+)
 @pytest.mark.parametrize("reason", ["stop", "length", "content_filter"])
 async def test_real_litellm_response_evidence_survives_runtime_rejection_and_reconstruction(
     litellm, monkeypatch, tmp_path, reason
@@ -196,6 +209,11 @@ async def test_real_litellm_response_evidence_survives_runtime_rejection_and_rec
     assert len(requests) == len(outcomes) == 1
 
 
+@spec(
+    given="two store dirs with same provider_id",
+    when="listing models",
+    then="names match",
+)
 async def test_host_provider_identity_does_not_depend_on_store_directory(litellm, tmp_path):
     from duraagent.services.bootstrap import create_service_runtime
 

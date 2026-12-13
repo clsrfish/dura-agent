@@ -27,18 +27,20 @@ from duraagent.harness.testing import MockModelProvider
 from duraagent.services.application.runtime import RuntimeEndpoint
 from tests._support.otlp import attributes, logs, spans
 from tests._support.otlp import collector as collector
+from tests._support.spec import spec
 
 pytestmark = pytest.mark.contract
 
 
+@spec(
+    given="telemetry",
+    when="creating and replaying",
+    then="export one payload-free fact",
+)
 @pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.requirement("RUN-008", "EXT-006", "TEL-001", "TEL-002")
-@pytest.mark.builtin("GenAI telemetry")
-@pytest.mark.diagram("harness/runtime/session-access.sequence:creation")
 async def test_creation_log_exports_only_identity_once_and_never_configuration_payloads(
     make_runtime, collector, enabled
 ):
-    """Given telemetry, when creating and replaying, then export one payload-free fact."""
     requests, _ = collector
     runtime, store = await make_runtime(
         MockModelProvider([]),
@@ -74,17 +76,15 @@ async def test_creation_log_exports_only_identity_once_and_never_configuration_p
         assert all(b"metadata-not-for-export" not in data for _, _, data, _ in requests)
 
 
-@pytest.mark.parametrize("mode", ["NO_CONTENT", "SPAN_ONLY", "EVENT_ONLY", "SPAN_AND_EVENT"])
-@pytest.mark.requirement("TEL-001", "TEL-002")
-@pytest.mark.builtin("GenAI telemetry", "Content capture")
-@pytest.mark.diagram(
-    "extensions/builtin/telemetry.sequence:invocation",
-    "extensions/builtin/telemetry.sequence:export",
+@spec(
+    given="local OTLP",
+    when="a model runs",
+    then="export correlated protobuf without credentials",
 )
+@pytest.mark.parametrize("mode", ["NO_CONTENT", "SPAN_ONLY", "EVENT_ONLY", "SPAN_AND_EVENT"])
 async def test_real_sdk_otlp_payloads_are_decodable_correlated_and_content_gated(
     make_runtime, collector, mode
 ):
-    """Given local OTLP, when a model runs, then export correlated protobuf without credentials."""
     requests, _ = collector
     provider = MockModelProvider(
         [
@@ -154,12 +154,15 @@ async def test_real_sdk_otlp_payloads_are_decodable_correlated_and_content_gated
     assert len(requests) == before
 
 
+@spec(
+    given="collector failure",
+    when="exporting",
+    then="bound latency and retain the result",
+)
 @pytest.mark.parametrize("fault", ["http", "partial", "timeout"])
-@pytest.mark.requirement("TEL-001")
 async def test_collector_faults_are_bounded_diagnostic_and_do_not_change_committed_work(
     make_runtime, collector, fault, caplog
 ):
-    """Given collector failure, when exporting, then bound latency and retain the result."""
     requests, behavior = collector
     behavior.update(
         {
@@ -185,11 +188,14 @@ async def test_collector_faults_are_bounded_diagnostic_and_do_not_change_committ
     assert "collector-private-error" not in caplog.text
 
 
-@pytest.mark.requirement("TEL-001")
+@spec(
+    given="external inquiry",
+    when="stopped and resumed",
+    then="trace only the actual local effect",
+)
 async def test_external_approval_wait_and_restart_do_not_create_tool_effect_spans(
     make_runtime, collector
 ):
-    """Given external inquiry, when stopped and resumed, then trace only the actual local effect."""
     requests, _ = collector
     effects = []
 
@@ -265,7 +271,11 @@ async def test_external_approval_wait_and_restart_do_not_create_tool_effect_span
         await incompatible.restore(session_id="s")
 
 
-@pytest.mark.requirement("TEL-001", "MOD-004")
+@spec(
+    given="a durable report",
+    when="commitment fails",
+    then="recover without another effect",
+)
 @pytest.mark.parametrize("kind", ["model", "tool"])
 async def test_staged_results_recover_without_repeating_invocation_telemetry(
     make_runtime,
@@ -274,7 +284,6 @@ async def test_staged_results_recover_without_repeating_invocation_telemetry(
     collector,
     kind,
 ):
-    """Given a durable report, when commitment fails, then recover without another effect."""
     requests, _ = collector
     effects = []
 
@@ -344,12 +353,15 @@ async def test_staged_results_recover_without_repeating_invocation_telemetry(
     assert len(identities) == len(set(identities))
 
 
-@pytest.mark.requirement("TEL-001")
+@spec(
+    given="blocked export",
+    when="cancelled",
+    then="stop HTTP and retain the committed result",
+)
 async def test_cancellation_during_http_export_propagates_without_reexecuting_committed_work(
     make_runtime,
     collector,
 ):
-    """Given blocked export, when cancelled, then stop HTTP and retain the committed result."""
     requests, behavior = collector
     provider = MockModelProvider([ModelResponse(session_id="t", call_id="t", content="done")])
     runtime, _ = await make_runtime(

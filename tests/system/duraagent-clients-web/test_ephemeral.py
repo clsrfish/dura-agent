@@ -11,6 +11,7 @@ from playwright.async_api import expect
 
 from tests._support.browser import TOKEN, connect, cors_middleware, running_web, select_session
 from tests._support.browser import browser_page as browser_page
+from tests._support.spec import spec
 
 
 def _session_resource(session_id: str, version: int) -> dict[str, Any]:
@@ -48,6 +49,11 @@ def _history_event(index: int, event_type: str, fields: dict[str, Any]) -> dict[
     }
 
 
+@spec(
+    given="a live stream",
+    when="deltas commit and disconnect",
+    then="UI clears and catches up",
+)
 async def test_web_renders_ephemeral_deltas_clears_on_commit_and_recovers_on_reconnect(
     browser_page,
 ):

@@ -16,6 +16,7 @@ from tests._support.browser import (
     connect,
     running_web,
 )
+from tests._support.spec import spec
 
 pytestmark = pytest.mark.contract
 
@@ -29,11 +30,17 @@ TOKEN_A = "alpha-secret-token-0123456789abcdef01"
 TOKEN_B = "beta-secret-token-fedcba9876543210987"
 
 
-@pytest.mark.requirement("WEB-001", "WEB-002", "WEB-006")
+@spec(
+    given="two distinct Service runtimes",
+    when=(
+        "connecting to both simultaneously, switching views, checking attention, and disconnecting "
+        "one"
+    ),
+    then="sessions, attention queues, and connection state remain isolated per runtime",
+)
 async def test_multi_runtime_connections_switch_attention_and_disconnect(
     make_runtime, make_store, browser_page
 ):
-    """Connect to multiple Runtimes simultaneously with isolated sessions and attention."""
     provider_a = MockModelProvider(
         [
             ModelResponse(

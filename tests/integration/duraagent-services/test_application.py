@@ -1,3 +1,5 @@
+"""Service application use cases for Session creation, messaging, and history."""
+
 import asyncio
 import json
 import sqlite3
@@ -21,6 +23,7 @@ from duraagent.services.application.runtime import RuntimeEndpoint
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from duraagent.services.protocol import CreateSessionInput, RequestError, SendMessageInput
 from tests._support import local_tools
+from tests._support.spec import spec
 
 
 @pytest.fixture
@@ -43,6 +46,11 @@ async def core(tmp_path, provider):
     await runtime.close()
 
 
+@spec(
+    given="an unknown session ID",
+    when="any operation runs",
+    then="session_not_found raises",
+)
 @pytest.mark.parametrize(
     ("method", "arguments"),
     [
@@ -69,6 +77,11 @@ async def test_missing_session_has_one_protocol_code_on_every_operation(core, me
     assert await store.read_history(session_id="missing") == ()
 
 
+@spec(
+    given="invalid request fields",
+    when="calling endpoint",
+    then="invalid_request fails early",
+)
 @pytest.mark.parametrize(
     ("method", "arguments"),
     [
@@ -107,6 +120,11 @@ async def test_invalid_request_values_are_rejected_before_storage(
     read.assert_not_called()
 
 
+@spec(
+    given="a blank session_id",
+    when="inspecting or resuming",
+    then="invalid_request is raised",
+)
 @pytest.mark.parametrize("method", ["resume", "status", "history", "update_metadata"])
 async def test_inspection_and_resume_validate_the_session_identifier(core, method):
     endpoint, _, _ = core
@@ -116,6 +134,11 @@ async def test_inspection_and_resume_validate_the_session_identifier(core, metho
     assert caught.value.code == "invalid_request"
 
 
+@spec(
+    given="an existing session",
+    when="create repeats",
+    then="session_exists keeps history",
+)
 async def test_duplicate_creation_is_a_conflict_not_a_reconfiguration(core):
     endpoint, _, store = core
     await endpoint.create(session_id="session", model="mock/vendor/original")
@@ -126,6 +149,11 @@ async def test_duplicate_creation_is_a_conflict_not_a_reconfiguration(core):
     assert await store.read_history(session_id="session") == before
 
 
+@spec(
+    given="a mismatched binding",
+    when="inspecting or sending",
+    then="reads pass and writes fail",
+)
 async def test_binding_mismatch_does_not_prevent_inspection_or_admit_input(core):
     endpoint, _, store = core
     await endpoint.create(session_id="session", model="mock/vendor/model")
@@ -154,6 +182,11 @@ async def test_binding_mismatch_does_not_prevent_inspection_or_admit_input(core)
     assert await store.pending_inputs(session_id="session") == ()
 
 
+@spec(
+    given="corrupt stored state",
+    when="admitting input",
+    then="ValueError propagates raw",
+)
 @pytest.mark.parametrize("operation", ["send", "submit_event", "submit_tool_result"])
 async def test_ingress_does_not_reclassify_corrupt_stored_state(core, monkeypatch, operation):
     endpoint, _, store = core
@@ -176,6 +209,11 @@ async def test_ingress_does_not_reclassify_corrupt_stored_state(core, monkeypatc
     assert await store.pending_inputs(session_id="session") == ()
 
 
+@spec(
+    given="corrupt prior queued input",
+    when="sending",
+    then="ValueError is not reclassified",
+)
 async def test_invalid_prior_queued_input_is_not_reclassified_as_new_input_rejection(
     core, monkeypatch
 ):
@@ -195,6 +233,11 @@ async def test_invalid_prior_queued_input_is_not_reclassified_as_new_input_rejec
     assert await store.pending_inputs(session_id="session") == ()
 
 
+@spec(
+    given="an unknown tool call_id",
+    when="submitting a result",
+    then="invalid_request raises",
+)
 async def test_unknown_execution_has_an_explicit_code(core):
     endpoint, _, store = core
     await endpoint.create(session_id="session", model="mock/vendor/model")
@@ -206,6 +249,11 @@ async def test_unknown_execution_has_an_explicit_code(core):
     assert await store.pending_inputs(session_id="session") == ()
 
 
+@spec(
+    given="a length-stopped model response",
+    when="run",
+    then="no partial content is exposed",
+)
 @pytest.mark.parametrize(
     "provider",
     [
@@ -236,6 +284,11 @@ async def test_nondefinitive_model_report_cannot_be_exposed_as_a_final_result(co
     assert len(provider.requests) == 1
 
 
+@spec(
+    given="an active run lease held elsewhere",
+    when="resuming",
+    then="both inputs stay pending",
+)
 async def test_busy_run_stays_pending_and_keeps_both_inputs(core):
     endpoint, runtime, store = core
     await endpoint.create(session_id="session", model="mock/vendor/model")
@@ -248,6 +301,11 @@ async def test_busy_run_stays_pending_and_keeps_both_inputs(core):
         await store.release_run(session_id="session", owner="other")
 
 
+@spec(
+    given="a resume request",
+    when="admitted",
+    then="it returns without awaiting wait_idle",
+)
 async def test_admission_does_not_wait_for_execution_authority(core, monkeypatch):
     endpoint, runtime, _ = core
     execute = AsyncMock(side_effect=RunLeaseLostError("Lease expired"))
@@ -258,6 +316,11 @@ async def test_admission_does_not_wait_for_execution_authority(core, monkeypatch
     execute.assert_not_awaited()
 
 
+@spec(
+    given="a storage fault or cancellation on status",
+    when="called",
+    then="it propagates raw",
+)
 @pytest.mark.parametrize(
     "failure",
     [
@@ -276,6 +339,11 @@ async def test_internal_faults_and_cancellation_are_not_reclassified(core, monke
     assert caught.value is failure
 
 
+@spec(
+    given="a model failure during execution",
+    when="sending",
+    then="error records in history",
+)
 @pytest.mark.parametrize(
     "provider",
     [
@@ -300,6 +368,11 @@ async def test_failed_execution_is_still_a_result_not_a_request_error(core):
     assert history[-1]["event"]["record"]["fields"]["error"] == "Model declined"
 
 
+@spec(
+    given="status and history payloads",
+    when="mutated by callers",
+    then="later reads stay intact",
+)
 async def test_runtime_endpoint_returns_detached_json_data(tmp_path):
     store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
     provider = MockModelProvider(
@@ -366,6 +439,11 @@ async def test_runtime_endpoint_returns_detached_json_data(tmp_path):
     await runtime.close()
 
 
+@spec(
+    given="metadata patches",
+    when="replayed with same event_id",
+    then="updates stay idempotent",
+)
 async def test_create_with_metadata_and_update_metadata_are_durable_and_idempotent(core):
     endpoint, _, store = core
     created = await endpoint.create(

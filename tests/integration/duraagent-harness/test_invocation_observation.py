@@ -27,21 +27,20 @@ from duraagent.harness.runtime import (
     current_observation_context,
 )
 from duraagent.harness.testing import MockModelProvider
+from tests._support.spec import spec
 
 pytestmark = pytest.mark.contract
 
 
-@pytest.mark.parametrize("decision", ["short-circuit", "derive"])
-@pytest.mark.requirement("EXT-010")
-@pytest.mark.mechanism("Interceptor", "ModelInvocation", "ToolInvocation")
-@pytest.mark.diagram(
-    "harness/extensions/contracts.class:terminal-observation",
-    "harness/execution/contracts.class:observation",
+@spec(
+    given="interception short-circuits or derived waits",
+    when="a turn executes",
+    then="invoke terminal observers only for real terminal work",
 )
+@pytest.mark.parametrize("decision", ["short-circuit", "derive"])
 async def test_short_circuits_and_derived_waits_do_not_invoke_terminal_observers(
     make_runtime, decision
 ):
-    """Given interception or around short-circuit, observe only real terminal work."""
     observed = []
 
     class _Observe:
@@ -117,10 +116,13 @@ async def test_short_circuits_and_derived_waits_do_not_invoke_terminal_observers
     assert len(set(observed)) == len(observed)
 
 
-@pytest.mark.requirement("EXT-010")
+@spec(
+    given="cancellation at either boundary",
+    when="unwinding",
+    then="clean every started scope",
+)
 @pytest.mark.parametrize("phase", ["start", "finish", "terminal"])
 async def test_observer_cancellation_unwinds_every_started_observer(make_runtime, phase):
-    """Given cancellation at either boundary, when unwinding, then clean every started scope."""
     order, outcomes = [], []
     cancellation = asyncio.CancelledError("private cancellation")
 
@@ -180,16 +182,17 @@ async def test_observer_cancellation_unwinds_every_started_observer(make_runtime
     assert outcomes == [True]
 
 
+@spec(
+    given="shared Session IDs",
+    when="nested Runtime work exits",
+    then="restore ownership",
+)
 @pytest.mark.parametrize(
     "fault", ["none", "event-error", "event-cancel", "run-error", "run-cancel"]
 )
-@pytest.mark.requirement("EXT-006", "EXT-010")
-@pytest.mark.mechanism("ObservationContext", "EventObserver")
-@pytest.mark.diagram("harness/extensions/contracts.class:observation")
 async def test_runtime_observation_ownership_unwinds_nested_runs_admissions_and_failures(
     make_runtime, make_store, fault, caplog
 ):
-    """Given shared Session IDs, when nested Runtime work exits, then restore ownership."""
     owners, invocations = [], []
     error = asyncio.CancelledError() if fault.endswith("cancel") else ValueError("observer failure")
 
@@ -277,14 +280,15 @@ async def test_runtime_observation_ownership_unwinds_nested_runs_admissions_and_
         assert "Post-commit observer failed" in caplog.text
 
 
+@spec(
+    given="competing creators",
+    when="creation commits",
+    then="observe only its stored entry",
+)
 @pytest.mark.parametrize("broken", [False, True])
-@pytest.mark.requirement("RUN-008", "EXT-006")
-@pytest.mark.mechanism("EventObserver", "HistoryEntry")
-@pytest.mark.diagram("harness/runtime/session-access.sequence:creation")
 async def test_authoritative_creation_is_observed_once_even_with_races_and_observer_failure(
     make_runtime, broken, caplog
 ):
-    """Given competing creators, when creation commits, then observe only its stored entry."""
     observed = []
 
     async def observe(entry, call_next):
@@ -315,11 +319,14 @@ async def test_authoritative_creation_is_observed_once_even_with_races_and_obser
     assert ("Post-commit observer failed" in caplog.text) == broken
 
 
-@pytest.mark.requirement("EXT-006")
+@spec(
+    given="cancelled creation observation",
+    when="retried",
+    then="do not re-observe",
+)
 async def test_cancelled_creation_observation_leaves_committed_history_and_restores_context(
     make_runtime,
 ):
-    """Given cancelled creation observation, when retried, then do not re-observe."""
     observed = []
     cancellation = asyncio.CancelledError()
 
@@ -339,16 +346,18 @@ async def test_cancelled_creation_observation_leaves_committed_history_and_resto
     assert len(observed) == 1
 
 
+@spec(
+    given="incomplete evidence",
+    when="rejected",
+    then="retain neutral fields without effects",
+)
 @pytest.mark.parametrize(
     "source", ["provider", "wrapper", "wrapper-error", "wrapper-timeout", "wrapper-connection"]
 )
 @pytest.mark.parametrize("derived", [False, True])
-@pytest.mark.requirement("MOD-004", "EXT-005", "EXT-010", "RUN-003", "DEP-003")
-@pytest.mark.diagram("harness/execution/call-execution.activity:known-output")
 async def test_rejected_response_metadata_is_retained_without_authorizing_partial_success(
     make_runtime, source, derived
 ):
-    """Given incomplete evidence, when rejected, then retain neutral fields without effects."""
     outcomes, effects = [], []
     replacement = {
         "wrapper-error": RuntimeError("wrapper failed after response"),
@@ -500,14 +509,16 @@ async def test_rejected_response_metadata_is_retained_without_authorizing_partia
         await rebuilt.close()
 
 
+@spec(
+    given="no response",
+    when="transport fails",
+    then="recovery can retry the same Call",
+)
 @pytest.mark.parametrize("failure_type", [TimeoutError, ConnectionError])
 @pytest.mark.parametrize("source", ["provider", "wrapper"])
-@pytest.mark.requirement("MOD-004", "EVT-004", "EVT-005", "RUN-003", "RUN-013", "EXT-010")
-@pytest.mark.diagram("harness/execution/call-execution.activity:retry")
 async def test_network_failure_without_response_remains_retryable_after_rebuild(
     make_runtime, failure_type, source
 ):
-    """Given no response, when transport fails, then recovery can retry the same Call."""
     failure = failure_type("request unavailable")
     outcomes = []
 

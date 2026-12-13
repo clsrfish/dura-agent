@@ -1,3 +1,5 @@
+"""Interactive CLI console loop and command dispatch contracts."""
+
 import asyncio
 import json
 import logging
@@ -11,6 +13,7 @@ from aiohttp import ClientConnectionError
 from duraagent.clients.cli import console
 from duraagent.clients.cli.transport import Connection, ServiceError
 from duraagent.services.protocol import RequestError
+from tests._support.spec import spec
 
 
 async def commands(*lines):
@@ -18,6 +21,11 @@ async def commands(*lines):
         yield line
 
 
+@spec(
+    given="named endpoints",
+    when="commands run until quit",
+    then="each hits its target",
+)
 async def test_console_selects_an_endpoint_on_every_command(capsys):
     left, right = Mock(spec_set=Connection), Mock(spec_set=Connection)
     left.status.return_value = {"session_id": "left"}
@@ -41,6 +49,11 @@ async def test_console_selects_an_endpoint_on_every_command(capsys):
     assert output.count('"session_id": "right"') == 1
 
 
+@spec(
+    given="a failing console command",
+    when="run",
+    then="it logs the error and stays connected",
+)
 @pytest.mark.parametrize(
     ("line", "message"),
     [
@@ -65,6 +78,11 @@ async def test_command_errors_are_logged_and_do_not_disconnect_client(
     endpoint.submit_tool_result.assert_not_called()
 
 
+@spec(
+    given="bad console args",
+    when="parsed",
+    then="usage prints to stderr and client stays up",
+)
 @pytest.mark.parametrize(
     ("line", "message"),
     [
@@ -88,6 +106,11 @@ async def test_argument_errors_use_stderr_and_do_not_disconnect_client(
     endpoint.submit_tool_result.assert_not_called()
 
 
+@spec(
+    given="blank lines, help, and EOF",
+    when="run in console",
+    then="no endpoint is called",
+)
 async def test_blank_help_and_eof_do_not_call_the_core(capsys):
     endpoint = Mock(spec_set=Connection)
     await console.run({"left": endpoint}, commands("", "help", "left --help"))
@@ -97,6 +120,11 @@ async def test_blank_help_and_eof_do_not_call_the_core(capsys):
     assert endpoint.mock_calls == []
 
 
+@spec(
+    given="a transport error",
+    when="running a command",
+    then="it logs without retry and stays up",
+)
 @pytest.mark.parametrize(
     "failure",
     [
@@ -128,11 +156,21 @@ async def test_transport_errors_leave_console_available_without_retry(failure, c
     endpoint.status.assert_awaited_once_with(session_id="same")
 
 
+@spec(
+    given="an empty endpoint mapping",
+    when="starting the console",
+    then="ValueError is raised",
+)
 async def test_console_requires_a_host_endpoint():
     with pytest.raises(ValueError, match="at least one"):
         await console.run({}, commands())
 
 
+@spec(
+    given="file stdin",
+    when="terminal_commands hits EOF",
+    then="lines yield and stdin stays open",
+)
 async def test_terminal_input_handles_eof_without_closing_host_stdin(tmp_path, monkeypatch, capsys):
     source = tmp_path / "commands"
     source.write_text("left status same\n")
@@ -144,6 +182,11 @@ async def test_terminal_input_handles_eof_without_closing_host_stdin(tmp_path, m
     assert output.out == "" and output.err == "dura> dura> "
 
 
+@spec(
+    given="a POSIX pipe stdin",
+    when="terminal_commands finishes",
+    then="blocking mode restores",
+)
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX asynchronous pipes")
 async def test_pipe_input_restores_host_descriptor_flags(monkeypatch):
     reader, writer = os.pipe()
@@ -159,6 +202,11 @@ async def test_pipe_input_restores_host_descriptor_flags(monkeypatch):
         assert os.get_blocking(stream.fileno()) == blocking
 
 
+@spec(
+    given="an in-flight console task",
+    when="cancelled",
+    then="CancelledError propagates once",
+)
 async def test_client_cancellation_is_not_swallowed_or_retried():
     entered = asyncio.Event()
 
@@ -180,6 +228,11 @@ async def test_client_cancellation_is_not_swallowed_or_retried():
     endpoint.send.assert_awaited_once_with(session_id="same", content="message", input_id="evt-1")
 
 
+@spec(
+    given="an unexpected endpoint fault",
+    when="running console",
+    then="the exception propagates",
+)
 @pytest.mark.parametrize("failure", [ValueError("Invalid history"), LookupError("Internal lookup")])
 async def test_console_does_not_swallow_unexpected_endpoint_faults(failure, capsys):
     endpoint = Mock(spec_set=Connection)

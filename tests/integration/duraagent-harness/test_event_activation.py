@@ -1,3 +1,5 @@
+"""External event activation, inbox wake-up, and quiescence settlement."""
+
 import asyncio
 from datetime import timedelta
 
@@ -12,6 +14,7 @@ from duraagent.harness.domain import (
 )
 from duraagent.harness.runtime import InputRejectedError, ModelResponse
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
+from tests._support.spec import spec
 
 
 def response(content="done"):
@@ -72,18 +75,14 @@ async def start_runtime():
         await runtime.close()
 
 
-@pytest.mark.requirement("EVT-003", "RUN-001", "RUN-011")
-@pytest.mark.terms("Input event")
-@pytest.mark.diagram(
-    "harness/runtime/session-activation.sequence:admission",
-    "harness/runtime/session-activation.sequence:activation",
-    "harness/runtime/session-activation.sequence:processing",
-    "harness/execution/session-execution.activity:inputs",
+@spec(
+    given="durable input and available budget",
+    when="admitted",
+    then="finish without explicit run",
 )
 async def test_event_admission_automatically_progresses_within_turn_budget(
     make_runtime, start_runtime
 ):
-    """Given durable input and available budget, when admitted, then finish without explicit run."""
     provider = MockModelProvider([response()])
     runtime, store = await make_runtime(provider)
     await runtime.create_session(session_id="session")
@@ -105,14 +104,12 @@ async def test_event_admission_automatically_progresses_within_turn_budget(
     assert len(provider.requests) == 1
 
 
-@pytest.mark.requirement("SES-006", "EVT-003", "RUN-001")
-@pytest.mark.terms("Session", "Agent Inbox")
-@pytest.mark.diagram(
-    "harness/domain/model.class:inbox",
-    "harness/runtime/session-activation.sequence:admission",
+@spec(
+    given="two Sessions",
+    when="processing inputs",
+    then="keep their Inboxes isolated",
 )
 async def test_agent_inboxes_are_session_owned_across_processing_and_restart(make_runtime):
-    """Given two Sessions, when processing inputs, then keep their Inboxes isolated."""
     provider = MockModelProvider([response("first done"), response("second done")])
     runtime, store = await make_runtime(provider)
     for session_id in ("first", "second"):
@@ -172,21 +169,16 @@ async def test_agent_inboxes_are_session_owned_across_processing_and_restart(mak
     await runtime.close()
 
 
-@pytest.mark.requirement("RUN-006", "RUN-011", "RUN-012", "EVT-003")
-@pytest.mark.mechanism("SessionExecution", "RuntimeStore", "TurnState")
-@pytest.mark.diagram(
-    "harness/execution/contracts.class:turn",
-    "harness/runtime/session-activation.sequence:limit",
-    "harness/runtime/session-activation.sequence:restart",
-    "harness/execution/session-execution.activity:turn",
-    "harness/execution/session-execution.activity:limit",
+@spec(
+    given="an exhausted turn",
+    when="new input arrives",
+    then="grant one fresh bounded turn",
 )
 @pytest.mark.parametrize("input_kind", ["resume", "prompt", "external"])
 @pytest.mark.parametrize("residency", ["resident", "reclaimed", "restarted"])
 async def test_exhausted_turn_requires_new_input_not_a_notification_or_activation_hint(
     make_runtime, start_runtime, storage_clock, external_tool, input_kind, residency
 ):
-    """Given an exhausted turn, when new input arrives, then grant one fresh bounded turn."""
     from duraagent.harness.domain import (
         ExternalInputEvent,
         ResumeRequestedEvent,
@@ -265,13 +257,15 @@ async def test_exhausted_turn_requires_new_input_not_a_notification_or_activatio
     assert (await runtime.restore(session_id="session")).history == continued.history
 
 
-@pytest.mark.requirement("RUN-006", "RUN-011", "SES-004")
-@pytest.mark.diagram("harness/runtime/session-activation.sequence:limit")
+@spec(
+    given="interruption at the limit commit",
+    when="restored",
+    then="finish the same stopped turn",
+)
 @pytest.mark.parametrize("interruption", ["before", "after"])
 async def test_limit_commit_interruption_cannot_duplicate_notice_or_reset_budget(
     make_runtime, make_store, store_proxy, start_runtime, external_tool, interruption
 ):
-    """Given interruption at the limit commit, when restored, then finish the same stopped turn."""
     from duraagent.harness.domain import ResumeRequestedEvent, TurnLimitReachedEvent
 
     class InterruptedLimit(store_proxy):
@@ -326,16 +320,15 @@ async def test_limit_commit_interruption_cannot_duplicate_notice_or_reset_budget
     assert any(call.start is not None for call in continued.calls.values())
 
 
-@pytest.mark.requirement("RUN-001", "RUN-011", "RUN-012", "SES-004")
-@pytest.mark.diagram(
-    "harness/runtime/session-activation.sequence:restart",
-    "harness/execution/execution-recovery.activity:replay",
+@spec(
+    given="input persisted before caller interruption",
+    when="discovered",
+    then="process it once",
 )
 @pytest.mark.parametrize("restart", [False, True])
 async def test_lost_admission_ack_cannot_lose_automatic_activation(
     make_runtime, make_store, store_proxy, start_runtime, restart
 ):
-    """Given input persisted before caller interruption, when discovered, then process it once."""
 
     class LostAcknowledgement(store_proxy):
         async def enqueue(self, **kwargs):
@@ -362,16 +355,15 @@ async def test_lost_admission_ack_cannot_lose_automatic_activation(
     assert len(provider.requests) == 1
 
 
-@pytest.mark.requirement("RUN-002", "RUN-006", "RUN-011", "EVT-003")
-@pytest.mark.diagram(
-    "harness/runtime/session-activation.sequence:processing",
-    "harness/runtime/session-activation.sequence:limit",
+@spec(
+    given="input racing the limit commit",
+    when="the old turn ends",
+    then="newer input still runs",
 )
 @pytest.mark.parametrize("arrival", ["before", "after"])
 async def test_arrival_racing_with_turn_limit_preserves_next_turn_eligibility(
     make_runtime, make_store, store_proxy, start_runtime, arrival
 ):
-    """Given input racing the limit commit, when the old turn ends, then newer input still runs."""
     from duraagent.harness.domain import TurnLimitReachedEvent
 
     class ArrivingEvent(store_proxy):
@@ -420,22 +412,24 @@ async def test_arrival_racing_with_turn_limit_preserves_next_turn_eligibility(
     )
 
 
-@pytest.mark.requirement("RUN-005", "RUN-011")
-@pytest.mark.diagram("harness/runtime/session-activation.sequence:lease")
+@spec(
+    given="concurrent activations",
+    when="one Session is running",
+    then="execute its work once",
+)
 async def test_duplicate_activation_across_runtimes_has_one_effective_owner(
     make_runtime, start_runtime
 ):
-    """Given concurrent activations, when one Session is running, then execute its work once."""
     entered, release = asyncio.Event(), asyncio.Event()
     delegate = MockModelProvider([response()])
     calls = []
 
     class HeldProvider(MockModelProvider):
-        async def complete(self, model_input, *, session_id, call_id):
+        async def complete(self, model_context, *, session_id, call_id):
             calls.append(call_id)
             entered.set()
             await release.wait()
-            return await delegate.complete(model_input, session_id=session_id, call_id=call_id)
+            return await delegate.complete(model_context, session_id=session_id, call_id=call_id)
 
     provider = HeldProvider([])
     first, _ = await make_runtime(provider)
@@ -456,17 +450,15 @@ async def test_duplicate_activation_across_runtimes_has_one_effective_owner(
     assert len(calls) == 1 and len(delegate.requests) == 1
 
 
-@pytest.mark.requirement("RUN-011", "RUN-012")
-@pytest.mark.diagram(
-    "harness/runtime/session-activation.sequence:idle",
-    "harness/runtime/session-activation.sequence:idle-retention",
-    "harness/runtime/session-activation.sequence:reclaim-race",
+@spec(
+    given="idle execution",
+    when="input races expiry",
+    then="preserve history and finish new work",
 )
 @pytest.mark.parametrize("race_expiry", [False, True])
 async def test_idle_instance_is_reused_or_restored_without_losing_arriving_input(
     make_runtime, start_runtime, storage_clock, race_expiry
 ):
-    """Given idle execution, when input races expiry, then preserve history and finish new work."""
     provider = MockModelProvider([response("first"), response("second")])
     runtime, _ = await make_runtime(provider)
     await runtime.create_session(session_id="session")
@@ -500,12 +492,14 @@ async def test_idle_instance_is_reused_or_restored_without_losing_arriving_input
     assert len(provider.requests) == 2
 
 
-@pytest.mark.requirement("EVT-003", "RUN-006", "RUN-007", "RUN-011", "RUN-012")
-@pytest.mark.diagram("harness/runtime/session-activation.sequence:idle")
+@spec(
+    given="an evicted capped turn",
+    when="its result arrives",
+    then="resume the same start",
+)
 async def test_tool_report_event_reactivates_evicted_external_wait(
     make_runtime, start_runtime, storage_clock, external_tool
 ):
-    """Given an evicted capped turn, when its result arrives, then resume the same start."""
     provider = MockModelProvider(
         [
             ModelResponse(
@@ -572,15 +566,14 @@ async def test_tool_report_event_reactivates_evicted_external_wait(
     assert resumed_instance.activation_id != original_instance.activation_id
 
 
-@pytest.mark.requirement("EVT-003", "SES-004", "SES-005", "MOD-001", "RUN-001", "RUN-011")
-@pytest.mark.diagram(
-    "harness/domain/session-progress.activity:input",
-    "harness/runtime/session-activation.sequence:admission",
+@spec(
+    given="an idle Session",
+    when="an external input event arrives",
+    then="wake the Session, project ModelContext, and settle quiescent",
 )
-async def test_external_input_wakes_session_projects_model_input_and_settles_quiescent(
+async def test_external_input_wakes_session_projects_model_context_and_settles_quiescent(
     make_runtime, start_runtime
 ):
-    """Given an external event, when admitted, then wake Session, project ModelInput, and settle."""
     from duraagent.harness.domain import ExternalInputEvent, ModelResultEvent, Session
 
     provider = MockModelProvider(
@@ -617,17 +610,14 @@ async def test_external_input_wakes_session_projects_model_input_and_settles_qui
     assert replayed.quiescent and replayed.calls == {} and replayed.history == settled.history
 
 
-@pytest.mark.requirement(
-    "EVT-003", "SES-004", "SES-005", "MOD-001", "RUN-001", "RUN-011", "RUN-012"
-)
-@pytest.mark.diagram(
-    "harness/runtime/session-activation.sequence:restart",
-    "harness/domain/session-progress.activity:input",
+@spec(
+    given="an external event admitted before restart",
+    when="restarted",
+    then="process and settle",
 )
 async def test_external_input_recovers_after_restart_with_replay_equivalence(
     make_runtime, start_runtime
 ):
-    """Given an external event admitted before restart, when restarted, then process and settle."""
     from duraagent.harness.domain import ExternalInputEvent, ModelResultEvent, Session
 
     event = ExternalInputEvent(
@@ -660,16 +650,14 @@ async def test_external_input_recovers_after_restart_with_replay_equivalence(
     assert replayed.quiescent and replayed.history == settled.history
 
 
-@pytest.mark.requirement("RUN-003", "RUN-006", "RUN-011")
-@pytest.mark.diagram(
-    "harness/runtime/session-activation.sequence:activation",
-    "harness/execution/session-execution.activity:progress",
-    "harness/execution/session-execution.activity:selection",
+@spec(
+    given="an interrupted turn",
+    when="restarted",
+    then="preserve its remaining budget",
 )
 async def test_startup_recovers_remaining_turn_budget_even_when_inbox_is_empty(
     make_runtime, make_store, store_proxy, start_runtime, external_tool
 ):
-    """Given an interrupted turn, when restarted, then preserve its remaining budget."""
     from duraagent.harness.domain import TurnLimitReachedEvent
 
     class InterruptedTurn(store_proxy):
@@ -716,9 +704,12 @@ async def test_startup_recovers_remaining_turn_budget_even_when_inbox_is_empty(
     assert notifications[0].operations == notifications[0].limit == 2
 
 
-@pytest.mark.requirement("EVT-003", "RUN-001")
+@spec(
+    given="a caller-supplied domain completion",
+    when="submitted as input",
+    then="reject injection",
+)
 async def test_event_ingress_cannot_inject_a_final_result(make_runtime, external_tool):
-    """Given a caller-supplied domain completion, when submitted as input, then reject injection."""
     provider = MockModelProvider(
         [
             ModelResponse(
@@ -748,15 +739,14 @@ async def test_event_ingress_cannot_inject_a_final_result(make_runtime, external
     assert await store.pending_inputs(session_id="session") == ()
 
 
-@pytest.mark.requirement("EVT-003", "RUN-002", "RUN-003", "RUN-011")
-@pytest.mark.diagram(
-    "harness/execution/call-execution.activity:report",
-    "harness/runtime/session-activation.sequence:processing",
+@spec(
+    given="final commitment failure",
+    when="restarted",
+    then="consume the original staged report",
 )
 async def test_model_output_is_a_durable_input_event_until_atomic_final_commit(
     make_runtime, make_store, store_proxy, start_runtime
 ):
-    """Given final commitment failure, when restarted, then consume the original staged report."""
 
     class FailedFinalCommit(store_proxy):
         async def append(self, **kwargs):
@@ -788,11 +778,14 @@ async def test_model_output_is_a_durable_input_event_until_atomic_final_commit(
     assert len(provider.requests) == 1 and no_execution.requests == []
 
 
-@pytest.mark.requirement("RUN-006", "RUN-011")
+@spec(
+    given="provider failure",
+    when="automatically processed",
+    then="report and isolate it",
+)
 async def test_background_failure_is_visible_without_stopping_other_sessions(
     make_runtime, start_runtime, caplog
 ):
-    """Given provider failure, when automatically processed, then report and isolate it."""
     provider = MockModelProvider([RuntimeError("provider rejected work"), response()])
     runtime, _ = await make_runtime(provider)
     await runtime.create_session(session_id="failed")

@@ -20,6 +20,7 @@ from tests._support.browser import (
 from tests._support.browser import (
     browser_page as browser_page,
 )
+from tests._support.spec import spec
 
 
 def _make_mock_app() -> tuple[web.Application, set[web.WebSocketResponse]]:
@@ -107,10 +108,14 @@ async def _assert_csp_and_no_overflow(page) -> None:
     assert metrics["doc"] <= metrics["win"], f"Horizontal overflow: {metrics}"
 
 
+@spec(
+    given="a model turn streaming reasoning blocks",
+    when="expanding a reasoning block while streaming and waiting for commit",
+    then="reasoning starts collapsed and preserves its expanded state across streaming and commit",
+)
 async def test_reasoning_blocks_default_collapsed_and_preserve_toggle_across_streaming_and_commit(
     browser_page,
 ):
-    """Reasoning starts collapsed, expands on click, and stays expanded through commit."""
     history: list[dict[str, Any]] = [
         _history_event(0, "SessionCreatedEvent", {}),
         _history_event(1, "UserInputEvent", {"content": "Explain the fix"}),
@@ -254,8 +259,12 @@ async def test_reasoning_blocks_default_collapsed_and_preserve_toggle_across_str
         await _assert_csp_and_no_overflow(browser_page)
 
 
+@spec(
+    given="edit_file diff and run_shell tool outputs containing HTML payloads",
+    when="rendering tool previews on desktop and mobile viewports",
+    then="previews render cleanly, escape HTML against XSS, and never overflow horizontally",
+)
 async def test_tool_diff_and_shell_rendering_is_xss_safe_and_responsive(browser_page):
-    """edit_file diff and run_shell previews render cleanly, escape HTML, and never overflow."""
     xss_old = 'const old = "<img src=x onerror=window.__xss=1>";\nreturn old;'
     xss_new = 'const safe = "<script>window.__xss=2</script>";\nreturn safe;'
 
@@ -390,10 +399,14 @@ async def test_tool_diff_and_shell_rendering_is_xss_safe_and_responsive(browser_
         await _assert_csp_and_no_overflow(browser_page)
 
 
+@spec(
+    given="text and image files attached in the composer",
+    when="sending the message under strict CSP",
+    then="content_blocks propagate to the Service and render safely without CSP violations",
+)
 async def test_composer_attachments_propagate_content_blocks_and_render_under_strict_csp(
     browser_page,
 ):
-    """Attaching text and image files sends content_blocks and renders safely under strict CSP."""
     history: list[dict[str, Any]] = [
         _history_event(0, "SessionCreatedEvent", {}),
     ]
@@ -523,10 +536,14 @@ async def test_composer_attachments_propagate_content_blocks_and_render_under_st
             await _assert_csp_and_no_overflow(browser_page)
 
 
+@spec(
+    given="the Web UI notification preference",
+    when="loading the page, opting in, and receiving completion while unfocused",
+    then="notifications never prompt on load, avoid localStorage, and fire only when unfocused",
+)
 async def test_opt_in_notifications_respect_permission_and_fire_only_when_unfocused(
     browser_page,
 ):
-    """Notification toggle never prompts on load, uses no localStorage, and fires when unfocused."""
     await browser_page.add_init_script(
         """
         (() => {

@@ -1,3 +1,5 @@
+"""CLI workflow durability, idempotency, and validation."""
+
 import asyncio
 import json
 import logging
@@ -32,8 +34,7 @@ from duraagent.harness.extensions.api import (
     ToolDefinition,
 )
 from duraagent.harness.extensions.builtin import builtin
-from duraagent.harness.extensions.github_copilot import github_copilot
-from duraagent.harness.extensions.github_copilot._provider import GitHubCopilotProvider
+from duraagent.harness.extensions.github_copilot import GitHubCopilotProvider, github_copilot
 from duraagent.harness.runtime import (
     Await,
     Continue,
@@ -45,6 +46,7 @@ from duraagent.harness.runtime import (
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from tests._support import service_harness as bootstrap
 from tests._support.paths import ROOT
+from tests._support.spec import spec
 
 MODEL = "github-copilot/openai/gpt-4.1"
 
@@ -65,8 +67,8 @@ def offline(monkeypatch, tmp_path):
 def provider(monkeypatch):
     requests, responses = [], []
 
-    async def complete(self, model_input, *, session_id, call_id):
-        requests.append(model_input)
+    async def complete(self, model_context, *, session_id, call_id):
+        requests.append(model_context)
         assert responses, "Unexpected model invocation"
         result = responses.pop(0)
         if isinstance(result, Exception):
@@ -119,6 +121,11 @@ def restored(store):
     return Session.replay(entry.event for entry in history)
 
 
+@spec(
+    given="fixed session choices",
+    when="sends or resumes repeat IDs",
+    then="history is idempotent",
+)
 def test_create_send_and_idempotent_resume_use_fixed_choices(invoke, store, provider):
     requests, responses = provider
     code, report, error = invoke(
@@ -161,6 +168,11 @@ def test_create_send_and_idempotent_resume_use_fixed_choices(invoke, store, prov
     assert history[-1]["event"]["record"]["type"] == "ResumeRequestedEvent"
 
 
+@spec(
+    given="no session",
+    when="a non-creation command runs",
+    then="it fails without creating one",
+)
 @pytest.mark.parametrize("command", ["send", "resume", "status", "history", "receipt"])
 def test_missing_session_is_not_created_by_a_non_creation_request(invoke, store, command):
     trailing = {
@@ -172,6 +184,11 @@ def test_missing_session_is_not_created_by_a_non_creation_request(invoke, store,
     assert asyncio.run(store.read_history(session_id="demo")) == ()
 
 
+@spec(
+    given="another session exists",
+    when="sending to an unknown ID",
+    then="it fails cleanly",
+)
 def test_missing_session_is_not_implicitly_created(invoke, store, provider):
     assert invoke("session", "create", "--session-id", "another", "--model", MODEL)[0] == 0
     assert invoke("session", "send", "demo", "message")[0] == 1
@@ -179,6 +196,11 @@ def test_missing_session_is_not_implicitly_created(invoke, store, provider):
     assert not provider[0]
 
 
+@spec(
+    given="another owner holds the lease",
+    when="input is sent",
+    then="it stays pending",
+)
 def test_lease_competition_reports_pending_admission(invoke, store, provider):
     requests, responses = provider
     invoke("session", "create", "--session-id", "demo", "--model", MODEL)
@@ -229,6 +251,11 @@ class Approval:
         return Await(calls=(request,))
 
 
+@spec(
+    given="a pending approval inquiry",
+    when="a receipt arrives",
+    then="execution resolves once",
+)
 @pytest.mark.parametrize("approved", [True, False])
 def test_inquiry_receipts_preserve_protocol_and_resume(
     invoke, store, provider, install_extension, approved
@@ -283,6 +310,11 @@ def test_inquiry_receipts_preserve_protocol_and_resume(
     assert retry["created"] is False
 
 
+@spec(
+    given="a bound extension",
+    when="inspected without it",
+    then="reads pass and sends fail",
+)
 def test_inspection_does_not_load_capabilities_but_execution_requires_binding(
     invoke, store, provider, install_extension
 ):
@@ -305,6 +337,11 @@ def test_inspection_does_not_load_capabilities_but_execution_requires_binding(
     assert asyncio.run(store.pending_inputs(session_id="demo")) == ()
 
 
+@spec(
+    given="a length-truncated model reply",
+    when="settled",
+    then="it fails with no partial text",
+)
 def test_incomplete_model_report_fails_without_exposing_partial_output(invoke, store, provider):
     requests, responses = provider
     invoke("session", "create", "--session-id", "demo", "--model", MODEL)
@@ -319,9 +356,15 @@ def test_incomplete_model_report_fails_without_exposing_partial_output(invoke, s
     assert len(requests) == 1
 
 
+@spec(
+    given="an after-policy failure",
+    when="fixed and resumed",
+    then="the staged result is reused",
+)
 def test_after_policy_recovery_reuses_known_staged_result(
     invoke, store, provider, install_extension
 ):
+
     class BrokenAfter:
         broken = True
         id = "after"
@@ -388,6 +431,11 @@ def tool_response():
     }
 
 
+@spec(
+    given="a one-operation run limit",
+    when="resumed",
+    then="work advances without replay",
+)
 def test_operation_bound_preserves_work_and_requires_fresh_input(
     invoke, store, provider, install_extension
 ):
@@ -430,6 +478,11 @@ def test_operation_bound_preserves_work_and_requires_fresh_input(
     assert restored(store).history[:-1] == before and len(provider[0]) == 2 and effects == [4]
 
 
+@spec(
+    given="a lost tool reply",
+    when="resumed",
+    then="the same call retries without replay",
+)
 def test_lost_tool_reply_retries_the_same_execution_without_repeating_the_effect(
     invoke, store, provider, install_extension
 ):
@@ -468,6 +521,11 @@ def test_lost_tool_reply_retries_the_same_execution_without_repeating_the_effect
     assert len(call_ids) == 2 and len(set(call_ids)) == 1
 
 
+@spec(
+    given="malformed receipt JSON",
+    when="parsing args",
+    then="it exits 2 before creating a store",
+)
 @pytest.mark.parametrize("value", ["not-json", "NaN", "Infinity", "1e999", '{"a":1,"a":2}'])
 def test_invalid_json_fails_before_creating_a_store(invoke, store, value):
     with pytest.raises(SystemExit) as error:
@@ -475,6 +533,11 @@ def test_invalid_json_fails_before_creating_a_store(invoke, store, value):
     assert error.value.code == 2 and not store.path.exists()
 
 
+@spec(
+    given="a blank model name",
+    when="creating a session",
+    then="it exits 2 before store creation",
+)
 @pytest.mark.parametrize("value", ["", " "])
 def test_create_requires_a_nonblank_provider_independent_model(invoke, store, value):
     with pytest.raises(SystemExit) as error:
@@ -482,6 +545,11 @@ def test_create_requires_a_nonblank_provider_independent_model(invoke, store, va
     assert error.value.code == 2 and not store.path.exists()
 
 
+@spec(
+    given="an invalid extension spec",
+    when="creating a session",
+    then="it fails before store init",
+)
 @pytest.mark.parametrize(
     "specification", ["bad-format", "cli_capabilities:absent", "cli_capabilities:build"]
 )
@@ -502,6 +570,11 @@ def test_invalid_extension_fails_before_store_creation(
     assert code == 1 and error and not store.path.exists()
 
 
+@spec(
+    given="a provider failure",
+    when="resumed and given new input",
+    then="only new input runs",
+)
 def test_provider_failure_is_durable_and_new_input_can_continue(invoke, store, provider):
     invoke("session", "create", "--session-id", "demo", "--model", MODEL)
     provider[1].append(ValueError("Protocol error"))
@@ -515,9 +588,15 @@ def test_provider_failure_is_durable_and_new_input_can_continue(invoke, store, p
     assert len(provider[0]) == 2
 
 
+@spec(
+    given="no auth",
+    when="running create, status, history, or idle resume",
+    then="no model runs",
+)
 def test_create_inspect_and_idle_resume_do_not_authenticate_or_invoke_models(
     invoke, monkeypatch, provider
 ):
+
     def unexpected_login(self):
         raise AssertionError("Idle operations must not authenticate with GitHub Copilot")
 
@@ -529,10 +608,16 @@ def test_create_inspect_and_idle_resume_do_not_authenticate_or_invoke_models(
     assert provider[0] == []
 
 
+@spec(
+    given="sync login",
+    when="tokens are or are not saved",
+    then="status or error is reported",
+)
 @pytest.mark.parametrize("saved", [True, False])
 def test_login_is_synchronous_and_requires_saved_credentials(
     invoke, store, monkeypatch, caplog, saved
 ):
+
     def login(self):
         with pytest.raises(RuntimeError, match="no running event loop"):
             asyncio.get_running_loop()
@@ -562,6 +647,11 @@ def test_login_is_synchronous_and_requires_saved_credentials(
     assert not store.path.exists()
 
 
+@spec(
+    given="completed SQLite history",
+    when="resumed in a new process",
+    then="history restores",
+)
 def test_module_entrypoint_restores_completed_history_in_a_new_process(invoke, store, provider):
     invoke("session", "create", "--session-id", "demo", "--model", MODEL)
     provider[1].append({"content": "persisted"})

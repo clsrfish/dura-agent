@@ -1,10 +1,12 @@
+"""Call execution interceptors, before/after overrides, derived awaits, and retry policies."""
+
 from contextlib import suppress
 from dataclasses import dataclass, replace
 
 import pytest
 
 from duraagent.harness.domain import (
-    ContributedEvent,
+    ContextCompactedEvent,
     ModelCallRequestEvent,
     ModelResultEvent,
     ModelSettings,
@@ -27,6 +29,7 @@ from duraagent.harness.runtime import (
     create_runtime_for_profile,
 )
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
+from tests._support.spec import spec
 
 
 class InterceptorStub:
@@ -56,15 +59,13 @@ def response(content="done"):
 pytestmark = pytest.mark.contract
 
 
-@pytest.mark.requirement("EXT-009", "RUN-002", "RUN-004", "EXT-004")
-@pytest.mark.diagram(
-    "harness/extensions/contracts.class:interception",
-    "harness/execution/call-execution.activity:after",
-    "harness/extensions/composition.activity:result",
+@spec(
+    given="output",
+    when="after-policy is invalid",
+    then="the output remains recoverable",
 )
 @pytest.mark.parametrize("violation", ["reject", "before-override", "progress-event"])
 async def test_after_policy_cannot_retroactively_control_execution(make_runtime, violation):
-    """Given output, when after-policy is invalid, then the output remains recoverable."""
     failed_once = False
 
     def decide(session, call_id, point, report):
@@ -92,9 +93,12 @@ async def test_after_policy_cannot_retroactively_control_execution(make_runtime,
     assert (await runtime.restore(session_id="session")).history[-1].content == "Original"
 
 
-@pytest.mark.requirement("EXT-009", "RUN-002", "RUN-004")
+@spec(
+    given="produced output",
+    when="a policy edits its view",
+    then="only original output commits",
+)
 async def test_after_policy_cannot_change_produced_output(make_runtime):
-    """Given produced output, when a policy edits its view, then only original output commits."""
     reports = []
 
     def decide(session, call_id, point, report):
@@ -121,12 +125,12 @@ async def test_after_policy_cannot_change_produced_output(make_runtime):
     assert finished.history[-1].content == "Original" and finished.quiescent
 
 
-@pytest.mark.requirement("MOD-002", "SES-003", "EXT-004")
-@pytest.mark.mechanism("ExecutionPoint")
-@pytest.mark.diagram("harness/execution/contracts.class:participants")
-@pytest.mark.diagram("harness/execution/call-execution.activity:before")
+@spec(
+    given="a before participant",
+    when="it tries to mutate choices",
+    then="fixed input survives",
+)
 async def test_policy_reads_an_isolated_session_before_terminal_input_projection(make_runtime):
-    """Given a before participant, when it tries to mutate choices, then fixed input survives."""
     versions = []
 
     def decide(session, call_id, point, report):
@@ -151,28 +155,29 @@ async def test_policy_reads_an_isolated_session_before_terminal_input_projection
     assert (await runtime.restore(session_id="session")).calls == {}
 
 
-@pytest.mark.requirement("MOD-002", "RUN-010", "EXT-005")
-@pytest.mark.mechanism("Provider")
-@pytest.mark.diagram("harness/execution/contracts.class:provider")
+@spec(
+    given="a Provider",
+    when="invoked",
+    then="supply input and identity without derivation",
+)
 @pytest.mark.parametrize("derive_in_provider", [False, True])
 async def test_terminal_provider_gets_prepared_input_and_cannot_derive_work(
     make_runtime, derive_in_provider
 ):
-    """Given a Provider, when invoked, then supply input and identity without derivation."""
     from duraagent.harness.domain import CallOrigin, CallStartedEvent
-    from duraagent.harness.runtime import Await, ModelInput
+    from duraagent.harness.runtime import Await, ModelContext
 
     invocations = []
 
     class Provider(MockModelProvider):
-        async def complete(self, model_input, *, session_id, call_id):
-            assert isinstance(model_input, ModelInput)
+        async def complete(self, model_context, *, session_id, call_id):
+            assert isinstance(model_context, ModelContext)
             history = await store.read_history(session_id=session_id)
             assert any(
                 isinstance(entry.event, CallStartedEvent) and entry.event.call_id == call_id
                 for entry in history
             )
-            invocations.append((model_input, session_id, call_id))
+            invocations.append((model_context, session_id, call_id))
             if derive_in_provider:
                 return Await(
                     calls=(
@@ -204,11 +209,12 @@ async def test_terminal_provider_gets_prepared_input_and_cannot_derive_work(
         assert session.quiescent and session.calls == {}
 
 
-@pytest.mark.requirement("PRO-002")
-@pytest.mark.terms("Profile", "Session")
-@pytest.mark.diagram("harness/domain/model.class:profile")
+@spec(
+    given="a stored Session",
+    when="defaults change",
+    then="its original settings still apply",
+)
 async def test_restore_keeps_creation_settings_and_rejects_changed_execution_binding(make_runtime):
-    """Given a stored Session, when defaults change, then its original settings still apply."""
     original = SessionChoices(model=MOCK_MODEL, max_operations_per_run=3, system_prompt="Original")
     runtime, _ = await make_runtime(MockModelProvider([]), config=original)
     await runtime.create_session(session_id="session", metadata={"title": "Original"})
@@ -224,12 +230,14 @@ async def test_restore_keeps_creation_settings_and_rejects_changed_execution_bin
         await incompatible.restore(session_id="session")
 
 
-@pytest.mark.requirement("RUN-008")
-@pytest.mark.diagram("harness/runtime/session-access.sequence:creation")
+@spec(
+    given="one identity",
+    when="distinct creations compete for it",
+    then="only the first persists",
+)
 async def test_storage_creation_reports_one_winner_without_replacing_initial_choices(
     make_store, make_session
 ):
-    """Given one identity, when distinct creations compete for it, then only the first persists."""
     first = make_session(metadata={"title": "Original"}).history[0]
     second = make_session(metadata={"title": "Changed"}).history[0]
     store = make_store()
@@ -242,10 +250,12 @@ async def test_storage_creation_reports_one_winner_without_replacing_initial_cho
     )
 
 
-@pytest.mark.requirement("RUN-008", "PRO-002")
-@pytest.mark.diagram("harness/runtime/session-access.sequence:creation")
+@spec(
+    given="a stored Session",
+    when="a differently bound creator requests it",
+    then="reject reuse",
+)
 async def test_strict_creation_rejects_existence_before_execution_binding_mismatch(make_runtime):
-    """Given a stored Session, when a differently bound creator requests it, then reject reuse."""
     original, _ = await make_runtime(MockModelProvider([]))
     created = await original.create_session(session_id="session", metadata={"title": "Original"})
     other, _ = await make_runtime(
@@ -265,10 +275,12 @@ async def test_strict_creation_rejects_existence_before_execution_binding_mismat
     ).history == created.history
 
 
-@pytest.mark.requirement("RUN-009")
-@pytest.mark.diagram("harness/runtime/session-access.sequence:inspection")
+@spec(
+    given="queued input and an owner",
+    when="an incompatible reader inspects",
+    then="only read",
+)
 async def test_inspection_observes_pending_or_committed_input_without_executing(make_runtime):
-    """Given queued input and an owner, when an incompatible reader inspects, then only read."""
     provider = MockModelProvider([response()])
     writer, store = await make_runtime(provider)
     await writer.submit_message(session_id="session", content="Work", event_id="input")
@@ -299,11 +311,12 @@ async def test_inspection_observes_pending_or_committed_input_without_executing(
     assert len(provider.requests) == 1
 
 
-@pytest.mark.requirement("PRO-001", "PRO-002")
-@pytest.mark.terms("Profile", "Session")
-@pytest.mark.diagram("harness/domain/model.class:profile")
+@spec(
+    given="a reusable Profile",
+    when="its choices change",
+    then="existing Sessions keep theirs",
+)
 async def test_profile_choices_initialize_sessions_without_owning_their_lifetime(make_store):
-    """Given a reusable Profile, when its choices change, then existing Sessions keep theirs."""
     profile = Profile(
         name="assistant",
         system_prompt="Original instructions",
@@ -345,10 +358,12 @@ async def test_profile_choices_initialize_sessions_without_owning_their_lifetime
     assert (await original.restore(session_id="second")).calls == {}
 
 
-@pytest.mark.requirement("RUN-001")
-@pytest.mark.diagram("harness/runtime/session-activation.sequence:admission")
+@spec(
+    given="accepted input",
+    when="retried and processed after restart",
+    then="it executes once",
+)
 async def test_input_admission_is_durable_and_first_payload_wins(make_runtime):
-    """Given accepted input, when retried and processed after restart, then it executes once."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     first = await runtime.submit_message(session_id="session", event_id="input", content="Original")
     duplicate = await runtime.submit_message(
@@ -369,14 +384,17 @@ async def test_input_admission_is_durable_and_first_payload_wins(make_runtime):
     await resumed.run(session_id="session")
     assert len(provider.requests) == 1
     assert not any(
-        isinstance(event, ContributedEvent)
+        isinstance(event, ContextCompactedEvent)
         for event in (await resumed.restore(session_id="session")).history
     )
 
 
-@pytest.mark.requirement("EVT-001", "RUN-001")
+@spec(
+    given="an explicitly blank identity",
+    when="admitting input",
+    then="no replacement is invented",
+)
 async def test_blank_input_identity_is_rejected_instead_of_allocating_a_replacement(make_runtime):
-    """Given an explicitly blank identity, when admitting input, then no replacement is invented."""
     provider = MockModelProvider([])
     runtime, _ = await make_runtime(provider)
     with pytest.raises(ValueError):
@@ -385,10 +403,12 @@ async def test_blank_input_identity_is_rejected_instead_of_allocating_a_replacem
     assert provider.requests == []
 
 
-@pytest.mark.requirement("RUN-006")
-@pytest.mark.diagram("harness/execution/call-execution.activity:failure")
+@spec(
+    given="a definitive provider error",
+    when="a run fails",
+    then="later runs do not repeat it",
+)
 async def test_definitive_provider_failure_is_final_and_not_automatically_retried(make_runtime):
-    """Given a definitive provider error, when a run fails, then later runs do not repeat it."""
     provider = MockModelProvider([RuntimeError("Unavailable")])
     runtime, _ = await make_runtime(provider)
     await runtime.submit_message(session_id="session", content="Work")
@@ -402,9 +422,12 @@ async def test_definitive_provider_failure_is_final_and_not_automatically_retrie
     assert len(provider.requests) == 1
 
 
-@pytest.mark.requirement("PRO-001", "PRO-002", "MOD-001")
+@spec(
+    given="changed Profile tool choices",
+    when="restored",
+    then="the original catalog stays fixed",
+)
 async def test_profile_tool_choices_change_new_sessions_but_not_restored_sessions(make_store):
-    """Given changed Profile tool choices, when restored, then the original catalog stays fixed."""
 
     @dataclass(frozen=True)
     class Settings:
@@ -453,13 +476,12 @@ async def test_profile_tool_choices_change_new_sessions_but_not_restored_session
         runtime(("unavailable",))
 
 
-@pytest.mark.requirement("EXT-004", "EXT-008", "MOD-002", "SES-004")
-@pytest.mark.diagram(
-    "harness/execution/call-execution.activity:before",
-    "harness/extensions/contracts.class:interception",
+@spec(
+    given="a before interceptor returning argument overrides",
+    when="model and tool calls run",
+    then="persist overrides on CallStartedEvent and apply them to execution",
 )
 async def test_before_interceptor_overrides_model_and_tool_arguments_durably(make_runtime):
-    """Given before overrides, persist them on CallStartedEvent and apply them to execution."""
     from duraagent.harness.domain import CallStartedEvent, ModelToolCall, Session
 
     @dataclass
@@ -533,13 +555,12 @@ async def test_before_interceptor_overrides_model_and_tool_arguments_durably(mak
     assert Session.replay(session.history).history == session.history
 
 
-@pytest.mark.requirement("EXT-004", "EXT-009", "SES-004", "RUN-002")
-@pytest.mark.diagram(
-    "harness/execution/call-execution.activity:after",
-    "harness/execution/call-execution.activity:final",
+@spec(
+    given="an after interceptor returning report transforms",
+    when="model and tool calls finish",
+    then="persist CallReportTransformedEvent and finalize transformed data",
 )
 async def test_after_interceptor_transforms_model_and_tool_reports_durably(make_runtime):
-    """Given after transforms, persist CallReportTransformedEvent and finalize transformed data."""
     from datetime import UTC, datetime
 
     from duraagent.harness.domain import (
@@ -664,13 +685,12 @@ async def _async_return(value):
     return value
 
 
-@pytest.mark.requirement("EXT-004", "EXT-009", "DEP-002", "DEP-003", "SES-004")
-@pytest.mark.diagram(
-    "harness/execution/call-execution.activity:after",
-    "harness/extensions/composition.activity:result",
+@spec(
+    given="an after interceptor returning an Await decision",
+    when="a tool call finishes",
+    then="run the derived verification call without repeating the original tool",
 )
 async def test_after_interceptor_can_await_derived_verification_call(make_runtime):
-    """Given an after Await decision, run derived verification without repeating the tool."""
     from duraagent.harness.domain import ModelToolCall, Session, ToolResultEvent
     from duraagent.harness.runtime import Await
 
@@ -745,16 +765,14 @@ async def test_after_interceptor_can_await_derived_verification_call(make_runtim
     assert Session.replay(session.history).history == session.history
 
 
-@pytest.mark.requirement("RUN-013", "EXT-002", "EVT-004", "EVT-005")
-@pytest.mark.mechanism("Interceptor", "Retry")
-@pytest.mark.diagram(
-    "harness/execution/call-execution.activity:retry",
-    "harness/extensions/contracts.class:retry",
+@spec(
+    given="an on_error interceptor classifying HTTP 429 as transient",
+    when="retries exceed the cap",
+    then="schedule backoff and fail definitively after the cap",
 )
 async def test_retry_policy_classifies_custom_transient_errors_and_schedules_backoff(
     make_runtime, storage_clock
 ):
-    """Given an on_error interceptor, classify HTTP 429 and fail definitively after cap."""
     from datetime import timedelta
 
     from duraagent.harness.domain import CallAttemptFailedEvent, CallRetryScheduledEvent
@@ -830,15 +848,17 @@ async def test_retry_policy_classifies_custom_transient_errors_and_schedules_bac
     assert ended.history[-1].error == "rate limit retries exhausted"
 
 
-@pytest.mark.requirement("EXT-008", "EXT-009", "DEP-002", "SES-004")
-@pytest.mark.diagram("harness/execution/call-execution.activity:after")
+@spec(
+    given="an after transform followed by an after Await decision",
+    when="the Session pauses",
+    then="exclude the uncommitted transform from durable history",
+)
 async def test_after_transform_followed_by_after_await_hides_uncommitted_transform_from_history(
     make_runtime,
 ):
-    """Given an after transform before an after Await, history excludes uncommitted transforms."""
     from duraagent.harness.domain import (
         CallReportTransformedEvent,
-        ContributedEvent,
+        ContextCompactedEvent,
         Session,
     )
     from duraagent.harness.runtime import Await
@@ -864,15 +884,13 @@ async def test_after_transform_followed_by_after_await_hides_uncommitted_transfo
     def first_after(session, call_id, point, report):
         if session.call(call_id).request.origin is not None:
             return Continue()
-        note = ContributedEvent(
+        note = ContextCompactedEvent(
             session_id=session.session_id,
             call_id=call_id,
             origin_id=point.origin_id,
             origin_version=point.origin_version,
-            hook=point.hook,
-            phase=point.phase,
-            name="audit.note",
-            value={"tag": "redacted"},
+            through_event_id=session.history[0].event_id,
+            summary="redacted",
         )
         return Continue(events=(note,), report=replace(report, content="redacted"))
 

@@ -1,4 +1,4 @@
-"""Live HTTP contract reconciliation between duraagent-services and CLI _wire schemas."""
+"""Live HTTP contract reconciliation between duraagent-services and CLI HttpConnection."""
 
 from __future__ import annotations
 
@@ -7,11 +7,9 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Literal
 
-import aiohttp
 from aiohttp import web
-from jsonschema import Draft202012Validator
 
-from duraagent.clients.cli import _wire
+from duraagent.clients.cli.transport import HttpConnection
 from duraagent.harness.extensions.api import (
     BoundProvider,
     DiscoveredExtension,
@@ -27,6 +25,7 @@ from duraagent.services.application.extensions import (
 )
 from duraagent.services.bootstrap import create_app
 from duraagent.services.testing import create_store
+from tests._support.spec import spec
 
 TOKEN = "contract-reconciliation-token-0123456789abcdef"
 
@@ -57,7 +56,7 @@ class _GatedProvider:
 
     async def complete(
         self,
-        model_input,
+        model_context,
         *,
         session_id: str,
         call_id: str,
@@ -73,8 +72,15 @@ class _GatedProvider:
         )
 
 
-async def test_live_service_http_responses_satisfy_cli_wire_schemas(tmp_path):
-    """Verify actual Service HTTP JSON payloads validate against CLI _wire schemas."""
+@spec(
+    given="a live Service HTTP server",
+    when=(
+        "the public CLI HttpConnection exercises models, extensions, sessions, inbox, and history "
+        "endpoints"
+    ),
+    then="every response satisfies the wire contract",
+)
+async def test_live_service_http_responses_satisfy_cli_wire_contracts(tmp_path):
     store = create_store(location=tmp_path / "contracts.sqlite3", now=lambda: datetime.now(UTC))
     await store.initialize()
 
@@ -123,89 +129,52 @@ async def test_live_service_http_responses_satisfy_cli_wire_schemas(tmp_path):
         site = web.TCPSite(runner, "127.0.0.1", 0)
         await site.start()
         port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
-        base_url = f"http://127.0.0.1:{port}"
-        headers = {"Authorization": f"Bearer {TOKEN}"}
+        connection = HttpConnection(f"http://127.0.0.1:{port}", token=TOKEN)
 
         try:
-            async with aiohttp.ClientSession(headers=headers) as client:
-                async with client.get(f"{base_url}/v1/models") as resp:
-                    assert resp.status == 200
-                    Draft202012Validator(_wire.MODELS_SCHEMA).validate(await resp.json())
+            models = await connection.models()
+            assert any(m["name"] == "mock/vendor/model" for m in models)
 
-                async with client.get(f"{base_url}/v1/extensions") as resp:
-                    assert resp.status == 200
-                    Draft202012Validator(_wire.EXTENSIONS_SCHEMA).validate(await resp.json())
+            extensions = await connection.list_extensions()
+            assert any(e["id"] == "sample" for e in extensions)
 
-                async with client.patch(
-                    f"{base_url}/v1/extensions/sample",
-                    json={"config": {"mode": "safe"}},
-                ) as resp:
-                    assert resp.status == 200
-                    Draft202012Validator(_wire.UPDATE_EXTENSION_RESULT_SCHEMA).validate(
-                        await resp.json()
-                    )
+            updated_ext = await connection.update_extension(
+                extension_id="sample", config={"mode": "safe"}
+            )
+            assert updated_ext["extension"]["id"] == "sample"
 
-                async with client.post(
-                    f"{base_url}/v1/sessions",
-                    json={"session_id": "s1", "model": "mock/vendor/model"},
-                ) as resp:
-                    assert resp.status == 201
-                    Draft202012Validator(_wire.SESSION_SCHEMA).validate(await resp.json())
+            created = await connection.create(session_id="s1", model="mock/vendor/model")
+            assert created["session_id"] == "s1"
 
-                async with client.get(f"{base_url}/v1/sessions") as resp:
-                    assert resp.status == 200
-                    Draft202012Validator(_wire.SESSIONS_SCHEMA).validate(await resp.json())
+            listed = await connection.sessions()
+            assert any(s["session_id"] == "s1" for s in listed)
 
-                async with client.get(f"{base_url}/v1/sessions/s1") as resp:
-                    assert resp.status == 200
-                    Draft202012Validator(_wire.SESSION_SCHEMA).validate(await resp.json())
+            status = await connection.status(session_id="s1")
+            assert status["session_id"] == "s1"
 
-                async with client.patch(
-                    f"{base_url}/v1/sessions/s1/binding",
-                    json={"extension_config": {}},
-                ) as resp:
-                    assert resp.status == 200
-                    Draft202012Validator(_wire.SESSION_SCHEMA).validate(await resp.json())
+            rebound = await connection.update_binding(session_id="s1", extension_config={})
+            assert rebound["session_id"] == "s1"
 
-                async with client.post(
-                    f"{base_url}/v1/sessions/s1/messages",
-                    json={"content": "first"},
-                ) as resp:
-                    assert resp.status == 200
-                    Draft202012Validator(_wire.INPUT_RECEIPT_SCHEMA).validate(await resp.json())
+            first_receipt = await connection.send(session_id="s1", content="first")
+            assert first_receipt["session_id"] == "s1"
 
-                await asyncio.wait_for(entered.wait(), timeout=5.0)
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
 
-                async with client.post(
-                    f"{base_url}/v1/sessions/s1/messages",
-                    json={"content": "queued-msg"},
-                ) as resp:
-                    assert resp.status == 200
-                    queued = await resp.json()
-                    Draft202012Validator(_wire.INPUT_RECEIPT_SCHEMA).validate(queued)
+            queued = await connection.send(session_id="s1", content="queued-msg")
+            event_id = queued["event_id"]
 
-                event_id = queued["event_id"]
+            updated_input = await connection.update_pending_input(
+                session_id="s1", event_id=event_id, content="edited-msg"
+            )
+            assert updated_input["event_id"] == event_id
 
-                async with client.patch(
-                    f"{base_url}/v1/sessions/s1/inbox/{event_id}",
-                    json={"content": "edited-msg"},
-                ) as resp:
-                    assert resp.status == 200
-                    Draft202012Validator(_wire.PENDING_INPUT_UPDATED_SCHEMA).validate(
-                        await resp.json()
-                    )
+            deleted_input = await connection.delete_pending_input(
+                session_id="s1", event_id=event_id
+            )
+            assert deleted_input["event_id"] == event_id
 
-                async with client.delete(
-                    f"{base_url}/v1/sessions/s1/inbox/{event_id}",
-                ) as resp:
-                    assert resp.status == 200
-                    Draft202012Validator(_wire.PENDING_INPUT_DELETED_SCHEMA).validate(
-                        await resp.json()
-                    )
-
-                async with client.get(f"{base_url}/v1/sessions/s1/history") as resp:
-                    assert resp.status == 200
-                    Draft202012Validator(_wire.HISTORY_SCHEMA).validate(await resp.json())
+            history = await connection.history(session_id="s1")
+            assert len(history) >= 1
         finally:
             gate.set()
             await runner.cleanup()

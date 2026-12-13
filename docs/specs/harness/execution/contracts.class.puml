@@ -31,7 +31,7 @@ class RuntimeStore <<port>> {
   staged_result(call_id): StagedResult?
   append(events: tuple[Event, ...], consume_result?, consume_inputs?): void
 }
-class ModelInput <<execution value>> {
+class ModelContext <<execution value>> {
   events: tuple[UserInputEvent | ExternalInputEvent | ModelResultEvent | ToolCallRequestEvent | ToolResultEvent, ...]
   prompt: str?
   system_prompt: str
@@ -40,7 +40,7 @@ class ModelInput <<execution value>> {
 }
 class Provider <<port>> {
   models(): tuple[ModelDescriptor, ...]
-  complete(model_input, session_id, call_id): ModelResponse
+  complete(model_context, session_id, call_id): ModelResponse
 }
 class ModelDescriptor <<execution value>> {
   provider_id: str
@@ -83,7 +83,7 @@ class ExecutionPoint <<bound value>> {
 }
 class ModelInvocation <<observation snapshot>> {
   request: ModelCallRequestEvent
-  model_input: ModelInput
+  model_context: ModelContext
   provider_id: str
   provider_type: str
 }
@@ -98,7 +98,7 @@ class Retry <<execution value>> {
 }
 
 ' @contract input MOD-001 MOD-002
-SessionExecution --> ModelInput : constructs from Session facts\nwith prepare_model_input()
+SessionExecution --> ModelContext : constructs from Session facts\nwith prepare_model_context()
 ' @contract-end
 ' @contract catalog MOD-003
 Provider --> ModelDescriptor : queries currently available models
@@ -113,7 +113,7 @@ end note
 ' @contract provider MOD-002 RUN-010
 SessionExecution --> Composition : resolve canonical selector's provider ID\nfrom the accepted Session capabilities
 SessionExecution --> Provider : invoke exact instance after committed start
-Provider --> ModelInput : translate into external protocol
+Provider --> ModelContext : translate into external protocol
 note right of Provider
   No Session, ExecutionPoint or derived-work return.
   Model wrappers above this boundary may derive work.
@@ -126,7 +126,7 @@ SessionExecution --> ExecutionPoint : binds metadata, not domain state
 note right of ExecutionPoint
   Participants receive Session + call_id + this value.
   After also receives the unaccepted Report.
-  No copied request, start, derived results or ModelInput.
+  No copied request, start, derived results or ModelContext.
   No persistence port or execution authority.
 end note
 ' @contract-end
@@ -163,8 +163,8 @@ legend bottom
   Recovery is evidence-based re-entry into run, _advance and _tool, not a separate recover method.
   Report is the type alias ModelResponse | ToolResponse, not an entity or accepted result.
   Runtime supplies restoration, ports, composition and execution authority.
-  prepare_model_input(request, session, tools, *, projectors=()) projects domain facts at the execution boundary.
-  Session and ModelCall do not depend on ModelInput; providers encode it for invocation.
+  prepare_model_context(request, session, tools, *, projectors=()) projects domain facts at the execution boundary.
+  Session and ModelCall do not depend on ModelContext; providers encode it for invocation.
   Operations show significant inputs; Session identity, fence and history checks still apply.
   Session, ModelCall and ToolCall are defined in domain/model.class.
   Event and its record types are defined in domain/records.class.

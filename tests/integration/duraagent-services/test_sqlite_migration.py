@@ -1,3 +1,5 @@
+"""SQLite storage schema migration, backward compatibility, and version gating."""
+
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
@@ -27,6 +29,7 @@ from duraagent.services.infrastructure.storage.sqlite import (
     IncompatibleSchemaVersionError,
     SqliteStore,
 )
+from tests._support.spec import spec
 
 _V1_LEGACY_SCHEMA = """
 CREATE TABLE sessions (
@@ -219,8 +222,12 @@ def _build_legacy_v1_snapshot(db_path: Path) -> str:
     return s3_tool_req.call_id
 
 
+@spec(
+    given="an older v1 SQLite snapshot",
+    when="opened by the current Runtime",
+    then="upgrade the schema and replay and resume all Sessions cleanly",
+)
 async def test_migrating_legacy_v1_snapshot_replays_and_resumes_sessions_cleanly(tmp_path: Path):
-    """Opening an older v1 SQLite snapshot upgrades schema and replays/resumes all Sessions."""
     executed_tools: list[str] = []
     tool_ext = _echo_extension(executed_tools)
 
@@ -305,8 +312,12 @@ async def test_migrating_legacy_v1_snapshot_replays_and_resumes_sessions_cleanly
     assert model_results[-1] == "Tool echoed hello!"
 
 
+@spec(
+    given="a SQLite store stamped with a newer schema version",
+    when="Runtime.initialize() runs",
+    then="fail fast with a schema version error",
+)
 async def test_runtime_initialize_rejects_future_schema_version(tmp_path: Path):
-    """Runtime.initialize() fails fast when the SQLite store is from a newer schema version."""
     store = SqliteStore(location=tmp_path, now=lambda: datetime(2030, 1, 1, tzinfo=UTC))
     await store.initialize()
 

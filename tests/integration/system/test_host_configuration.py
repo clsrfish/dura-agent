@@ -7,10 +7,16 @@ from aiohttp.test_utils import TestServer
 
 from duraagent.clients.cli.transport import HttpConnection
 from duraagent.services import bootstrap
+from tests._support.spec import spec
 
 TOKEN = "test-only-service-token-not-a-credential"
 
 
+@spec(
+    given="a config file for serve",
+    when="creating a session",
+    then="defaults apply safely",
+)
 def test_service_command_wires_file_values_into_public_session_creation(tmp_path, monkeypatch):
     path = tmp_path / "duraagent.toml"
     path.write_text(

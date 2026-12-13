@@ -37,6 +37,7 @@ from tests._support.browser import (
     wait_for_event,
 )
 from tests._support.browser import browser_page as browser_page
+from tests._support.spec import spec
 
 
 def _write_pattern(operation: str) -> str:
@@ -69,13 +70,14 @@ async def _pause_at_turn_limit(store, session_id: str) -> None:
 pytestmark = pytest.mark.contract
 
 
-@pytest.mark.requirement("WEB-001", "WEB-002", "WEB-003", "ARC-003")
-@pytest.mark.architecture("Client", "Client connection")
-@pytest.mark.diagram("clients/web/browse.sequence:read", "clients/web/browse.sequence:isolation")
+@spec(
+    given="persisted work",
+    when="browsing and refreshing",
+    then="read facts without executing",
+)
 async def test_real_browser_reads_saved_sessions_history_and_clears_authority(
     make_runtime, make_store, serve, browser_page
 ):
-    """Given persisted work, when browsing and refreshing, then read facts without executing."""
     provider = MockModelProvider(
         [ModelResponse(session_id="template", call_id="template", content="done")]
     )
@@ -146,12 +148,14 @@ async def test_real_browser_reads_saved_sessions_history_and_clears_authority(
         await expect(page.locator("#quick-new-session")).to_have_count(0)
 
 
-@pytest.mark.requirement("WEB-002", "WEB-003")
-@pytest.mark.diagram("clients/web/browse.sequence:isolation")
+@spec(
+    given="rejected reads",
+    when="browsing",
+    then="show errors rather than empty data",
+)
 async def test_browser_reports_auth_storage_failures_and_unavailable_service(
     make_runtime, serve, browser_page, monkeypatch
 ):
-    """Given rejected reads, when browsing, then show errors rather than empty data."""
     runtime, store = await make_runtime(MockModelProvider([]))
     page = browser_page
     async with running_web() as address:
@@ -179,16 +183,18 @@ async def test_browser_reports_auth_storage_failures_and_unavailable_service(
         await expect(page.get_by_role("status")).to_have_attribute("data-state", "unavailable")
 
 
+@spec(
+    given="unusual data",
+    when="read",
+    then="reject invalid envelopes but retain unknown facts",
+)
 @pytest.mark.parametrize(
     "case",
     ["empty", "malformed", "bad-shape", "redirect", "unknown-event", "bad-order", "wrong-identity"],
 )
-@pytest.mark.requirement("WEB-001", "WEB-002", "WEB-003", "ARC-003")
-@pytest.mark.diagram("clients/web/browse.sequence:read", "clients/web/browse.sequence:isolation")
 async def test_browser_validates_responses_and_keeps_unrecognized_facts_visible(
     make_runtime, serve, browser_page, case
 ):
-    """Given unusual data, when read, then reject invalid envelopes but retain unknown facts."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     await runtime.create_session(session_id="saved")
     real_url = await serve(runtime)
@@ -274,12 +280,14 @@ async def test_browser_validates_responses_and_keeps_unrecognized_facts_visible(
             await expect(page.locator("#resource")).to_be_hidden()
 
 
-@pytest.mark.requirement("WEB-002", "WEB-003")
-@pytest.mark.diagram("clients/web/browse.sequence:isolation")
+@spec(
+    given="pending reads",
+    when="selection or authority changes",
+    then="old results never reappear",
+)
 async def test_browser_switch_refresh_and_disconnect_invalidate_delayed_reads(
     make_runtime, make_store, serve, browser_page, monkeypatch
 ):
-    """Given pending reads, when selection or authority changes, then old results never reappear."""
     main, store = await make_runtime(MockModelProvider([]))
     other, _ = await make_runtime(MockModelProvider([]), store=make_store("other"))
     await main.create_session(session_id="slow")
@@ -335,12 +343,14 @@ async def test_browser_switch_refresh_and_disconnect_invalidate_delayed_reads(
         await expect(page.locator("#history")).to_be_empty()
 
 
-@pytest.mark.requirement("WEB-002", "WEB-003")
-@pytest.mark.diagram("clients/web/browse.sequence:isolation")
+@spec(
+    given="a delayed directory failure",
+    when="reconnecting elsewhere",
+    then="keep the new view",
+)
 async def test_runtime_directory_races_and_old_failures_cannot_clear_a_new_connection(
     make_runtime, make_store, serve, browser_page, monkeypatch
 ):
-    """Given a delayed directory failure, when reconnecting elsewhere, then keep the new view."""
     main, store = await make_runtime(MockModelProvider([]))
     other, _ = await make_runtime(MockModelProvider([]), store=make_store("other"))
     await other.create_session(session_id="other-only")
@@ -400,14 +410,16 @@ async def fill_creation(page, prompt="Start session"):
     await page.get_by_label("User message", exact=True).fill(prompt)
 
 
-@pytest.mark.requirement("MOD-003", "EXT-001", "EXT-003", "WEB-004", "SVC-001")
-@pytest.mark.diagram("clients/web/browse.sequence:write")
+@spec(
+    given="two provider instances",
+    when="browser creation overrides one",
+    then="execution uses it",
+)
 async def test_browser_selects_a_contributed_provider_and_executes_its_session_configuration(
     make_store,
     serve,
     browser_page,
 ):
-    """Given two provider instances, when browser creation overrides one, then execution uses it."""
     from tests._support.provider_extensions import answer, configured, registration
 
     attempts = []
@@ -439,14 +451,16 @@ async def test_browser_selects_a_contributed_provider_and_executes_its_session_c
         assert len(attempts) == 1 and attempts[0][0].provider_id == "personal"
 
 
-@pytest.mark.requirement("WEB-004", "SES-001", "EXT-001", "PRO-002")
-@pytest.mark.diagram("clients/web/browse.sequence:write")
+@spec(
+    given="host defaults",
+    when="creating",
+    then="distinguish absent and explicit values",
+)
 async def test_browser_configuration_inherits_globals_and_exposes_minimal_controls(
     make_store,
     serve,
     browser_page,
 ):
-    """Given host defaults, when creating, then distinguish absent and explicit values."""
     store = make_store()
     registry = ExtensionRegistry()
     register_builtin(registry)
@@ -540,12 +554,14 @@ async def test_browser_configuration_inherits_globals_and_exposes_minimal_contro
         assert explicit.config.model.context_window_tokens == 200_000
 
 
-@pytest.mark.requirement("WEB-001", "WEB-004", "WEB-005")
-@pytest.mark.diagram("clients/web/browse.sequence:write", "clients/web/browse.sequence:retry")
+@spec(
+    given="advertised models",
+    when="creating and sending",
+    then="select and display saved facts",
+)
 async def test_browser_creates_with_advertised_model_and_sends_without_double_admission(
     make_runtime, serve, browser_page
 ):
-    """Given advertised models, when creating and sending, then select and display saved facts."""
     capable_model = ModelDescriptor(
         provider_id=MODEL.provider_id,
         provider_type=MODEL.provider_type,
@@ -620,13 +636,15 @@ async def test_browser_creates_with_advertised_model_and_sends_without_double_ad
         await screenshot(page, "web-input-mobile.png")
 
 
+@spec(
+    given="lost replies after admission",
+    when="explicitly retried",
+    then="reuse one durable input",
+)
 @pytest.mark.parametrize("operation", ["send", "resume"])
-@pytest.mark.requirement("WEB-004", "WEB-005")
-@pytest.mark.diagram("clients/web/browse.sequence:write", "clients/web/browse.sequence:retry")
 async def test_browser_lost_receipt_retry_reuses_original_identity_and_payload(
     make_runtime, serve, browser_page, operation
 ):
-    """Given lost replies after admission, when explicitly retried, then reuse one durable input."""
     provider = MockModelProvider(
         [ModelResponse(session_id="template", call_id="template", content="done")]
     )
@@ -690,12 +708,14 @@ async def test_browser_lost_receipt_retry_reuses_original_identity_and_payload(
         await screenshot(page, f"web-{operation}-retry.png")
 
 
-@pytest.mark.requirement("WEB-004", "WEB-005")
-@pytest.mark.diagram("clients/web/browse.sequence:write", "clients/web/browse.sequence:retry")
+@spec(
+    given="a created Session with a lost response",
+    when="retried",
+    then="show session_exists",
+)
 async def test_browser_uncertain_creation_conflict_is_never_success_or_overwrite(
     make_runtime, serve, browser_page
 ):
-    """Given a created Session with a lost response, when retried, then show session_exists."""
     capable_model = ModelDescriptor(
         provider_id=MODEL.provider_id,
         provider_type=MODEL.provider_type,
@@ -755,13 +775,15 @@ async def test_browser_uncertain_creation_conflict_is_never_success_or_overwrite
         await expect(page.locator("#selected")).to_have_text(created_id)
 
 
+@spec(
+    given="missing or invalid models",
+    when="selecting a Runtime",
+    then="disable creation only",
+)
 @pytest.mark.parametrize("failure", ["empty", "error", "malformed"])
-@pytest.mark.requirement("WEB-003", "WEB-004")
-@pytest.mark.diagram("clients/web/browse.sequence:write")
 async def test_model_discovery_failure_never_invents_models_or_blocks_browsing(
     make_runtime, serve, browser_page, monkeypatch, failure
 ):
-    """Given missing or invalid models, when selecting a Runtime, then disable creation only."""
     provider = MockModelProvider([])
     runtime, _ = await make_runtime(provider)
     await runtime.create_session(session_id="saved")
@@ -792,13 +814,15 @@ async def test_model_discovery_failure_never_invents_models_or_blocks_browsing(
         assert provider.requests == []
 
 
+@spec(
+    given="rejection or failed follow-up reads",
+    when="sending",
+    then="preserve admission truth",
+)
 @pytest.mark.parametrize("failure", ["validation", "auth", "refresh"])
-@pytest.mark.requirement("WEB-004", "WEB-005")
-@pytest.mark.diagram("clients/web/browse.sequence:write", "clients/web/browse.sequence:retry")
 async def test_rejection_retains_draft_and_refresh_failure_does_not_change_admission(
     make_runtime, serve, browser_page, failure
 ):
-    """Given rejection or failed follow-up reads, when sending, then preserve admission truth."""
     provider = MockModelProvider(
         [ModelResponse(session_id="template", call_id="template", content="done")]
     )
@@ -863,12 +887,14 @@ async def test_rejection_retains_draft_and_refresh_failure_does_not_change_admis
             assert updated["payload"]["content"] == "edited message"
 
 
-@pytest.mark.requirement("WEB-004", "WEB-005", "RUN-006")
-@pytest.mark.diagram("clients/web/browse.sequence:write", "clients/web/browse.sequence:retry")
+@spec(
+    given="a capped Session",
+    when="browsing or refreshing",
+    then="require Resume for a new turn",
+)
 async def test_browser_requires_explicit_resume_at_each_turn_limit(
     make_runtime, serve, external_tool, browser_page
 ):
-    """Given a capped Session, when browsing or refreshing, then require Resume for a new turn."""
     provider = MockModelProvider(
         [
             ModelResponse(
@@ -910,6 +936,11 @@ async def test_browser_requires_explicit_resume_at_each_turn_limit(
         assert len(provider.requests) == 1
 
 
+@spec(
+    given="an in-flight write",
+    when="switching targets or authority",
+    then="isolate late results",
+)
 @pytest.mark.parametrize(
     ("operation", "move"),
     [
@@ -921,12 +952,9 @@ async def test_browser_requires_explicit_resume_at_each_turn_limit(
     ],
 )
 @pytest.mark.parametrize("reply", ["success", "failure"])
-@pytest.mark.requirement("WEB-003", "WEB-004", "WEB-005")
-@pytest.mark.diagram("clients/web/browse.sequence:write", "clients/web/browse.sequence:retry")
 async def test_late_write_results_cannot_change_new_target_or_connection(
     make_runtime, serve, browser_page, operation, move, reply
 ):
-    """Given an in-flight write, when switching targets or authority, then isolate late results."""
     provider = MockModelProvider(
         [ModelResponse(session_id="template", call_id="template", content="done")],
         models=(MODEL,),
@@ -1009,13 +1037,15 @@ async def test_late_write_results_cannot_change_new_target_or_connection(
             ).to_contain_text("Result unknown")
 
 
+@spec(
+    given="ambiguous outcomes",
+    when="editing instead of retrying",
+    then="warn about duplication",
+)
 @pytest.mark.parametrize("response", ["server-error", "malformed", "wrong-identity", "timeout"])
-@pytest.mark.requirement("WEB-005")
-@pytest.mark.diagram("clients/web/browse.sequence:retry")
 async def test_ambiguous_write_response_is_unknown_and_editing_is_an_explicit_new_input(
     make_runtime, serve, browser_page, response
 ):
-    """Given ambiguous outcomes, when editing instead of retrying, then warn about duplication."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     await runtime.create_session(session_id="saved")
     page = browser_page
@@ -1068,12 +1098,14 @@ async def test_ambiguous_write_response_is_unknown_and_editing_is_an_explicit_ne
         await expect(page.locator("#message")).to_have_value("retained")
 
 
-@pytest.mark.requirement("WEB-003", "WEB-004")
-@pytest.mark.diagram("clients/web/browse.sequence:write", "clients/web/browse.sequence:isolation")
+@spec(
+    given="delayed models",
+    when="changing selection",
+    then="scope the reply to its Runtime",
+)
 async def test_model_discovery_survives_session_selection_but_not_runtime_switch(
     make_runtime, make_store, serve, browser_page
 ):
-    """Given delayed models, when changing selection, then scope the reply to its Runtime."""
     runtime, _ = await make_runtime(
         MockModelProvider(
             [], models=(MODEL,), provider_id=MODEL.provider_id, provider_type=MODEL.provider_type
@@ -1129,12 +1161,14 @@ async def test_model_discovery_survives_session_selection_but_not_runtime_switch
         await expect(page.locator("#send")).to_be_disabled()
 
 
-@pytest.mark.requirement("WEB-004", "WEB-005")
-@pytest.mark.diagram("clients/web/browse.sequence:write", "clients/web/browse.sequence:retry")
+@spec(
+    given="invalid creation values",
+    when="submitting",
+    then="reject without losing the form",
+)
 async def test_creation_uses_service_value_validation_and_preserves_rejected_fields(
     make_runtime, serve, browser_page
 ):
-    """Given invalid creation values, when submitting, then reject without losing the form."""
     runtime, _ = await make_runtime(
         MockModelProvider(
             [
@@ -1201,15 +1235,17 @@ async def test_creation_uses_service_value_validation_and_preserves_rejected_fie
         assert (await runtime.restore(session_id=created_id)).config.model.name == MODEL.name
 
 
+@spec(
+    given="a lost admission reply",
+    when="retry is rejected",
+    then="retain uncertainty",
+)
 @pytest.mark.parametrize("operation", ["send", "resume"])
 @pytest.mark.parametrize("reconnect", [False, True])
 @pytest.mark.parametrize("rejection", [401, 400])
-@pytest.mark.requirement("WEB-005")
-@pytest.mark.diagram("clients/web/browse.sequence:retry")
 async def test_rejected_retry_cannot_clear_original_admission_uncertainty(
     make_runtime, serve, browser_page, operation, reconnect, rejection
 ):
-    """Given a lost admission reply, when retry is rejected, then retain uncertainty."""
     runtime, store = await make_runtime(
         MockModelProvider(
             [ModelResponse(session_id="template", call_id="template", content="done")]
@@ -1294,13 +1330,15 @@ async def test_rejected_retry_cannot_clear_original_admission_uncertainty(
         assert len(events) == 1 and events[0].event_id == requests[0]["input_id"]
 
 
+@spec(
+    given="directory refresh",
+    when="a write succeeds first",
+    then="restore both selectors",
+)
 @pytest.mark.parametrize("operation", ["send", "create"])
-@pytest.mark.requirement("WEB-003", "WEB-004", "WEB-005")
-@pytest.mark.diagram("clients/web/browse.sequence:write", "clients/web/browse.sequence:isolation")
 async def test_write_success_during_directory_refresh_restores_all_selectors(
     make_runtime, serve, browser_page, operation
 ):
-    """Given directory refresh, when a write succeeds first, then restore both selectors."""
     runtime, _ = await make_runtime(
         MockModelProvider(
             [ModelResponse(session_id="template", call_id="template", content="done")],
@@ -1369,12 +1407,14 @@ async def test_write_success_during_directory_refresh_restores_all_selectors(
         await expect(page.locator("#selected")).to_have_attribute("data-session-id", selected)
 
 
-@pytest.mark.requirement("WEB-006", "WEB-005")
-@pytest.mark.diagram("clients/web/browse.sequence:observe")
+@spec(
+    given="an admitted input",
+    when="its result arrives later",
+    then="stream it without polling",
+)
 async def test_live_send_result_updates_without_history_polling_or_losing_draft(
     make_runtime, serve, browser_page, monkeypatch
 ):
-    """Given an admitted input, when its result arrives later, then stream it without polling."""
     provider = MockModelProvider(
         [ModelResponse(session_id="template", call_id="template", content="live answer")]
     )
@@ -1431,13 +1471,15 @@ async def test_live_send_result_updates_without_history_polling_or_losing_draft(
         await screenshot(page, "web-live-mobile.png")
 
 
+@spec(
+    given="concurrent commits",
+    when="history and live delivery overlap",
+    then="merge without gaps",
+)
 @pytest.mark.parametrize("ordering", ["history-behind-live", "history-ahead-live", "overlap"])
-@pytest.mark.requirement("WEB-006")
-@pytest.mark.diagram("clients/web/browse.sequence:observe")
 async def test_checkpoint_first_catchup_merges_all_snapshot_live_orderings(
     make_runtime, serve, browser_page, ordering
 ):
-    """Given concurrent commits, when history and live delivery overlap, then merge without gaps."""
     runtime, store = await make_runtime(
         MockModelProvider(
             [ModelResponse(session_id="template", call_id="template", content="racing answer")]
@@ -1511,12 +1553,14 @@ async def test_checkpoint_first_catchup_merges_all_snapshot_live_orderings(
         assert all(value.startswith(f"#{index} · ") for index, value in enumerate(positions))
 
 
-@pytest.mark.requirement("WEB-006", "WEB-005")
-@pytest.mark.diagram("clients/web/browse.sequence:observe")
+@spec(
+    given="an outage",
+    when="reconnecting",
+    then="catch up facts without replaying inputs",
+)
 async def test_disconnect_reconnect_catches_offline_facts_without_input_replay(
     make_runtime, serve, browser_page
 ):
-    """Given an outage, when reconnecting, then catch up facts without replaying inputs."""
     provider = MockModelProvider(
         [ModelResponse(session_id="template", call_id="template", content="offline answer")]
     )
@@ -1569,6 +1613,11 @@ async def test_disconnect_reconnect_catches_offline_facts_without_input_replay(
         await expect(page.locator("#reconnect")).to_be_disabled()
 
 
+@spec(
+    given="invalid stream evidence",
+    when="observing",
+    then="stop with an explicit error",
+)
 @pytest.mark.parametrize(
     "case",
     [
@@ -1591,12 +1640,9 @@ async def test_disconnect_reconnect_catches_offline_facts_without_input_replay(
         "overflow",
     ],
 )
-@pytest.mark.requirement("WEB-006")
-@pytest.mark.diagram("clients/web/browse.sequence:observe")
 async def test_invalid_stream_or_stale_catchup_is_explicit_and_never_retried(
     make_runtime, serve, browser_page, case
 ):
-    """Given invalid stream evidence, when observing, then stop with an explicit error."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     await runtime.create_session(session_id="saved")
     page = browser_page
@@ -1697,12 +1743,14 @@ async def test_invalid_stream_or_stale_catchup_is_explicit_and_never_retried(
         await screenshot(page, f"web-stream-error-{case}.png")
 
 
-@pytest.mark.requirement("WEB-006")
-@pytest.mark.diagram("clients/web/browse.sequence:observe")
+@spec(
+    given="an empty tail",
+    when="unknown facts arrive",
+    then="retain JSON and coalesce reads",
+)
 async def test_empty_checkpoint_unknown_facts_and_coalesced_resource_refresh(
     make_runtime, serve, browser_page
 ):
-    """Given an empty tail, when unknown facts arrive, then retain JSON and coalesce reads."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     await runtime.create_session(session_id="saved")
     page = browser_page
@@ -1781,12 +1829,14 @@ async def test_empty_checkpoint_unknown_facts_and_coalesced_resource_refresh(
         assert await page.locator("#history img, #history script").count() == 0
 
 
-@pytest.mark.requirement("WEB-006")
-@pytest.mark.diagram("clients/web/browse.sequence:observe")
+@spec(
+    given="a persistent outage",
+    when="retries exhaust or stop is chosen",
+    then="stop reconnecting",
+)
 async def test_reconnect_budget_is_finite_and_manual_stop_cancels_scheduled_retry(
     make_runtime, serve, browser_page
 ):
-    """Given a persistent outage, when retries exhaust or stop is chosen, then stop reconnecting."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     await runtime.create_session(session_id="saved")
     page = browser_page
@@ -1815,11 +1865,13 @@ async def test_reconnect_budget_is_finite_and_manual_stop_cancels_scheduled_retr
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "stopped")
 
 
+@spec(
+    given="a silent peer",
+    when="a required checkpoint is missing",
+    then="report a bounded failure",
+)
 @pytest.mark.parametrize("kind", ["initial", "batch"])
-@pytest.mark.requirement("WEB-006")
-@pytest.mark.diagram("clients/web/browse.sequence:observe")
 async def test_checkpoint_waits_are_bounded(make_runtime, serve, browser_page, kind):
-    """Given a silent peer, when a required checkpoint is missing, then report a bounded failure."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     await runtime.create_session(session_id="saved")
     page = browser_page
@@ -1856,13 +1908,15 @@ async def test_checkpoint_waits_are_bounded(make_runtime, serve, browser_page, k
         await disconnect(page)
 
 
+@spec(
+    given="delayed catch-up",
+    when="its view retires",
+    then="no old response or socket revives it",
+)
 @pytest.mark.parametrize("action", ["selection", "refresh", "disconnect", "pagehide", "stop"])
-@pytest.mark.requirement("WEB-003", "WEB-006")
-@pytest.mark.diagram("clients/web/browse.sequence:observe", "clients/web/browse.sequence:isolation")
 async def test_delayed_catchup_and_stream_are_retired_together(
     make_runtime, serve, browser_page, action
 ):
-    """Given delayed catch-up, when its view retires, then no old response or socket revives it."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     await runtime.create_session(session_id="slow")
     await runtime.create_session(session_id="fast")
@@ -1935,16 +1989,18 @@ async def test_delayed_catchup_and_stream_are_retired_together(
             assert len(sockets) == 1
 
 
+@spec(
+    given="observed facts",
+    when="any reread regresses",
+    then="fail instead of replace",
+)
 @pytest.mark.parametrize("kind", ["cursor", "history"])
 @pytest.mark.parametrize(
     "trigger", ["automatic", "reconnect", "refresh", "send", "resume", "stopped-send", "fallback"]
 )
-@pytest.mark.requirement("WEB-006")
-@pytest.mark.diagram("clients/web/browse.sequence:observe")
 async def test_reconnect_cannot_regress_or_replace_already_observed_facts(
     make_runtime, serve, browser_page, kind, trigger
 ):
-    """Given observed facts, when any reread regresses, then fail instead of replace."""
     runtime, store = await make_runtime(
         MockModelProvider(
             [ModelResponse(session_id="template", call_id="template", content="admitted result")]
@@ -2011,13 +2067,15 @@ async def test_reconnect_cannot_regress_or_replace_already_observed_facts(
         assert len(connections) == (1 if trigger == "stopped-send" else 2)
 
 
+@spec(
+    given="a pending write",
+    when="observation stops",
+    then="its late receipt cannot restart it",
+)
 @pytest.mark.parametrize("operation", ["send", "resume"])
-@pytest.mark.requirement("WEB-004", "WEB-005", "WEB-006")
-@pytest.mark.diagram("clients/web/browse.sequence:observe", "clients/web/browse.sequence:write")
 async def test_late_write_receipt_refreshes_catalog_without_restarting_stopped_observation(
     make_runtime, serve, browser_page, operation
 ):
-    """Given a pending write, when observation stops, then its late receipt cannot restart it."""
     runtime, store = await make_runtime(
         MockModelProvider(
             [ModelResponse(session_id="template", call_id="template", content="accepted work")]
@@ -2085,12 +2143,14 @@ async def test_late_write_receipt_refreshes_catalog_without_restarting_stopped_o
         assert len(sockets) == 2 and len(writes) == 1
 
 
-@pytest.mark.requirement("WEB-003", "WEB-006")
-@pytest.mark.diagram("clients/web/browse.sequence:observe", "clients/web/browse.sequence:isolation")
+@spec(
+    given="retained observation state",
+    when="selection or authority changes",
+    then="isolate it",
+)
 async def test_observation_intent_and_fact_baseline_are_scoped_to_selection_and_authority(
     make_runtime, serve, browser_page
 ):
-    """Given retained observation state, when selection or authority changes, then isolate it."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     for identity in ["saved", "other"]:
         await runtime.create_session(session_id=identity)
@@ -2132,12 +2192,14 @@ async def test_observation_intent_and_fact_baseline_are_scoped_to_selection_and_
         await expect(page.locator("#stream-status")).to_have_attribute("data-state", "live")
 
 
-@pytest.mark.requirement("WEB-003", "WEB-006")
-@pytest.mark.diagram("clients/web/browse.sequence:observe")
+@spec(
+    given="unavailable streaming",
+    when="refreshing",
+    then="read a labelled static snapshot",
+)
 async def test_manual_refresh_can_read_snapshot_when_stream_transport_is_unavailable(
     make_runtime, serve, browser_page
 ):
-    """Given unavailable streaming, when refreshing, then read a labelled static snapshot."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     await runtime.create_session(session_id="saved")
     page = browser_page

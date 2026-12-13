@@ -1,3 +1,5 @@
+"""Service Session creation contracts and Runtime-owned system prompt enforcement."""
+
 import asyncio
 from datetime import UTC, datetime
 from threading import Barrier
@@ -12,8 +14,14 @@ from duraagent.services.application.runtime import RuntimeEndpoint
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from duraagent.services.protocol import RequestError
 from tests._support import local_tools
+from tests._support.spec import spec
 
 
+@spec(
+    given="two concurrent creates for one session",
+    when="racing",
+    then="one wins and one fails",
+)
 @pytest.mark.parametrize("shared_runtime", [True, False])
 @pytest.mark.parametrize("same_choices", [True, False])
 async def test_concurrent_client_creation_has_one_winner(
@@ -83,6 +91,11 @@ async def test_concurrent_client_creation_has_one_winner(
     assert all(not runtime.composition.providers["mock"].provider.requests for runtime in runtimes)
 
 
+@spec(
+    given="two stores racing create_session",
+    when="run concurrently",
+    then="one returns True",
+)
 async def test_storage_creation_reports_one_winner_across_independent_transactions(tmp_path):
     store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
     await store.initialize()
@@ -111,6 +124,11 @@ async def test_storage_creation_reports_one_winner_across_independent_transactio
     assert await store.read_history(session_id="same") == history
 
 
+@spec(
+    given="a leased session",
+    when="creating with exist_ok True or False",
+    then="lease holds",
+)
 async def test_strict_creation_does_not_change_default_idempotence_or_existing_leases(tmp_path):
     store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
     runtime = create_runtime(
@@ -150,6 +168,11 @@ async def test_strict_creation_does_not_change_default_idempotence_or_existing_l
         await store.release_run(session_id="session", owner="held")
 
 
+@spec(
+    given="a clock failure during create_session",
+    when="retried later",
+    then="creation works",
+)
 async def test_failed_creation_rolls_back_before_a_successful_retry(tmp_path):
     clock = Mock(return_value=datetime.now(UTC), side_effect=OSError("Clock unavailable"))
     store = SqliteStore(location=tmp_path, now=clock)
@@ -167,6 +190,11 @@ async def test_failed_creation_rolls_back_before_a_successful_retry(tmp_path):
     assert await store.read_history(session_id="session") == history
 
 
+@spec(
+    given="a non-bool store create_session return",
+    when="creating",
+    then="TypeError is raised",
+)
 @pytest.mark.parametrize("invalid_result", [None, 0, "created"])
 async def test_invalid_store_result_is_not_misreported_as_a_creation_conflict(
     tmp_path, monkeypatch, invalid_result
@@ -187,6 +215,11 @@ async def test_invalid_store_result_is_not_misreported_as_a_creation_conflict(
     create.assert_awaited_once()
 
 
+@spec(
+    given="OSError or ValueError from create_session",
+    when="creating",
+    then="it propagates",
+)
 @pytest.mark.parametrize("failure", [OSError("Storage unavailable"), ValueError("Invalid history")])
 async def test_creation_faults_are_not_misreported_as_an_existing_session(
     tmp_path, monkeypatch, failure

@@ -1,3 +1,5 @@
+"""Extension API contract validation and immutable contribution storage."""
+
 import asyncio
 from dataclasses import FrozenInstanceError, replace
 
@@ -7,35 +9,41 @@ from duraagent.harness.domain import SessionChoices
 from duraagent.harness.extensions.api import Extension, ToolContext
 from tests._support.extension_contracts import tool
 from tests._support.model_catalog import contribution
+from tests._support.spec import spec
 
 
+@spec(
+    given="invalid contribution coordinates",
+    when="declared",
+    then="reject the unusable binding",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EXT-002", "EXT-003")
 @pytest.mark.parametrize("field", ["provider_id", "provider_type"])
 @pytest.mark.parametrize("value", ["", " ", None, 1])
 def test_provider_contribution_coordinates_must_be_nonblank_text(field, value):
-    """Given invalid contribution coordinates, when declared, then reject the unusable binding."""
     with pytest.raises(ValueError):
         replace(contribution(), **{field: value})
 
 
+@spec(
+    given="an incomplete or optional provider",
+    when="declared",
+    then="reject that capability",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EXT-002", "EXT-003")
 def test_provider_capabilities_cannot_be_optional_or_missing_the_provider_port():
-    """Given an incomplete or optional provider, when declared, then reject that capability."""
     with pytest.raises(TypeError, match="operations"):
         replace(contribution(), provider=object())
     with pytest.raises(TypeError, match="BoundProvider"):
         Extension(id="models", version="1", providers=(object(),))
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("EXT-002", "EXT-003")
-@pytest.mark.mechanism("Extension", "BoundTool", "Interceptor", "Composition")
-@pytest.mark.diagram(
-    "harness/extensions/contracts.class:contributions",
-    "harness/extensions/composition.activity:validate",
+@spec(
+    given="unsupported or empty extension contributions",
+    when="declared",
+    then="assembly rejects",
 )
+@pytest.mark.contract
 @pytest.mark.parametrize(
     "fault",
     [
@@ -47,13 +55,12 @@ def test_provider_capabilities_cannot_be_optional_or_missing_the_provider_port()
     ],
 )
 def test_extension_contributions_must_be_supported_and_durably_bound(fault):
-    """Given unsupported or empty extension contributions, when declared, then assembly rejects."""
     with pytest.raises(
         TypeError if ("wrapper" in fault or "projector" in fault or "type" in fault) else ValueError
     ):
         fields = {
             "empty": {},
-            "model-input-projector": {"model_input": (None,)},
+            "model-input-projector": {"model_context": (None,)},
             "model-call-type": {"model_call": "invalid"},
             "run-wrapper": {"run": (None,)},
             "event-wrapper": {"event_commit": (None,)},
@@ -61,12 +68,13 @@ def test_extension_contributions_must_be_supported_and_durably_bound(fault):
         Extension(id="feature", version="1", **fields)
 
 
+@spec(
+    given="lifecycle hooks",
+    when="declared",
+    then="non-callable hooks fail",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EXT-002", "EXT-011")
-@pytest.mark.mechanism("Extension", "LifecycleHook")
-@pytest.mark.diagram("harness/extensions/contracts.class:lifecycle")
 def test_extension_lifecycle_hooks_validate_callability():
-    """Given lifecycle hooks, when declared, then non-callable hooks fail."""
 
     async def noop():
         return None
@@ -79,10 +87,13 @@ def test_extension_lifecycle_hooks_validate_callability():
         Extension(id="bad-stop", version="1", stop=123)  # type: ignore[arg-type]
 
 
+@spec(
+    given="static tool sequences or callable tool providers",
+    when="ExtensionTools is constructed",
+    then="validate entries and store them immutably",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EXT-002", "EXT-003")
 def test_extension_tools_supports_static_and_dynamic_providers():
-    """Given static or callable tools, enforce validation and immutable tuple storage."""
     provided = tool()
     extension = Extension(id="dynamic", version="1", tools=lambda: (provided,))
     assert callable(extension.tools)
@@ -98,12 +109,13 @@ def test_extension_tools_supports_static_and_dynamic_providers():
         Extension(id="bad-tool", version="1", tools=(object(),))  # type: ignore[arg-type]
 
 
+@spec(
+    given="nested metadata and cancellation event",
+    when="constructing ToolContext",
+    then="freeze",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EXT-012")
-@pytest.mark.mechanism("ToolContext", "ToolHandler", "ToolRuntimeHandle")
-@pytest.mark.diagram("harness/extensions/contracts.class:tool-context")
 def test_tool_context_is_frozen_and_deeply_read_only():
-    """Given nested metadata and cancellation event, when constructing ToolContext, then freeze."""
     source = {"tenant": "acme", "nested": {"flags": ["a", "b"]}}
     cancel_event = asyncio.Event()
     context = ToolContext(

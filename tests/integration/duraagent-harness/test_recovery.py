@@ -1,3 +1,5 @@
+"""Crash recovery, replay determinism, and interceptor durability across restarts."""
+
 import asyncio
 from dataclasses import dataclass, replace
 from datetime import timedelta
@@ -8,7 +10,7 @@ import pytest
 from duraagent.harness.domain import (
     CallAttemptFailedEvent,
     CallStartedEvent,
-    ContributedEvent,
+    ContextCompactedEvent,
     ModelCallRequestEvent,
     ModelResultEvent,
     ModelToolCall,
@@ -25,6 +27,7 @@ from duraagent.harness.runtime import (
     ToolResultSpec,
 )
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
+from tests._support.spec import spec
 
 
 @dataclass(frozen=True)
@@ -92,28 +95,15 @@ class Gate:
 pytestmark = pytest.mark.contract
 
 
-@pytest.mark.requirement("RUN-002", "RUN-003", "EXT-009", "SES-004")
-@pytest.mark.mechanism("SessionExecution", "RuntimeStore", "StagedResult", "Report")
-@pytest.mark.diagram(
-    "harness/execution/contracts.class:commit",
-    "harness/execution/call-execution.activity:report",
-    "harness/execution/call-execution.activity:after",
-    "harness/execution/call-execution.activity:final",
-    "harness/execution/call-execution.activity:observe",
-    "harness/execution/execution-recovery.activity:replay",
-    "harness/execution/execution-recovery.activity:completed",
-    "harness/execution/execution-recovery.activity:staged-result",
-    "harness/execution/call-execution.activity:received",
-    "harness/execution/result-commit.sequence:stage",
-    "harness/execution/result-commit.sequence:after",
-    "harness/execution/result-commit.sequence:commit",
-    "harness/execution/result-commit.sequence:acknowledgement",
+@spec(
+    given="staged output",
+    when="final append fails",
+    then="recovery does not repeat the model",
 )
 @pytest.mark.parametrize("lost_acknowledgement", [False, True])
 async def test_final_commit_is_atomic_and_staged_model_output_is_reused(
     make_runtime, make_store, store_proxy, lost_acknowledgement
 ):
-    """Given staged output, when final append fails, then recovery does not repeat the model."""
 
     class InterruptedStore(store_proxy):
         staged = False
@@ -150,15 +140,13 @@ async def test_final_commit_is_atomic_and_staged_model_output_is_reused(
             after_results.append(report)
             return Continue(
                 events=(
-                    ContributedEvent(
+                    ContextCompactedEvent(
                         session_id=session.session_id,
                         call_id=call_id,
                         origin_id=point.origin_id,
                         origin_version=point.origin_version,
-                        hook=point.hook,
-                        phase=point.phase,
-                        name="settled",
-                        value={"units": 1},
+                        through_event_id=session.history[0].event_id,
+                        summary="settled",
                     ),
                 )
             )
@@ -186,7 +174,7 @@ async def test_final_commit_is_atomic_and_staged_model_output_is_reused(
     before = await runtime.restore(session_id="session")
     assert len(provider.requests) == 1
     results = [event for event in before.history if isinstance(event, ModelResultEvent)]
-    events = [event for event in before.history if isinstance(event, ContributedEvent)]
+    events = [event for event in before.history if isinstance(event, ContextCompactedEvent)]
     assert len(results) == len(events) == int(lost_acknowledgement)
     if not lost_acknowledgement:
         assert before.active_call.result is None
@@ -199,7 +187,9 @@ async def test_final_commit_is_atomic_and_staged_model_output_is_reused(
     finished = await resumed.restore(session_id="session")
     assert resumed_provider.requests == []
     assert len([event for event in finished.history if isinstance(event, ModelResultEvent)]) == 1
-    assert len([event for event in finished.history if isinstance(event, ContributedEvent)]) == 1
+    assert (
+        len([event for event in finished.history if isinstance(event, ContextCompactedEvent)]) == 1
+    )
     assert finished.history[-1].content == after_results[0].content
     assert finished.history[-1].call_id == after_results[0].call_id
     assert finished.active_call is None
@@ -208,22 +198,15 @@ async def test_final_commit_is_atomic_and_staged_model_output_is_reused(
     assert len(gate.calls) == 1
 
 
-@pytest.mark.requirement("RUN-003", "RUN-004", "RUN-010", "CAL-005")
-@pytest.mark.mechanism("SessionExecution", "ToolExecutions", "ToolExecution")
-@pytest.mark.diagram(
-    "harness/execution/contracts.class:recovery",
-    "harness/execution/call-execution.activity:delivery",
-    "harness/execution/call-execution.activity:effect",
-    "harness/execution/execution-recovery.activity:ledger-result",
-    "harness/execution/execution-recovery.activity:recovery",
-    "harness/execution/session-execution.activity:suspend",
-    "harness/execution/call-execution.activity:pending",
+@spec(
+    given="a lost reply",
+    when="resumed",
+    then="reuse evidence or retry the same execution ID",
 )
 @pytest.mark.parametrize("result_recorded", [False, True])
 async def test_interrupted_tool_effect_recovers_from_evidence_without_domain_confirmation(
     make_runtime, make_store, store_proxy, result_recorded
 ):
-    """Given a lost reply, when resumed, then reuse evidence or retry the same execution ID."""
 
     class InterruptedStore(store_proxy):
         async def complete_tool_call(self, **kwargs):
@@ -283,13 +266,12 @@ async def test_interrupted_tool_effect_recovers_from_evidence_without_domain_con
     assert finished.active_call is None
 
 
-@pytest.mark.requirement("RUN-005")
-@pytest.mark.diagram(
-    "harness/runtime/session-activation.sequence:lease",
-    "harness/runtime/session-activation.sequence:release",
+@spec(
+    given="an active lease",
+    when="another worker runs",
+    then="it cannot invoke the Provider",
 )
 async def test_other_worker_cannot_advance_a_leased_session(make_runtime):
-    """Given an active lease, when another worker runs, then it cannot invoke the Provider."""
     provider = MockModelProvider([model_result()])
     runtime, store = await make_runtime(provider)
     await runtime.submit_message(session_id="session", content="Work")
@@ -301,12 +283,14 @@ async def test_other_worker_cannot_advance_a_leased_session(make_runtime):
     assert len(provider.requests) == 1
 
 
-@pytest.mark.requirement("RUN-005")
-@pytest.mark.diagram("harness/execution/call-execution.activity:claim")
+@spec(
+    given="lease takeover",
+    when="the former owner writes or claims",
+    then="fencing rejects it",
+)
 async def test_expired_owner_cannot_append_or_claim_after_takeover(
     make_store, tool_session, storage_clock, persist_history
 ):
-    """Given lease takeover, when the former owner writes or claims, then fencing rejects it."""
     session, request, dispatch = tool_session
     store = make_store("fencing")
     await persist_history(store, session.history, owner="old", lease_seconds=10)
@@ -337,9 +321,12 @@ async def test_expired_owner_cannot_append_or_claim_after_takeover(
     await store.release_run(session_id="session", owner="new")
 
 
-@pytest.mark.requirement("RUN-006")
+@spec(
+    given="a one-operation bound",
+    when="explicitly resumed",
+    then="advance one turn at a time",
+)
 async def test_operation_bound_splits_an_interaction_without_losing_work(make_runtime):
-    """Given a one-operation bound, when explicitly resumed, then advance one turn at a time."""
     from duraagent.harness.domain import ResumeRequestedEvent, TurnLimitReachedEvent
 
     effects = []
@@ -387,16 +374,15 @@ async def test_operation_bound_splits_an_interaction_without_losing_work(make_ru
     )
 
 
-@pytest.mark.requirement("RUN-007")
-@pytest.mark.diagram(
-    "harness/execution/call-execution.activity:receipt",
-    "harness/execution/session-execution.activity:suspend",
+@spec(
+    given="dispatch expiry",
+    when="receipt and resume straddle it",
+    then="receipt time wins",
 )
 @pytest.mark.parametrize("arrives_late", [False, True])
 async def test_reply_receipt_time_not_resume_time_decides_expiry(
     make_runtime, storage_clock, arrives_late
 ):
-    """Given dispatch expiry, when receipt and resume straddle it, then receipt time wins."""
     expires = storage_clock.current + timedelta(seconds=10)
     extensions = (tool_extension(expires_at=expires),)
     runtime, _ = await make_runtime(
@@ -436,11 +422,13 @@ async def test_reply_receipt_time_not_resume_time_decides_expiry(
         assert not (await resumed.submit_tool_result(**reply)).created
 
 
-@pytest.mark.requirement("RUN-007")
-@pytest.mark.diagram("harness/execution/call-execution.activity:receipt")
+@spec(
+    given="a pending dispatch",
+    when="a reply is invalid",
+    then="a valid reply remains possible",
+)
 @pytest.mark.parametrize("fault", ["start-event", "wrong-call", "wrong-schema"])
 async def test_invalid_reply_does_not_consume_the_live_dispatch(make_runtime, storage_clock, fault):
-    """Given a pending dispatch, when a reply is invalid, then a valid reply remains possible."""
     expires = storage_clock.current + timedelta(seconds=10)
     runtime, store = await make_runtime(
         MockModelProvider([model_result(tool=True)]),
@@ -475,11 +463,14 @@ async def test_invalid_reply_does_not_consume_the_live_dispatch(make_runtime, st
     )
 
 
-@pytest.mark.requirement("RUN-007", "RUN-010", "CAL-003")
+@spec(
+    given="equal Call IDs across Sessions",
+    when="receipts arrive",
+    then="keep reports separate",
+)
 async def test_receipt_lookup_preserves_session_scope_for_equal_call_ids(
     make_store, tool_session, persist_history
 ):
-    """Given equal Call IDs across Sessions, when receipts arrive, then keep reports separate."""
     session, request, start = tool_session
     store = make_store()
     for identity in ("left", "right"):
@@ -500,12 +491,15 @@ async def test_receipt_lookup_preserves_session_scope_for_equal_call_ids(
     assert reports["left"].result != reports["right"].result
 
 
-@pytest.mark.requirement("RUN-007")
+@spec(
+    given="a forged timestamp",
+    when="accepting a reply",
+    then="store time is authoritative",
+)
 @pytest.mark.parametrize("arrives_late", [False, True])
 async def test_consumer_timestamp_cannot_override_store_receipt_time(
     make_runtime, storage_clock, arrives_late
 ):
-    """Given a forged timestamp, when accepting a reply, then store time is authoritative."""
     original_time = storage_clock.current
     expires = original_time + timedelta(seconds=10)
     runtime, store = await make_runtime(
@@ -532,11 +526,14 @@ async def test_consumer_timestamp_cannot_override_store_receipt_time(
         assert accepted.response.received_at == original_time
 
 
-@pytest.mark.requirement("RUN-002")
+@spec(
+    given="staged output",
+    when="final content disagrees",
+    then="the entire commit rolls back",
+)
 async def test_rejected_acknowledgement_rolls_back_events_and_preserves_staged_output(
     make_store, make_session, start_model, finish_model, persist_history
 ):
-    """Given staged output, when final content disagrees, then the entire commit rolls back."""
     request = ModelCallRequestEvent(session_id="session")
     session = make_session(request, start_model(request))
     store = make_store("atomic")
@@ -551,15 +548,13 @@ async def test_rejected_acknowledgement_rolls_back_events_and_preserves_staged_o
     staged = await store.stage_result(
         session_id="session", owner="worker", lease_seconds=60, response=response
     )
-    event = ContributedEvent(
+    event = ContextCompactedEvent(
         session_id="session",
         call_id=request.call_id,
         origin_id="policy",
         origin_version="1",
-        hook="model_call",
-        phase="after",
-        name="settled",
-        value={"units": 1},
+        through_event_id=session.history[0].event_id,
+        summary="settled",
     )
     before = await store.read_history(session_id="session")
     with pytest.raises(ValueError):
@@ -599,10 +594,12 @@ async def test_rejected_acknowledgement_rolls_back_events_and_preserves_staged_o
     await store.release_run(session_id="session", owner="worker")
 
 
-@pytest.mark.requirement("RUN-003", "RUN-004", "RUN-005", "RUN-010")
-@pytest.mark.diagram("harness/execution/execution-recovery.activity:recovery")
+@spec(
+    given="an interrupted model without output",
+    when="resumed",
+    then="reuse the original request",
+)
 async def test_interrupted_model_without_staged_output_can_resume_the_same_call(make_runtime):
-    """Given an interrupted model without output, when resumed, then reuse the original request."""
     identifiers = []
 
     class _Identify:
@@ -621,7 +618,7 @@ async def test_interrupted_model_without_staged_output_can_resume_the_same_call(
     extensions = (Extension(id="identity", version="1", model_call=(_Identify(),)),)
 
     class InterruptedProvider(MockModelProvider):
-        async def complete(self, model_input, *, session_id, call_id):
+        async def complete(self, model_context, *, session_id, call_id):
             raise asyncio.CancelledError
 
     runtime, _ = await make_runtime(InterruptedProvider([]), extensions=extensions)
@@ -644,18 +641,15 @@ async def test_interrupted_model_without_staged_output_can_resume_the_same_call(
     assert len(starts) == 1 and starts[0].call_id == identifiers[0]
 
 
-@pytest.mark.requirement("RUN-003", "RUN-005", "RUN-007", "EXT-008")
-@pytest.mark.diagram(
-    "harness/execution/execution-recovery.activity:unstarted",
-    "harness/execution/call-execution.activity:claim",
-    "harness/execution/execution-recovery.activity:external-pending",
-    "harness/execution/session-execution.activity:stalled",
+@spec(
+    given="no effect yet",
+    when="recovered",
+    then="only eligible local work executes once",
 )
 @pytest.mark.parametrize("phase", ["unassigned", "unclaimed", "external"])
 async def test_recovery_distinguishes_unstarted_work_from_a_started_external_call(
     make_runtime, make_store, store_proxy, phase
 ):
-    """Given no effect yet, when recovered, then only eligible local work executes once."""
     effects = []
     gate = Gate()
 
@@ -731,18 +725,14 @@ async def test_recovery_distinguishes_unstarted_work_from_a_started_external_cal
     assert len(initial.requests) == len(provider.requests) == 1
 
 
-@pytest.mark.requirement("CAL-003", "DEP-002", "DEP-003", "RUN-003", "RUN-006", "EXT-005")
-@pytest.mark.terms("Derivation", "Call start", "Waiting for derived calls")
-@pytest.mark.mechanism("Wrapper", "ExecutionPoint")
-@pytest.mark.diagram(
-    "harness/execution/call-execution.activity:consumer-wait",
-    "harness/domain/call.state:blocking",
-    "harness/execution/execution-recovery.activity:derived-continuation",
+@spec(
+    given="an assigned consumer with derived work",
+    when="resumed",
+    then="the effect runs once",
 )
 async def test_execution_derivation_survives_restart_without_restarting_or_reauthorization(
     make_runtime,
 ):
-    """Given an assigned consumer with derived work, when resumed, then the effect runs once."""
     from duraagent.harness.domain import ResumeRequestedEvent
     from duraagent.harness.runtime import Await
 
@@ -832,12 +822,14 @@ async def test_execution_derivation_survives_restart_without_restarting_or_reaut
     assert finished.active_call is None
 
 
-@pytest.mark.requirement("RUN-003", "RUN-004", "EXT-005")
-@pytest.mark.diagram("harness/execution/call-execution.activity:known-output")
+@spec(
+    given="known output",
+    when="wrapping corrupts or fails",
+    then="restart reuses that output",
+)
 @pytest.mark.parametrize("failure", [ValueError, ConnectionError, TimeoutError])
 @pytest.mark.parametrize("nested", [False, True])
 async def test_wrapper_failure_cannot_discard_known_effect_evidence(make_runtime, failure, nested):
-    """Given known output, when wrapping corrupts or fails, then restart reuses that output."""
     effects = []
 
     async def write(arguments, context):
@@ -900,9 +892,12 @@ async def test_wrapper_failure_cannot_discard_known_effect_evidence(make_runtime
     assert finished.active_call is None
 
 
-@pytest.mark.requirement("RUN-003", "RUN-004", "CAL-005")
+@spec(
+    given="invalid local output",
+    when="recovered",
+    then="preserve failure without repeating work",
+)
 async def test_invalid_local_result_is_a_definitive_execution_failure(make_runtime):
-    """Given invalid local output, when recovered, then preserve failure without repeating work."""
     effects = []
 
     async def write(arguments, context):
@@ -926,13 +921,15 @@ async def test_invalid_local_result_is_a_definitive_execution_failure(make_runti
     assert (await runtime.restore(session_id="session")).active_call is None
 
 
-@pytest.mark.requirement("RUN-003", "RUN-007")
-@pytest.mark.diagram("harness/execution/execution-recovery.activity:ledger-result")
+@spec(
+    given="an undelivered ledger report",
+    when="resumed",
+    then="its durable receipt time wins",
+)
 @pytest.mark.parametrize("late", [False, True])
 async def test_local_durable_report_time_survives_interrupted_delivery(
     make_runtime, make_store, store_proxy, storage_clock, late
 ):
-    """Given an undelivered ledger report, when resumed, then its durable receipt time wins."""
     expires = storage_clock.current + timedelta(seconds=10)
     effects = []
 
@@ -966,11 +963,14 @@ async def test_local_durable_report_time_survives_interrupted_delivery(
     assert effects == ["a"] and session.active_call is None
 
 
-@pytest.mark.requirement("DEP-003", "RUN-003", "RUN-004", "RUN-006", "RUN-010")
+@spec(
+    given="completed derived work",
+    when="retried",
+    then="retain the execution's external identity",
+)
 async def test_completed_derivation_resumes_the_same_idempotent_execution_after_interruption(
     make_runtime,
 ):
-    """Given completed derived work, when retried, then retain the execution's external identity."""
     from duraagent.harness.domain import ResumeRequestedEvent
     from duraagent.harness.runtime import Await
 
@@ -1031,16 +1031,15 @@ async def test_completed_derivation_resumes_the_same_idempotent_execution_after_
     assert len(final_provider.requests) == 1
 
 
-@pytest.mark.requirement("RUN-003", "RUN-006", "RUN-007")
-@pytest.mark.diagram(
-    "harness/execution/call-execution.activity:receipt",
-    "harness/execution/call-execution.activity:claim",
+@spec(
+    given="a concurrent receipt",
+    when="expiring or claiming",
+    then="accepted evidence wins",
 )
 @pytest.mark.parametrize("race", ["expiry", "claim", "claimed"])
 async def test_receipt_arriving_after_a_read_miss_prevents_expiry_or_execution(
     make_runtime, make_store, store_proxy, storage_clock, race
 ):
-    """Given a concurrent receipt, when expiring or claiming, then accepted evidence wins."""
     expires = storage_clock.current + timedelta(seconds=10)
     effects = []
 
@@ -1109,16 +1108,15 @@ async def test_receipt_arriving_after_a_read_miss_prevents_expiry_or_execution(
     assert effects == [] and session.active_call is None
 
 
-@pytest.mark.requirement("RUN-002", "RUN-007")
-@pytest.mark.diagram(
-    "harness/execution/call-execution.activity:receipt",
-    "harness/execution/call-execution.activity:after",
+@spec(
+    given="a receipt",
+    when="acknowledging changed report data",
+    then="reject all writes",
 )
 @pytest.mark.parametrize("changed_field", ["received_at", "result", "outcome"])
 async def test_final_acknowledgement_preserves_the_staged_tool_report(
     make_store, tool_session, storage_clock, changed_field, persist_history
 ):
-    """Given a receipt, when acknowledging changed report data, then reject all writes."""
     session, request, start = tool_session
     store = make_store()
     await persist_history(store, (*session.history, start))
@@ -1153,9 +1151,12 @@ async def test_final_acknowledgement_preserves_the_staged_tool_report(
     assert await store.read_history(session_id="session") == before
 
 
-@pytest.mark.requirement("RUN-004", "RUN-006", "RUN-007", "EVT-004", "RUN-013")
+@spec(
+    given="a report",
+    when="consumption raises",
+    then="expose the error and retain evidence",
+)
 async def test_concurrent_receipt_does_not_hide_a_consumer_exception(make_runtime):
-    """Given a report, when consumption raises, then expose the error and retain evidence."""
     visits = []
 
     async def broken(arguments, context):
@@ -1186,26 +1187,22 @@ async def test_concurrent_receipt_does_not_hide_a_consumer_exception(make_runtim
     assert visits == ["a"] and session.active_call is None
 
 
-@pytest.mark.requirement("EVT-004", "EVT-005", "RUN-013", "RUN-010", "RUN-003", "MOD-002")
-@pytest.mark.terms("Call attempt failure", "Retry arrangement")
-@pytest.mark.diagram(
-    "harness/execution/call-execution.activity:retry",
-    "harness/execution/execution-recovery.activity:retry",
-    "harness/execution/execution-recovery.activity:retry-invocation",
-    "harness/execution/execution-recovery.activity:pending-report",
+@spec(
+    given="retry intent",
+    when="restarted",
+    then="wait until due or reuse an earlier report",
 )
 @pytest.mark.parametrize("receipt_wins", [False, True])
 async def test_retry_restores_intent_identity_and_input_without_repeating_known_output(
     make_runtime, storage_clock, receipt_wins
 ):
-    """Given retry intent, when restarted, then wait until due or reuse an earlier report."""
     from duraagent.harness.domain import CallAttemptFailedEvent, CallRetryScheduledEvent
 
     invocations = []
 
     class Provider(MockModelProvider):
-        async def complete(self, model_input, *, session_id, call_id):
-            invocations.append((model_input, session_id, call_id))
+        async def complete(self, model_context, *, session_id, call_id):
+            invocations.append((model_context, session_id, call_id))
             if len(invocations) == 1:
                 raise TimeoutError("Model request timed out")
             return ModelResponse(session_id=session_id, call_id=call_id, content="recovered")
@@ -1265,11 +1262,14 @@ async def test_retry_restores_intent_identity_and_input_without_repeating_known_
     assert failures[0] in settled.history and retry in settled.history
 
 
-@pytest.mark.requirement("EVT-004", "RUN-013", "RUN-006")
+@spec(
+    given="unavailable history",
+    when="recording failure",
+    then="preserve unfinished work",
+)
 async def test_failure_fact_persistence_error_is_not_an_execution_result(
     make_runtime, make_store, store_proxy
 ):
-    """Given unavailable history, when recording failure, then preserve unfinished work."""
     from duraagent.harness.domain import CallAttemptFailedEvent
 
     class FailedFactStore(store_proxy):
@@ -1289,11 +1289,13 @@ async def test_failure_fact_persistence_error_is_not_an_execution_result(
     assert len(provider.requests) == 1
 
 
-@pytest.mark.requirement("RUN-003", "RUN-004", "EXT-005", "EXT-009")
-@pytest.mark.diagram("harness/execution/call-execution.activity:known-output")
+@spec(
+    given="committed provider output",
+    when="an around wrapper fails afterward",
+    then="recover without repeating the model call",
+)
 @pytest.mark.parametrize("failure", [ValueError, ConnectionError, TimeoutError, "invalid-type"])
 async def test_model_wrapper_failure_preserves_known_output(make_runtime, failure):
-    """Given provider output, when around fails, recover without repeating it."""
     from duraagent.harness.domain import CallAttemptFailedEvent
 
     visits = []
@@ -1335,13 +1337,15 @@ async def test_model_wrapper_failure_preserves_known_output(make_runtime, failur
     assert len(results) == 1 and results[0].content == "done"
 
 
-@pytest.mark.requirement("RUN-002", "RUN-003", "RUN-013", "EXT-005")
-@pytest.mark.diagram("harness/execution/call-execution.activity:consumer-wait")
+@spec(
+    given="proposed local work",
+    when="its commit fails",
+    then="retain the executing source",
+)
 @pytest.mark.parametrize("kind", ["model", "tool"])
 async def test_derivation_persistence_error_does_not_finalize_source(
     make_runtime, make_store, store_proxy, kind
 ):
-    """Given proposed local work, when its commit fails, then retain the executing source."""
     from duraagent.harness.domain import CallAttemptFailedEvent
     from duraagent.harness.runtime import Await
 
@@ -1431,19 +1435,21 @@ async def test_derivation_persistence_error_does_not_finalize_source(
     )
 
 
-@pytest.mark.requirement("RUN-004", "RUN-006", "RUN-007", "EVT-004", "RUN-013")
-@pytest.mark.diagram("harness/execution/call-execution.activity:failure")
+@spec(
+    given="an invocation error",
+    when="a valid report races it",
+    then="preserve that report",
+)
 @pytest.mark.parametrize("receipt", [False, True])
 async def test_definitive_model_failure_records_attempt_even_when_report_wins(
     make_runtime, receipt
 ):
-    """Given an invocation error, when a valid report races it, then preserve that report."""
     from duraagent.harness.domain import CallAttemptFailedEvent
 
     class Provider(MockModelProvider):
         calls = 0
 
-        async def complete(self, model_input, *, session_id, call_id):
+        async def complete(self, model_context, *, session_id, call_id):
             self.calls += 1
             if receipt:
                 await runtime.submit_response(
@@ -1472,12 +1478,15 @@ async def test_definitive_model_failure_records_attempt_even_when_report_wins(
     assert session.quiescent
 
 
-@pytest.mark.requirement("RUN-013", "EVT-005", "RUN-010")
+@spec(
+    given="a failed attempt",
+    when="explicitly resumed",
+    then="record only a missing arrangement",
+)
 @pytest.mark.parametrize("scheduled", [False, True])
 async def test_resume_arranges_missing_retry_without_bringing_forward_scheduled_work(
     make_runtime, storage_clock, scheduled
 ):
-    """Given a failed attempt, when explicitly resumed, then record only a missing arrangement."""
     from duraagent.harness.domain import CallRetryScheduledEvent, ResumeRequestedEvent
 
     provider = MockModelProvider([TimeoutError("timed out"), model_result()])
@@ -1523,14 +1532,16 @@ async def test_resume_arranges_missing_retry_without_bringing_forward_scheduled_
     assert settled.quiescent
 
 
-@pytest.mark.requirement("RUN-003", "RUN-006", "RUN-007", "RUN-010", "RUN-013")
-@pytest.mark.diagram("harness/execution/call-execution.activity:effect")
+@spec(
+    given="a newly admitted report",
+    when="a wrapper continues",
+    then="reuse it without an effect",
+)
 @pytest.mark.parametrize("kind", ["model", "tool"])
 @pytest.mark.parametrize("retry", [False, True])
 async def test_report_admitted_inside_wrapper_prevents_terminal_invocation(
     make_runtime, kind, retry
 ):
-    """Given a newly admitted report, when a wrapper continues, then reuse it without an effect."""
     from duraagent.harness.domain import ResumeRequestedEvent
 
     effects = []
@@ -1611,8 +1622,11 @@ async def test_report_admitted_inside_wrapper_prevents_terminal_invocation(
     )
 
 
-@pytest.mark.requirement("RUN-004", "RUN-006", "RUN-013", "EVT-004", "EXT-005")
-@pytest.mark.diagram("harness/execution/call-execution.activity:consumer-wait")
+@spec(
+    given="no produced output",
+    when="execution wrapping fails",
+    then="retain failure and Final",
+)
 @pytest.mark.parametrize("kind", ["model", "tool"])
 @pytest.mark.parametrize(
     "failure", ["exception", "contributed-await", "duplicate-event", "duplicate-call"]
@@ -1620,7 +1634,6 @@ async def test_report_admitted_inside_wrapper_prevents_terminal_invocation(
 async def test_definitive_wrapper_failure_without_output_is_a_failed_attempt(
     make_runtime, kind, failure
 ):
-    """Given no produced output, when execution wrapping fails, then retain failure and Final."""
     from duraagent.harness.runtime import Await
 
     class _Broken:
@@ -1654,15 +1667,13 @@ async def test_definitive_wrapper_failure_without_output_is_a_failed_attempt(
                         ),
                     ),
                     events=(
-                        ContributedEvent(
+                        ContextCompactedEvent(
                             session_id=session.session_id,
                             call_id=call_id,
-                            origin_id=point.origin_id,
+                            origin_id="other",
                             origin_version=point.origin_version,
-                            hook=point.hook,
-                            phase="after",
-                            name="invalid-wrapper-contribution",
-                            value=True,
+                            through_event_id=session.history[0].event_id,
+                            summary="invalid-wrapper-contribution",
                         ),
                     ),
                 )
@@ -1710,7 +1721,7 @@ async def test_definitive_wrapper_failure_without_output_is_a_failed_attempt(
     assert result.outcome == "failed"
     assert len(provider.requests) == int(kind == "tool")
     assert sum(isinstance(event, ModelCallRequestEvent) for event in session.history) == 1
-    assert not any(isinstance(event, ContributedEvent) for event in session.history)
+    assert not any(isinstance(event, ContextCompactedEvent) for event in session.history)
     assert (await store.read_turn(session_id="session")).inflight_call_id is None
     await runtime.run(session_id="session")
     settled = await runtime.restore(session_id="session")
@@ -1721,15 +1732,17 @@ async def test_definitive_wrapper_failure_without_output_is_a_failed_attempt(
     assert len(provider.requests) == (2 if kind == "tool" else 0)
 
 
-@pytest.mark.requirement("RUN-003", "RUN-005", "RUN-006", "RUN-010", "RUN-013")
-@pytest.mark.diagram("harness/execution/call-execution.activity:effect")
+@spec(
+    given="a failed entry check",
+    when="a wrapper continues",
+    then="reject it without an effect",
+)
 @pytest.mark.parametrize("kind", ["model", "tool"])
 @pytest.mark.parametrize("failure", ["storage", "authority"])
 @pytest.mark.parametrize("swallow", [False, True])
 async def test_terminal_boundary_failure_is_not_an_executor_failure(
     make_runtime, make_store, store_proxy, storage_clock, kind, failure, swallow
 ):
-    """Given a failed entry check, when a wrapper continues, then reject it without an effect."""
 
     class InterruptedStore(store_proxy):
         armed = False
@@ -1818,14 +1831,16 @@ async def test_terminal_boundary_failure_is_not_an_executor_failure(
     )
 
 
-@pytest.mark.requirement("EVT-003", "RUN-003", "RUN-007")
-@pytest.mark.diagram("harness/execution/call-execution.activity:receipt")
+@spec(
+    given="durable tool output",
+    when="a report arrives",
+    then="retain its value and receipt time",
+)
 @pytest.mark.parametrize("conflict", [False, True])
 @pytest.mark.parametrize("late", [False, True])
 async def test_report_admission_respects_previously_recorded_tool_output(
     make_runtime, make_store, store_proxy, storage_clock, conflict, late
 ):
-    """Given durable tool output, when a report arrives, then retain its value and receipt time."""
 
     class InterruptedStore(store_proxy):
         async def complete_tool_call(self, **kwargs):
@@ -1876,10 +1891,12 @@ async def test_report_admission_respects_previously_recorded_tool_output(
     assert settled.quiescent and effects == [call.request.call_id]
 
 
-@pytest.mark.requirement("RUN-003", "RUN-007")
-@pytest.mark.diagram("harness/execution/call-execution.activity:receipt")
+@spec(
+    given="a report",
+    when="local output conflicts",
+    then="reject it and recover the report",
+)
 async def test_conflicting_local_output_cannot_poison_an_admitted_tool_report(make_runtime):
-    """Given a report, when local output conflicts, then reject it and recover the report."""
     effects = []
 
     async def write(arguments, context):
@@ -1905,15 +1922,14 @@ async def test_conflicting_local_output_cannot_poison_an_admitted_tool_report(ma
     assert settled.quiescent and len(effects) == 1
 
 
-@pytest.mark.requirement("EXT-008", "EXT-009", "DEP-002", "DEP-003", "SES-004")
-@pytest.mark.diagram(
-    "harness/execution/call-execution.activity:before",
-    "harness/execution/call-execution.activity:after",
+@spec(
+    given="before overrides, after Await decisions, and report transforms",
+    when="the Runtime restarts mid-turn",
+    then="preserve exact durable state on recovery",
 )
 async def test_before_overrides_after_await_and_report_transforms_recover_across_restart(
     make_runtime, make_store, store_proxy
 ):
-    """Given before overrides and after Await + transform, restarts preserve exact durable state."""
     from duraagent.harness.domain import (
         CallReportTransformedEvent,
         ResumeRequestedEvent,
@@ -2037,16 +2053,14 @@ async def test_before_overrides_after_await_and_report_transforms_recover_across
     assert Session.replay(settled.history).history == settled.history
 
 
-@pytest.mark.requirement("RUN-013", "EVT-004", "EVT-005", "SES-004")
-@pytest.mark.mechanism("Interceptor", "Retry")
-@pytest.mark.diagram(
-    "harness/execution/call-execution.activity:retry",
-    "harness/extensions/contracts.class:retry",
+@spec(
+    given="an on_error Retry backoff persisted before restart",
+    when="a fresh Runtime recovers",
+    then="honor retry_at without rerunning before interceptors",
 )
 async def test_retry_policy_scheduled_backoff_survives_restart_without_rerunning_before(
     make_runtime, make_store, storage_clock
 ):
-    """Given an on_error Retry backoff, a fresh Runtime honors retry_at without rerunning before."""
     from duraagent.harness.domain import CallRetryScheduledEvent, Session
     from duraagent.harness.runtime import Retry
 
@@ -2117,12 +2131,13 @@ async def test_retry_policy_scheduled_backoff_survives_restart_without_rerunning
     assert Session.replay(settled.history).history == settled.history
 
 
-@pytest.mark.requirement("RUN-013", "EVT-004")
-@pytest.mark.mechanism("Interceptor")
-@pytest.mark.diagram("harness/execution/call-execution.activity:retry")
+@spec(
+    given="a concurrent receipt and a raising on_error interceptor",
+    when="the failure is handled",
+    then="retain the concurrent receipt and expose the error",
+)
 @pytest.mark.parametrize("kind", ["model", "tool"])
 async def test_retry_policy_exception_retains_concurrent_receipt(make_runtime, kind):
-    """Given a concurrent receipt, a raising on_error interceptor retains it and exposes error."""
     from duraagent.harness.domain import CallAttemptFailedEvent
 
     class _BrokenPolicy:
@@ -2140,7 +2155,7 @@ async def test_retry_policy_exception_retains_concurrent_receipt(make_runtime, k
     model_calls = 0
 
     class ConcurrentModelProvider(MockModelProvider):
-        async def complete(self, model_input, *, session_id, call_id):
+        async def complete(self, model_context, *, session_id, call_id):
             nonlocal model_calls
             model_calls += 1
             if kind == "model" and model_calls == 1:
@@ -2153,7 +2168,7 @@ async def test_retry_policy_exception_retains_concurrent_receipt(make_runtime, k
                     ),
                 )
                 raise RuntimeError("provider failed after concurrent receipt")
-            return await super().complete(model_input, session_id=session_id, call_id=call_id)
+            return await super().complete(model_context, session_id=session_id, call_id=call_id)
 
     tool_calls = 0
 
@@ -2200,13 +2215,15 @@ async def test_retry_policy_exception_retains_concurrent_receipt(make_runtime, k
         assert tool_calls == 1
 
 
-@pytest.mark.requirement("RUN-003", "RUN-006", "RUN-007")
-@pytest.mark.diagram("harness/execution/call-execution.activity:claim")
+@spec(
+    given="completion found during a claim",
+    when="reselecting evidence",
+    then="keep the same slot",
+)
 @pytest.mark.parametrize("claim_number", [1, 2])
 async def test_completed_claim_preserves_the_current_advancement_budget(
     make_runtime, make_store, store_proxy, claim_number
 ):
-    """Given completion found during a claim, when reselecting evidence, then keep the same slot."""
     from duraagent.harness.domain import ResumeRequestedEvent, TurnLimitReachedEvent
 
     class ConcurrentCompletion(store_proxy):
@@ -2251,10 +2268,12 @@ async def test_completed_claim_preserves_the_current_advancement_budget(
     assert len(provider.requests) == 2 and effects == []
 
 
-@pytest.mark.requirement("DEP-003", "EXT-004", "EXT-008", "RUN-002")
-@pytest.mark.diagram("harness/execution/call-execution.activity:derive")
+@spec(
+    given="before interception",
+    when="it derives work with a note",
+    then="commit both together",
+)
 async def test_before_derivation_keeps_its_descriptive_contribution(make_runtime):
-    """Given before interception, when it derives work with a note, then commit both together."""
     from duraagent.harness.runtime import Await
 
     class Annotate(Gate):
@@ -2272,15 +2291,13 @@ async def test_before_derivation_keeps_its_descriptive_contribution(make_runtime
                     ),
                 ),
                 events=(
-                    ContributedEvent(
+                    ContextCompactedEvent(
                         session_id=session.session_id,
                         call_id=call_id,
                         origin_id=point.origin_id,
                         origin_version=point.origin_version,
-                        hook=point.hook,
-                        phase=point.phase,
-                        name="inspection-started",
-                        value=True,
+                        through_event_id=session.history[0].event_id,
+                        summary="inspection-started",
                     ),
                 ),
             )
@@ -2299,7 +2316,7 @@ async def test_before_derivation_keeps_its_descriptive_contribution(make_runtime
     await runtime.submit_message(session_id="session", content="Work")
     await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
-    notes = [event for event in session.history if isinstance(event, ContributedEvent)]
+    notes = [event for event in session.history if isinstance(event, ContextCompactedEvent)]
     requests = [event for event in session.history if isinstance(event, ModelCallRequestEvent)]
     assert len(notes) == 1 and notes[0].call_id == requests[0].call_id
     assert session.history.index(requests[1]) == session.history.index(notes[0]) + 1

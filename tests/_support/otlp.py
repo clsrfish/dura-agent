@@ -45,7 +45,7 @@ async def collector(monkeypatch):
         await stream.write_eof()
         return stream
 
-    app = web.Application()
+    app = web.Application(client_max_size=16 * 1024 * 1024)
     app.router.add_post("/v1/{signal:traces|logs}", receive)
     for signal in ("TRACES", "LOGS"):
         monkeypatch.delenv(f"OTEL_EXPORTER_OTLP_{signal}_ENDPOINT", raising=False)

@@ -9,11 +9,17 @@ from aiohttp.test_utils import TestServer
 
 from duraagent.services.bootstrap import create_app_from_config
 from duraagent.services.config import load_toml_config
+from tests._support.spec import spec
 
 TOKEN = "test-only-service-token-not-a-credential"
 ALLOWED_ORIGIN = "http://127.0.0.1:5173"
 
 
+@spec(
+    given="duraagent.toml",
+    when="booting the app",
+    then="healthz, auth, CORS, and defaults work",
+)
 async def test_boot_service_from_toml_config_with_healthz_auth_cors_and_provider(tmp_path: Path):
     workspace_dir = tmp_path / "workspace"
     workspace_dir.mkdir()
@@ -108,6 +114,11 @@ max_attempts = 2
     assert (tmp_path / "sqlite-data").is_dir()
 
 
+@spec(
+    given="a multi-profile TOML",
+    when="booting with profile='beta'",
+    then="only beta loads",
+)
 async def test_boot_named_profile_from_multi_profile_toml(tmp_path: Path):
     config_file = tmp_path / "duraagent.toml"
     config_file.write_text(

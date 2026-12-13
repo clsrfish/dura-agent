@@ -20,6 +20,7 @@ from duraagent.harness.runtime import (
 )
 from duraagent.harness.testing import MockModelProvider
 from duraagent.services.protocol import RequestError
+from tests._support.spec import spec
 
 TOKEN = "test-only-service-token-not-a-credential"
 
@@ -49,11 +50,17 @@ async def _run_cli(url: str, *args: str) -> tuple[int, str, str]:
     return process.returncode or 0, out.decode(), err.decode()
 
 
-@pytest.mark.requirement("SVC-001", "SVC-006")
+@spec(
+    given="a Session with multi-turn history",
+    when="forked at an arbitrary sequence",
+    then=(
+        "preserve the exact prefix, isolate parent and fork divergence, and stay deterministic "
+        "across restarts"
+    ),
+)
 async def test_fork_at_arbitrary_sequence_isolation_divergence_and_restart_determinism(
     make_runtime, make_store, serve
 ):
-    """Forking preserves exact historical prefix, isolates parent/fork, and survives restarts."""
     shared_store = make_store("fork-isolation")
     provider = MockModelProvider(
         [
@@ -162,9 +169,12 @@ async def test_fork_at_arbitrary_sequence_isolation_divergence_and_restart_deter
     assert retried.session_id == "fork-branch-1"
 
 
-@pytest.mark.requirement("SVC-001")
+@spec(
+    given="the HTTP fork endpoint and CLI `session fork`",
+    when="invoked with valid, duplicate, and invalid requests",
+    then="handle success, idempotency, and errors accurately",
+)
 async def test_fork_http_endpoint_errors_idempotency_and_cli(make_runtime, make_store, serve):
-    """HTTP fork endpoint and CLI `session fork` handle success, idempotency, and errors."""
     shared_store = make_store("fork-http")
     other_store = make_store("fork-other-tenant")
 
@@ -314,8 +324,12 @@ async def test_fork_http_endpoint_errors_idempotency_and_cli(make_runtime, make_
     assert parsed["metadata"]["fork_source"]["parent_session_id"] == "src-http"
 
 
+@spec(
+    given="a Session in Runtime",
+    when="Runtime.fork_session is called with an out-of-range sequence",
+    then="raise InvalidForkBoundaryError",
+)
 async def test_fork_rejects_invalid_boundary_directly_in_runtime(make_runtime, make_store):
-    """Runtime.fork_session raises InvalidForkBoundaryError for out-of-range sequence."""
     runtime, _ = await make_runtime(MockModelProvider([]), store=make_store("fork-bounds"))
     await runtime.create_session(session_id="s-bounds")
     with pytest.raises(InvalidForkBoundaryError):

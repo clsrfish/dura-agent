@@ -51,11 +51,11 @@ from ._lifecycle import (
     session_archived_at,
     session_title,
 )
-from ._model_input import (
+from ._model_context import (
     ConversationEvent,
-    ModelInput,
+    ModelContext,
     canonicalize_conversation_events,
-    prepare_model_input,
+    prepare_model_context,
 )
 from ._observation import current_observation_context
 from ._ports import RuntimeStore, ToolExecutions
@@ -88,8 +88,8 @@ __all__ = [
     "InputRejectedError",
     "InvalidForkBoundaryError",
     "InvocationContext",
+    "ModelContext",
     "ModelDescriptor",
-    "ModelInput",
     "ModelInvocation",
     "ModelResponse",
     "ObservationContext",
@@ -126,7 +126,7 @@ __all__ = [
     "matches_session_query",
     "parse_model_selector",
     "prepare_fork_history",
-    "prepare_model_input",
+    "prepare_model_context",
     "session_archived_at",
     "session_fork_source",
     "session_title",

@@ -21,7 +21,7 @@ if TYPE_CHECKING:
         RuntimeSubscriber,
         SessionSummary,
     )
-    from duraagent.harness.runtime._model_input import ModelInput
+    from duraagent.harness.runtime._model_context import ModelContext
 
 
 class Interceptor(Protocol):
@@ -39,7 +39,7 @@ class Interceptor(Protocol):
 
 
 type Wrapper = Callable[..., Awaitable[object]]
-type ModelInputProjector = Callable[[Session, ModelCallRequestEvent, ModelInput], ModelInput]
+type ModelContextProjector = Callable[[Session, ModelCallRequestEvent, ModelContext], ModelContext]
 type LifecycleHook = Callable[[], Awaitable[None]]
 type ToolProvider = Callable[[], Sequence[BoundTool]]
 type ExtensionActionHandler = Callable[[dict[str, Json]], Awaitable[Json]]
@@ -250,7 +250,7 @@ class Extension:
     config: dict[str, Json] = field(default_factory=dict)
     tools: tuple[BoundTool, ...] | ToolProvider = ()
     providers: tuple[BoundProvider, ...] = ()
-    model_input: tuple[ModelInputProjector, ...] = ()
+    model_context: tuple[ModelContextProjector, ...] = ()
     model_call: tuple[Interceptor, ...] = ()
     tool_call: tuple[Interceptor, ...] = ()
     run: tuple[Wrapper, ...] = ()
@@ -286,8 +286,8 @@ class Extension:
             if any(not isinstance(tool, BoundTool) for tool in self.tools):
                 raise TypeError("Tool contributions must be BoundTool values")
             object.__setattr__(self, "tools", tuple(self.tools))
-        if any(not callable(projector) for projector in self.model_input):
-            raise TypeError("Model input projectors must be callable")
+        if any(not callable(projector) for projector in self.model_context):
+            raise TypeError("Model context projectors must be callable")
         if any(not callable(wrapper) for wrapper in (*self.run, *self.event_commit)):
             raise TypeError("Run and event wrappers must be callable")
         if any(not isinstance(action, ExtensionAction) for action in self.actions):
@@ -310,7 +310,7 @@ class Extension:
             callable(self.tools)
             or self.tools
             or self.providers
-            or self.model_input
+            or self.model_context
             or model_call
             or tool_call
             or self.run
@@ -322,7 +322,7 @@ class Extension:
         ):
             raise ValueError("An Extension must contribute a capability")
         object.__setattr__(self, "providers", tuple(self.providers))
-        object.__setattr__(self, "model_input", tuple(self.model_input))
+        object.__setattr__(self, "model_context", tuple(self.model_context))
         object.__setattr__(self, "actions", tuple(self.actions))
         object.__setattr__(self, "services", services)
         object.__setattr__(self, "config", deepcopy(self.config))

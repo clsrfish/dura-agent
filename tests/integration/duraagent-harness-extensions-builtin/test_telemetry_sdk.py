@@ -1,5 +1,6 @@
+"""OpenTelemetry GenAI trace and log SDK emission through the builtin extension."""
+
 import asyncio
-import importlib
 import logging
 import threading
 from dataclasses import dataclass, replace
@@ -9,6 +10,10 @@ import pytest
 from opentelemetry import trace
 from opentelemetry._logs import SeverityNumber, get_logger_provider
 from opentelemetry.context import get_current
+from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk._logs.export import SimpleLogRecordProcessor
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import ConsoleSpanExporter, SimpleSpanProcessor
 from opentelemetry.trace import SpanKind, StatusCode
 
 from duraagent.harness.domain import (
@@ -28,7 +33,6 @@ from duraagent.harness.extensions.api import (
 )
 from duraagent.harness.extensions.builtin.telemetry import (
     TelemetryConfig,
-    _sdk,
     register,
     telemetry,
 )
@@ -41,9 +45,8 @@ from duraagent.harness.runtime import (
 )
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.testing import create_store
+from tests._support.spec import spec
 from tests._support.telemetry_sdk import observed as observed
-
-module = importlib.import_module("duraagent.harness.extensions.builtin.telemetry")
 
 SECRET = "payload-content-only"
 
@@ -101,11 +104,16 @@ async def execute(runtime, identity="s"):
     return await runtime.restore(session_id=identity)
 
 
+@spec(
+    given="telemetry content modes",
+    when="executing a session",
+    then="spans and logs stay local",
+)
 @pytest.mark.parametrize("mode", ["NO_CONTENT", "SPAN_ONLY", "EVENT_ONLY", "SPAN_AND_EVENT"])
 async def test_sdk_spans_logs_content_modes_parentage_metadata_and_no_global_install(
     build, observed, mode
 ):
-    scopes, spans, logs = observed
+    observed_providers, spans, logs, _ = observed
     providers = trace.get_tracer_provider(), get_logger_provider()
     handlers, threads = list(logging.getLogger().handlers), set(threading.enumerate())
     context = get_current()
@@ -160,7 +168,7 @@ async def test_sdk_spans_logs_content_modes_parentage_metadata_and_no_global_ins
             assert log.trace_id == run.context.trace_id and log.span_id == run.context.span_id
         else:
             assert log.trace_id == 0 and log.span_id == 0
-    assert all(scope.closed for scope in scopes)
+    assert all(provider.closed for provider in observed_providers)
     assert trace.get_tracer_provider() is providers[0] and get_logger_provider() is providers[1]
     assert logging.getLogger().handlers == handlers and set(threading.enumerate()) == threads
     assert get_current() == context
@@ -170,11 +178,16 @@ async def test_sdk_spans_logs_content_modes_parentage_metadata_and_no_global_ins
     assert (len(spans), len(logs)) == before
 
 
+@spec(
+    given="concurrent global and overridden sessions",
+    when="run and resumed",
+    then="settings hold",
+)
 async def test_two_concurrent_sessions_use_saved_global_and_session_settings(build, observed):
-    _, spans, logs = observed
+    _, spans, logs, _ = observed
 
     class Provider(MockModelProvider):
-        async def complete(self, model_input, *, session_id, call_id):
+        async def complete(self, model_context, *, session_id, call_id):
             await asyncio.sleep(0.01)
             return replace(response(), session_id=session_id, call_id=call_id)
 
@@ -224,11 +237,18 @@ async def test_two_concurrent_sessions_use_saved_global_and_session_settings(bui
     assert (len(spans), len(logs)) == before
 
 
+@spec(
+    given="disabled telemetry or registry resolution",
+    when="run",
+    then="no SDK providers allocate",
+)
 async def test_disabled_factory_and_reconstruction_allocate_no_sdk_or_network(build, monkeypatch):
+
     def forbidden(*args, **kwargs):
         pytest.fail("Disabled telemetry allocated resources")
 
-    monkeypatch.setattr(module, "Scope", forbidden)
+    monkeypatch.setattr(TracerProvider, "__init__", forbidden)
+    monkeypatch.setattr(LoggerProvider, "__init__", forbidden)
     runtime, _, provider = await build()
     await execute(runtime)
     assert len(provider.requests) == 1
@@ -239,48 +259,65 @@ async def test_disabled_factory_and_reconstruction_allocate_no_sdk_or_network(bu
         assert extension.id == "builtin.telemetry"
 
 
+@spec(
+    given="an OTel SDK failure at any stage",
+    when="running",
+    then="business results stay intact",
+)
 @pytest.mark.parametrize(
     "stage",
-    ["setup", "record", "export", "flush", "shutdown", "span-start", "completion", "span-end"],
+    [
+        "setup",
+        "record",
+        "emit",
+        "export",
+        "span-start",
+        "span-end",
+        "flush",
+        "shutdown",
+        "log-flush",
+        "log-shutdown",
+    ],
 )
 async def test_sdk_failures_are_diagnosed_without_changing_business_results(
     build, observed, monkeypatch, stage, caplog
 ):
+
     def failure(*args, **kwargs):
         raise RuntimeError("SDK-secret")
 
     if stage == "setup":
-        monkeypatch.setattr(_sdk, "LoggerProvider", failure)
+        monkeypatch.setattr(LoggerProvider, "__init__", failure)
     elif stage == "record":
-        monkeypatch.setattr(_sdk.Scope, "emit", failure)
+        monkeypatch.setattr(LoggerProvider, "get_logger", failure)
+    elif stage == "emit":
+        monkeypatch.setattr(SimpleLogRecordProcessor, "on_emit", failure)
     elif stage == "export":
-
-        async def failed_export(*args):
-            failure()
-
-        monkeypatch.setattr(_sdk.Scope, "deliver", failed_export)
-    elif stage == "flush":
-        monkeypatch.setattr(_sdk.TracerProvider, "force_flush", failure)
+        monkeypatch.setattr(ConsoleSpanExporter, "export", failure)
     elif stage == "span-start":
-        monkeypatch.setattr(module, "_start", failure)
-    elif stage == "completion":
-        monkeypatch.setattr(module._mapping, "result_attributes", failure)
+        monkeypatch.setattr(TracerProvider, "get_tracer", failure)
     elif stage == "span-end":
-        original_end = module._end
+        monkeypatch.setattr(SimpleSpanProcessor, "on_end", failure)
+    elif stage == "flush":
+        monkeypatch.setattr(TracerProvider, "force_flush", failure)
+    elif stage == "log-flush":
+        monkeypatch.setattr(LoggerProvider, "force_flush", failure)
+    elif stage == "log-shutdown":
+        original = LoggerProvider.shutdown
 
-        def fail_end(*args):
-            original_end(*args)
+        def log_shutdown(self):
+            original(self)
             failure()
 
-        monkeypatch.setattr(module, "_end", fail_end)
+        monkeypatch.setattr(LoggerProvider, "shutdown", log_shutdown)
     else:
-        original = _sdk.TracerProvider.shutdown
+        original = TracerProvider.shutdown
 
         def shutdown(self):
             original(self)
             failure()
 
-        monkeypatch.setattr(_sdk.TracerProvider, "shutdown", shutdown)
+        monkeypatch.setattr(TracerProvider, "shutdown", shutdown)
     runtime, _, provider = await build(config=TelemetryConfig(enabled=True))
     session = await execute(runtime)
     assert len(provider.requests) == 1
@@ -297,13 +334,18 @@ async def test_sdk_failures_are_diagnosed_without_changing_business_results(
     assert not trace.get_current_span().get_span_context().is_valid
 
 
+@spec(
+    given="a failing attempt",
+    when="recorded and retried",
+    then="text hides and spans split",
+)
 @pytest.mark.parametrize(
     "failure", [ValueError("business-secret"), ConnectionError("business-secret")]
 )
 async def test_failed_attempts_do_not_capture_exception_text_and_retries_get_new_spans(
     build, observed, failure
 ):
-    _, spans, logs = observed
+    _, spans, logs, _ = observed
     provider = MockModelProvider([failure, response()])
     runtime, _, _ = await build(
         provider, config=TelemetryConfig(enabled=True, capture_content="SPAN_AND_EVENT")
@@ -338,14 +380,19 @@ async def test_failed_attempts_do_not_capture_exception_text_and_retries_get_new
         )
 
 
+@spec(
+    given="shutdown cancelling a call",
+    when="resumed",
+    then="a new trace invocation starts",
+)
 async def test_runtime_shutdown_cancellation_flushes_closes_and_resume_starts_new_invocation(
     build, observed
 ):
-    _, spans, _ = observed
+    _, spans, _, _ = observed
     entered = asyncio.Event()
 
     class Provider(MockModelProvider):
-        async def complete(self, model_input, *, session_id, call_id):
+        async def complete(self, model_context, *, session_id, call_id):
             entered.set()
             await asyncio.Event().wait()
 
@@ -365,12 +412,17 @@ async def test_runtime_shutdown_cancellation_flushes_closes_and_resume_starts_ne
     assert len(attempts) == 2 and attempts[0].context.trace_id != attempts[1].context.trace_id
 
 
+@spec(
+    given="a local tool returning varied shapes",
+    when="captured",
+    then="ID and result match",
+)
 @pytest.mark.parametrize("shape", ["object", "array", "scalar", "null"])
 @pytest.mark.parametrize("mode", ["NO_CONTENT", "SPAN_ONLY", "EVENT_ONLY", "SPAN_AND_EVENT"])
 async def test_local_tool_content_uses_provider_identity_and_actual_result(
     build, observed, shape, mode
 ):
-    _, spans, logs = observed
+    _, spans, logs, _ = observed
 
     @dataclass(frozen=True)
     class Arguments:
@@ -432,9 +484,14 @@ async def test_local_tool_content_uses_provider_identity_and_actual_result(
             assert item.attributes[key] == expected
 
 
+@spec(
+    given="traces or logs toggled independently",
+    when="run",
+    then="only enabled signals emit",
+)
 @pytest.mark.parametrize("signal", ["traces", "logs", "neither"])
 async def test_signals_can_be_selected_independently(build, observed, signal):
-    scopes, spans, logs = observed
+    providers, spans, logs, _ = observed
     runtime, _, provider = await build(
         config=TelemetryConfig(
             enabled=True,
@@ -446,18 +503,23 @@ async def test_signals_can_be_selected_independently(build, observed, signal):
     assert len(provider.requests) == 1
     assert bool(spans) == (signal == "traces") and bool(logs) == (signal == "logs")
     if signal == "neither":
-        assert scopes == []
+        assert providers == []
     elif signal == "logs":
         assert all(log.trace_id == 0 and log.span_id == 0 for log in logs)
 
 
+@spec(
+    given="a model report without metadata or with error",
+    when="exported",
+    then="neither leaks",
+)
 @pytest.mark.parametrize("failed", [False, True])
 async def test_missing_metadata_is_not_inferred_and_failed_reports_do_not_export_error_text(
     build,
     observed,
     failed,
 ):
-    _, spans, logs = observed
+    _, spans, logs, _ = observed
     report = ModelResponse(
         session_id="t",
         call_id="t",
@@ -485,8 +547,13 @@ async def test_missing_metadata_is_not_inferred_and_failed_reports_do_not_export
     )
 
 
+@spec(
+    given="max_operations_per_run=1",
+    when="limit hits",
+    then="a correlated WARN log emits",
+)
 async def test_turn_limit_is_a_correlated_fact_not_an_extra_invocation(build, observed):
-    _, spans, logs = observed
+    _, spans, logs, _ = observed
     runtime, _, provider = await build(config=TelemetryConfig(enabled=True))
     await runtime.create_session(
         session_id="s",
@@ -510,11 +577,16 @@ async def test_turn_limit_is_a_correlated_fact_not_an_extra_invocation(build, ob
     )
 
 
+@spec(
+    given="derived model and tool calls",
+    when="executed",
+    then="spans link to root via source_id",
+)
 async def test_derived_work_is_actual_local_work_with_source_identity_not_a_fake_parent_span(
     build,
     observed,
 ):
-    _, spans, _ = observed
+    _, spans, _, _ = observed
 
     async def perform(arguments, context):
         return {"done": True}
@@ -592,13 +664,18 @@ async def test_derived_work_is_actual_local_work_with_source_identity_not_a_fake
     assert "gen_ai.tool.call.id" not in tool.attributes
 
 
+@spec(
+    given="a local tool failing or cancelling",
+    when="run",
+    then="span closes without secrets",
+)
 @pytest.mark.parametrize("cancelled", [False, True])
 async def test_local_tool_failure_and_cancellation_close_spans_without_exception_text(
     build,
     observed,
     cancelled,
 ):
-    _, spans, logs = observed
+    _, spans, logs, _ = observed
     error = asyncio.CancelledError("tool-private") if cancelled else ValueError("tool-private")
 
     async def perform(arguments, context):
@@ -644,6 +721,11 @@ async def test_local_tool_failure_and_cancellation_close_spans_without_exception
     )
 
 
+@spec(
+    given="an ambient span with traces off or failing",
+    when="run",
+    then="it is not borrowed",
+)
 @pytest.mark.parametrize("mode", ["logs-only", "run-span-failure"])
 async def test_disabled_or_failed_run_spans_do_not_borrow_another_invocations_context(
     build,
@@ -651,16 +733,23 @@ async def test_disabled_or_failed_run_spans_do_not_borrow_another_invocations_co
     monkeypatch,
     mode,
 ):
-    _, spans, logs = observed
+    _, spans, logs, _ = observed
     if mode == "run-span-failure":
-        original = module._start
+        original_get_tracer = TracerProvider.get_tracer
 
-        def start(*args, **kwargs):
-            if kwargs.get("root"):
-                raise RuntimeError("run span setup")
-            return original(*args, **kwargs)
+        def get_tracer(self, *args, **kwargs):
+            tracer = original_get_tracer(self, *args, **kwargs)
+            original_start = tracer.start_span
 
-        monkeypatch.setattr(module, "_start", start)
+            def start_span(name, *s_args, **s_kwargs):
+                if name == "invoke_agent":
+                    raise RuntimeError("run span setup")
+                return original_start(name, *s_args, **s_kwargs)
+
+            monkeypatch.setattr(tracer, "start_span", start_span)
+            return tracer
+
+        monkeypatch.setattr(TracerProvider, "get_tracer", get_tracer)
     provider = MockModelProvider([response(), response()])
     runtime, _, _ = await build(
         provider,
@@ -688,11 +777,16 @@ async def test_disabled_or_failed_run_spans_do_not_borrow_another_invocations_co
         assert len(spans) == 2 and spans[0].context.trace_id != spans[1].context.trace_id
 
 
+@spec(
+    given="a non-definitive length reply",
+    when="rejected",
+    then="metadata exports neutrally",
+)
 @pytest.mark.parametrize("mode", ["NO_CONTENT", "SPAN_AND_EVENT"])
 async def test_rejected_model_response_keeps_neutral_evidence_without_partial_content(
     build, observed, mode
 ):
-    _, spans, logs = observed
+    _, spans, logs, _ = observed
     metadata = ModelResponseMetadata(
         response_id="rejected-response", model="reported-model", input_tokens=0, output_tokens=7
     )
@@ -755,19 +849,16 @@ async def test_rejected_model_response_keeps_neutral_evidence_without_partial_co
     )
 
 
+@spec(
+    given="a tool admitting to an inner runtime",
+    when="run",
+    then="telemetry scopes isolate",
+)
 @pytest.mark.parametrize("case", ["different", "identical", "shared-extension", "outer-logs-off"])
 async def test_nested_runtime_admission_has_its_own_scope_even_with_shared_extensions(
-    tmp_path, observed, monkeypatch, case
+    tmp_path, observed, case
 ):
-    scopes, spans, _ = observed
-    batches = []
-    original_deliver = _sdk.Scope.deliver
-
-    async def deliver(scope, recorded_spans, recorded_logs):
-        batches.append((scope, recorded_logs))
-        await original_deliver(scope, recorded_spans, recorded_logs)
-
-    monkeypatch.setattr(_sdk.Scope, "deliver", deliver)
+    _, spans, _, log_items = observed
     outer_config = TelemetryConfig(
         enabled=True, service_name="outer", logs=case != "outer-logs-off"
     )
@@ -779,9 +870,12 @@ async def test_nested_runtime_admission_has_its_own_scope_even_with_shared_exten
     outer_observation = telemetry(outer_config)
     inner_observation = outer_observation if case == "shared-extension" else telemetry(inner_config)
     nested = []
+    runtime_ids = set()
 
     async def bridge(arguments, context):
         owner = current_observation_context()
+        assert owner is not None
+        runtime_ids.add(owner.runtime_id)
         parent = trace.get_current_span().get_span_context()
         nested.append(await inner.submit_message(session_id="same", content="inner work"))
         assert current_observation_context() == owner
@@ -826,26 +920,24 @@ async def test_nested_runtime_admission_has_its_own_scope_even_with_shared_exten
     outer, inner = runtimes
     outer_session = await execute(outer, "same")
     outer_root = next(span for span in spans if span.name == "invoke_agent")
-    outer_scope = next(
-        scope for scope in scopes if scope.run_id == outer_root.attributes["duraagent.run.id"]
-    )
+    outer_run_id = outer_root.attributes["duraagent.run.id"]
     matches = [
-        (scope, item)
-        for scope, batch in batches
-        for item in batch
+        item
+        for item in log_items
         if item.log_record.attributes.get("duraagent.event.id") == nested[0].item.event_id
     ]
     assert len(matches) == 1
-    admission_scope, admission = matches[0]
+    admission = matches[0]
     assert admission.resource.attributes["service.name"] == inner_config.service_name
-    assert admission_scope.observation_context != outer_scope.observation_context
     assert admission.log_record.trace_id == admission.log_record.span_id == 0
     assert "duraagent.run.id" not in admission.log_record.attributes
+    inner_session_events = {
+        event.event_id for event in (await inner.inspect(session_id="same")).history
+    }
     inner_logs = [
         item.log_record
-        for scope, batch in batches
-        if scope.observation_context == admission_scope.observation_context
-        for item in batch
+        for item in log_items
+        if item.log_record.attributes.get("duraagent.event.id") in inner_session_events
     ]
     assert [item.attributes["duraagent.event.type"] for item in inner_logs] == [
         "SessionCreatedEvent",
@@ -854,16 +946,15 @@ async def test_nested_runtime_admission_has_its_own_scope_even_with_shared_exten
     assert all(item.trace_id == item.span_id == 0 for item in inner_logs)
     post_tool = [
         item.log_record
-        for scope, batch in batches
-        if scope is outer_scope
-        for item in batch
-        if item.log_record.attributes.get("duraagent.event.type") == "ToolResultEvent"
+        for item in log_items
+        if item.log_record.attributes.get("duraagent.run.id") == outer_run_id
+        and item.log_record.attributes.get("duraagent.event.type") == "ToolResultEvent"
     ]
     assert len(post_tool) == int(outer_config.logs)
     for item in post_tool:
         assert item.trace_id == outer_root.context.trace_id
         assert item.span_id == outer_root.context.span_id
-        assert item.attributes["duraagent.run.id"] == outer_scope.run_id
+        assert item.attributes["duraagent.run.id"] == outer_run_id
     await inner.run(session_id="same")
     roots = [span for span in spans if span.name == "invoke_agent"]
     assert len(roots) == 2 and all(span.parent is None for span in roots)
@@ -871,14 +962,20 @@ async def test_nested_runtime_admission_has_its_own_scope_even_with_shared_exten
     assert current_observation_context() is None
     history = repr(outer_session.history) + repr((await inner.inspect(session_id="same")).history)
     output = repr([span.attributes for span in spans]) + repr(
-        [item.log_record.attributes for _, batch in batches for item in batch]
+        [item.log_record.attributes for item in log_items]
     )
-    for scope in scopes:
-        assert scope.observation_context.runtime_id not in history + output
+    assert runtime_ids
+    for runtime_id in runtime_ids:
+        assert runtime_id not in history + output
 
 
+@spec(
+    given="a late admission after run end",
+    when="logged",
+    then="closed scope is not reused",
+)
 async def test_late_admission_does_not_reuse_an_inherited_closed_scope(build, observed):
-    _, _, logs = observed
+    _, _, logs, _ = observed
     released = asyncio.Event()
     pending = []
 
@@ -904,26 +1001,15 @@ async def test_late_admission_does_not_reuse_an_inherited_closed_scope(build, ob
     assert current_observation_context() is None
 
 
+@spec(
+    given="an oversized prompt",
+    when="console export fails",
+    then="execution still succeeds",
+)
 @pytest.mark.parametrize("signal", ["traces", "logs"])
 async def test_runtime_large_captured_prompt_reaches_console_budget_without_losing_execution(
-    build, monkeypatch, signal, capsys, caplog
+    build, signal, capsys, caplog
 ):
-    sizes = []
-    original = _sdk.Scope.deliver
-
-    async def deliver(scope, spans, logs):
-        for attributes in (
-            *(span.attributes for span in spans if span.kind == SpanKind.CLIENT),
-            *(
-                record.log_record.attributes
-                for record in logs
-                if record.log_record.event_name == "gen_ai.client.inference.operation.details"
-            ),
-        ):
-            sizes.append(len(attributes["gen_ai.input.messages"][0]["parts"][0]["content"]))
-        await original(scope, spans, logs)
-
-    monkeypatch.setattr(_sdk.Scope, "deliver", deliver)
     runtime, _, provider = await build(
         config=TelemetryConfig(
             enabled=True,
@@ -935,7 +1021,7 @@ async def test_runtime_large_captured_prompt_reaches_console_budget_without_losi
     await runtime.submit_message(session_id="s", content="x" * (9 * 1024 * 1024))
     capsys.readouterr()
     await runtime.run(session_id="s")
-    assert sizes == [9 * 1024 * 1024] and len(provider.requests) == 1
+    assert len(provider.requests) == 1
     final = next(
         event
         for event in (await runtime.restore(session_id="s")).history

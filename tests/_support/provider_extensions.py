@@ -11,7 +11,7 @@ from duraagent.harness.extensions.api import (
     ExtensionRegistry,
     ExtensionSpec,
 )
-from duraagent.harness.runtime import ModelDescriptor, ModelInput, ModelResponse, create_runtime
+from duraagent.harness.runtime import ModelContext, ModelDescriptor, ModelResponse, create_runtime
 
 
 @dataclass(frozen=True)
@@ -53,10 +53,10 @@ class DeterministicProvider:
             ),
         )
 
-    async def complete(self, model_input, *, session_id, call_id):
-        assert isinstance(model_input, ModelInput)
-        self.attempts.append((self.config, session_id, call_id, model_input))
-        if model_input.model.name not in {model.name for model in await self.models()}:
+    async def complete(self, model_context, *, session_id, call_id):
+        assert isinstance(model_context, ModelContext)
+        self.attempts.append((self.config, session_id, call_id, model_context))
+        if model_context.model.name not in {model.name for model in await self.models()}:
             raise ValueError("Selected vendor/model is unavailable from this provider")
         await asyncio.sleep(0)
         if session_id in self.fail_once:
@@ -69,7 +69,7 @@ class DeterministicProvider:
                 {
                     "provider_id": self.config.provider_id,
                     "label": self.config.label,
-                    "model": model_input.model.name,
+                    "model": model_context.model.name,
                 }
             ),
         )

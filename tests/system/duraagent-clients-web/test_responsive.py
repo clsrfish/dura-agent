@@ -13,6 +13,7 @@ from tests._support.browser import (
     screenshot,
     wait_for_event,
 )
+from tests._support.spec import spec
 
 pytestmark = pytest.mark.contract
 
@@ -34,11 +35,14 @@ async def _assert_zero_horizontal_overflow(page, label: str) -> None:
     )
 
 
-@pytest.mark.requirement("WEB-001", "WEB-002", "WEB-006")
+@spec(
+    given="a 1280x800 desktop viewport",
+    when="collapsing the sidebar and toggling workspace and inspector drawers",
+    then="all views remain usable with zero horizontal overflow",
+)
 async def test_desktop_collapsible_sidebar_workspace_and_inspector_drawer(
     make_runtime, serve, browser_page
 ):
-    """Given 1280x800 desktop, sidebar collapse, workspace, and inspector keep zero overflow."""
     provider = MockModelProvider(
         [
             ModelResponse(
@@ -105,11 +109,14 @@ async def test_desktop_collapsible_sidebar_workspace_and_inspector_drawer(
         await screenshot(page, "web-responsive-desktop.png")
 
 
-@pytest.mark.requirement("WEB-001", "WEB-002", "WEB-004")
+@spec(
+    given="a 390x844 mobile viewport",
+    when="navigating via the drawer, composer, inspector, and Agent View",
+    then="all controls remain accessible with zero horizontal overflow",
+)
 async def test_mobile_drawer_navigation_pinned_composer_and_zero_overflow(
     make_runtime, serve, browser_page
 ):
-    """Given 390x844 mobile, drawer, composer, inspector, and Agent View keep zero overflow."""
     provider = MockModelProvider(
         [
             ModelResponse(

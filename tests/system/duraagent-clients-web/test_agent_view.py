@@ -19,6 +19,7 @@ from tests._support.browser import (
     select_session,
     wait_for_event,
 )
+from tests._support.spec import spec
 
 pytestmark = pytest.mark.contract
 
@@ -32,11 +33,14 @@ class EchoArgs:
     text: str
 
 
-@pytest.mark.requirement("WEB-001", "WEB-006")
+@spec(
+    given="parent, child, and grandchild sessions with a cyclic parent reference",
+    when="viewing Agent View while runtime events stream live",
+    then="the session tree renders live topology safely without infinite recursion",
+)
 async def test_agent_view_tree_live_runtime_updates_and_cycle_safety(
     make_runtime, serve, browser_page
 ):
-    """Given parent/child/grandchild sessions and a cycle, Agent View renders live topology."""
     provider = MockModelProvider(
         [
             ModelResponse(session_id="template", call_id="template", content="Grandchild reply"),
@@ -139,11 +143,14 @@ async def test_agent_view_tree_live_runtime_updates_and_cycle_safety(
         await expect(page.locator('[data-agent-node="root-1"]')).to_have_count(0)
 
 
-@pytest.mark.requirement("WEB-004", "WEB-006")
+@spec(
+    given="foreground and background sessions in the same runtime",
+    when="inspecting session grouping and attempting to mutate a background session",
+    then="session mode remains immutable and background sessions are read-only in the UI",
+)
 async def test_foreground_background_creation_grouping_immutable_mode_and_readonly_inspection(
     make_runtime, serve, browser_page
 ):
-    """Given foreground and background sessions, mode is immutable and background is read-only."""
     provider = MockModelProvider(
         [],
         models=(MODEL,),
@@ -253,11 +260,14 @@ async def test_foreground_background_creation_grouping_immutable_mode_and_readon
         await expect(page.locator("#resume")).to_have_count(0)
 
 
-@pytest.mark.requirement("WEB-006", "WEB-007", "WEB-008")
+@spec(
+    given="a background subagent waiting on tool approval",
+    when="viewing the owning foreground session and approving the request",
+    then="the pending approval bubbles up to the foreground session and resolves the subagent",
+)
 async def test_background_subagent_approval_bubbles_up_to_owning_foreground_session(
     make_runtime, serve, browser_page
 ):
-    """Given a waiting background subagent, approval bubbles up and resolves in foreground."""
     executed: list[str] = []
 
     async def echo_handler(args: EchoArgs, _context):
@@ -377,11 +387,14 @@ async def test_background_subagent_approval_bubbles_up_to_owning_foreground_sess
         )
 
 
-@pytest.mark.requirement("WEB-006", "WEB-007", "WEB-008")
+@spec(
+    given="a background session waiting for approval",
+    when="opening the global Needs Attention queue and jumping to the item",
+    then="the queue updates live and navigates directly to one-click approval",
+)
 async def test_global_needs_attention_queue_and_one_click_approval(
     make_runtime, serve, browser_page
 ):
-    """Given a background session waiting for approval, Needs Attention updates live and jumps."""
     executed: list[str] = []
 
     async def echo_handler(args: EchoArgs, _context):
@@ -472,11 +485,14 @@ async def test_global_needs_attention_queue_and_one_click_approval(
         assert executed == ["bg-approval"]
 
 
-@pytest.mark.requirement("WEB-001", "WEB-002")
+@spec(
+    given="desktop and mobile browser viewports",
+    when="rendering Agent View and the Needs Attention popover",
+    then="all panels fit with zero horizontal overflow",
+)
 async def test_agent_view_and_attention_queue_zero_overflow_desktop_and_mobile(
     make_runtime, serve, browser_page
 ):
-    """Given desktop and mobile viewports, Agent View and popovers have zero horizontal overflow."""
     provider = MockModelProvider(
         [],
         models=(MODEL,),
@@ -535,11 +551,17 @@ async def test_agent_view_and_attention_queue_zero_overflow_desktop_and_mobile(
             assert inline_styles == 0
 
 
-@pytest.mark.requirement("WEB-001", "WEB-006", "WEB-007", "WEB-008")
+@spec(
+    given="an external event waking a child session",
+    when="observing live updates in Agent View and then disconnecting the runtime",
+    then=(
+        "Agent View tracks idle -> running -> waiting -> idle and disables mutations while "
+        "disconnected"
+    ),
+)
 async def test_agent_view_live_external_event_lifecycle_and_disconnect_disables_mutations(
     make_runtime, serve, browser_page
 ):
-    """Given an external event waking a child, Agent View tracks idle->running->waiting->idle."""
     import asyncio
 
     gate_entered = asyncio.Event()
@@ -551,11 +573,11 @@ async def test_agent_view_live_external_event_lifecycle_and_disconnect_disables_
         return {"ran": args.text}
 
     class GatedModelProvider(MockModelProvider):
-        async def complete(self, model_input, *, session_id, call_id):
+        async def complete(self, model_context, *, session_id, call_id):
             if len(self.requests) == 0:
                 gate_entered.set()
                 await release_gate.wait()
-            return await super().complete(model_input, session_id=session_id, call_id=call_id)
+            return await super().complete(model_context, session_id=session_id, call_id=call_id)
 
     extensions = (
         Extension(

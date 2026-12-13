@@ -18,6 +18,7 @@ from duraagent.harness.runtime import ModelDescriptor, ModelResponse
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.bootstrap import create_app
 from duraagent.services.protocol import RequestError
+from tests._support.spec import spec
 
 TOKEN = "test-only-service-token-not-a-credential"
 
@@ -33,16 +34,15 @@ def response(text="done"):
 pytestmark = pytest.mark.contract
 
 
-@pytest.mark.requirement("ARC-002", "SVC-002", "RUN-011", "RUN-012")
-@pytest.mark.diagram(
-    "services/protocol/session-interaction.sequence:routing",
-    "services/protocol/session-interaction.sequence:activation",
+@spec(
+    given="a hosted Runtime",
+    when="hosting succeeds or fails",
+    then="start and close cleanly",
 )
 @pytest.mark.parametrize("startup_failure", [False, True])
 async def test_host_manages_runtime_lifecycle_and_handles_startup_failure(
     make_runtime, make_store, monkeypatch, startup_failure
 ):
-    """Given a hosted Runtime, when hosting succeeds or fails, then start and close cleanly."""
     runtime, _ = await make_runtime(MockModelProvider([]), store=make_store("main"))
     start = AsyncMock(wraps=runtime.start)
     close = AsyncMock(wraps=runtime.close)
@@ -67,13 +67,15 @@ async def test_host_manages_runtime_lifecycle_and_handles_startup_failure(
         close.assert_awaited_once()
 
 
-@pytest.mark.requirement("ARC-002", "SVC-003")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:stream")
+@spec(
+    given="a subscription",
+    when="the host stops",
+    then="close without a protocol or server error",
+)
 @pytest.mark.parametrize("authenticated", [False, True])
 async def test_host_shutdown_closes_live_endpoint_subscriptions(
     make_runtime, caplog, authenticated
 ):
-    """Given a subscription, when the host stops, then close without a protocol or server error."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     await runtime.create_session(session_id="session")
     async with (
@@ -91,13 +93,14 @@ async def test_host_shutdown_closes_live_endpoint_subscriptions(
     assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
 
 
-@pytest.mark.requirement("MOD-003", "SVC-001", "SVC-002")
-@pytest.mark.mechanism("Provider", "ModelDescriptor")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:catalog")
+@spec(
+    given="two same-type instances",
+    when="queried over HTTP",
+    then="preserve distinct model names",
+)
 async def test_model_catalog_routes_by_service_and_preserves_provider_instance_identity(
     make_runtime, make_store, serve
 ):
-    """Given two same-type instances, when queried over HTTP, then preserve distinct model names."""
     urls, providers = {}, {}
     for instance in ("personal", "work"):
         providers[instance] = MockModelProvider(
@@ -140,13 +143,15 @@ async def test_model_catalog_routes_by_service_and_preserves_provider_instance_i
         assert denied.status == 401
 
 
-@pytest.mark.requirement("MOD-003", "SVC-001", "SVC-004")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:catalog")
+@spec(
+    given="failed discovery",
+    when="Service is queried",
+    then="return a logged error",
+)
 @pytest.mark.parametrize(
     "failure", [ConnectionError("Unavailable"), ValueError("Malformed catalog")]
 )
 async def test_catalog_failure_is_an_explicit_service_error(make_runtime, serve, failure, caplog):
-    """Given failed discovery, when Service is queried, then return a logged error."""
 
     class Provider(MockModelProvider):
         async def models(self):
@@ -158,10 +163,12 @@ async def test_catalog_failure_is_an_explicit_service_error(make_runtime, serve,
     assert "Service operation failed" in caplog.text
 
 
-@pytest.mark.requirement("MOD-003")
-@pytest.mark.mechanism("Provider", "ModelDescriptor")
+@spec(
+    given="offline discovery",
+    when="creating or replaying a Session",
+    then="retain its choice",
+)
 async def test_session_creation_and_replay_keep_choices_without_catalog_queries(make_runtime):
-    """Given offline discovery, when creating or replaying a Session, then retain its choice."""
 
     class Provider(MockModelProvider):
         async def models(self):
@@ -181,10 +188,12 @@ async def test_session_creation_and_replay_keep_choices_without_catalog_queries(
     assert after.history == before.history
 
 
-@pytest.mark.requirement("MOD-003", "SVC-001", "ARC-003")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:catalog")
+@spec(
+    given="a catalog",
+    when="the standalone CLI queries it",
+    then="no Session or Harness is needed",
+)
 async def test_real_cli_queries_models_without_session_or_harness_import(make_runtime, serve):
-    """Given a catalog, when the standalone CLI queries it, then no Session or Harness is needed."""
     model = ModelDescriptor(
         provider_id="work",
         provider_type="type",
@@ -229,16 +238,15 @@ async def test_real_cli_queries_models_without_session_or_harness_import(make_ru
     ]
 
 
-@pytest.mark.requirement("RUN-006", "RUN-011", "SVC-001", "SVC-003")
-@pytest.mark.diagram(
-    "services/protocol/session-interaction.sequence:resume",
-    "services/protocol/session-interaction.sequence:stream",
+@spec(
+    given="a capped Session",
+    when="explicitly resumed over HTTP",
+    then="stream one bounded turn",
 )
 @pytest.mark.parametrize("request_kind", ["client", "identified"])
 async def test_continuation_admits_resume_and_streams_one_new_limit_notification(
     make_runtime, serve, external_tool, request_kind
 ):
-    """Given a capped Session, when explicitly resumed over HTTP, then stream one bounded turn."""
     from duraagent.harness.domain import ResumeRequestedEvent, SessionChoices, TurnLimitReachedEvent
 
     provider = MockModelProvider(
@@ -307,10 +315,12 @@ async def test_continuation_admits_resume_and_streams_one_new_limit_notification
     assert len(provider.requests) == 1
 
 
-@pytest.mark.requirement("RUN-011", "RUN-012", "SVC-002")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:activation")
+@spec(
+    given="an inbox left by a prior process",
+    when="Service starts",
+    then="Runtime resumes it",
+)
 async def test_service_startup_advances_durable_input_without_a_client_command(make_runtime, serve):
-    """Given an inbox left by a prior process, when Service starts, then Runtime resumes it."""
     provider = MockModelProvider([response()])
     previous, _ = await make_runtime(provider)
     await previous.submit_message(session_id="session", content="Work")
@@ -326,10 +336,12 @@ async def test_service_startup_advances_durable_input_without_a_client_command(m
     assert len(provider.requests) == 1
 
 
-@pytest.mark.requirement("EVT-003", "SVC-001", "RUN-011")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:rest")
+@spec(
+    given="an authorized external notification",
+    when="posted",
+    then="admit and process its event",
+)
 async def test_external_event_endpoint_uses_automatic_harness_ingress(make_runtime, serve):
-    """Given an authorized external notification, when posted, then admit and process its event."""
     from duraagent.harness.domain import ExternalInputEvent, ModelResultEvent
 
     provider = MockModelProvider(
@@ -370,8 +382,11 @@ async def test_external_event_endpoint_uses_automatic_harness_ingress(make_runti
     assert len(provider.requests) == 1 and provider.requests[0].events == (event,)
 
 
-@pytest.mark.requirement("SVC-001", "RUN-008", "RUN-001")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:rest")
+@spec(
+    given="a Service",
+    when="resources change",
+    then="Harness guarantees survive the wire",
+)
 @pytest.mark.parametrize(
     "session_id",
     [
@@ -385,7 +400,6 @@ async def test_external_event_endpoint_uses_automatic_harness_ingress(make_runti
 async def test_rest_resources_preserve_harness_creation_admission_and_final_results(
     make_runtime, serve, session_id
 ):
-    """Given a Service, when resources change, then Harness guarantees survive the wire."""
     provider = MockModelProvider([response()])
     runtime, _ = await make_runtime(provider)
     connection = client(await serve(runtime))
@@ -432,12 +446,14 @@ async def test_rest_resources_preserve_harness_creation_admission_and_final_resu
     assert len(provider.requests) == 1
 
 
-@pytest.mark.requirement("SVC-001", "RUN-007")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:rest")
+@spec(
+    given="external work",
+    when="posting receipts",
+    then="only a matching start completes",
+)
 async def test_external_tool_receipt_endpoint_preserves_call_identity(
     make_runtime, serve, external_tool
 ):
-    """Given external work, when posting receipts, then only a matching start completes."""
     provider = MockModelProvider(
         [
             ModelResponse(
@@ -492,12 +508,14 @@ async def test_external_tool_receipt_endpoint_preserves_call_identity(
     assert len(provider.requests) == 2
 
 
-@pytest.mark.requirement("SVC-001", "RUN-009", "SES-005")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:rest")
+@spec(
+    given="completed and unfinished current Calls",
+    when="queried",
+    then="serialize both",
+)
 async def test_resource_preserves_all_current_work_without_selecting_display_results(
     make_runtime, serve, external_tool
 ):
-    """Given completed and unfinished current Calls, when queried, then serialize both."""
     provider = MockModelProvider(
         [
             ModelResponse(
@@ -539,8 +557,11 @@ async def test_resource_preserves_all_current_work_without_selecting_display_res
     assert len(provider.requests) == 1
 
 
-@pytest.mark.requirement("SVC-001")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:rest")
+@spec(
+    given="malformed request data",
+    when="sent over HTTP",
+    then="rejection leaves history intact",
+)
 @pytest.mark.parametrize(
     "body",
     [
@@ -553,7 +574,6 @@ async def test_resource_preserves_all_current_work_without_selecting_display_res
     ],
 )
 async def test_invalid_wire_requests_do_not_admit_input(make_runtime, serve, body):
-    """Given malformed request data, when sent over HTTP, then rejection leaves history intact."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     url = await serve(runtime)
     connection = client(url)
@@ -572,10 +592,12 @@ async def test_invalid_wire_requests_do_not_admit_input(make_runtime, serve, bod
     assert await connection.history(session_id="session") == before
 
 
-@pytest.mark.requirement("SVC-002", "ARC-003")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:routing")
+@spec(
+    given="colliding Session IDs across Services",
+    when="switching",
+    then="routing is explicit",
+)
 async def test_clients_share_instances_and_select_other_services(make_runtime, make_store, serve):
-    """Given colliding Session IDs across Services, when switching, then routing is explicit."""
     left, _ = await make_runtime(MockModelProvider([]), store=make_store("left"))
     right, _ = await make_runtime(MockModelProvider([]), store=make_store("right"))
     other, _ = await make_runtime(MockModelProvider([]), store=make_store("other"))
@@ -597,10 +619,12 @@ async def test_clients_share_instances_and_select_other_services(make_runtime, m
         assert (await connection.status(session_id="same"))["config"]["model"]["name"] == model
 
 
-@pytest.mark.requirement("SVC-002", "SVC-003")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:stream")
+@spec(
+    given="two subscribed clients",
+    when="either submits work",
+    then="both receive every new Event",
+)
 async def test_live_subscribers_share_new_events_without_replaying_history(make_runtime, serve):
-    """Given two subscribed clients, when either submits work, then both receive every new Event."""
     provider = MockModelProvider([response("old"), response("shared"), response("remaining")])
     runtime, _ = await make_runtime(provider)
     url = await serve(runtime)
@@ -623,12 +647,14 @@ async def test_live_subscribers_share_new_events_without_replaying_history(make_
     assert len(provider.requests) == 3
 
 
-@pytest.mark.requirement("SVC-003")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:stream")
+@spec(
+    given="an offline client",
+    when="reconnecting",
+    then="it pulls history before applying pushes",
+)
 async def test_reconnecting_client_pulls_missed_history_and_applies_only_new_pushes(
     make_runtime, serve
 ):
-    """Given an offline client, when reconnecting, then it pulls history before applying pushes."""
     runtime, _ = await make_runtime(MockModelProvider([response("offline"), response("live")]))
     connection = client(await serve(runtime))
     await connection.create(session_id="session", model="mock/vendor/model")
@@ -650,12 +676,14 @@ async def test_reconnecting_client_pulls_missed_history_and_applies_only_new_pus
         assert local == expected
 
 
-@pytest.mark.requirement("SVC-003")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:stream")
+@spec(
+    given="writes during catch-up",
+    when="merging pushes",
+    then="local state stays complete",
+)
 async def test_client_deduplicates_history_and_live_overlap_without_losing_events(
     make_runtime, serve
 ):
-    """Given writes during catch-up, when merging pushes, then local state stays complete."""
     runtime, _ = await make_runtime(MockModelProvider([response("overlap"), response("live")]))
     connection = client(await serve(runtime))
     await connection.create(session_id="session", model="mock/vendor/model")
@@ -678,10 +706,12 @@ async def test_client_deduplicates_history_and_live_overlap_without_losing_event
         assert local[-1]["event"]["record"]["fields"]["content"] == "live"
 
 
-@pytest.mark.requirement("SVC-003", "RUN-009")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:stream")
+@spec(
+    given="lease-blocked input",
+    when="admitted",
+    then="publish receipt without completion",
+)
 async def test_subscription_publishes_admitted_facts_before_their_processing(make_runtime, serve):
-    """Given lease-blocked input, when admitted, then publish receipt without completion."""
     provider = MockModelProvider([response()])
     runtime, store = await make_runtime(provider)
     url = await serve(runtime)
@@ -712,11 +742,13 @@ async def test_subscription_publishes_admitted_facts_before_their_processing(mak
         await store.release_run(session_id="session", owner="held")
 
 
-@pytest.mark.requirement("SVC-003")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:stream")
+@spec(
+    given="subscription query parameters",
+    when="connecting",
+    then="reject rather than replay",
+)
 @pytest.mark.parametrize("query", ["after=-1", "after=0", "after=100", "unexpected=value"])
 async def test_live_subscription_rejects_query_parameters(make_runtime, serve, query):
-    """Given subscription query parameters, when connecting, then reject rather than replay."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     connection = client(await serve(runtime))
     await connection.create(session_id="session", model="mock/vendor/model")
@@ -729,21 +761,20 @@ async def test_live_subscription_rejects_query_parameters(make_runtime, serve, q
         assert frame["type"] == "error" and frame["error"]["code"] == "invalid_request"
 
 
-@pytest.mark.requirement("SVC-001", "SVC-004", "SVC-002")
-@pytest.mark.diagram(
-    "services/protocol/session-interaction.sequence:failure",
-    "services/protocol/session-interaction.sequence:routing",
+@spec(
+    given="a blocked model",
+    when="admitting input",
+    then="reply and disconnect before completion",
 )
 async def test_admission_returns_before_execution_and_client_disconnect_does_not_cancel_it(
     make_runtime, serve
 ):
-    """Given a blocked model, when admitting input, then reply and disconnect before completion."""
     entered, release = asyncio.Event(), asyncio.Event()
     requests = []
 
     class Provider(MockModelProvider):
-        async def complete(self, model_input, *, session_id, call_id):
-            requests.append((model_input, session_id, call_id))
+        async def complete(self, model_context, *, session_id, call_id):
+            requests.append((model_context, session_id, call_id))
             entered.set()
             await release.wait()
             return ModelResponse(session_id=session_id, call_id=call_id, content="done")
@@ -777,12 +808,14 @@ async def test_admission_returns_before_execution_and_client_disconnect_does_not
     assert len(requests) == 1
 
 
-@pytest.mark.requirement("SVC-004")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:failure")
+@spec(
+    given="an internal error",
+    when="crossing HTTP",
+    then="return a logged fault, not success",
+)
 async def test_internal_failure_is_logged_and_is_not_a_successful_response(
     make_runtime, serve, caplog, monkeypatch
 ):
-    """Given an internal error, when crossing HTTP, then return a logged fault, not success."""
     from unittest.mock import AsyncMock
 
     runtime, store = await make_runtime(MockModelProvider([]))
@@ -797,13 +830,14 @@ async def test_internal_failure_is_logged_and_is_not_a_successful_response(
     assert "Service operation failed" in caplog.text and "private diagnostic" in caplog.text
 
 
-@pytest.mark.requirement("EVT-004", "RUN-013", "SVC-003")
-@pytest.mark.terms("Call attempt failure")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:stream")
+@spec(
+    given="a request failure",
+    when="clients synchronize",
+    then="retain it without completion",
+)
 async def test_request_failure_is_visible_in_history_and_live_events_without_completion(
     make_runtime, serve
 ):
-    """Given a request failure, when clients synchronize, then retain it without completion."""
     provider = MockModelProvider([TimeoutError("Model request timed out")])
     runtime, _ = await make_runtime(provider)
     connection = client(await serve(runtime))
@@ -825,8 +859,11 @@ async def test_request_failure_is_visible_in_history_and_live_events_without_com
     assert len(provider.requests) == 1
 
 
-@pytest.mark.requirement("SVC-005")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:authentication")
+@spec(
+    given="absent or cross-origin credentials",
+    when="querying data",
+    then="disclose nothing",
+)
 @pytest.mark.parametrize(
     "headers",
     [
@@ -836,7 +873,6 @@ async def test_request_failure_is_visible_in_history_and_live_events_without_com
     ],
 )
 async def test_http_requires_explicit_same_origin_authority(make_runtime, serve, headers):
-    """Given absent or cross-origin credentials, when querying data, then disclose nothing."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     url = await serve(runtime)
     async with ClientSession() as http, http.get(url + "/v1/models", headers=headers) as reply:
@@ -844,10 +880,12 @@ async def test_http_requires_explicit_same_origin_authority(make_runtime, serve,
         assert (await reply.json())["error"]["code"] == "unauthorized"
 
 
-@pytest.mark.requirement("SVC-005")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:authentication")
+@spec(
+    given="a socket to an unknown target",
+    when="credentials are invalid",
+    then="only auth fails",
+)
 async def test_websocket_authenticates_before_disclosing_session_existence(make_runtime, serve):
-    """Given a socket to an unknown target, when credentials are invalid, then only auth fails."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     url = await serve(runtime)
     async with (
@@ -860,11 +898,14 @@ async def test_websocket_authenticates_before_disclosing_session_existence(make_
         assert "unknown" not in json.dumps(frame)
 
 
-@pytest.mark.requirement("SVC-001", "SVC-002")
+@spec(
+    given="optional content_blocks on POST /v1/sessions/{id}/messages",
+    when="valid vs invalid payloads arrive",
+    then="persist valid blocks in history and reject invalid ones",
+)
 async def test_send_message_accepts_optional_content_blocks_and_validates_payload(
     make_runtime, serve
 ):
-    """Given content_blocks on POST /messages, persist them in history and reject invalid blocks."""
     provider = MockModelProvider([response("Received")])
     runtime, _ = await make_runtime(provider)
     url = await serve(runtime)
@@ -924,10 +965,12 @@ async def test_send_message_accepts_optional_content_blocks_and_validates_payloa
     assert encoded_blocks[1]["fields"]["media_type"] == "image/png"
 
 
-@pytest.mark.requirement("SVC-005")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:authentication")
+@spec(
+    given="a redirected handshake",
+    when="connecting",
+    then="no credentials reach another endpoint",
+)
 async def test_websocket_redirect_cannot_forward_host_authority():
-    """Given a redirected handshake, when connecting, then no credentials reach another endpoint."""
     received = []
 
     async def destination(request):
@@ -955,10 +998,12 @@ async def test_websocket_redirect_cannot_forward_host_authority():
         assert received == []
 
 
-@pytest.mark.requirement("SVC-001", "ARC-003")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:rest")
+@spec(
+    given="a running Service",
+    when="a new CLI process inspects",
+    then="it uses only the wire",
+)
 async def test_real_cli_process_uses_service_without_loading_harness(make_runtime, serve):
-    """Given a running Service, when a new CLI process inspects, then it uses only the wire."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     url = await serve(runtime)
     await client(url).create(session_id="session", model="mock/vendor/model")
@@ -986,10 +1031,12 @@ async def test_real_cli_process_uses_service_without_loading_harness(make_runtim
     assert json.loads(output)["config"]["model"]["name"] == "mock/vendor/model"
 
 
-@pytest.mark.requirement("SVC-001", "SVC-002", "SVC-006")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:rest")
+@spec(
+    given="initial metadata and HTTP PATCH /metadata updates",
+    when="applied",
+    then="merge durably with idempotency and expected error codes",
+)
 async def test_session_metadata_create_and_patch_round_trip_over_http(make_runtime, serve):
-    """Given initial metadata and PATCH updates, merge durably with idempotency and error codes."""
     runtime, store = await make_runtime(MockModelProvider([]))
     url = await serve(runtime)
     connection = client(url)
@@ -1087,9 +1134,12 @@ async def test_session_metadata_create_and_patch_round_trip_over_http(make_runti
             assert payload["error"]["code"] == "invalid_request"
 
 
-@pytest.mark.requirement("SVC-001", "SVC-002", "SES-007")
+@spec(
+    given="HTTP session creation and PATCH /metadata requests",
+    when="an invalid or mutating mode is sent",
+    then="reject it with HTTP 400",
+)
 async def test_session_mode_immutability_and_validation_over_http(make_runtime, serve):
-    """Given HTTP create and PATCH /metadata, reject invalid or mutating mode with HTTP 400."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     url = await serve(runtime)
     connection = client(url)

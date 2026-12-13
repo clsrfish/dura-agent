@@ -14,6 +14,7 @@ from duraagent.harness.domain import ModelToolCall, SessionCreatedEvent
 from duraagent.harness.runtime import ModelResponse, SessionBindingError
 from duraagent.harness.testing import MockModelProvider
 from duraagent.services.protocol import RequestError
+from tests._support.spec import spec
 
 TOKEN = "test-only-service-token-not-a-credential"
 
@@ -24,11 +25,12 @@ def client(url, token=TOKEN):
     return HttpConnection(url, token=token)
 
 
-@pytest.mark.requirement("SVC-006")
-@pytest.mark.mechanism("RuntimeStore")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:discovery")
+@spec(
+    given="persisted identities",
+    when="reopening their store",
+    then="list each in lexical order",
+)
 async def test_store_directory_is_complete_sorted_unique_and_survives_reopening(make_store):
-    """Given persisted identities, when reopening their store, then list each in lexical order."""
     store = make_store()
     await store.initialize()
     assert await store.list_sessions() == ()
@@ -43,12 +45,14 @@ async def test_store_directory_is_complete_sorted_unique_and_survives_reopening(
     assert await reopened.list_sessions() == expected
 
 
-@pytest.mark.requirement("SVC-006", "SVC-002")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:discovery")
+@spec(
+    given="separate and shared stores",
+    when="creating through HTTP",
+    then="discover by store",
+)
 async def test_http_directory_uses_the_selected_store_not_runtime_residency(
     make_runtime, make_store, serve
 ):
-    """Given separate and shared stores, when creating through HTTP, then discover by store."""
     main, _ = await make_runtime(MockModelProvider([]), store=make_store("shared"))
     alias, _ = await make_runtime(MockModelProvider([]), store=make_store("shared"))
     other, _ = await make_runtime(MockModelProvider([]), store=make_store("other"))
@@ -83,12 +87,14 @@ async def test_http_directory_uses_the_selected_store_not_runtime_residency(
     assert (await alias.inspect_activation(session_id="z")).state == "absent"
 
 
-@pytest.mark.requirement("SVC-006", "SVC-002")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:discovery")
+@spec(
+    given="retired work and an external wait",
+    when="listed with new bindings",
+    then="never replay",
+)
 async def test_reopened_directory_includes_idle_settled_and_external_waiting_without_replay(
     make_runtime, external_tool, serve, monkeypatch
 ):
-    """Given retired work and an external wait, when listed with new bindings, then never replay."""
     provider = MockModelProvider(
         [
             ModelResponse(session_id="template", call_id="template", content="done"),
@@ -150,10 +156,12 @@ async def test_reopened_directory_includes_idle_settled_and_external_waiting_wit
     assert len(provider.requests) == 2
 
 
-@pytest.mark.requirement("SVC-006")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:discovery")
+@spec(
+    given="queued work with an execution owner",
+    when="listing",
+    then="preserve all durable work",
+)
 async def test_directory_does_not_consume_pending_input_or_take_execution_authority(make_runtime):
-    """Given queued work with an execution owner, when listing, then preserve all durable work."""
     provider = MockModelProvider([])
     runtime, store = await make_runtime(provider)
     await runtime.submit_message(session_id="pending", content="Work", event_id="input")
@@ -171,12 +179,14 @@ async def test_directory_does_not_consume_pending_input_or_take_execution_author
         await store.release_run(session_id="pending", owner="held")
 
 
-@pytest.mark.requirement("SVC-006", "SVC-005")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:discovery")
+@spec(
+    given="missing authority",
+    when="listing",
+    then="reject without querying storage",
+)
 async def test_directory_authentication_precedes_runtime_lookup_and_storage(
     make_runtime, serve, monkeypatch
 ):
-    """Given missing authority, when listing, then reject without querying storage."""
     runtime, store = await make_runtime(MockModelProvider([]))
     url = await serve(runtime)
     listing = AsyncMock(side_effect=AssertionError("Rejected requests must not read the store"))
@@ -192,12 +202,14 @@ async def test_directory_authentication_precedes_runtime_lookup_and_storage(
     listing.assert_not_awaited()
 
 
-@pytest.mark.requirement("SVC-006", "SVC-004")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:discovery")
+@spec(
+    given="a storage failure",
+    when="listing",
+    then="expose a generic HTTP 500 and log details",
+)
 async def test_directory_storage_failures_are_logged_not_empty_results(
     make_runtime, serve, monkeypatch, caplog
 ):
-    """Given a storage failure, when listing, then expose a generic HTTP 500 and log details."""
     runtime, store = await make_runtime(MockModelProvider([]))
     url = await serve(runtime)
     monkeypatch.setattr(
@@ -217,13 +229,15 @@ async def test_directory_storage_failures_are_logged_not_empty_results(
     assert "private storage diagnostic" in caplog.text
 
 
-@pytest.mark.requirement("SVC-006", "ARC-003", "SVC-004", "SVC-005")
-@pytest.mark.diagram("services/protocol/session-interaction.sequence:discovery")
+@spec(
+    given="a hosted directory",
+    when="running the independent CLI",
+    then="print JSON or fail",
+)
 @pytest.mark.parametrize("case", ["empty", "populated", "unauthorized", "failure"])
 async def test_standalone_cli_lists_selected_runtime_or_exits_with_an_error(
     make_runtime, make_store, serve, monkeypatch, case
 ):
-    """Given a hosted directory, when running the independent CLI, then print JSON or fail."""
     selected, store = await make_runtime(MockModelProvider([]), store=make_store("selected"))
     if case == "populated":
         for identity in ("z", "a"):

@@ -34,8 +34,8 @@ from duraagent.harness.domain._validation import (
     revalidated,
 )
 from duraagent.harness.runtime import (
+    ModelContext,
     ModelDescriptor,
-    ModelInput,
     ModelResponse,
     parse_model_selector,
 )
@@ -94,7 +94,7 @@ def _json(value: Json) -> str:
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
-def _messages(value: ModelInput) -> list[dict[str, Json]]:
+def _messages(value: ModelContext) -> list[dict[str, Json]]:
     messages: list[dict[str, Json]] = []
     origins = {
         event.call_id: event.origin
@@ -235,7 +235,7 @@ def _metadata(raw: dict) -> ModelResponseMetadata:
 def _response(
     session_id: str,
     call_id: str,
-    value: ModelInput,
+    value: ModelContext,
     response: object,
     reason: str,
     metadata: ModelResponseMetadata,
@@ -448,13 +448,13 @@ class GitHubCopilotProvider:
         return tuple(models)
 
     async def complete(
-        self, model_input: ModelInput, *, session_id: str, call_id: str
+        self, model_context: ModelContext, *, session_id: str, call_id: str
     ) -> ModelResponse:
         nonblank(session_id, "Session identity")
         nonblank(call_id, "Call identity")
-        if not isinstance(model_input, ModelInput):
-            raise ValueError("GitHub Copilot requires prepared ModelInput")
-        value = revalidated(model_input)
+        if not isinstance(model_context, ModelContext):
+            raise ValueError("GitHub Copilot requires prepared ModelContext")
+        value = revalidated(model_context)
         if any(event.session_id != session_id for event in value.events):
             raise ValueError("GitHub Copilot input belongs to another Session")
         if parse_model_selector(value.model.name)[0] != self.instance_id:

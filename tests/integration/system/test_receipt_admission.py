@@ -1,3 +1,5 @@
+"""Receipt admission idempotency and concurrent turn serialization."""
+
 import asyncio
 import json
 import logging
@@ -16,12 +18,12 @@ from duraagent.harness.domain import (
 )
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import ModelResponse, create_runtime
-from duraagent.harness.runtime._contracts import ResponseAdmission
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.application.runtime import RuntimeEndpoint
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from duraagent.services.protocol import RequestError
 from tests._support import local_tools
+from tests._support.spec import spec
 
 
 @pytest.fixture
@@ -100,6 +102,11 @@ def console_stderr(capsys):
         handler.close()
 
 
+@spec(
+    given="concurrent tool receipts",
+    when="equal or conflicting",
+    then="only conflicts fail",
+)
 @pytest.mark.parametrize("values", [(True, True), (False, False), (True, False)])
 async def test_concurrent_receipts_deduplicate_equal_results_and_reject_conflicts(waiting, values):
     runtime, store, provider, effects, inquiry = waiting
@@ -116,7 +123,7 @@ async def test_concurrent_receipts_deduplicate_equal_results_and_reject_conflict
         *(asyncio.to_thread(submit, value) for value in values),
         return_exceptions=True,
     )
-    admissions = [item for item in outcomes if isinstance(item, ResponseAdmission)]
+    admissions = [item for item in outcomes if not isinstance(item, BaseException)]
     conflicts = [item for item in outcomes if isinstance(item, ValueError)]
     assert sum(item.created for item in admissions) == 1
     assert len(conflicts) == int(values[0] != values[1]), outcomes
@@ -131,15 +138,14 @@ async def test_concurrent_receipts_deduplicate_equal_results_and_reject_conflict
     assert effects == ([(2, 3)] if winner.response.result["answer"] else [])
     assert len(provider.requests) == 2
     assert await store.pending_inputs(session_id="session") == ()
-    assert await store.admit_response(
+    duplicate = await store.admit_response(
         session_id="session",
         response=winner.response,
         response_id=winner.response_id,
-    ) == ResponseAdmission(
-        created=False,
-        response_id=winner.response_id,
-        response=winner.response,
     )
+    assert duplicate.created is False
+    assert duplicate.response_id == winner.response_id
+    assert duplicate.response == winner.response
     with pytest.raises(ValueError, match="Conflicting"):
         await store.admit_response(
             session_id="session",
@@ -152,6 +158,11 @@ async def test_concurrent_receipts_deduplicate_equal_results_and_reject_conflict
     assert len(provider.requests) == 2
 
 
+@spec(
+    given="a receipt conflict in console",
+    when="submitted",
+    then="console stays connected",
+)
 @pytest.mark.usefixtures("console_stderr")
 async def test_console_remains_connected_after_receipt_conflict(waiting, capsys):
     runtime, store, provider, effects, inquiry = waiting
@@ -180,6 +191,11 @@ async def test_console_remains_connected_after_receipt_conflict(waiting, capsys)
     assert effects == [(2, 3)] and len(provider.requests) == 2
 
 
+@spec(
+    given="an invalid tool receipt",
+    when="submitted",
+    then="history and queue stay unchanged",
+)
 @pytest.mark.parametrize(
     "changes",
     [
@@ -204,6 +220,11 @@ async def test_invalid_receipt_is_rejected_without_changing_history_or_queue(wai
     assert effects == []
 
 
+@spec(
+    given="a queued message event_id",
+    when="admitting a receipt with it",
+    then="ValueError",
+)
 @pytest.mark.parametrize("report_first", [False, True])
 async def test_receipt_retry_cannot_use_another_inputs_identity(waiting, report_first):
     _, store, _, effects, inquiry = waiting
@@ -224,6 +245,11 @@ async def test_receipt_retry_cannot_use_another_inputs_identity(waiting, report_
     assert effects == []
 
 
+@spec(
+    given="another session's call_id",
+    when="submitting a receipt",
+    then="invalid_request",
+)
 async def test_receipt_for_another_session_is_not_admitted(waiting):
     runtime, store, _, _, inquiry = waiting
     endpoint = RuntimeEndpoint(runtime)

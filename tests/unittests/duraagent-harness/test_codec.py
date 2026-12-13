@@ -1,3 +1,5 @@
+"""Event and content-block codec serialization and backward compatibility."""
+
 import json
 from dataclasses import replace
 
@@ -11,6 +13,7 @@ from duraagent.harness.domain import (
     UserInputEvent,
 )
 from duraagent.harness.runtime import ModelResponse
+from tests._support.spec import spec
 
 
 @pytest.fixture
@@ -36,10 +39,13 @@ def make_input_event():
     return create
 
 
+@spec(
+    given="an owned event",
+    when="serialized alone",
+    then="every causal role survives",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EVT-001")
 def test_event_roundtrip_preserves_owner_identity_and_distinct_causal_roles():
-    """Given an owned event, when serialized alone, then every causal role survives."""
     event = UserInputEvent(
         session_id="s",
         event_id="message",
@@ -64,10 +70,13 @@ def test_event_roundtrip_preserves_owner_identity_and_distinct_causal_roles():
     )
 
 
+@spec(
+    given="derived work",
+    when="encoded and replayed",
+    then="retain its exact source coordinates",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EVT-001", "DEP-002", "SES-004")
 def test_derived_request_codec_preserves_immutable_processing_coordinates(policy_session):
-    """Given derived work, when encoded and replayed, then retain its exact source coordinates."""
     from duraagent.harness.domain import Session
 
     session, source = policy_session
@@ -83,24 +92,28 @@ def test_derived_request_codec_preserves_immutable_processing_coordinates(policy
     assert replayed.calls[request.call_id].request.origin == request.origin
 
 
+@spec(
+    given="an unsupported encoding version",
+    when="decoding",
+    then="reject without migration",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EVT-001")
 @pytest.mark.parametrize("version", [0, 2, 3, True, "1", None])
 def test_event_encoding_requires_its_declared_format_version(version):
-    """Given an unsupported encoding version, when decoding, then reject without migration."""
     data = json.loads(encode_event(UserInputEvent(session_id="s", content="work")))
     data["version"] = version
     with pytest.raises(ValueError):
         decode_event(json.dumps(data))
 
 
+@spec(
+    given="any input kind",
+    when="serialized",
+    then="preserve its event identity and payload",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EVT-001", "EVT-003")
-@pytest.mark.terms("Event", "Input event")
-@pytest.mark.diagram("harness/runtime/session-activation.sequence:admission")
 @pytest.mark.parametrize("kind", ["user", "resume", "external"])
 def test_all_inputs_are_identified_serializable_events(make_input_event, kind):
-    """Given any input kind, when serialized, then preserve its event identity and payload."""
     event = make_input_event(kind)
     assert event.session_id == "session" and event.event_id == "input"
     restored = decode_event(encode_event(event))
@@ -108,12 +121,13 @@ def test_all_inputs_are_identified_serializable_events(make_input_event, kind):
     assert restored.session_id == "session" and restored.event_id == "input"
 
 
+@spec(
+    given="actual metadata",
+    when="persisted and replayed",
+    then="preserve values including zero",
+)
 @pytest.mark.contract
-@pytest.mark.terms("Model response metadata")
-@pytest.mark.requirement("MOD-004")
-@pytest.mark.diagram("harness/domain/records.class:metadata")
 def test_metadata_survives_report_codec_final_result_and_session_replay(make_session, start_model):
-    """Given actual metadata, when persisted and replayed, then preserve values including zero."""
     metadata = ModelResponseMetadata(
         response_id="response", model="actual-model", input_tokens=0, output_tokens=8
     )
@@ -135,10 +149,13 @@ def test_metadata_survives_report_codec_final_result_and_session_replay(make_ses
         decode_report(json.dumps(payload))
 
 
+@spec(
+    given="UserInputEvent instances with and without content blocks",
+    when="encoded and decoded",
+    then="round-trip blocks cleanly and preserve legacy decode compatibility",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EVT-001")
 def test_user_input_content_blocks_roundtrip_and_backwards_compatibility():
-    """Given UserInputEvent content blocks, preserve blocks and legacy decode compatibility."""
     from duraagent.harness.domain import ContentBlock
 
     blocks = (

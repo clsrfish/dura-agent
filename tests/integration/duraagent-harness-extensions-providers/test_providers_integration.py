@@ -29,6 +29,7 @@ from duraagent.harness.extensions.providers import (
     openai_compatible,
 )
 from duraagent.harness.runtime import create_runtime
+from tests._support.spec import spec
 
 
 @dataclass(frozen=True)
@@ -62,7 +63,11 @@ def _echo_extension() -> Extension:
     )
 
 
-@pytest.mark.requirement("MOD-001", "MOD-002", "MOD-003", "MOD-004")
+@spec(
+    given="OpenAI tool calls and external input",
+    when="run",
+    then="the final reply completes",
+)
 async def test_openai_end_to_end_tool_calling_and_external_input(make_store):
     calls: list[dict] = []
 
@@ -142,7 +147,11 @@ async def test_openai_end_to_end_tool_calling_and_external_input(make_store):
         await runtime.close()
 
 
-@pytest.mark.requirement("MOD-001", "MOD-003", "MOD-004")
+@spec(
+    given="Anthropic tool_use and cached usage",
+    when="run",
+    then="tool result and tokens persist",
+)
 async def test_anthropic_end_to_end_tool_calling(make_store):
     calls: list[dict] = []
 
@@ -215,7 +224,11 @@ async def test_anthropic_end_to_end_tool_calling(make_store):
         await runtime.close()
 
 
-@pytest.mark.requirement("RUN-013", "MOD-003")
+@spec(
+    given="429 and 503 with retry enabled",
+    when="restarted after backoff",
+    then="it recovers",
+)
 async def test_builtin_retry_schedules_durable_429_backoff_and_recovers_across_restart(
     make_store, storage_clock
 ):
@@ -324,7 +337,11 @@ async def test_builtin_retry_schedules_durable_429_backoff_and_recovers_across_r
         await runtime2.close()
 
 
-@pytest.mark.requirement("RUN-013")
+@spec(
+    given="a 400 error or exhausted 503 retries",
+    when="run",
+    then="the call fails definitively",
+)
 async def test_builtin_retry_fails_immediately_on_non_retryable_400_and_exhausted_503(
     make_store, storage_clock
 ):

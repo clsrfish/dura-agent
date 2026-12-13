@@ -38,6 +38,7 @@ from duraagent.harness.extensions.workspace import (
     workspace,
 )
 from duraagent.harness.runtime import Continue, ExecutionPoint
+from tests._support.spec import spec
 
 
 def _tool_map(root: Path, **kwargs: Any):
@@ -53,6 +54,11 @@ def _ctx(*, cancelled: asyncio.Event | None = None) -> ToolContext:
     )
 
 
+@spec(
+    given="valid and invalid workspace configs",
+    when="validated",
+    then="constraints hold",
+)
 def test_config_and_registry_validation(tmp_path):
     registry = ExtensionRegistry()
     spec = register(registry)
@@ -88,6 +94,11 @@ def test_config_and_registry_validation(tmp_path):
         WorkspaceConfig(root=str(tmp_path), max_output_chars=0)
 
 
+@spec(
+    given="workspace file tools",
+    when="writing, reading, and editing",
+    then="rules enforce",
+)
 async def test_read_write_and_edit_file(tmp_path):
     tools = _tool_map(tmp_path, max_file_bytes=256)
 
@@ -149,6 +160,11 @@ async def test_read_write_and_edit_file(tmp_path):
         await tools["read_file"].handler(ReadFileArguments(path="big.txt"), _ctx())
 
 
+@spec(
+    given="workspace files",
+    when="globbing and grepping",
+    then="filters and limits apply",
+)
 async def test_glob_and_grep_respect_filters_limits_and_ignored_dirs(tmp_path):
     (tmp_path / "top.py").write_text("def hello():\n    return 'world'\n")
     (tmp_path / "pkg").mkdir()
@@ -191,6 +207,11 @@ async def test_glob_and_grep_respect_filters_limits_and_ignored_dirs(tmp_path):
         await tools["grep_text"].handler(GrepTextArguments(pattern="[unclosed"), _ctx())
 
 
+@spec(
+    given="traversal or escaping symlinks",
+    when="tools run",
+    then="access outside fails",
+)
 async def test_workspace_confinement_rejects_traversal_and_escaping_symlinks(tmp_path):
     root = tmp_path / "workspace"
     outside = tmp_path / "outside"
@@ -235,6 +256,11 @@ async def test_workspace_confinement_rejects_traversal_and_escaping_symlinks(tmp
         assert grep_res["matches"] == []
 
 
+@spec(
+    given="shell commands",
+    when="running",
+    then="output truncation, timeout, and cancel work",
+)
 async def test_run_shell_output_timeout_and_cancellation(tmp_path):
     tools = _tool_map(
         tmp_path,
@@ -322,6 +348,11 @@ def _session_with_tool_call(call_id: str, tool_name: str) -> Session:
     )
 
 
+@spec(
+    given="dotfile glob patterns",
+    when="glob_files runs",
+    then="leading dots are preserved",
+)
 async def test_glob_preserves_leading_dot_in_dotfile_patterns(tmp_path):
     (tmp_path / ".env").write_text("SECRET=1\n")
     (tmp_path / "env").write_text("NOT_DOT=1\n")
@@ -337,42 +368,33 @@ async def test_glob_preserves_leading_dot_in_dotfile_patterns(tmp_path):
     assert gh_res["matches"] == [".github/workflows/ci.yml"]
 
 
-async def test_terminate_process_reaps_on_process_lookup_error(monkeypatch):
-    from duraagent.harness.extensions.workspace._tools import _terminate_process
+@spec(
+    given="a timed-out shell command when os.killpg raises ProcessLookupError or PermissionError",
+    when="run_shell terminates it",
+    then="it falls back and reaps cleanly without hanging",
+)
+@pytest.mark.parametrize("killpg_error", [ProcessLookupError, PermissionError])
+async def test_run_shell_terminates_timed_out_process_cleanly(tmp_path, monkeypatch, killpg_error):
+    if hasattr(os, "killpg"):
 
-    class _FakeProc:
-        def __init__(self, *, terminate_raises: bool = False) -> None:
-            self.pid = 999999
-            self.returncode: int | None = None
-            self.waited = 0
-            self._terminate_raises = terminate_raises
+        def _failing_killpg(pgid, sig):
+            raise killpg_error("simulated killpg failure")
 
-        def terminate(self) -> None:
-            if self._terminate_raises:
-                raise ProcessLookupError
-
-        def kill(self) -> None:
-            raise ProcessLookupError
-
-        async def wait(self) -> int:
-            self.waited += 1
-            self.returncode = 0
-            return 0
-
-    if os.name == "posix":
-        monkeypatch.setattr(
-            os, "killpg", lambda pid, sig: (_ for _ in ()).throw(ProcessLookupError())
-        )
-        proc = _FakeProc()
-        await _terminate_process(proc)  # type: ignore[arg-type]
-        assert proc.waited == 1
-
-        monkeypatch.setattr(os, "killpg", lambda pid, sig: (_ for _ in ()).throw(PermissionError()))
-        proc2 = _FakeProc(terminate_raises=True)
-        await _terminate_process(proc2)  # type: ignore[arg-type]
-        assert proc2.waited == 1
+        monkeypatch.setattr(os, "killpg", _failing_killpg)
+    tools = _tool_map(tmp_path)
+    result = await tools["run_shell"].handler(
+        RunShellArguments(command="sleep 10", timeout_seconds=1),
+        _ctx(),
+    )
+    assert result["timed_out"] is True
+    assert result["exit_code"] is None
 
 
+@spec(
+    given="tool reports",
+    when="intercepting",
+    then="workspace output truncates with metadata",
+)
 async def test_output_truncation_interceptor_scopes_to_workspace_and_preserves_metadata():
     interceptor = OutputTruncationInterceptor(max_output_chars=100)
     point = ExecutionPoint(

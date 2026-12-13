@@ -15,7 +15,7 @@ from ._contracts import (
     BoundTool,
     Extension,
     Interceptor,
-    ModelInputProjector,
+    ModelContextProjector,
     Wrapper,
 )
 
@@ -36,7 +36,7 @@ class Composition:
         self.extensions = ordered
         self.tools: dict[str, BoundTool] = {}
         self.providers: dict[str, BoundProvider] = {}
-        self.model_input_projectors: list[ModelInputProjector] = []
+        self.model_context_projectors: list[ModelContextProjector] = []
         self.interceptors: dict[str, list[Interceptor]] = {"model_call": [], "tool_call": []}
         self.wrappers: dict[str, list[tuple[str, Wrapper]]] = {
             hook: [] for hook in ("run", "event_commit")
@@ -103,8 +103,8 @@ class Composition:
                     bindings.append(binding)
                 if hook_interceptors:
                     points.append(f"{hook}:intercept")
-            self.model_input_projectors.extend(extension.model_input)
-            points.extend(f"model_input:{index}" for index in range(len(extension.model_input)))
+            self.model_context_projectors.extend(extension.model_context)
+            points.extend(f"model_context:{index}" for index in range(len(extension.model_context)))
             self.wrappers["run"].extend(("run", wrapper) for wrapper in extension.run)
             self.wrappers["event_commit"].extend(
                 ("event_commit", wrapper) for wrapper in extension.event_commit

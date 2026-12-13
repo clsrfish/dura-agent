@@ -1,3 +1,5 @@
+"""Embedded runtime example execution and resume."""
+
 import runpy
 from argparse import Namespace
 
@@ -6,8 +8,14 @@ from tests._support.copilot import completion as completion
 from tests._support.copilot import litellm as litellm
 from tests._support.copilot import output
 from tests._support.paths import ROOT
+from tests._support.spec import spec
 
 
+@spec(
+    given="a completed run",
+    when="resuming without input",
+    then="it prints without model work",
+)
 async def test_example_uses_real_runtime_and_resumes_without_new_model_work(
     litellm, completion, tmp_path, capsys
 ):

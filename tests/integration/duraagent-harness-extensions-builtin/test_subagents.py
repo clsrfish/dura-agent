@@ -35,10 +35,11 @@ from duraagent.harness.extensions.builtin.subagents import (
     register,
     subagents,
 )
-from duraagent.harness.runtime import ModelInput, ModelResponse, create_runtime
+from duraagent.harness.runtime import ModelContext, ModelResponse, create_runtime
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
+from tests._support.spec import spec
 
-type CompleteFn = Callable[[ModelInput, str, str], Awaitable[ModelResponse]]
+type CompleteFn = Callable[[ModelContext, str, str], Awaitable[ModelResponse]]
 
 
 class RoutingProvider(MockModelProvider):
@@ -47,14 +48,14 @@ class RoutingProvider(MockModelProvider):
     def __init__(self, handler: CompleteFn) -> None:
         super().__init__([])
         self._handler = handler
-        self.calls_by_session: dict[str, list[ModelInput]] = {}
+        self.calls_by_session: dict[str, list[ModelContext]] = {}
 
     async def complete(
-        self, model_input: ModelInput, *, session_id: str, call_id: str
+        self, model_context: ModelContext, *, session_id: str, call_id: str
     ) -> ModelResponse:
-        self.requests.append(model_input)
-        self.calls_by_session.setdefault(session_id, []).append(model_input)
-        return await self._handler(model_input, session_id, call_id)
+        self.requests.append(model_context)
+        self.calls_by_session.setdefault(session_id, []).append(model_context)
+        return await self._handler(model_context, session_id, call_id)
 
 
 async def _wait_for(
@@ -80,10 +81,16 @@ def _last_assistant_text(session) -> str | None:
     return results[-1].content if results else None
 
 
+@spec(
+    given="a parent spawning a child",
+    when="child finishes",
+    then="external input resumes parent",
+)
 async def test_parent_spawns_child_receives_durable_external_input_and_resumes(make_runtime):
-    async def handler(model_input: ModelInput, session_id: str, call_id: str) -> ModelResponse:
+
+    async def handler(model_context: ModelContext, session_id: str, call_id: str) -> ModelResponse:
         if session_id == "parent-1":
-            ext_events = [e for e in model_input.events if isinstance(e, ExternalInputEvent)]
+            ext_events = [e for e in model_context.events if isinstance(e, ExternalInputEvent)]
             if ext_events:
                 assert len(ext_events) == 1
                 payload = ext_events[0].value
@@ -93,7 +100,7 @@ async def test_parent_spawns_child_receives_durable_external_input_and_resumes(m
                     call_id=call_id,
                     content=f"Final answer from child: {payload['output']}",
                 )
-            tool_results = [e for e in model_input.events if isinstance(e, ToolResultEvent)]
+            tool_results = [e for e in model_context.events if isinstance(e, ToolResultEvent)]
             if tool_results:
                 return ModelResponse(
                     session_id=session_id,
@@ -147,10 +154,15 @@ async def test_parent_spawns_child_receives_durable_external_input_and_resumes(m
         assert child.metadata["mode"] == "background"
 
 
+@spec(
+    given="a child whose provider fails",
+    when="it terminates",
+    then="failure input wakes parent",
+)
 async def test_child_failure_delivers_failure_external_input_to_parent(make_runtime):
     parent_turns = 0
 
-    async def handler(model_input: ModelInput, session_id: str, call_id: str) -> ModelResponse:
+    async def handler(model_context: ModelContext, session_id: str, call_id: str) -> ModelResponse:
         nonlocal parent_turns
         if session_id == "parent-fail":
             parent_turns += 1
@@ -169,7 +181,7 @@ async def test_child_failure_delivers_failure_external_input_to_parent(make_runt
                 )
             if parent_turns == 2:
                 return ModelResponse(session_id=session_id, call_id=call_id, content="Spawned.")
-            ext_events = [e for e in model_input.events if isinstance(e, ExternalInputEvent)]
+            ext_events = [e for e in model_context.events if isinstance(e, ExternalInputEvent)]
             assert len(ext_events) == 1
             payload = ext_events[0].value
             assert isinstance(payload, dict)
@@ -204,10 +216,15 @@ async def test_child_failure_delivers_failure_external_input_to_parent(make_runt
         assert "child provider exploded" in str(externals[0].value["error"])
 
 
+@spec(
+    given="two spawn calls in one turn",
+    when="both finish",
+    then="parent combines outputs",
+)
 async def test_parallel_spawn_multiple_children_in_single_turn(make_runtime):
     parent_turns = 0
 
-    async def handler(model_input: ModelInput, session_id: str, call_id: str) -> ModelResponse:
+    async def handler(model_context: ModelContext, session_id: str, call_id: str) -> ModelResponse:
         nonlocal parent_turns
         if session_id == "parent-parallel":
             parent_turns += 1
@@ -229,7 +246,7 @@ async def test_parallel_spawn_multiple_children_in_single_turn(make_runtime):
                         ),
                     ),
                 )
-            ext_events = [e for e in model_input.events if isinstance(e, ExternalInputEvent)]
+            ext_events = [e for e in model_context.events if isinstance(e, ExternalInputEvent)]
             if len(ext_events) < 2:
                 return ModelResponse(
                     session_id=session_id,
@@ -245,7 +262,7 @@ async def test_parallel_spawn_multiple_children_in_single_turn(make_runtime):
                 content=f"Combined: {','.join(outputs)}",
             )
         prompt = next(
-            (e.content for e in model_input.events if hasattr(e, "content")),
+            (e.content for e in model_context.events if hasattr(e, "content")),
             "",
         )
         return ModelResponse(
@@ -272,6 +289,11 @@ async def test_parallel_spawn_multiple_children_in_single_turn(make_runtime):
         assert len(sessions) == 3
 
 
+@spec(
+    given="a crash before parent ToolResultEvent",
+    when="recovered",
+    then="child is not duplicated",
+)
 async def test_crash_after_child_creation_before_parent_tool_result_does_not_duplicate(
     make_runtime, make_store, store_proxy
 ):
@@ -293,16 +315,16 @@ async def test_crash_after_child_creation_before_parent_tool_result_does_not_dup
 
     crashing_store = CrashingStore(store)
 
-    async def handler(model_input: ModelInput, session_id: str, call_id: str) -> ModelResponse:
+    async def handler(model_context: ModelContext, session_id: str, call_id: str) -> ModelResponse:
         if session_id == "parent-crash-spawn":
-            ext_events = [e for e in model_input.events if isinstance(e, ExternalInputEvent)]
+            ext_events = [e for e in model_context.events if isinstance(e, ExternalInputEvent)]
             if ext_events:
                 return ModelResponse(
                     session_id=session_id,
                     call_id=call_id,
                     content=f"Recovered final: {ext_events[0].value['output']}",  # type: ignore[index]
                 )
-            tool_results = [e for e in model_input.events if isinstance(e, ToolResultEvent)]
+            tool_results = [e for e in model_context.events if isinstance(e, ToolResultEvent)]
             if tool_results:
                 return ModelResponse(session_id=session_id, call_id=call_id, content="Waiting.")
             return ModelResponse(
@@ -362,14 +384,21 @@ async def test_crash_after_child_creation_before_parent_tool_result_does_not_dup
         assert len(_external_inputs(parent)) == 1
 
 
+@spec(
+    given="a crash while child runs",
+    when="restarted repeatedly",
+    then="outcome delivers once",
+)
 async def test_crash_while_child_running_recovers_and_delivers_once(make_runtime, make_store):
     store = make_store()
     child_started = asyncio.Event()
     block_child = asyncio.Event()
 
-    async def handler_run1(model_input: ModelInput, session_id: str, call_id: str) -> ModelResponse:
+    async def handler_run1(
+        model_context: ModelContext, session_id: str, call_id: str
+    ) -> ModelResponse:
         if session_id == "parent-mid-crash":
-            tool_results = [e for e in model_input.events if isinstance(e, ToolResultEvent)]
+            tool_results = [e for e in model_context.events if isinstance(e, ToolResultEvent)]
             if tool_results:
                 return ModelResponse(session_id=session_id, call_id=call_id, content="Spawned.")
             return ModelResponse(
@@ -399,9 +428,11 @@ async def test_crash_while_child_running_recovers_and_delivers_once(make_runtime
         await runtime1.wait_idle(session_id="parent-mid-crash")
     # Exiting runtime1 simulates a crash while child is still executing.
 
-    async def handler_run2(model_input: ModelInput, session_id: str, call_id: str) -> ModelResponse:
+    async def handler_run2(
+        model_context: ModelContext, session_id: str, call_id: str
+    ) -> ModelResponse:
         if session_id == "parent-mid-crash":
-            ext_events = [e for e in model_input.events if isinstance(e, ExternalInputEvent)]
+            ext_events = [e for e in model_context.events if isinstance(e, ExternalInputEvent)]
             assert len(ext_events) == 1
             return ModelResponse(
                 session_id=session_id,
@@ -437,10 +468,16 @@ async def test_crash_while_child_running_recovers_and_delivers_once(make_runtime
         assert len(_external_inputs(parent_after)) == 1
 
 
+@spec(
+    given="max_depth=1 with approval",
+    when="child spawns grandchild",
+    then="depth limit rejects",
+)
 async def test_depth_limit_and_tool_approval_synergy(make_runtime):
-    async def handler(model_input: ModelInput, session_id: str, call_id: str) -> ModelResponse:
+
+    async def handler(model_context: ModelContext, session_id: str, call_id: str) -> ModelResponse:
         if session_id == "root-depth":
-            ext_events = [e for e in model_input.events if isinstance(e, ExternalInputEvent)]
+            ext_events = [e for e in model_context.events if isinstance(e, ExternalInputEvent)]
             if ext_events:
                 payload = ext_events[0].value
                 assert isinstance(payload, dict)
@@ -449,7 +486,7 @@ async def test_depth_limit_and_tool_approval_synergy(make_runtime):
                     call_id=call_id,
                     content=f"Root saw child {payload['status']}: {payload['output']}",
                 )
-            tool_results = [e for e in model_input.events if isinstance(e, ToolResultEvent)]
+            tool_results = [e for e in model_context.events if isinstance(e, ToolResultEvent)]
             if tool_results:
                 return ModelResponse(session_id=session_id, call_id=call_id, content="Child up.")
             return ModelResponse(
@@ -465,7 +502,7 @@ async def test_depth_limit_and_tool_approval_synergy(make_runtime):
                 ),
             )
         # Child at depth 1 tries to spawn depth 2 (which exceeds max_depth=1).
-        tool_results = [e for e in model_input.events if isinstance(e, ToolResultEvent)]
+        tool_results = [e for e in model_context.events if isinstance(e, ToolResultEvent)]
         if tool_results:
             return ModelResponse(
                 session_id=session_id,
@@ -565,13 +602,18 @@ async def test_depth_limit_and_tool_approval_synergy(make_runtime):
         assert len(await runtime.store.list_sessions()) == 2
 
 
+@spec(
+    given="a watcher via registry extension",
+    when="runtime closes",
+    then="no tasks leak",
+)
 async def test_registry_extension_and_close_cleans_up_watchers(make_store):
     child_blocked = asyncio.Event()
     never_release = asyncio.Event()
 
-    async def handler(model_input: ModelInput, session_id: str, call_id: str) -> ModelResponse:
+    async def handler(model_context: ModelContext, session_id: str, call_id: str) -> ModelResponse:
         if session_id == "parent-stop":
-            tool_results = [e for e in model_input.events if isinstance(e, ToolResultEvent)]
+            tool_results = [e for e in model_context.events if isinstance(e, ToolResultEvent)]
             if tool_results:
                 return ModelResponse(session_id=session_id, call_id=call_id, content="Spawned.")
             return ModelResponse(
@@ -615,14 +657,18 @@ async def test_registry_extension_and_close_cleans_up_watchers(make_store):
     assert not remaining, f"Leaked background tasks after Runtime.close(): {remaining}"
 
 
+@spec(
+    given="a parent Session with spawned subagents",
+    when="extension status and list tools are called",
+    then="return each child's status and full child listing",
+)
 async def test_get_subagent_status_and_list_subagents(make_runtime):
-    """Parent can inspect a child's status and list all its children via extension tools."""
     child_id_seen: list[str] = []
 
-    async def handler(model_input: ModelInput, session_id: str, call_id: str) -> ModelResponse:
+    async def handler(model_context: ModelContext, session_id: str, call_id: str) -> ModelResponse:
         if session_id == "parent-inspect":
-            tool_results = [e for e in model_input.events if isinstance(e, ToolResultEvent)]
-            ext_events = [e for e in model_input.events if isinstance(e, ExternalInputEvent)]
+            tool_results = [e for e in model_context.events if isinstance(e, ToolResultEvent)]
+            ext_events = [e for e in model_context.events if isinstance(e, ExternalInputEvent)]
             if len(tool_results) == 0:
                 return ModelResponse(
                     session_id=session_id,
@@ -704,17 +750,21 @@ async def test_get_subagent_status_and_list_subagents(make_runtime):
         await _wait_for(done)
 
 
+@spec(
+    given="a child subagent hitting a transient error recovered via scheduled retry",
+    when="the child finishes",
+    then="deliver subagent.completed without emitting a premature subagent.failed",
+)
 async def test_child_transient_error_recovered_via_retry_delivers_completed(
     make_runtime, storage_clock
 ):
-    """Scheduled retry on a child must not emit a premature subagent.failed to the parent."""
     child_attempts = 0
     first_attempt_failed = asyncio.Event()
 
-    async def handler(model_input: ModelInput, session_id: str, call_id: str) -> ModelResponse:
+    async def handler(model_context: ModelContext, session_id: str, call_id: str) -> ModelResponse:
         nonlocal child_attempts
         if session_id == "parent-retry":
-            ext_events = [e for e in model_input.events if isinstance(e, ExternalInputEvent)]
+            ext_events = [e for e in model_context.events if isinstance(e, ExternalInputEvent)]
             if ext_events:
                 payload = ext_events[0].value
                 assert isinstance(payload, dict)
@@ -723,7 +773,7 @@ async def test_child_transient_error_recovered_via_retry_delivers_completed(
                     call_id=call_id,
                     content=f"Parent got {payload['status']}: {payload['output']}",
                 )
-            tool_results = [e for e in model_input.events if isinstance(e, ToolResultEvent)]
+            tool_results = [e for e in model_context.events if isinstance(e, ToolResultEvent)]
             if tool_results:
                 return ModelResponse(session_id=session_id, call_id=call_id, content="Waiting.")
             return ModelResponse(
@@ -791,8 +841,12 @@ class _FailingToolArgs:
     reason: str
 
 
+@spec(
+    given="a child subagent encountering a recoverable tool error handled by its LLM",
+    when="the child finishes",
+    then="deliver subagent.completed to the parent",
+)
 async def test_child_recoverable_tool_error_delivers_completed(make_runtime):
-    """A child tool error recovered by the child LLM must deliver subagent.completed."""
 
     async def boom_tool(args: _FailingToolArgs, context: ToolContext) -> str:
         raise RuntimeError(args.reason)
@@ -818,9 +872,9 @@ async def test_child_recoverable_tool_error_delivers_completed(make_runtime):
         ),
     )
 
-    async def handler(model_input: ModelInput, session_id: str, call_id: str) -> ModelResponse:
+    async def handler(model_context: ModelContext, session_id: str, call_id: str) -> ModelResponse:
         if session_id == "parent-tool-err":
-            ext_events = [e for e in model_input.events if isinstance(e, ExternalInputEvent)]
+            ext_events = [e for e in model_context.events if isinstance(e, ExternalInputEvent)]
             if ext_events:
                 payload = ext_events[0].value
                 assert isinstance(payload, dict)
@@ -829,7 +883,7 @@ async def test_child_recoverable_tool_error_delivers_completed(make_runtime):
                     call_id=call_id,
                     content=f"Parent got {payload['status']}: {payload['output']}",
                 )
-            tool_results = [e for e in model_input.events if isinstance(e, ToolResultEvent)]
+            tool_results = [e for e in model_context.events if isinstance(e, ToolResultEvent)]
             if tool_results:
                 return ModelResponse(session_id=session_id, call_id=call_id, content="Waiting.")
             return ModelResponse(
@@ -844,7 +898,7 @@ async def test_child_recoverable_tool_error_delivers_completed(make_runtime):
                     ),
                 ),
             )
-        tool_results = [e for e in model_input.events if isinstance(e, ToolResultEvent)]
+        tool_results = [e for e in model_context.events if isinstance(e, ToolResultEvent)]
         if tool_results:
             return ModelResponse(
                 session_id=session_id,

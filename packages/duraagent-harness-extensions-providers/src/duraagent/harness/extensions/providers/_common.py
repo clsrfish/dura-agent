@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from duraagent.harness.domain._validation import Json, finite_json, nonblank, revalidated
-from duraagent.harness.runtime import ModelInput, parse_model_selector
+from duraagent.harness.runtime import ModelContext, parse_model_selector
 
 from ._errors import ProviderHTTPError, raise_for_http_status
 
@@ -202,20 +202,20 @@ def validate_tool_name(name: str, *, provider_name: str) -> None:
         raise ValueError(f"{provider_name} tool names must use 1-64 letters, digits, '_' or '-'")
 
 
-def validate_model_input(
-    model_input: ModelInput,
+def validate_model_context(
+    model_context: ModelContext,
     *,
     session_id: str,
     call_id: str,
     provider_id: str,
     vendor: str,
     provider_name: str,
-) -> tuple[ModelInput, str]:
+) -> tuple[ModelContext, str]:
     nonblank(session_id, "Session identity")
     nonblank(call_id, "Call identity")
-    if not isinstance(model_input, ModelInput):
-        raise ValueError(f"{provider_name} requires prepared ModelInput")
-    value = revalidated(model_input)
+    if not isinstance(model_context, ModelContext):
+        raise ValueError(f"{provider_name} requires prepared ModelContext")
+    value = revalidated(model_context)
     if any(event.session_id != session_id for event in value.events):
         raise ValueError(f"{provider_name} input belongs to another Session")
     selected_provider_id, selected_vendor, selected_model_id = parse_model_selector(

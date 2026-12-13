@@ -15,10 +15,16 @@ from duraagent.services.config import (
     parse_toml_config,
     render_initial_toml,
 )
+from tests._support.spec import spec
 
 TOKEN = "test-only-service-token-not-a-credential"
 
 
+@spec(
+    given="a full single-user TOML config",
+    when="parsed",
+    then="all settings are resolved",
+)
 def test_parse_full_single_user_toml(tmp_path: Path):
     ws = tmp_path / "workspace"
     ws.mkdir()
@@ -108,6 +114,11 @@ trigger_ratio = 0.7
     assert set(profile.referenced_env_vars) == {"MY_OPENAI_KEY", "DOCS_API_TOKEN"}
 
 
+@spec(
+    given="a multi-profile TOML",
+    when="selected",
+    then="known profiles load and unknown fail",
+)
 def test_parse_multi_profile_toml_and_selection(tmp_path: Path):
     toml_text = """
 [service]
@@ -143,6 +154,11 @@ timeout = 45.0
         cfg.select_profile("missing")
 
 
+@spec(
+    given="env placeholders",
+    when="expanded",
+    then="defaults/escapes resolve and bad syntax fails",
+)
 def test_env_expansion_defaults_escaping_and_errors():
     env = {"HOST_NAME": "127.0.0.1", "EMPTY_VAR": ""}
     assert expand_env_string("${HOST_NAME}", env, path="service.host") == "127.0.0.1"
@@ -160,6 +176,11 @@ def test_env_expansion_defaults_escaping_and_errors():
         expand_env_string("${123BAD}", env, path="storage.data_dir")
 
 
+@spec(
+    given="invalid TOML or inline secrets",
+    when="parsed",
+    then="ConfigError hides secrets",
+)
 @pytest.mark.parametrize(
     ("toml_text", "expected_fragment"),
     [
@@ -206,6 +227,11 @@ def test_validation_errors_are_actionable_and_never_leak_secrets(
     assert "sk-inline-secret" not in message
 
 
+@spec(
+    given="a non-loopback host",
+    when="resolving auth token",
+    then="missing tokens fail",
+)
 def test_non_loopback_host_requires_auth_token(tmp_path: Path):
     cfg = parse_toml_config('[service]\nhost = "0.0.0.0"\n', base_dir=tmp_path, env={})
     with pytest.raises(ConfigError, match="Non-loopback bind host"):
@@ -214,6 +240,11 @@ def test_non_loopback_host_requires_auth_token(tmp_path: Path):
     assert resolved == TOKEN
 
 
+@spec(
+    given="a short required auth token",
+    when="resolved",
+    then="ConfigError hides the secret value",
+)
 def test_short_token_rejected_without_leaking_value(tmp_path: Path):
     cfg = parse_toml_config("[service.auth]\nrequired = true\n", base_dir=tmp_path, env={})
     with pytest.raises(ConfigError, match="at least 32 characters") as exc_info:
@@ -221,11 +252,21 @@ def test_short_token_rejected_without_leaking_value(tmp_path: Path):
     assert "too-short-secret" not in str(exc_info.value)
 
 
+@spec(
+    given="a missing TOML file path",
+    when="loaded",
+    then="ConfigError reports it was not found",
+)
 def test_load_missing_toml_file_raises_actionable_error(tmp_path: Path):
     with pytest.raises(ConfigError, match="Configuration file not found"):
         load_toml_config(tmp_path / "missing.toml")
 
 
+@spec(
+    given="valid and bad configs",
+    when="validate and doctor run",
+    then="results match",
+)
 def test_cli_validate_and_doctor_commands(tmp_path: Path, monkeypatch, capsys):
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -285,6 +326,11 @@ require_approval = ["run_shell"]
     assert "service.port" in err
 
 
+@spec(
+    given="--config without a subcommand",
+    when="main runs",
+    then="it defaults to serving",
+)
 def test_cli_defaults_to_serve_when_command_omitted(tmp_path: Path, monkeypatch):
     config_file = tmp_path / "duraagent.toml"
     config_file.write_text(
@@ -304,6 +350,11 @@ def test_cli_defaults_to_serve_when_command_omitted(tmp_path: Path, monkeypatch)
     assert captured["kwargs"]["port"] == 8765
 
 
+@spec(
+    given="an unreachable URL",
+    when="status --json runs",
+    then="it exits 1 with an error payload",
+)
 def test_cli_status_command_handles_unreachable_service(capsys):
     code = bootstrap.main(["status", "--url", "http://127.0.0.1:1", "--timeout", "0.2", "--json"])
     assert code == 1
@@ -314,7 +365,13 @@ def test_cli_status_command_handles_unreachable_service(capsys):
     assert "Unable to reach service" in payload["error"]
 
 
+@spec(
+    given="healthy probe endpoints",
+    when="status --json runs",
+    then="it exits 0 with JSON status",
+)
 def test_cli_status_command_reports_healthy_service(monkeypatch, capsys):
+
     def fake_probe(url: str, *, timeout: float):
         if url.endswith("/healthz"):
             return 200, {"status": "ok", "ready": True}
@@ -332,6 +389,11 @@ def test_cli_status_command_reports_healthy_service(monkeypatch, capsys):
     assert not any(ch == "\x1b" for ch in out)
 
 
+@spec(
+    given="each supported provider",
+    when="render_initial_toml runs",
+    then="TOML validates",
+)
 @pytest.mark.parametrize("provider", ["openai", "anthropic", "openai-compatible", "github-copilot"])
 def test_render_initial_toml_passes_validation_for_all_providers(tmp_path: Path, provider: str):
     rendered = render_initial_toml(
@@ -349,6 +411,11 @@ def test_render_initial_toml_passes_validation_for_all_providers(tmp_path: Path,
     assert "workspace" in profile.extension_config
 
 
+@spec(
+    given="init CLI args",
+    when="run",
+    then="it writes valid TOML and guards overwrites",
+)
 def test_cli_init_scaffolds_valid_config_and_guards_overwrite(tmp_path: Path, capsys):
     out_file = tmp_path / "duraagent.toml"
     assert bootstrap.main(["init", "--output", str(out_file), "--provider", "openai"]) == 0
@@ -390,6 +457,11 @@ def test_cli_init_scaffolds_valid_config_and_guards_overwrite(tmp_path: Path, ca
     assert "ANTHROPIC_API_KEY" in out_file.read_text(encoding="utf-8")
 
 
+@spec(
+    given="a configured web_dir",
+    when="doctor runs",
+    then="it fails until index.html exists",
+)
 def test_doctor_reports_web_dir_status(tmp_path: Path, capsys):
     web_dir = tmp_path / "dist"
     web_dir.mkdir()
@@ -414,6 +486,11 @@ def test_doctor_reports_web_dir_status(tmp_path: Path, capsys):
     assert any(c["check"] == "web_ui" and c["status"] == "ok" for c in report["checks"])
 
 
+@spec(
+    given="third-party and disabled extensions in TOML",
+    when="parsed",
+    then="both persist",
+)
 def test_toml_allows_third_party_extensions_without_register_and_preserves_disabled(tmp_path: Path):
     cfg = parse_toml_config(
         """
@@ -436,6 +513,11 @@ enabled = false
     assert overrides["builtin.compaction"].enabled is False
 
 
+@spec(
+    given="declarative approval rules in TOML",
+    when="loaded",
+    then="builtin config preserves them",
+)
 def test_approval_declarative_rules_and_default_action_from_toml(tmp_path: Path):
     config_file = tmp_path / "duraagent.toml"
     config_file.write_text(
@@ -471,6 +553,11 @@ tool = "read_*"
     ]
 
 
+@spec(
+    given="an invalid approval default_action in TOML",
+    when="loaded",
+    then="ConfigError is raised",
+)
 def test_approval_rules_reject_invalid_action_in_toml(tmp_path: Path):
     config_file = tmp_path / "duraagent.toml"
     config_file.write_text(

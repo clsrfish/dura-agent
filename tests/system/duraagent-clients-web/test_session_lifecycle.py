@@ -16,6 +16,7 @@ from tests._support.browser import (
     select_session,
     wait_for_event,
 )
+from tests._support.spec import spec
 
 pytestmark = pytest.mark.contract
 
@@ -28,11 +29,14 @@ MODEL = ModelDescriptor(
 )
 
 
-@pytest.mark.requirement("WEB-001", "WEB-002", "WEB-004")
+@spec(
+    given="sessions created and managed in the Web UI",
+    when="observing auto-title, inline rename, archive/restore, and sidebar search",
+    then="all lifecycle actions persist accurately under strict CSP with zero overflow",
+)
 async def test_web_session_lifecycle_auto_title_rename_archive_search_and_csp(
     make_runtime, serve, browser_page
 ):
-    """Auto-title, inline rename, archive/restore, sidebar search, CSP, and zero overflow."""
     provider = MockModelProvider(
         [ModelResponse(session_id="template", call_id="template", content="Acknowledged.")],
         models=(MODEL,),

@@ -36,7 +36,7 @@ elseif (""Session.active_call"" still exists?) then (blocked)
 ' @contract-end
 ' @contract conversation MOD-001 MOD-002
 elseif (Latest ModelCall with ""ModelCall.recipient"" = null\nhas nonempty ""ModelResultEvent.tool_calls""?) then (yes)
-  :Return a new ModelCallRequestEvent with ""CallRequestEvent.origin"" = null;\nsubsequent Model input includes settled Tool results;
+  :Return a new ModelCallRequestEvent with ""CallRequestEvent.origin"" = null;\nsubsequent Model context includes settled Tool results;
 ' @contract-end
 ' @contract input MOD-001
 elseif (Unserved admitted user or external input exists\nbeyond the last root Model Call request boundary?) then (yes)

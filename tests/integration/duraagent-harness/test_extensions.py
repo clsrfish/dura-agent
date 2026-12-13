@@ -1,3 +1,5 @@
+"""Extension registration, wrapper onion nesting, and ownership invariants."""
+
 import asyncio
 from contextlib import suppress
 from dataclasses import replace
@@ -6,7 +8,7 @@ import pytest
 
 from duraagent.harness.domain import (
     CallStartedEvent,
-    ContributedEvent,
+    ContextCompactedEvent,
     ModelCallRequestEvent,
     ModelResultEvent,
     ModelToolCall,
@@ -23,6 +25,7 @@ from duraagent.harness.extensions.api import (
 from duraagent.harness.runtime import Continue, ModelResponse, create_runtime_for_profile
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from tests._support.extension_contracts import Rule, Settings, forward, tool
+from tests._support.spec import spec
 
 
 class _ForwardAround:
@@ -54,9 +57,11 @@ def result(*, tool=False):
 pytestmark = pytest.mark.contract
 
 
-@pytest.mark.requirement("EXT-002")
-@pytest.mark.mechanism("Composition", "Interceptor", "BoundTool")
-@pytest.mark.diagram("harness/extensions/composition.activity:validate")
+@spec(
+    given="conflicting contributions",
+    when="composed",
+    then="execution cannot start",
+)
 @pytest.mark.parametrize(
     "fault",
     ["bundle", "tool", "interceptor", "callback", "empty-phase", "phase", "duplicate-phase"],
@@ -64,7 +69,6 @@ pytestmark = pytest.mark.contract
 async def test_composition_rejects_colliding_names_and_invalid_interception_phases(
     make_runtime, fault
 ):
-    """Given conflicting contributions, when composed, then execution cannot start."""
     first, second = (Rule("same"), Rule("same"))
     if fault == "callback":
         first.intercept = None
@@ -95,16 +99,12 @@ async def test_composition_rejects_colliding_names_and_invalid_interception_phas
     assert provider.requests == []
 
 
-@pytest.mark.requirement("EXT-002", "EXT-003", "EXT-004", "EXT-005", "DEP-004")
-@pytest.mark.mechanism("BoundTool", "Interceptor", "Wrapper", "ExecutionPoint", "RunContext")
-@pytest.mark.diagram(
-    "harness/extensions/contracts.class:interception",
-    "harness/extensions/contracts.class:wrapping",
-    "harness/extensions/composition.activity:execute",
-    "harness/extensions/composition.activity:return",
+@spec(
+    given="multiple around interceptors across execution points",
+    when="a turn executes",
+    then="preserve policy registration order and onion wrapper nesting",
 )
 async def test_all_execution_points_keep_policy_order_and_wrapper_nesting(make_runtime):
-    """Given multiple around interceptors, preserve policy order and onion nesting."""
     trace = []
 
     def around_interceptor(hook, name):
@@ -193,14 +193,13 @@ async def test_all_execution_points_keep_policy_order_and_wrapper_nesting(make_r
     assert (await runtime.restore(session_id="session")).active_call is None
 
 
-@pytest.mark.requirement("EXT-003")
-@pytest.mark.mechanism("Extension", "Composition", "SessionBinding")
-@pytest.mark.diagram(
-    "harness/extensions/contracts.class:binding", "harness/extensions/composition.activity:bind"
+@spec(
+    given="fixed execution requirements",
+    when="a bundle changes",
+    then="restoration rejects it",
 )
 @pytest.mark.parametrize("change", ["identity", "version", "configuration", "point"])
 async def test_execution_requirements_cannot_change_when_restoring_a_session(make_runtime, change):
-    """Given fixed execution requirements, when a bundle changes, then restoration rejects it."""
     first = Extension(
         id="first",
         version="1",
@@ -224,11 +223,12 @@ async def test_execution_requirements_cannot_change_when_restoring_a_session(mak
     assert (await reordered.restore(session_id="session")).history == original.history
 
 
-@pytest.mark.requirement("EXT-001", "EXT-004")
-@pytest.mark.mechanism("ExtensionSpec", "Extension factory", "Interceptor")
-@pytest.mark.diagram("harness/extensions/composition.activity:result")
+@spec(
+    given="a bundle",
+    when="an interceptor contributes Events",
+    then="retain its origin",
+)
 async def test_profile_selected_events_keep_interceptor_origin(make_runtime):
-    """Given a bundle, when an interceptor contributes Events, then retain its origin."""
 
     class Contributor(Rule):
         phases = ("after",)
@@ -237,15 +237,13 @@ async def test_profile_selected_events_keep_interceptor_origin(make_runtime):
             assert session.call(call_id).result is None and report is not None
             return Continue(
                 events=(
-                    ContributedEvent(
+                    ContextCompactedEvent(
                         session_id=session.session_id,
                         call_id=call_id,
                         origin_id=point.origin_id,
                         origin_version=point.origin_version,
-                        hook=point.hook,
-                        phase=point.phase,
-                        name="usage",
-                        value={"limit": self.limit},
+                        through_event_id=session.history[0].event_id,
+                        summary=f"limit={self.limit}",
                     ),
                 )
             )
@@ -274,20 +272,22 @@ async def test_profile_selected_events_keep_interceptor_origin(make_runtime):
     await runtime.submit_message(session_id="session", content="Work")
     await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
-    event = session.contributed_events[0]
+    compactions = [e for e in session.history if isinstance(e, ContextCompactedEvent)]
+    event = compactions[0]
     assert event.origin_id == "usage-policy" and event.origin_version == "1"
-    assert event.phase == "after" and event.value == {"limit": 3}
+    assert event.summary == "limit=3"
     configured = next(item for item in session.binding.extensions if item.id == "bundle")
     assert configured.config == {"limit": 3}
     assert session.history[-2] == event and isinstance(session.history[-1], ModelResultEvent)
 
 
-@pytest.mark.requirement("EXT-005")
-@pytest.mark.mechanism("Interceptor", "ExecutionPoint")
-@pytest.mark.diagram("harness/execution/contracts.class:participants")
+@spec(
+    given="an around interceptor attempting to substitute input or result ownership",
+    when="the turn executes",
+    then="reject foreign Events",
+)
 @pytest.mark.parametrize("fault", ["input", "result-owner"])
 async def test_wrappers_cannot_replace_fixed_input_or_result_ownership(make_runtime, fault):
-    """Given an around interceptor, when it substitutes ownership, reject foreign Events."""
 
     class _Substitute:
         id = "substitute"
@@ -319,12 +319,13 @@ async def test_wrappers_cannot_replace_fixed_input_or_result_ownership(make_runt
     )
 
 
-@pytest.mark.requirement("EXT-004", "DEP-004")
-@pytest.mark.mechanism("ExecutionPoint")
-@pytest.mark.diagram("harness/execution/contracts.class:participants")
+@spec(
+    given="two valid points",
+    when="one impersonates the other",
+    then="reject its contribution",
+)
 @pytest.mark.parametrize("contribution", ["derivation", "description"])
 async def test_participant_cannot_impersonate_another_valid_bound_point(make_runtime, contribution):
-    """Given two valid points, when one impersonates the other, then reject its contribution."""
     from duraagent.harness.runtime import Await
 
     class Impersonator(Rule):
@@ -345,15 +346,13 @@ async def test_participant_cannot_impersonate_another_valid_bound_point(make_run
                 )
             return Continue(
                 events=(
-                    ContributedEvent(
+                    ContextCompactedEvent(
                         session_id=session.session_id,
                         call_id=call_id,
                         origin_id="other",
                         origin_version="1",
-                        hook="model_call",
-                        phase="before",
-                        name="impersonated",
-                        value=True,
+                        through_event_id=session.history[0].event_id,
+                        summary="impersonated",
                     ),
                 )
             )
@@ -375,23 +374,20 @@ async def test_participant_cannot_impersonate_another_valid_bound_point(make_run
     session = await runtime.restore(session_id="session")
     assert provider.requests == []
     assert not any(
-        (isinstance(event, ContributedEvent) and event.name == "impersonated")
+        (isinstance(event, ContextCompactedEvent) and event.summary == "impersonated")
         or (isinstance(event, ModelCallRequestEvent) and event.origin is not None)
         for event in session.history
     )
 
 
-@pytest.mark.requirement("EXT-003", "EXT-006")
-@pytest.mark.mechanism("EventObserver", "Wrapper", "HistoryEntry", "SessionBinding")
-@pytest.mark.diagram(
-    "harness/extensions/contracts.class:observation",
-    "harness/extensions/composition.activity:commit",
-    "harness/execution/result-commit.sequence:observation",
+@spec(
+    given="a failing observer",
+    when="work commits",
+    then="Events survive and replay stays silent",
 )
 async def test_observer_failure_is_reported_without_rewriting_events_or_replaying_observation(
     make_runtime, caplog
 ):
-    """Given a failing observer, when work commits, then Events survive and replay stays silent."""
     observed = []
 
     async def fail(envelope, call_next):
@@ -434,20 +430,21 @@ async def test_observer_failure_is_reported_without_rewriting_events_or_replayin
     assert not set(replacement_observed) & {event.event_id for event in session.history}
 
 
-@pytest.mark.requirement("MOD-001", "MOD-002", "EXT-002", "EXT-003")
-@pytest.mark.mechanism("ModelInput", "ModelInputProjector", "SessionBinding")
-@pytest.mark.diagram("harness/extensions/contracts.class:projection")
-async def test_extension_model_input_projectors_run_in_order_and_bind_to_session(make_runtime):
-    """Given projector extensions, when executing a model call, then apply in order and bind."""
+@spec(
+    given="projector extensions",
+    when="executing a model call",
+    then="apply in order and bind",
+)
+async def test_extension_model_context_projectors_run_in_order_and_bind_to_session(make_runtime):
     first = Extension(
         id="first",
         version="1",
-        model_input=(lambda s, r, m: replace(m, system_prompt=f"{m.system_prompt}[first]"),),
+        model_context=(lambda s, r, m: replace(m, system_prompt=f"{m.system_prompt}[first]"),),
     )
     second = Extension(
         id="second",
         version="1",
-        model_input=(
+        model_context=(
             lambda s, r, m: replace(
                 m,
                 system_prompt=f"{m.system_prompt}[second]",
@@ -471,11 +468,12 @@ async def test_extension_model_input_projectors_run_in_order_and_bind_to_session
     assert restored.history == saved.history
 
 
-@pytest.mark.requirement("EXT-011")
-@pytest.mark.mechanism("Extension", "LifecycleHook")
-@pytest.mark.diagram("harness/extensions/contracts.class:lifecycle")
+@spec(
+    given="direct and registered extensions",
+    when="starting and closing",
+    then="run in order",
+)
 async def test_extension_lifecycle_order_idempotency_and_context_manager(make_runtime):
-    """Given direct and registered extensions, when starting and closing, then run in order."""
     events: list[str] = []
 
     def make_hook(label: str):
@@ -533,13 +531,14 @@ async def test_extension_lifecycle_order_idempotency_and_context_manager(make_ru
     assert len(events) == 4
 
 
-@pytest.mark.requirement("EXT-011")
-@pytest.mark.mechanism("Extension", "LifecycleHook")
-@pytest.mark.diagram("harness/extensions/contracts.class:lifecycle")
+@spec(
+    given="a failing startup hook",
+    when="Runtime starts",
+    then="already-started extensions stop",
+)
 async def test_extension_startup_failure_rolls_back_and_leaves_runtime_stopped(
     make_runtime, caplog
 ):
-    """Given a failing startup hook, when Runtime starts, then already-started extensions stop."""
     events: list[str] = []
     should_fail = True
 
@@ -619,11 +618,12 @@ async def test_extension_startup_failure_rolls_back_and_leaves_runtime_stopped(
     ]
 
 
-@pytest.mark.requirement("EXT-011")
-@pytest.mark.mechanism("Extension", "LifecycleHook")
-@pytest.mark.diagram("harness/extensions/contracts.class:lifecycle")
+@spec(
+    given="failing stop hooks",
+    when="Runtime closes",
+    then="all extensions stop and errors raise",
+)
 async def test_extension_shutdown_is_best_effort_and_surfaces_stop_errors(make_runtime):
-    """Given failing stop hooks, when Runtime closes, then all extensions stop and errors raise."""
     stopped: list[str] = []
 
     async def stop_first():
@@ -665,11 +665,12 @@ async def test_extension_shutdown_is_best_effort_and_surfaces_stop_errors(make_r
     assert stopped == ["third", "second"]
 
 
-@pytest.mark.requirement("EXT-002", "EXT-012")
-@pytest.mark.mechanism("BoundTool", "ToolContext", "ToolHandler", "ToolRuntimeHandle")
-@pytest.mark.diagram("harness/extensions/contracts.class:tool-context")
+@spec(
+    given="a local tool",
+    when="invoked",
+    then="it receives frozen context and sub-session handle",
+)
 async def test_tool_handler_receives_read_only_context_and_controlled_runtime_handle(make_runtime):
-    """Given a local tool, when invoked, then it receives frozen context and sub-session handle."""
     observed: dict[str, object] = {}
 
     async def calculate(arguments, context: ToolContext):
@@ -714,16 +715,14 @@ async def test_tool_handler_receives_read_only_context_and_controlled_runtime_ha
     assert parent.metadata == {"env": "test", "nested": {"k": "v"}}
 
 
-@pytest.mark.requirement("EXT-011", "EXT-012")
-@pytest.mark.mechanism("ToolContext", "ToolHandler", "LifecycleHook")
-@pytest.mark.diagram(
-    "harness/extensions/contracts.class:lifecycle",
-    "harness/extensions/contracts.class:tool-context",
+@spec(
+    given="an in-flight tool handler",
+    when="Runtime closes",
+    then="cancel it before stopping",
 )
 async def test_runtime_close_propagates_cancellation_to_tool_handler_before_stopping_extensions(
     make_runtime,
 ):
-    """Given an in-flight tool handler, when Runtime closes, then cancel it before stopping."""
     events: list[str] = []
     entered = asyncio.Event()
     saw_cancel_signal = False
@@ -764,11 +763,12 @@ async def test_runtime_close_propagates_cancellation_to_tool_handler_before_stop
     assert events == ["tool:cancelled", "extension:stopped"]
 
 
-@pytest.mark.requirement("EXT-011")
-@pytest.mark.mechanism("Extension", "LifecycleHook")
-@pytest.mark.diagram("harness/extensions/contracts.class:lifecycle")
+@spec(
+    given="concurrent start/close calls",
+    when="awaited",
+    then="lifecycle hooks run once cleanly",
+)
 async def test_extension_lifecycle_serializes_concurrent_start_and_close(make_runtime):
-    """Given concurrent start/close calls, when awaited, then lifecycle hooks run once cleanly."""
     events: list[str] = []
     started = asyncio.Event()
     release = asyncio.Event()

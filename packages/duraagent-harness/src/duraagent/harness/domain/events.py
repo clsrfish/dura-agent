@@ -281,25 +281,34 @@ class ToolResultEvent(FinalResultEvent):
 
 
 @dataclass(frozen=True, kw_only=True)
-class ContributedEvent(CallEvent):
+class ContextCompactedEvent(CallEvent):
     origin_id: str
     origin_version: str
-    hook: str
-    phase: str
-    name: str
-    value: Json
-    data_version: int = 1
+    through_event_id: str
+    summary: str
+    summary_call_id: str | None = None
+    compacted_event_count: int | None = None
+    estimated_tokens_before: int | None = None
+    context_window_tokens: int | None = None
 
     def __post_init__(self):
         super().__post_init__()
-        for name in ("origin_id", "origin_version", "name"):
+        for name in ("origin_id", "origin_version", "through_event_id", "summary"):
             nonblank(getattr(self, name), name)
-        if self.hook not in {"model_call", "tool_call"} or self.phase not in {"before", "after"}:
-            raise ValueError("Invalid contribution point")
-        if type(self.data_version) is not int or self.data_version <= 0:
-            raise ValueError("Invalid contribution data version")
-        finite_json(self.value)
-        object.__setattr__(self, "value", deepcopy(self.value))
+        if self.summary_call_id is not None:
+            nonblank(self.summary_call_id, "summary_call_id")
+        if self.compacted_event_count is not None and (
+            type(self.compacted_event_count) is not int or self.compacted_event_count <= 0
+        ):
+            raise ValueError("Invalid compacted_event_count")
+        if self.estimated_tokens_before is not None and (
+            type(self.estimated_tokens_before) is not int or self.estimated_tokens_before < 0
+        ):
+            raise ValueError("Invalid estimated_tokens_before")
+        if self.context_window_tokens is not None and (
+            type(self.context_window_tokens) is not int or self.context_window_tokens <= 0
+        ):
+            raise ValueError("Invalid context_window_tokens")
 
 
 @dataclass(frozen=True, kw_only=True)

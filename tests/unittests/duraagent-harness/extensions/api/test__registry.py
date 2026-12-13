@@ -1,3 +1,5 @@
+"""ExtensionRegistry registration, lookup, and per-session config scoping."""
+
 import asyncio
 from dataclasses import dataclass, field, replace
 
@@ -12,6 +14,7 @@ from duraagent.harness.extensions.api import (
 )
 from tests._support.extension_contracts import Settings as LimitSettings
 from tests._support.extension_contracts import forward
+from tests._support.spec import spec
 
 
 @dataclass(frozen=True)
@@ -30,6 +33,11 @@ class Settings:
     optional: str | None = "default"
 
 
+@spec(
+    given="invalid settings",
+    when="resolving",
+    then="no extension factory is invoked",
+)
 @pytest.mark.contract
 @pytest.mark.parametrize(
     "data",
@@ -47,9 +55,7 @@ class Settings:
         {"required": "ok", "options": {"value": float("inf")}},
     ],
 )
-@pytest.mark.requirement("EXT-001")
 def test_invalid_typed_configuration_is_rejected_before_factory(data):
-    """Given invalid settings, when resolving, then no extension factory is invoked."""
     built = []
     registry = ExtensionRegistry()
     registry.register("test", "1", Settings, lambda settings: built.append(settings))
@@ -58,10 +64,13 @@ def test_invalid_typed_configuration_is_rejected_before_factory(data):
     assert built == []
 
 
+@spec(
+    given="explicit values",
+    when="validated",
+    then="retain them without mutating inputs",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EXT-001")
 def test_nested_defaults_and_explicit_empty_values_remain_distinct_and_detached():
-    """Given explicit values, when validated, then retain them without mutating inputs."""
     data = {
         "required": "",
         "nested": {"enabled": False},
@@ -76,10 +85,13 @@ def test_nested_defaults_and_explicit_empty_values_remain_distinct_and_detached(
     assert value.labels == []
 
 
+@spec(
+    given="a nonfinite default",
+    when="validating",
+    then="reject the effective JSON",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EXT-001")
 def test_nonfinite_schema_defaults_are_rejected():
-    """Given a nonfinite default, when validating, then reject the effective JSON."""
 
     @dataclass(frozen=True)
     class Invalid:
@@ -89,10 +101,13 @@ def test_nonfinite_schema_defaults_are_rejected():
         typed_value(Invalid, {})
 
 
+@spec(
+    given="one invalid declaration",
+    when="resolving a group",
+    then="no factory executes",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EXT-001")
 def test_all_declarations_are_validated_before_any_factory():
-    """Given one invalid declaration, when resolving a group, then no factory executes."""
     built = []
 
     async def forward(context, call_next):
@@ -115,13 +130,16 @@ def test_all_declarations_are_validated_before_any_factory():
     assert built == []
 
 
+@spec(
+    given="a valid typed value",
+    when="the factory fails",
+    then="preserve its exact error",
+)
 @pytest.mark.contract
 @pytest.mark.parametrize(
     "failure_type", [ValueError, LookupError, TypeError, asyncio.CancelledError]
 )
-@pytest.mark.requirement("EXT-001", "EXT-003")
 def test_registry_distinguishes_second_typed_validation_from_real_factory_fault(failure_type):
-    """Given a valid typed value, when the factory fails, then preserve its exact error."""
     registry = ExtensionRegistry()
     failure = failure_type("factory failure")
 
@@ -147,11 +165,14 @@ def test_registry_distinguishes_second_typed_validation_from_real_factory_fault(
     assert str(caught.value.__cause__) == "typed validation failed"
 
 
+@spec(
+    given="a changed typed dependency",
+    when="resolving",
+    then="classify only validation errors",
+)
 @pytest.mark.contract
 @pytest.mark.parametrize("failure_type", [ValueError, LookupError, asyncio.CancelledError])
-@pytest.mark.requirement("EXT-001")
 def test_typed_dependency_revalidation_preserves_cause_and_cancellation(failure_type):
-    """Given a changed typed dependency, when resolving, then classify only validation errors."""
     registry = ExtensionRegistry()
     failure = failure_type("dependency changed")
     armed = False
@@ -179,16 +200,14 @@ def test_typed_dependency_revalidation_preserves_cause_and_cancellation(failure_
     assert built == []
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("EXT-001")
-@pytest.mark.mechanism("ExtensionSpec", "ExtensionRegistry", "Extension factory")
-@pytest.mark.diagram(
-    "harness/extensions/contracts.class:resolution",
-    "harness/extensions/composition.activity:resolve",
+@spec(
+    given="an invalid declaration",
+    when="resolving it",
+    then="no factory executes",
 )
+@pytest.mark.contract
 @pytest.mark.parametrize("fault", ["name", "version", "unknown-field", "wrong-type", "range"])
 def test_extension_selection_and_configuration_fail_before_factory_execution(fault):
-    """Given an invalid declaration, when resolving it, then no factory executes."""
     built = []
 
     def factory(settings):
@@ -214,14 +233,16 @@ def test_extension_selection_and_configuration_fail_before_factory_execution(fau
     assert len(built) == 1 and built[0].limit == 3
 
 
+@spec(
+    given="conflicting identities",
+    when="assembling a selection",
+    then="no bundle is accepted",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EXT-001")
-@pytest.mark.mechanism("ExtensionRegistry", "Extension factory")
 @pytest.mark.parametrize(
     "fault", ["duplicate-registration", "duplicate-selection", "identity", "type"]
 )
 def test_extension_resolution_rejects_ambiguous_or_misrepresented_bundles(fault):
-    """Given conflicting identities, when assembling a selection, then no bundle is accepted."""
     registry = ExtensionRegistry()
 
     def factory(settings):
@@ -242,10 +263,13 @@ def test_extension_resolution_rejects_ambiguous_or_misrepresented_bundles(fault)
             registry.resolve(declaration)
 
 
+@spec(
+    given="an invalid typed default",
+    when="resolving configuration",
+    then="reject before factory",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EXT-001")
 def test_extension_defaults_are_validated_before_the_factory_runs():
-    """Given an invalid typed default, when resolving configuration, then reject before factory."""
 
     @dataclass(frozen=True)
     class InvalidDefaults:

@@ -57,9 +57,9 @@ async def main():
                 ),
             )
 
-        async def complete(self, model_input, *, session_id, call_id):
+        async def complete(self, model_context, *, session_id, call_id):
             record("model.jsonl", call_id)
-            done = any(isinstance(event, ToolResultEvent) for event in model_input.events)
+            done = any(isinstance(event, ToolResultEvent) for event in model_context.events)
             return ModelResponse(
                 session_id=session_id,
                 call_id=call_id,

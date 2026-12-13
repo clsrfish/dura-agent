@@ -1,5 +1,7 @@
-"""Integration tests for durable cross-session Memory extension across SQLite restarts,
-namespace isolation, explicit tool calls, and bounded prompt-context injection."""
+"""Durable cross-session Memory extension across SQLite restarts.
+
+Covers namespace isolation, explicit tool calls, and bounded prompt-context injection.
+"""
 
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ from duraagent.harness.extensions.builtin.memory import (
 from duraagent.harness.runtime import ModelResponse, create_runtime
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
+from tests._support.spec import spec
 
 
 class _MutableClock:
@@ -36,9 +39,12 @@ def _reply(text: str, *, tool_calls: tuple[ModelToolCall, ...] = ()) -> ModelRes
     return ModelResponse(session_id="mock", call_id="mock", content=text, tool_calls=tool_calls)
 
 
+@spec(
+    given="facts remembered in Session A within a namespace",
+    when="Session B runs after a full Runtime and SQLite restart",
+    then="recall and inject those facts into Session B",
+)
 async def test_cross_session_recall_and_prompt_injection_survive_full_restart(tmp_path):
-    """Facts remembered in Session A are recallable and injected into Session B within the
-    same namespace even after a full Runtime and SQLite restart."""
     clock = _MutableClock(datetime(2026, 12, 1, 9, 0, tzinfo=UTC))
     memory_db = tmp_path / "memory.db"
     runtime_dir = tmp_path / "runtime"
@@ -146,9 +152,12 @@ async def test_cross_session_recall_and_prompt_injection_survive_full_restart(tm
     assert "eu-central-1" in memories[0]["content"]
 
 
+@spec(
+    given="memories written under namespace X",
+    when="Sessions run under namespace Y before and after SQLite restart",
+    then="never return, inject, or modify namespace X memories",
+)
 async def test_strict_namespace_isolation_across_sessions_and_restart(tmp_path):
-    """Memories written under namespace X are never returned, injected, or modified by
-    Sessions running under namespace Y, including after SQLite restart."""
     memory_db = tmp_path / "memory.db"
     runtime_dir = tmp_path / "runtime"
 
@@ -260,8 +269,12 @@ async def test_strict_namespace_isolation_across_sessions_and_restart(tmp_path):
     verify_store.close()
 
 
+@spec(
+    given="per-session extension_config registered via ExtensionRegistry",
+    when="Sessions run in different namespaces",
+    then="isolate their memory namespaces cleanly",
+)
 async def test_per_session_extension_config_namespace_isolation(tmp_path):
-    """ExtensionRegistry per-session extension_config cleanly isolates namespaces."""
     clock = _MutableClock(datetime(2026, 12, 1, 9, 0, tzinfo=UTC))
     memory_db = tmp_path / "memory.db"
     store = SqliteStore(location=tmp_path / "runtime", now=clock)
@@ -330,8 +343,12 @@ async def test_per_session_extension_config_namespace_isolation(tmp_path):
     assert recall_events[0].result == {"namespace": "workspace-b", "count": 0, "memories": []}
 
 
+@spec(
+    given="memories with item budgets, token budgets, and TTLs",
+    when="automatic context injection runs",
+    then="honor item/token limits and omit expired entries",
+)
 async def test_context_injection_respects_item_and_token_budgets_and_expiry(tmp_path):
-    """Automatic context injection honors item/token budgets and TTL expiry."""
     clock = _MutableClock(datetime(2026, 12, 1, 9, 0, tzinfo=UTC))
     memory_db = tmp_path / "memory.db"
     mem_store = SqliteMemoryStore(memory_db, now=clock)

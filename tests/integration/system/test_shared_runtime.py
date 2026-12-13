@@ -1,3 +1,5 @@
+"""Shared Runtime coordination across multiple attached clients."""
+
 import asyncio
 import json
 import os
@@ -22,6 +24,7 @@ from duraagent.services.application.runtime import RuntimeEndpoint
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from duraagent.services.protocol import RequestError
 from tests._support import local_tools
+from tests._support.spec import spec
 
 
 @pytest.fixture
@@ -37,6 +40,11 @@ async def host():
         await runtime.close()
 
 
+@spec(
+    given="CLI and API on one runtime",
+    when="driving a session",
+    then="one core executes once",
+)
 async def test_cli_and_python_api_share_one_core_and_one_execution(
     tmp_path, monkeypatch, capsys, host
 ):
@@ -156,6 +164,11 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(
     assert runtime.composition.providers["mock"].provider is provider and runtime.store is store
 
 
+@spec(
+    given="per-session models from CLI and API",
+    when="run",
+    then="runtime defaults stay intact",
+)
 async def test_clients_can_choose_session_models_without_mutating_shared_defaults(
     tmp_path, capsys, host
 ):
@@ -217,6 +230,11 @@ async def test_clients_can_choose_session_models_without_mutating_shared_default
     assert await store.read_history(session_id="invalid") == ()
 
 
+@spec(
+    given="a reader with different extensions",
+    when="inspecting",
+    then="status works not restore",
+)
 async def test_shared_runtime_inspection_does_not_require_execution_binding(tmp_path):
     store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
     writer = create_runtime(
@@ -242,6 +260,11 @@ async def test_shared_runtime_inspection_does_not_require_execution_binding(tmp_
         await reader.restore(session_id="bound")
 
 
+@spec(
+    given="two runtimes sharing a session_id",
+    when="CLI and API run",
+    then="states stay isolated",
+)
 async def test_cli_and_python_clients_target_multiple_runtimes_with_the_same_session_id(
     tmp_path, capsys, host
 ):
@@ -339,6 +362,11 @@ async def test_cli_and_python_clients_target_multiple_runtimes_with_the_same_ses
         assert len(providers[name].requests) == 2
 
 
+@spec(
+    given="two runtimes sharing a session_id",
+    when="routing receipts",
+    then="wrong runtime fails",
+)
 async def test_inquiry_routing_uses_target_runtime_not_session_id_alone(tmp_path, capsys, host):
     runtimes, providers, questions, connections = {}, {}, {}, {}
     for name in ("left", "right"):

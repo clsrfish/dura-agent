@@ -22,6 +22,7 @@ from duraagent.harness.runtime import (
     SessionBindingError,
 )
 from duraagent.harness.testing import MockModelProvider
+from tests._support.spec import spec
 
 TOKEN = "test-only-service-token-not-a-credential"
 
@@ -93,11 +94,14 @@ def _build_runtime(
     )
 
 
-@pytest.mark.requirement("EXT-003", "SVC-001")
+@spec(
+    given="a settled Session after an incompatible Runtime capability upgrade",
+    when="explicit rebind is invoked over HTTP",
+    then="upgrade the binding and resume cleanly",
+)
 async def test_session_binding_upgrade_across_incompatible_runtime_restart_and_http(
     make_store, serve
 ):
-    """A settled Session can explicitly rebind to evolved capabilities after a Runtime restart."""
     store = make_store("rebind-upgrade")
     await store.initialize()
 

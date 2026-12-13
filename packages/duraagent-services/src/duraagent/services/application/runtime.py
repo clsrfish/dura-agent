@@ -34,6 +34,7 @@ from duraagent.harness.domain import (
 from duraagent.harness.domain._validation import finite_json, nonblank
 from duraagent.harness.domain.events import (
     CallStartedEvent,
+    ContextCompactedEvent,
     Event,
     ModelResultEvent,
     ToolResultEvent,
@@ -1010,7 +1011,7 @@ def _compute_session_usage(
             if started_at is not None:
                 delta_ms = int((entry.recorded_at - started_at).total_seconds() * 1000)
                 tool_durations_ms[event.call_id] = max(0, delta_ms)
-        elif isinstance(event, ExternalInputEvent) and event.name == "context_compacted":
+        elif isinstance(event, ContextCompactedEvent):
             compaction_count += 1
 
     return {

@@ -7,8 +7,14 @@ import json
 
 from duraagent.clients.cli import StreamRenderer, parser
 from duraagent.services.protocol import EphemeralUpdateItem, HistoryItem
+from tests._support.spec import spec
 
 
+@spec(
+    given="deltas and durable events",
+    when="rendered as text",
+    then="output is not duplicated",
+)
 def test_stream_renderer_plain_text_reconciles_model_and_tool_without_duplication():
     out = io.StringIO()
     renderer = StreamRenderer(out=out, json_output=False)
@@ -83,6 +89,11 @@ def test_stream_renderer_plain_text_reconciles_model_and_tool_without_duplicatio
     assert '[tool_result t1 succeeded] {"ok": true}\n' in text
 
 
+@spec(
+    given="watch --json args and stream items",
+    when="rendered",
+    then="NDJSON lines are emitted",
+)
 def test_stream_renderer_json_outputs_ndjson_and_watch_subcommand_parses():
     args = parser().parse_args(["session", "watch", "s1", "--json"])
     assert args.resource == "session"
@@ -122,6 +133,11 @@ def test_stream_renderer_json_outputs_ndjson_and_watch_subcommand_parses():
     assert lines[1]["item"]["index"] == 0
 
 
+@spec(
+    given="cancel args and a TurnCancelledEvent",
+    when="rendered",
+    then="the reason is printed",
+)
 def test_stream_renderer_plain_text_renders_turn_cancelled_and_cancel_subcommand_parses():
     args = parser().parse_args(["session", "cancel", "s1", "--reason", "User requested stop"])
     assert args.resource == "session"

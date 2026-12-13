@@ -24,6 +24,7 @@ from tests._support.browser import (
 )
 from tests._support.browser import browser_page as browser_page
 from tests._support.paths import ROOT
+from tests._support.spec import spec
 
 pytestmark = pytest.mark.contract
 
@@ -62,9 +63,12 @@ def _ws_origin(http_origin: str) -> str:
     return f"{scheme}://{parsed.netloc}"
 
 
-@pytest.mark.requirement("WEB-001", "WEB-002", "WEB-006")
+@spec(
+    given="Web UI and Service hosted on distinct origins with CORS allowlisting",
+    when="connecting through the Connect UI and exchanging messages",
+    then="cross-origin HTTP reads/writes and both WebSocket streams operate end-to-end",
+)
 async def test_direct_cross_origin_http_and_websockets_via_connect_ui(make_runtime, browser_page):
-    """Connecting across distinct origins drives HTTP reads/writes and both WebSocket streams."""
     provider = MockModelProvider(
         [
             ModelResponse(
@@ -184,16 +188,19 @@ async def test_direct_cross_origin_http_and_websockets_via_connect_ui(make_runti
             await _assert_in_memory_only_token(page)
 
 
+@spec(
+    given="a browser origin not on the Service CORS allowlist",
+    when="attempting HTTP and WebSocket connections from the browser",
+    then="the Service rejects requests without leaking the Bearer token or faking empty success",
+)
 @pytest.mark.parametrize(
     "allowed_origins",
     [(), ("http://127.0.0.1:1",)],
     ids=["default-deny", "mismatched-origin"],
 )
-@pytest.mark.requirement("WEB-002", "WEB-003")
 async def test_non_allowlisted_browser_origin_rejected_without_token_leak_or_empty_success(
     make_runtime, browser_page, allowed_origins
 ):
-    """When browser origin is not allowlisted, Service rejects HTTP/WS without leaking token."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     await runtime.create_session(
         session_id="saved",
@@ -286,11 +293,17 @@ async def test_non_allowlisted_browser_origin_rejected_without_token_leak_or_emp
         await expect(page.locator("#token")).to_be_enabled()
 
 
-@pytest.mark.requirement("WEB-001", "WEB-002", "WEB-007")
+@spec(
+    given="the Web UI served under a strict Content-Security-Policy without unsafe-inline",
+    when="connecting, browsing, and interacting with sessions",
+    then=(
+        "the UI renders cleanly with zero inline styles, zero CSP violations, and in-memory-only "
+        "tokens"
+    ),
+)
 async def test_strict_csp_compliance_zero_inline_styles_and_in_memory_token(
     make_runtime, serve, browser_page
 ):
-    """Under strict CSP (no unsafe-inline), UI renders cleanly with zero inline styles or HTML."""
     # Source invariant: SPA never uses dangerouslySetInnerHTML.
     for path in sorted(WEB_SRC.rglob("*")):
         if path.is_file() and path.suffix in {".ts", ".tsx"}:

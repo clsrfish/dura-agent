@@ -1,3 +1,5 @@
+"""Domain value and payload validation rules."""
+
 from dataclasses import replace
 from urllib import request as urllib_request
 
@@ -7,15 +9,19 @@ from duraagent.harness.domain import (
     Session,
     ToolResponse,
 )
+from tests._support.spec import spec
 
 
+@spec(
+    given="schema references",
+    when="validating receipts",
+    then="use only local resources",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("CAL-003", "SES-004")
 @pytest.mark.parametrize("external", [False, True])
 def test_receipt_schema_validation_uses_only_local_resources(
     tool_session, receipt_time, monkeypatch, external
 ):
-    """Given schema references, when validating receipts, then use only local resources."""
 
     def network_forbidden(*args, **kwargs):
         raise AssertionError("Domain validation must not retrieve remote resources")

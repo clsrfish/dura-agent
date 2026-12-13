@@ -22,8 +22,14 @@ from duraagent.harness.domain import (
 )
 from duraagent.harness.domain.value_objects import ToolResultSpec
 from duraagent.harness.extensions.api import InterceptorBinding, SessionBinding, ToolDefinition
+from tests._support.spec import spec
 
 
+@spec(
+    given="a binding update event",
+    when="validated and encoded",
+    then="valid bindings survive",
+)
 def test_session_binding_updated_event_validation_and_codec_roundtrip():
     with pytest.raises(ValueError, match="SessionBinding"):
         SessionBindingUpdatedEvent(session_id="s1", binding="not-a-binding")  # type: ignore[arg-type]
@@ -45,8 +51,12 @@ def test_session_binding_updated_event_validation_and_codec_roundtrip():
     assert decoded == event
 
 
+@spec(
+    given="historical derivations recorded under earlier bindings",
+    when="SessionBinding replays history",
+    then="validate each derivation against the binding active when it was recorded",
+)
 def test_session_binding_replay_and_historical_binding_at_fidelity():
-    """Historical derivations validate against the binding active when they were recorded."""
     binding_v1 = SessionBinding(
         interceptors=(
             InterceptorBinding(
@@ -178,6 +188,11 @@ def test_session_binding_replay_and_historical_binding_at_fidelity():
         session.accept(stale_origin)
 
 
+@spec(
+    given="active or pending calls",
+    when="rebinding",
+    then="only a settled session accepts it",
+)
 def test_session_binding_update_requires_settled_calls():
     binding_v1 = SessionBinding()
     binding_v2 = SessionBinding(tools=(ToolDefinition(name="search", description="Search"),))

@@ -15,7 +15,7 @@ from .events import (
     CallRequestEvent,
     CallRetryScheduledEvent,
     CallStartedEvent,
-    ContributedEvent,
+    ContextCompactedEvent,
     Event,
     ExternalInputEvent,
     FinalResultEvent,
@@ -56,7 +56,7 @@ _RECORDS = (
     CallStartedEvent,
     ModelResultEvent,
     ToolResultEvent,
-    ContributedEvent,
+    ContextCompactedEvent,
     CallReportTransformedEvent,
     CallAttemptFailedEvent,
     CallRetryScheduledEvent,
@@ -232,10 +232,6 @@ class Session:
         return proposed
 
     @property
-    def contributed_events(self) -> list[ContributedEvent]:
-        return [deepcopy(event) for event in self._history if isinstance(event, ContributedEvent)]
-
-    @property
     def waiting_calls(self) -> tuple[ModelCall | ToolCall, ...]:
         return tuple(call for call in self.calls.values() if call.waiting)
 
@@ -346,9 +342,9 @@ class Session:
                 if event.call_id not in self._calls:
                     raise ValueError("Call record has no accepted request")
                 call = self.calls[event.call_id]
-                if isinstance(event, ContributedEvent):
-                    if call.finished or event.hook != f"{call.request.kind}_call":
-                        raise ValueError("Contribution has no open owning Call at its hook")
+                if isinstance(event, ContextCompactedEvent):
+                    if call.finished or call.request.kind != "model":
+                        raise ValueError("Context compaction requires an open Model Call")
                 elif isinstance(event, CallReportTransformedEvent):
                     if (
                         call.finished

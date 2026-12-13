@@ -1,3 +1,5 @@
+"""Embedded agent example configuration and contract checks."""
+
 from argparse import Namespace
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -6,8 +8,14 @@ import pytest
 
 from duraagent.harness.domain import ModelResultEvent, ResumeRequestedEvent
 from examples import embedded_agent
+from tests._support.spec import spec
 
 
+@spec(
+    given="embedded_agent args",
+    when="run executes",
+    then="it runs without local tools",
+)
 @pytest.mark.parametrize("message", ["Hello", None])
 async def test_example_runs_a_conversation_without_local_tools(
     tmp_path, monkeypatch, capsys, message
@@ -52,6 +60,11 @@ async def test_example_runs_a_conversation_without_local_tools(
     assert capsys.readouterr() == ("Hello\n", "")
 
 
+@spec(
+    given="model and message CLI args",
+    when="main runs",
+    then="embedded_agent defaults are used",
+)
 def test_entrypoint_uses_embedded_agent_defaults(monkeypatch):
     run = AsyncMock()
     monkeypatch.setattr(embedded_agent, "run", run)

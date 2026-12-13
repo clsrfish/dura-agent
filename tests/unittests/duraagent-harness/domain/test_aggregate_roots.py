@@ -1,3 +1,5 @@
+"""Session aggregate root state transitions, replay, and quiescence invariants."""
+
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -10,8 +12,9 @@ from duraagent.harness.codec import decode_event, encode_event
 from duraagent.harness.domain import (
     CallOrigin,
     CallStartedEvent,
-    ContributedEvent,
+    ContextCompactedEvent,
     Event,
+    ExternalInputEvent,
     ModelCallRequestEvent,
     ModelResultEvent,
     ModelToolCall,
@@ -24,7 +27,8 @@ from duraagent.harness.domain import (
     UserInputEvent,
 )
 from duraagent.harness.extensions.api import InterceptorBinding, SessionBinding, ToolDefinition
-from duraagent.harness.runtime import ToolResultSpec, prepare_model_input
+from duraagent.harness.runtime import ToolResultSpec, prepare_model_context
+from tests._support.spec import spec
 
 
 @dataclass(frozen=True)
@@ -292,16 +296,14 @@ def source_session(make_session, finish_model):
     return create
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("DEP-001", "DEP-002", "CAL-002")
-@pytest.mark.terms("Derivation")
-@pytest.mark.diagram(
-    "harness/domain/model.class:derivation",
-    "harness/domain/derivation.sequence:proposal",
+@spec(
+    given="either work kind",
+    when="derived at a bound point",
+    then="preserve its fixed request",
 )
+@pytest.mark.contract
 @pytest.mark.parametrize("kind", ["model", "tool"])
 def test_derivation_attaches_source_without_changing_requested_work(policy_session, kind):
-    """Given either work kind, when derived at a bound point, then preserve its fixed request."""
     session, source = policy_session
     proposal = (
         ModelCallRequestEvent(session_id="session", prompt="Check")
@@ -320,11 +322,14 @@ def test_derivation_attaches_source_without_changing_requested_work(policy_sessi
         assert request.name == proposal.name and request.arguments == proposal.arguments
 
 
+@spec(
+    given="an invalid source or position",
+    when="accepting a request",
+    then="reject it",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("DEP-001", "DEP-004")
 @pytest.mark.parametrize("fault", ["unknown", "foreign", "unknown-point"])
 def test_invalid_derivation_cannot_enter_history(policy_session, fault):
-    """Given an invalid source or position, when accepting a request, then reject it."""
     from duraagent.harness.domain import CallOrigin
 
     session, source = policy_session
@@ -344,14 +349,16 @@ def test_invalid_derivation_cannot_enter_history(policy_session, fault):
     assert len(session.calls) == 1
 
 
+@spec(
+    given="a recorded position",
+    when="re-entered",
+    then="reuse identity and reject different work",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("DEP-002", "CAL-002", "SES-004")
-@pytest.mark.diagram("harness/domain/derivation.sequence:reuse")
 @pytest.mark.parametrize("completed", [False, True])
 def test_same_position_reuses_same_work_and_rejects_changed_input(
     policy_session, start_model, finish_model, completed
 ):
-    """Given a recorded position, when re-entered, then reuse identity and reject different work."""
     session, source = policy_session
     first = session.calls[source.call_id].derive(
         ModelCallRequestEvent(session_id="session", prompt="Check"), point="policy", key="check"
@@ -373,10 +380,13 @@ def test_same_position_reuses_same_work_and_rejects_changed_input(
         )
 
 
+@spec(
+    given="two bound points",
+    when="both use the same local key",
+    then="keep distinct requests",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("DEP-002")
 def test_local_keys_are_scoped_by_processing_point(make_session):
-    """Given two bound points, when both use the same local key, then keep distinct requests."""
     source = ModelCallRequestEvent(session_id="session")
     binding = SessionBinding(
         interceptors=tuple(
@@ -397,22 +407,17 @@ def test_local_keys_are_scoped_by_processing_point(make_session):
     assert len({call.request.origin.point for call in session.calls[source.call_id].derived}) == 2
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("DEP-003", "CAL-005", "SES-004")
-@pytest.mark.terms("Waiting for derived calls", "Final result", "Call status")
-@pytest.mark.diagram(
-    "harness/domain/model.class:blocking",
-    "harness/domain/call.state:blocking",
-    "harness/execution/call-execution.activity:blocking",
-    "harness/domain/session-progress.activity:select",
-    "harness/domain/session-progress.activity:blocked",
+@spec(
+    given="two derived requests and no wait Event",
+    when="results arrive",
+    then="derive blocking",
 )
+@pytest.mark.contract
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("outcome", ["succeeded", "failed"])
 def test_requests_alone_block_source_until_all_results_exist(
     policy_session, start_model, finish_model, reverse, outcome
 ):
-    """Given two derived requests and no wait Event, when results arrive, then derive blocking."""
     session, source = policy_session
     requests = tuple(
         session.calls[source.call_id].derive(
@@ -439,13 +444,15 @@ def test_requests_alone_block_source_until_all_results_exist(
     assert settled.quiescent and settled.calls == {}
 
 
+@spec(
+    given="one recorded request",
+    when="re-entered",
+    then="reuse it and register remaining work",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("DEP-002", "DEP-003", "DEP-004")
-@pytest.mark.diagram("harness/domain/session-progress.activity:session")
 def test_partial_registration_can_be_reconstructed_without_skipping_remaining_work(
     policy_session, start_model, finish_model
 ):
-    """Given one recorded request, when re-entered, then reuse it and register remaining work."""
     session, source = policy_session
     first = session.calls[source.call_id].derive(
         ModelCallRequestEvent(session_id="session", prompt="First"), point="policy", key="first"
@@ -464,13 +471,16 @@ def test_partial_registration_can_be_reconstructed_without_skipping_remaining_wo
     assert len(session.calls) == 3
 
 
+@spec(
+    given="a before-origin proposal",
+    when="its source advances",
+    then="stale admission fails",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("DEP-004", "CAL-005")
 @pytest.mark.parametrize("status", ["executing", "completed"])
 def test_stale_before_derivation_is_rejected_after_source_advances(
     policy_session, finish_model, status
 ):
-    """Given a before-origin proposal, when its source advances, then stale admission fails."""
     from duraagent.harness.domain import CallStartedEvent
 
     session, source = policy_session
@@ -489,17 +499,15 @@ def test_stale_before_derivation_is_rejected_after_source_advances(
         assert session.calls == {}
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("DEP-002", "DEP-003", "DEP-004", "CAL-002", "CAL-005", "MOD-002")
-@pytest.mark.diagram(
-    "harness/domain/call.state:result-derivation",
-    "harness/domain/session-progress.activity:proposals",
-    "harness/domain/session-progress.activity:conversation",
+@spec(
+    given="completed model output",
+    when="its tools are accepted",
+    then="retain source completion",
 )
+@pytest.mark.contract
 def test_model_result_derives_multiple_tools_without_reopening_source(
     make_session, start_model, finish_model
 ):
-    """Given completed model output, when its tools are accepted, then retain source completion."""
     model = ModelCallRequestEvent(session_id="session")
     proposals = tuple(
         ModelToolCall(tool_call_id=key, name="read", arguments={"key": key}) for key in ("a", "b")
@@ -526,20 +534,16 @@ def test_model_result_derives_multiple_tools_without_reopening_source(
     assert len(session.calls[model.call_id].derived) == 2
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("DEP-002", "DEP-003", "CAL-005", "MOD-001")
-@pytest.mark.diagram(
-    "harness/domain/session-progress.activity:session",
-    "harness/domain/session-progress.activity:select",
-    "harness/domain/derivation.sequence:acceptance",
-    "harness/domain/derivation.sequence:result",
-    "harness/domain/derivation.sequence:return",
+@spec(
+    given="local model proposals",
+    when="tools finish",
+    then="resume only the original recipient",
 )
+@pytest.mark.contract
 @pytest.mark.parametrize("position", ["before", "executing"])
 def test_local_model_model_tool_calls_inherit_the_processing_recipient(
     policy_session, start_model, finish_model, position
 ):
-    """Given local model proposals, when tools finish, then resume only the original recipient."""
     from duraagent.harness.domain import CallStartedEvent
 
     session, source = policy_session
@@ -586,17 +590,16 @@ def test_local_model_model_tool_calls_inherit_the_processing_recipient(
     assert session.next_request() == source
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("CAL-003", "DEP-002", "DEP-003", "CAL-005")
-@pytest.mark.diagram(
-    "harness/execution/call-execution.activity:consumer-wait",
-    "harness/domain/call.state:start",
+@spec(
+    given="an assigned tool",
+    when="derived work completes",
+    then="retain execution and start",
 )
+@pytest.mark.contract
 @pytest.mark.parametrize("kind", ["model", "tool"])
 def test_executing_tool_derives_work_without_another_start(
     tool_session, start_model, finish_model, receipt_time, kind
 ):
-    """Given an assigned tool, when derived work completes, then retain execution and start."""
     session, source, start = tool_session
     session = session.accept(start)
     proposal = (
@@ -632,11 +635,13 @@ def test_executing_tool_derives_work_without_another_start(
         session.accept(start)
 
 
+@spec(
+    given="queued blocking work",
+    when="its source fails",
+    then="only caused failure can settle it",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("DEP-006", "EXT-008", "SES-002", "SES-004")
-@pytest.mark.diagram("harness/execution/call-execution.activity:reject")
 def test_source_failure_abandons_only_undelivered_blocking_work(policy_session, finish_model):
-    """Given queued blocking work, when its source fails, then only caused failure can settle it."""
     session, source = policy_session
     request = session.calls[source.call_id].derive(
         ModelCallRequestEvent(session_id="session", prompt="Check"), point="policy", key="check"
@@ -659,6 +664,11 @@ def test_source_failure_abandons_only_undelivered_blocking_work(policy_session, 
     assert session.history[-2:] == (source_failure, caused)
 
 
+@spec(
+    given="creation metadata with non-finite floats",
+    when="replayed",
+    then="ValueError is raised",
+)
 @pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
 def test_replay_revalidates_corrupted_creation_metadata(number):
     creation = SessionCreatedEvent(session_id="session", metadata={"nested": [0]})
@@ -669,6 +679,11 @@ def test_replay_revalidates_corrupted_creation_metadata(number):
     assert Session.replay((creation,)).metadata == {"nested": [0]}
 
 
+@spec(
+    given="non-finite floats in nested payloads",
+    when="accepted or replayed",
+    then="it fails",
+)
 @pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
 @pytest.mark.parametrize("kind", ["contribution", "model-output"])
 def test_accept_and_replay_revalidate_corrupted_nested_payloads(number, kind):
@@ -682,13 +697,9 @@ def test_accept_and_replay_revalidate_corrupted_nested_payloads(number, kind):
     )
     session = Session.replay((SessionCreatedEvent(session_id="session", binding=binding), request))
     if kind == "contribution":
-        event = ContributedEvent(
+        event = ExternalInputEvent(
             session_id="session",
-            call_id=request.call_id,
-            origin_id="policy",
-            origin_version="1",
-            hook="model_call",
-            phase="before",
+            source="policy",
             name="observation",
             value={"nested": [0]},
         )
@@ -712,6 +723,11 @@ def test_accept_and_replay_revalidate_corrupted_nested_payloads(number, kind):
     assert session.history == before and session.call(request.call_id).result is None
 
 
+@spec(
+    given="a model result with None content",
+    when="accepted or replayed",
+    then="it fails",
+)
 def test_accept_and_replay_revalidate_corrupted_model_outcome():
     request = ModelCallRequestEvent(session_id="session")
     session = Session.replay(
@@ -731,21 +747,25 @@ def test_accept_and_replay_revalidate_corrupted_model_outcome():
     assert session.history == before and session.call(request.call_id).result is None
 
 
+@spec(
+    given="no creation event",
+    when="a Session is constructed",
+    then="construction fails",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("SES-001")
 @pytest.mark.parametrize("history", [(), (UserInputEvent(session_id="s", content="hello"),)])
 def test_session_cannot_exist_without_its_creation_event(history):
-    """Given no creation event, when a Session is constructed, then construction fails."""
     with pytest.raises(ValueError):
         Session.replay(history)
 
 
+@spec(
+    given="a Session",
+    when="more input arrives",
+    then="its creation choices stay fixed",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("SES-001")
-@pytest.mark.terms("Session")
-@pytest.mark.diagram("harness/domain/records.class:events")
 def test_creation_owns_configuration_and_cannot_be_replaced(make_session):
-    """Given a Session, when more input arrives, then its creation choices stay fixed."""
     config = SessionChoices(max_operations_per_run=7, system_prompt="Original")
     binding = SessionBinding()
     session = make_session(config=config, binding=binding, metadata={"title": "Original"})
@@ -762,13 +782,14 @@ def test_creation_owns_configuration_and_cannot_be_replaced(make_session):
         )
 
 
+@spec(
+    given="a valid prefix",
+    when="a later batch member is invalid",
+    then="all is rejected",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EVT-001", "SES-002")
-@pytest.mark.terms("Event")
-@pytest.mark.diagram("harness/domain/records.class:events")
 @pytest.mark.parametrize("fault", ["foreign-owner", "duplicate-identity", "future-dependency"])
 def test_invalid_batch_cannot_partially_advance_a_session(make_session, fault):
-    """Given a valid prefix, when a later batch member is invalid, then all is rejected."""
     session = make_session()
     message = UserInputEvent(session_id="session", event_id="input", content="Valid first")
     bad = {
@@ -789,10 +810,13 @@ def test_invalid_batch_cannot_partially_advance_a_session(make_session, fault):
     assert session.calls == {} and session.next_request() is None
 
 
+@spec(
+    given="nested values",
+    when="callers mutate them",
+    then="both Session versions stay intact",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("SES-003")
 def test_input_and_query_mutation_cannot_change_existing_or_prepared_sessions(make_session):
-    """Given nested values, when callers mutate them, then both Session versions stay intact."""
     metadata = {"labels": ["original"]}
     binding = SessionBinding(
         tools=(ToolDefinition(name="read", description="Read", input_schema={"enum": ["a"]}),)
@@ -814,11 +838,14 @@ def test_input_and_query_mutation_cannot_change_existing_or_prepared_sessions(ma
     assert session.binding.tools[0].input_schema == {"enum": ["a"]}
 
 
+@spec(
+    given="recorded tool input",
+    when="a public view is edited",
+    then="the original work is intact",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("SES-003")
 @pytest.mark.parametrize("view", ["history"])
 def test_tool_input_views_cannot_rewrite_committed_work(tool_session, view):
-    """Given recorded tool input, when a public view is edited, then the original work is intact."""
     session, request, _ = tool_session
     before = session.history
     arguments = session.history[-1].arguments
@@ -828,12 +855,15 @@ def test_tool_input_views_cannot_rewrite_committed_work(tool_session, view):
     assert session.calls[request.call_id].request.arguments == {"key": "a"}
 
 
+@spec(
+    given="a complete interaction",
+    when="each prefix is replayed",
+    then="all public views agree",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("SES-004")
 def test_every_serialized_conversation_prefix_replays_to_the_same_domain_state(
     make_session, start_model, finish_model
 ):
-    """Given a complete interaction, when each prefix is replayed, then all public views agree."""
     session = make_session()
     initial = session.history[0]
     first = ModelCallRequestEvent(session_id="session")
@@ -895,20 +925,15 @@ def test_every_serialized_conversation_prefix_replays_to_the_same_domain_state(
     assert incremental.active_call is None and incremental.next_request() is None
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("SES-001", "CAL-001", "CAL-002", "MOD-001")
-@pytest.mark.terms("Session", "Model tool call", "Call request", "Model Call")
-@pytest.mark.diagram(
-    "harness/domain/session-progress.activity:session",
-    "harness/domain/session-progress.activity:proposals",
-    "harness/domain/session-progress.activity:conversation",
-    "harness/domain/session-progress.activity:input",
-    "harness/domain/session-progress.activity:continuing",
+@spec(
+    given="proposed tools",
+    when="they finish",
+    then="the model continues in the same Session",
 )
+@pytest.mark.contract
 def test_session_completes_proposed_tools_before_model_continuation_and_accepts_further_input(
     make_session, start_model, finish_model
 ):
-    """Given proposed tools, when they finish, then the model continues in the same Session."""
     message = UserInputEvent(session_id="session", content="Inspect both values")
     request = ModelCallRequestEvent(session_id="session")
     response = finish_model(
@@ -941,7 +966,7 @@ def test_session_completes_proposed_tools_before_model_continuation_and_accepts_
     continuation = session.next_request()
     assert continuation.kind == "model" and continuation.origin is None
     session = session.accept(continuation)
-    prepared = prepare_model_input(continuation, session, ())
+    prepared = prepare_model_context(continuation, session, ())
     assert prepared.events == (message, response, *results)
     session = session.accept(
         start_model(continuation),
@@ -953,18 +978,15 @@ def test_session_completes_proposed_tools_before_model_continuation_and_accepts_
     assert continued.next_request().kind == "model"
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("CAL-001", "CAL-002", "MOD-002")
-@pytest.mark.terms("Model tool call", "Call request")
-@pytest.mark.diagram(
-    "harness/domain/records.class:proposal",
-    "harness/domain/records.class:request",
-    "harness/domain/session-progress.activity:proposals",
+@spec(
+    given="reused proposal IDs",
+    when="responses differ",
+    then="their Calls stay distinct",
 )
+@pytest.mark.contract
 def test_tool_call_identity_is_scoped_to_its_model_response(
     make_session, start_model, finish_model
 ):
-    """Given reused proposal IDs, when responses differ, then their Calls stay distinct."""
     session = make_session(UserInputEvent(session_id="session", content="Read twice"))
     calls = []
     for index in range(2):
@@ -995,15 +1017,17 @@ def test_tool_call_identity_is_scoped_to_its_model_response(
     assert calls[0].call_id != calls[1].call_id
     continuation = session.next_request()
     session = session.accept(continuation)
-    prepared = prepare_model_input(continuation, session, ())
+    prepared = prepare_model_context(continuation, session, ())
     assert len([event for event in prepared.events if isinstance(event, ToolResultEvent)]) == 2
 
 
+@spec(
+    given="outstanding proposals",
+    when="starting another model Call",
+    then="reject lost tool work",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("CAL-002", "MOD-002")
-@pytest.mark.diagram("harness/domain/session-progress.activity:proposals")
 def test_root_model_request_cannot_skip_unaccepted_model_tool_calls(tool_session):
-    """Given outstanding proposals, when starting another model Call, then reject lost tool work."""
     requested, _, _ = tool_session
     proposed = Session.replay(requested.history[:-1])
     with pytest.raises(ValueError):
@@ -1011,16 +1035,15 @@ def test_root_model_request_cannot_skip_unaccepted_model_tool_calls(tool_session
     assert isinstance(proposed.next_request(), ToolCallRequestEvent)
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("SES-003", "SES-004", "SES-005", "CAL-001")
-@pytest.mark.terms("Current work", "Quiescence")
-@pytest.mark.diagram(
-    "harness/domain/model.class:work", "harness/domain/session-progress.activity:quiescence"
+@spec(
+    given="a settled segment",
+    when="input arrives",
+    then="retain history but not old entities",
 )
+@pytest.mark.contract
 def test_quiescence_retires_entities_but_preserves_facts_and_identity(
     make_session, start_model, finish_model
 ):
-    """Given a settled segment, when input arrives, then retain history but not old entities."""
     request = ModelCallRequestEvent(session_id="session")
     before = make_session(UserInputEvent(session_id="session", content="First"), request)
     running = before.accept(start_model(request))
@@ -1043,21 +1066,22 @@ def test_quiescence_retires_entities_but_preserves_facts_and_identity(
     next_request = continued.next_request()
     assert next_request.call_id != request.call_id
     continued = continued.accept(next_request)
-    assert prepare_model_input(next_request, continued, ()).events == (
+    assert prepare_model_context(next_request, continued, ()).events == (
         before.history[1],
         result,
         followup,
     )
 
 
+@spec(
+    given="completed local work",
+    when="its source resumes",
+    then="keep versioned relations",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("SES-003", "SES-004", "SES-005", "DEP-003")
-@pytest.mark.terms("Current work", "Quiescence")
-@pytest.mark.diagram("harness/domain/model.class:work")
 def test_completed_local_work_remains_until_the_receiving_segment_settles(
     policy_session, start_model, finish_model
 ):
-    """Given completed local work, when its source resumes, then keep versioned relations."""
     from duraagent.harness.domain import TurnLimitReachedEvent
 
     session, source = policy_session
@@ -1083,28 +1107,12 @@ def test_completed_local_work_remains_until_the_receiving_segment_settles(
     assert settled.calls == {} and settled.quiescent
 
 
+@spec(
+    given="nested branches",
+    when="outcomes arrive in legal orders",
+    then="preserve domain rules",
+)
 @pytest.mark.contract
-@pytest.mark.requirement(
-    "SES-002",
-    "SES-004",
-    "DEP-001",
-    "DEP-002",
-    "DEP-003",
-    "DEP-004",
-    "CAL-003",
-    "CAL-004",
-    "CAL-005",
-    "MOD-001",
-)
-@pytest.mark.terms("Derivation", "Waiting for derived calls", "Final result", "Call status")
-@pytest.mark.diagram(
-    "harness/domain/derivation.sequence:reuse",
-    "harness/domain/derivation.sequence:acceptance",
-    "harness/domain/session-progress.activity:session",
-    "harness/domain/session-progress.activity:proposals",
-    "harness/domain/call.state:blocking",
-    "harness/domain/call.state:final",
-)
 @pytest.mark.parametrize(
     ("root_point", "local_point"),
     tuple(product(("policy", "execution"), repeat=2)),
@@ -1128,7 +1136,6 @@ def test_completed_local_work_remains_until_the_receiving_segment_settles(
 def test_nested_branch_sequences_preserve_domain_invariants(
     branching_sequence, finish_model, receipt_time, root_point, local_point, order, outcomes
 ):
-    """Given nested branches, when outcomes arrive in legal orders, then preserve domain rules."""
     sequence, message = branching_sequence(root_point, local_point)
     requests = {name: expected.request for name, expected in sequence.calls.items()}
     sequence.reject(CallStartedEvent(session_id="session", call_id="root"))
@@ -1241,10 +1248,10 @@ def test_nested_branch_sequences_preserve_domain_invariants(
 
     assert not sequence.calls["root"].waiting
     assert sequence.session.next_request() == requests["root"]
-    assert prepare_model_input(requests["root"], sequence.session, ()).events == (message,)
+    assert prepare_model_context(requests["root"], sequence.session, ()).events == (message,)
     for name in ("local", "peer", "probe"):
-        model_input = prepare_model_input(requests[name], sequence.session, ())
-        assert model_input.events == () and model_input.prompt == requests[name].prompt
+        model_context = prepare_model_context(requests[name], sequence.session, ())
+        assert model_context.events == () and model_context.prompt == requests[name].prompt
     if outcomes[3] == "succeeded" and sequence.calls["root"].start is None:
         model_start = CallStartedEvent(session_id="session", call_id="root")
         sequence.accept(
@@ -1267,18 +1274,13 @@ def test_nested_branch_sequences_preserve_domain_invariants(
     assert sequence.session.calls == {} and result.tool_calls == ()
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("CAL-001")
-@pytest.mark.terms("Call", "Call request")
-@pytest.mark.diagram(
-    "harness/domain/model.class:calls",
-    "harness/domain/records.class:request",
-    "harness/domain/call.state:request",
-    "harness/execution/call-execution.activity:select",
-    "harness/domain/session-progress.activity:select",
+@spec(
+    given="an unfinished root",
+    when="another root is proposed",
+    then="it cannot become active",
 )
+@pytest.mark.contract
 def test_call_requires_a_committed_request_and_only_one_root_can_be_active(make_session):
-    """Given an unfinished root, when another root is proposed, then it cannot become active."""
     request = ModelCallRequestEvent(session_id="session")
     empty = make_session()
     with pytest.raises(ValueError):
@@ -1292,14 +1294,17 @@ def test_call_requires_a_committed_request_and_only_one_root_can_be_active(make_
     assert len(session.calls) == 1
 
 
+@spec(
+    given="a requested Call",
+    when="a result belongs elsewhere",
+    then="no state advances",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("CAL-001")
 @pytest.mark.parametrize("kind", ["model", "tool"])
 @pytest.mark.parametrize("fault", ["session", "request"])
 def test_call_rejects_foreign_identity_or_call_family(
     make_session, start_model, finish_model, tool_session, kind, fault
 ):
-    """Given a requested Call, when a result belongs elsewhere, then no state advances."""
     if kind == "model":
         request = ModelCallRequestEvent(session_id="session")
         session = make_session(request, start_model(request))
@@ -1322,18 +1327,16 @@ def test_call_rejects_foreign_identity_or_call_family(
     assert session.history == before and (not session.calls[request.call_id].finished)
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("CAL-001")
-@pytest.mark.terms("Final result")
-@pytest.mark.diagram(
-    "harness/domain/records.class:final",
-    "harness/domain/call.state:final",
+@spec(
+    given="a final outcome",
+    when="a second result arrives",
+    then="history stays final",
 )
+@pytest.mark.contract
 @pytest.mark.parametrize("outcome", ["succeeded", "failed"])
 def test_a_finished_call_cannot_be_finished_again_or_reopened(
     make_session, start_model, finish_model, outcome
 ):
-    """Given a final outcome, when a second result arrives, then history stays final."""
     request = ModelCallRequestEvent(session_id="session")
     result = finish_model(request, outcome=outcome)
     session = make_session(request, start_model(request), result)
@@ -1346,15 +1349,14 @@ def test_a_finished_call_cannot_be_finished_again_or_reopened(
     assert session.active_call is None
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("CAL-002")
-@pytest.mark.terms("Call", "Call request", "Model tool call", "Tool Call")
-@pytest.mark.diagram(
-    "harness/domain/records.class:request", "harness/domain/records.class:proposal"
+@spec(
+    given="a model proposal",
+    when="requesting different work under its ID",
+    then="reject",
 )
+@pytest.mark.contract
 @pytest.mark.parametrize("change", [{"name": "write"}, {"arguments": {"key": "b"}}])
 def test_model_proposed_tool_input_cannot_be_replaced(tool_session, change):
-    """Given a model proposal, when requesting different work under its ID, then reject."""
     requested_session, request, _ = tool_session
     before_request = Session.replay(requested_session.history[:-1])
     with pytest.raises(ValueError):
@@ -1364,11 +1366,13 @@ def test_model_proposed_tool_input_cannot_be_replaced(tool_session, change):
     }
 
 
+@spec(
+    given="a completed execution",
+    when="another Call reuses its identity",
+    then="reject",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("CAL-003", "RUN-010", "SES-002")
-@pytest.mark.terms("Call start")
 def test_call_identity_cannot_be_shared_by_distinct_calls(make_session, finish_model):
-    """Given a completed execution, when another Call reuses its identity, then reject."""
     first = ModelCallRequestEvent(session_id="session")
     start = CallStartedEvent(session_id="session", call_id=first.call_id)
     session = make_session(first, start, finish_model(first))
@@ -1378,18 +1382,14 @@ def test_call_identity_cannot_be_shared_by_distinct_calls(make_session, finish_m
     assert first in session.history and session.calls == {}
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("CAL-003", "CAL-004")
-@pytest.mark.terms("Tool response")
-@pytest.mark.diagram(
-    "harness/domain/records.class:start",
-    "harness/domain/call.state:final",
-    "harness/execution/call-execution.activity:receipt",
-    "harness/execution/call-execution.activity:pending",
+@spec(
+    given="delivery constraints",
+    when="a receipt violates them",
+    then="the Call remains pending",
 )
+@pytest.mark.contract
 @pytest.mark.parametrize("fault", ["receipt", "event-id"])
 def test_invalid_receipt_cannot_finish_a_dispatched_tool(tool_session, receipt_time, fault):
-    """Given delivery constraints, when a receipt violates them, then the Call remains pending."""
     session, request, dispatch = tool_session
     dispatch = replace(dispatch, result_spec=replace(dispatch.result_spec, expires_at=receipt_time))
     session = session.accept(dispatch)
@@ -1422,14 +1422,13 @@ def test_invalid_receipt_cannot_finish_a_dispatched_tool(tool_session, receipt_t
     assert finished.call(final.call_id).request.origin == request.origin
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("CAL-001", "CAL-002", "CAL-004")
-@pytest.mark.terms("Model tool call", "Call request", "Tool Call")
-@pytest.mark.diagram(
-    "harness/domain/records.class:proposal", "harness/domain/records.class:request"
+@spec(
+    given="a model suggestion",
+    when="accepted",
+    then="request and start stay distinct",
 )
+@pytest.mark.contract
 def test_model_tool_call_requires_an_accepted_request_before_execution(tool_session):
-    """Given a model suggestion, when accepted, then request and start stay distinct."""
     requested, request, dispatch = tool_session
     proposed = Session.replay(requested.history[:-1])
     assert request.call_id not in proposed.calls
@@ -1447,15 +1446,14 @@ def test_model_tool_call_requires_an_accepted_request_before_execution(tool_sess
     assert assigned.start == dispatch and assigned.result is None
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("CAL-001", "SES-004", "DEP-002", "DEP-003")
-@pytest.mark.terms("Session", "Call", "Derivation")
-@pytest.mark.diagram(
-    "harness/domain/model.class:calls", "harness/domain/derivation.sequence:ownership"
+@spec(
+    given="an aggregate",
+    when="querying Calls",
+    then="accepted facts and identities stay intact",
 )
+@pytest.mark.contract
 @pytest.mark.parametrize("kind", ["model", "tool"])
 def test_call_views_preserve_session_facts_and_relationships(source_session, kind):
-    """Given an aggregate, when querying Calls, then accepted facts and identities stay intact."""
     session, source = source_session(kind, "policy")
     proposal = ModelCallRequestEvent(session_id="session", prompt="Inspect")
     derived = session.call(source.call_id).derive(proposal, point="policy", key="work")
@@ -1469,22 +1467,20 @@ def test_call_views_preserve_session_facts_and_relationships(source_session, kin
     assert call.derived[0].recipient == (source.call_id, "before", "policy")
     assert call.derive(proposal, point="policy", key="work") == derived
     assert session.calls[source.call_id] == call
-    observation = ContributedEvent(
+    observation = ContextCompactedEvent(
         session_id="session",
         call_id=derived.call_id,
         origin_id="policy",
         origin_version="1",
-        hook="model_call",
-        phase="before",
-        name="inspection",
-        value={"answer": True},
+        through_event_id=source.event_id,
+        summary="Compacted summary",
     )
     observed = session.accept(observation)
     replayed = Session.replay(observed.history)
-    different = session.accept(replace(observation, value={"answer": 1}))
+    different = session.accept(replace(observation, summary="Alternate summary"))
     assert observed.call(source.call_id) == replayed.call(source.call_id)
-    assert type(observed.history[-1].value["answer"]) is bool
-    assert type(different.history[-1].value["answer"]) is int
+    assert observed.history[-1].summary == "Compacted summary"
+    assert different.history[-1].summary == "Alternate summary"
     for identity in (derived.call_id, source.call_id):
         left, right = observed.call(identity), different.call(identity)
         assert (left.request, left.start, left.result, left.status, left.waiting) == (
@@ -1499,12 +1495,12 @@ def test_call_views_preserve_session_facts_and_relationships(source_session, kin
         session.call("unaccepted")
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("SES-002", "SES-004", "CAL-005", "DEP-003", "DEP-006")
-@pytest.mark.diagram(
-    "harness/domain/call.state:source-failure",
-    "harness/domain/derivation.sequence:failure",
+@spec(
+    given="started derived work",
+    when="its source fails early",
+    then="reject until work settles",
 )
+@pytest.mark.contract
 @pytest.mark.parametrize("source_kind", ["model", "tool"])
 @pytest.mark.parametrize("derived_kind", ["model", "tool"])
 @pytest.mark.parametrize("point", ["policy", "execution"])
@@ -1512,7 +1508,6 @@ def test_call_views_preserve_session_facts_and_relationships(source_session, kin
 def test_source_failure_cannot_strand_started_derived_work(
     source_session, receipt_time, source_kind, derived_kind, point, outcome
 ):
-    """Given started derived work, when its source fails early, then reject until work settles."""
     session, source = source_session(source_kind, point)
     proposal = (
         ModelCallRequestEvent(session_id="session", prompt="Inspect")
@@ -1550,15 +1545,17 @@ def test_source_failure_cannot_strand_started_derived_work(
     assert Session.replay(finished.history).calls == finished.calls
 
 
+@spec(
+    given="an undispatched intermediate with active work",
+    when="its source fails",
+    then="reject",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("SES-002", "DEP-003", "DEP-006")
-@pytest.mark.diagram("harness/domain/call.state:source-failure")
 @pytest.mark.parametrize("source_kind", ["model", "tool"])
 @pytest.mark.parametrize("point", ["policy", "execution"])
 def test_source_failure_checks_started_work_beyond_a_queued_intermediate_call(
     source_session, source_kind, point
 ):
-    """Given an undispatched intermediate with active work, when its source fails, then reject."""
     session, source = source_session(source_kind, point)
     intermediate = session.call(source.call_id).derive(
         ModelCallRequestEvent(session_id="session", prompt="Inspect"),
@@ -1596,17 +1593,16 @@ def test_source_failure_checks_started_work_beyond_a_queued_intermediate_call(
     assert results[source.call_id].outcome == "failed"
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("SES-002", "DEP-002", "DEP-003", "DEP-006", "CAL-005")
-@pytest.mark.diagram(
-    "harness/domain/call.state:source-failure",
-    "harness/domain/derivation.sequence:failure",
+@spec(
+    given="local model proposals",
+    when="the recipient fails",
+    then="preserve all outstanding work",
 )
+@pytest.mark.contract
 @pytest.mark.parametrize("point", ["policy", "execution"])
 def test_source_failure_respects_forwarded_proposals_and_their_execution(
     source_session, finish_model, receipt_time, point
 ):
-    """Given local model proposals, when the recipient fails, then preserve all outstanding work."""
     session, source = source_session("model", point)
     local = session.call(source.call_id).derive(
         ModelCallRequestEvent(session_id="session", prompt="Inspect"), point=point, key="local"
@@ -1662,13 +1658,15 @@ def test_source_failure_respects_forwarded_proposals_and_their_execution(
         finished.accept(replace(local_result, event_id="replacement"))
 
 
+@spec(
+    given="queued recipients",
+    when="planning failure",
+    then="close only them with causal results",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("DEP-006", "SES-002", "SES-004")
-@pytest.mark.diagram("harness/domain/derivation.sequence:failure")
 @pytest.mark.parametrize("kind", ["model", "tool"])
 @pytest.mark.parametrize("point", ["policy", "execution"])
 def test_failure_plan_follows_recipients_through_completed_producers(source_session, kind, point):
-    """Given queued recipients, when planning failure, then close only them with causal results."""
     session, root = source_session(kind, point)
     local = session.call(root.call_id).derive(
         ModelCallRequestEvent(session_id="session", prompt="Inspect"), point=point, key="local"
@@ -1707,22 +1705,23 @@ def test_failure_plan_follows_recipients_through_completed_producers(source_sess
         finished.failure_results(root.call_id, "Again")
 
 
+@spec(
+    given="a request failure",
+    when="recorded",
+    then="preserve executing work and model input",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EVT-004", "SES-002", "SES-004", "MOD-001")
-@pytest.mark.terms("Event", "Call attempt failure")
-@pytest.mark.diagram("harness/domain/records.class:process", "harness/domain/call.state:process")
 def test_attempt_failure_extends_history_without_completing_or_polluting_input(
     make_session, start_model
 ):
-    """Given a request failure, when recorded, then preserve executing work and model input."""
     from duraagent.harness.domain import CallAttemptFailedEvent, Session
-    from duraagent.harness.runtime import prepare_model_input
+    from duraagent.harness.runtime import prepare_model_context
 
     message = UserInputEvent(session_id="session", content="Work")
     request = ModelCallRequestEvent(session_id="session")
     start = start_model(request)
     session = make_session(message, request, start)
-    prepared = prepare_model_input(request, session, ())
+    prepared = prepare_model_context(request, session, ())
     failure = CallAttemptFailedEvent(
         session_id="session", call_id=request.call_id, reason="Model request timed out"
     )
@@ -1735,23 +1734,20 @@ def test_attempt_failure_extends_history_without_completing_or_polluting_input(
     assert call.request == request and call.start == start
     assert call.attempt_failure == failure and call.retry is None
     assert session.call(request.call_id).attempt_failure is None
-    assert prepare_model_input(request, advanced, ()) == prepared
+    assert prepare_model_context(request, advanced, ()) == prepared
     replayed = Session.replay(advanced.history)
     assert replayed.version == advanced.version and replayed.calls == advanced.calls
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("EVT-005", "SES-004")
-@pytest.mark.terms("Retry arrangement")
-@pytest.mark.diagram(
-    "harness/domain/records.class:process",
-    "harness/domain/call.state:process",
-    "harness/execution/execution-recovery.activity:retry",
+@spec(
+    given="retry intent",
+    when="replayed",
+    then="retain its time and identity without execution",
 )
+@pytest.mark.contract
 def test_retry_arrangement_replays_without_policy_or_lifecycle_changes(
     make_session, start_model, receipt_time
 ):
-    """Given retry intent, when replayed, then retain its time and identity without execution."""
     from duraagent.harness.domain import CallAttemptFailedEvent, CallRetryScheduledEvent, Session
 
     request = ModelCallRequestEvent(session_id="session")
@@ -1781,13 +1777,16 @@ def test_retry_arrangement_replays_without_policy_or_lifecycle_changes(
     assert retry in failed_again.history
 
 
+@spec(
+    given="invalid process coordinates",
+    when="proposing facts",
+    then="reject the entire batch",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EVT-004", "EVT-005", "SES-002")
 @pytest.mark.parametrize("fault", ["completed", "unknown-call"])
 def test_process_facts_cannot_invent_execution_or_retry_intent(
     make_session, start_model, finish_model, receipt_time, fault
 ):
-    """Given invalid process coordinates, when proposing facts, then reject the entire batch."""
     from duraagent.harness.domain import CallAttemptFailedEvent, CallRetryScheduledEvent
 
     request = ModelCallRequestEvent(session_id="session")
@@ -1813,23 +1812,29 @@ def test_process_facts_cannot_invent_execution_or_retry_intent(
     assert session.history == history
 
 
+@spec(
+    given="malformed or unknown process data",
+    when="accepted",
+    then="fail rather than ignore it",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EVT-004", "EVT-005")
 @pytest.mark.parametrize("fault", ["unknown-event"])
 def test_process_records_require_defined_meaning_and_valid_values(
     make_session, start_model, receipt_time, fault
 ):
-    """Given malformed or unknown process data, when accepted, then fail rather than ignore it."""
     request = ModelCallRequestEvent(session_id="session")
     session = make_session(request, start_model(request))
     with pytest.raises(ValueError):
         session.accept(Event(session_id="session"))
 
 
+@spec(
+    given="a limit notification",
+    when="replayed",
+    then="preserve its notice and unchanged Call",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EVT-001", "RUN-006", "CAL-004", "SES-004")
 def test_limit_notification_roundtrips_without_completing_or_failing_a_call(tool_session):
-    """Given a limit notification, when replayed, then preserve its notice and unchanged Call."""
     from duraagent.harness.domain import Session, TurnLimitReachedEvent
 
     session, request, start = tool_session
@@ -1842,11 +1847,13 @@ def test_limit_notification_roundtrips_without_completing_or_failing_a_call(tool
     assert recorded.calls[request.call_id].result is None
 
 
+@spec(
+    given="a raw report",
+    when="validated",
+    then="check constraints without finalizing the Call",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EVT-003", "CAL-004", "SES-004")
-@pytest.mark.diagram("harness/domain/records.class:admission")
 def test_report_validation_checks_receipt_without_mutating_history(tool_session, receipt_time):
-    """Given a raw report, when validated, then check constraints without finalizing the Call."""
     from duraagent.harness.domain import Session
 
     session, request, start = tool_session
@@ -1865,13 +1872,15 @@ def test_report_validation_checks_receipt_without_mutating_history(tool_session,
     assert finished.call(request.call_id).result.result == 7
 
 
+@spec(
+    given="blocked work",
+    when="its report arrives",
+    then="validate receipt without finalization",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EVT-003", "CAL-004", "DEP-003")
-@pytest.mark.diagram("harness/domain/records.class:admission")
 def test_report_receipt_does_not_require_derived_work_to_be_finished(
     tool_session, start_model, finish_model, receipt_time
 ):
-    """Given blocked work, when its report arrives, then validate receipt without finalization."""
     from duraagent.harness.domain import ModelCallRequestEvent
 
     session, request, start = tool_session
@@ -1899,11 +1908,13 @@ def test_report_receipt_does_not_require_derived_work_to_be_finished(
     assert completed.call(request.call_id).result.result == 7
 
 
+@spec(
+    given="model and tool starts",
+    when="replayed",
+    then="retain each Session-scoped Call identity",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("RUN-010", "CAL-005", "SES-004")
-@pytest.mark.diagram("harness/execution/call-execution.activity:delivery")
 def test_call_identity_is_durable_and_distinct_from_processing_attempts(make_session, tool_session):
-    """Given model and tool starts, when replayed, then retain each Session-scoped Call identity."""
     from duraagent.harness.domain import CallStartedEvent, ModelCallRequestEvent, Session
 
     request = ModelCallRequestEvent(session_id="session")
@@ -1921,10 +1932,13 @@ def test_call_identity_is_durable_and_distinct_from_processing_attempts(make_ses
     assert another.event_id != start.event_id
 
 
+@spec(
+    given="equal execution choices",
+    when="annotation changes",
+    then="bindings still match",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("PRO-002")
 def test_metadata_is_not_execution_configuration(make_session):
-    """Given equal execution choices, when annotation changes, then bindings still match."""
     binding = SessionBinding()
     config = SessionChoices(max_operations_per_run=4)
     first = make_session(binding=binding, config=config, metadata={"title": "first"})
@@ -1935,16 +1949,15 @@ def test_metadata_is_not_execution_configuration(make_session):
     assert first.binding.matches(second.binding)
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("EVT-003", "SES-004", "SES-005", "MOD-001")
-@pytest.mark.diagram(
-    "harness/domain/session-progress.activity:input",
-    "harness/domain/session-progress.activity:quiescence",
+@spec(
+    given="an external input event",
+    when="accepted",
+    then="schedule root model work until served",
 )
+@pytest.mark.contract
 def test_external_input_schedules_model_call_and_preserves_replay_equivalence(
     make_session, start_model, finish_model
 ):
-    """Given an external input event, when accepted, then schedule root model work until served."""
     from duraagent.harness.domain import ExternalInputEvent, Session
 
     base = make_session()
@@ -1978,16 +1991,15 @@ def test_external_input_schedules_model_call_and_preserves_replay_equivalence(
     assert replayed_served.history == served.history
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("EVT-003", "SES-005", "MOD-001", "MOD-002")
-@pytest.mark.diagram(
-    "harness/domain/session-progress.activity:input",
-    "harness/domain/session-progress.activity:quiescence",
+@spec(
+    given="an external input arriving after a committed request",
+    when="the active call settles",
+    then="defer quiescence and schedule a follow-up call",
 )
+@pytest.mark.contract
 def test_external_input_during_active_call_defers_quiescence_until_served(
     make_session, start_model, finish_model
 ):
-    """Given external input after a committed request, then schedule a follow-up call."""
     from duraagent.harness.domain import ExternalInputEvent
 
     first_request = ModelCallRequestEvent(session_id="session")
@@ -2019,16 +2031,15 @@ def test_external_input_during_active_call_defers_quiescence_until_served(
     assert settled.quiescent and settled.calls == {}
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("RUN-014", "SES-003", "SES-005")
-@pytest.mark.diagram(
-    "harness/execution/session-execution.activity:selection",
-    "harness/execution/session-execution.activity:progress",
+@spec(
+    given="concurrent sibling tool calls completing out of order",
+    when="history replays",
+    then="join results in model proposal order before the next model call",
 )
+@pytest.mark.contract
 def test_concurrent_sibling_tool_calls_replay_and_join_before_next_model_call(
     make_session, start_model, finish_model, receipt_time
 ):
-    """Given sibling tools completing out of order, then replay matches sequential join."""
     model_req = ModelCallRequestEvent(session_id="session")
     tc1 = ModelToolCall(tool_call_id="tc-1", name="read", arguments={"path": "a"})
     tc2 = ModelToolCall(tool_call_id="tc-2", name="read", arguments={"path": "b"})
@@ -2094,13 +2105,15 @@ def test_concurrent_sibling_tool_calls_replay_and_join_before_next_model_call(
     assert len(replayed_sequential.calls) == len(replayed_concurrent.calls)
 
 
+@spec(
+    given="one sibling tool call awaiting a derived call",
+    when="history replays",
+    then="allow its sibling tool call to settle independently",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("RUN-014", "DEP-002", "SES-003")
-@pytest.mark.diagram("harness/execution/session-execution.activity:suspend")
 def test_sibling_tool_call_await_does_not_block_other_sibling_replay(
     make_session, start_model, finish_model, receipt_time
 ):
-    """Given one sibling awaiting a derived call, then another sibling can settle independently."""
     binding = SessionBinding(
         interceptors=(
             InterceptorBinding(hook="tool_call", id="approval", version="1", phases=("before",)),

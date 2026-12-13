@@ -41,8 +41,8 @@ class DeliveryProvider:
             ),
         )
 
-    async def complete(self, model_input, *, session_id, call_id):
-        completed = sum(isinstance(event, ToolResultEvent) for event in model_input.events)
+    async def complete(self, model_context, *, session_id, call_id):
+        completed = sum(isinstance(event, ToolResultEvent) for event in model_context.events)
         tools = ("record_effect", "guarded_effect")
         return ModelResponse(
             session_id=session_id,
@@ -62,7 +62,7 @@ class NoArguments:
 
 
 class ObservationProvider(DeliveryProvider):
-    async def complete(self, model_input, *, session_id, call_id):
+    async def complete(self, model_context, *, session_id, call_id):
         return ModelResponse(
             session_id=session_id,
             call_id=call_id,
@@ -95,23 +95,23 @@ def register_telemetry_provider(registry: ExtensionRegistry):
 
 
 class SkillsProvider(DeliveryProvider):
-    async def complete(self, model_input, *, session_id, call_id):
-        payload = json.loads(json.dumps(asdict(model_input), default=str))
+    async def complete(self, model_context, *, session_id, call_id):
+        payload = json.loads(json.dumps(asdict(model_context), default=str))
         request = httpx.Request("POST", "http://127.0.0.1:1/encoding-only", json=payload)
         assert json.loads(request.content.decode("utf-8")) == payload
-        completed = [event for event in model_input.events if isinstance(event, ToolResultEvent)]
-        catalog = next(tool for tool in model_input.tools if tool.name == "load_skill")
+        completed = [event for event in model_context.events if isinstance(event, ToolResultEvent)]
+        catalog = next(tool for tool in model_context.tools if tool.name == "load_skill")
         assert "Available skills" not in catalog.description
         names = json.loads(
-            model_input.system_prompt.split(
+            model_context.system_prompt.split(
                 "Available skills (call `load_skill` to load full instructions):\n", 1
             )[1]
         )
         assert len(names) == 1
-        assert "installed-body" not in str(model_input.tools)
-        assert "installed-resource" not in str(model_input.tools)
-        assert "installed-body" not in model_input.system_prompt
-        assert "installed-resource" not in model_input.system_prompt
+        assert "installed-body" not in str(model_context.tools)
+        assert "installed-resource" not in str(model_context.tools)
+        assert "installed-body" not in model_context.system_prompt
+        assert "installed-resource" not in model_context.system_prompt
         name = names[0]["name"]
         arguments = {"name": name}
         tool = "load_skill"
@@ -195,8 +195,8 @@ class CombinedProvider:
     async def models(self):
         return (self.model,)
 
-    async def complete(self, model_input, *, session_id, call_id):
-        payload = json.loads(json.dumps(asdict(model_input), default=str))
+    async def complete(self, model_context, *, session_id, call_id):
+        payload = json.loads(json.dumps(asdict(model_context), default=str))
         record_invocation(
             self.invocations,
             kind="model",
@@ -207,24 +207,24 @@ class CombinedProvider:
         )
         request = httpx.Request("POST", "http://127.0.0.1:1/encoding-only", json=payload)
         assert json.loads(request.content.decode("utf-8")) == payload
-        assert model_input.model.name == self.model.name
+        assert model_context.model.name == self.model.name
         name = self.instance.skill
-        catalog = next(tool for tool in model_input.tools if tool.name == "load_skill")
+        catalog = next(tool for tool in model_context.tools if tool.name == "load_skill")
         assert "Available skills" not in catalog.description
         assert json.loads(
-            model_input.system_prompt.split(
+            model_context.system_prompt.split(
                 "Available skills (call `load_skill` to load full instructions):\n", 1
             )[1]
         ) == [{"name": name, "description": f"Combined {name} sample. \U0001f989"}]
-        assert "COMBINED_INSTRUCTIONS_" not in str(model_input.tools)
-        assert "COMBINED_RESOURCE_" not in str(model_input.tools)
-        assert "COMBINED_INSTRUCTIONS_" not in model_input.system_prompt
-        assert "COMBINED_RESOURCE_" not in model_input.system_prompt
+        assert "COMBINED_INSTRUCTIONS_" not in str(model_context.tools)
+        assert "COMBINED_RESOURCE_" not in str(model_context.tools)
+        assert "COMBINED_INSTRUCTIONS_" not in model_context.system_prompt
+        assert "COMBINED_RESOURCE_" not in model_context.system_prompt
         assert not any(
             isinstance(event, ToolCallRequestEvent) and event.name == "inquire"
-            for event in model_input.events
+            for event in model_context.events
         )
-        completed = [event for event in model_input.events if isinstance(event, ToolResultEvent)]
+        completed = [event for event in model_context.events if isinstance(event, ToolResultEvent)]
         assert len(completed) <= 2
         encoded = request.content.decode("utf-8")
         if not completed:

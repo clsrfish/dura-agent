@@ -13,7 +13,8 @@ from duraagent.harness.extensions.builtin.session import (
     register,
     session_tools,
 )
-from duraagent.harness.runtime import ModelInput
+from duraagent.harness.runtime import ModelContext
+from tests._support.spec import spec
 
 
 class _FakeRuntime:
@@ -39,6 +40,11 @@ def _tools_by_name(ext):
     return {tool.definition.name: tool for tool in ext.resolve_tools()}
 
 
+@spec(
+    given="session metadata",
+    when="getting or updating it",
+    then="hide private keys and persist",
+)
 async def test_session_tools_get_and_update_metadata():
     ext = session_tools()
     tools = _tools_by_name(ext)
@@ -80,6 +86,11 @@ async def test_session_tools_get_and_update_metadata():
     }
 
 
+@spec(
+    given="reserved, disallowed, or empty updates",
+    when="mutating metadata",
+    then="raise error",
+)
 async def test_session_tools_rejects_reserved_and_disallowed_keys():
     ext = session_tools(SessionToolsConfig(allow_metadata_keys=["title", "tag"]))
     tools = _tools_by_name(ext)
@@ -114,19 +125,24 @@ async def test_session_tools_rejects_reserved_and_disallowed_keys():
         SessionToolsConfig(allow_metadata_keys=["archived"])
 
 
+@spec(
+    given="auto_title_hint and hidden keys",
+    when="projecting context",
+    then="show state and hint",
+)
 def test_session_context_projection_includes_state_and_auto_title_hint():
     ext = session_tools(SessionToolsConfig(auto_title_hint=True))
-    projector = ext.model_input[0]
+    projector = ext.model_context[0]
     session = SimpleNamespace(
         session_id="s-3",
         metadata={"_hidden": 1, "env": "prod"},
     )
-    model_input = ModelInput(
+    model_context = ModelContext(
         system_prompt="Base prompt.",
         tools=(ToolDefinition(name="update_session_metadata"),),
     )
 
-    projected = projector(session, None, model_input)  # type: ignore[arg-type]
+    projected = projector(session, None, model_context)  # type: ignore[arg-type]
     assert projected.system_prompt is not None
     assert "Current Session: id=s-3, title=(untitled)" in projected.system_prompt
     assert '"env": "prod"' in projected.system_prompt
@@ -134,6 +150,11 @@ def test_session_context_projection_includes_state_and_auto_title_hint():
     assert "update_session_metadata" in projected.system_prompt
 
 
+@spec(
+    given="ExtensionRegistry",
+    when="registering builtin.session",
+    then="expose both session tools",
+)
 def test_register_exposes_builtin_session_extension():
     registry = ExtensionRegistry()
     spec = register(registry)

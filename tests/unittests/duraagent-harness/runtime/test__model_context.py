@@ -1,10 +1,11 @@
+"""ModelContext projection, tool-result canonicalization, and prompt assembly."""
+
 from dataclasses import replace
 
 import pytest
 
 from duraagent.harness.domain import (
     CallOrigin,
-    ContributedEvent,
     ExternalInputEvent,
     ModelCallRequestEvent,
     ModelSettings,
@@ -16,21 +17,19 @@ from duraagent.harness.domain import (
     UserInputEvent,
 )
 from duraagent.harness.extensions.api import InterceptorBinding, SessionBinding, ToolDefinition
-from duraagent.harness.runtime import ModelInput, prepare_model_input
+from duraagent.harness.runtime import ModelContext, prepare_model_context
+from tests._support.spec import spec
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("MOD-001", "MOD-002", "DEP-002", "DEP-003")
-@pytest.mark.terms("Model Call", "Derivation")
-@pytest.mark.mechanism("ModelInput")
-@pytest.mark.diagram(
-    "harness/execution/call-execution.activity:delivery",
-    "harness/execution/contracts.class:input",
+@spec(
+    given="local and extension results",
+    when="conversation input is prepared",
+    then="exclude them",
 )
+@pytest.mark.contract
 def test_conversation_input_excludes_processing_local_output(
     make_session, start_model, finish_model
 ):
-    """Given local and extension results, when conversation input is prepared, then exclude them."""
     settings = ModelSettings(name="model", reasoning_effort="high", context_window_tokens=4096)
     config = SessionChoices(max_operations_per_run=16, system_prompt="Work", model=settings)
     source = ModelCallRequestEvent(session_id="session")
@@ -48,7 +47,7 @@ def test_conversation_input_excludes_processing_local_output(
     )
     session = session.accept(derived)
     tools = (ToolDefinition(name="read", description="Read", input_schema={}),)
-    child_input = prepare_model_input(derived, session, tools)
+    child_input = prepare_model_context(derived, session, tools)
     assert child_input.events == ()
     assert child_input.prompt == "Research separately"
     assert child_input.model == settings
@@ -57,16 +56,6 @@ def test_conversation_input_excludes_processing_local_output(
     session = session.accept(
         start_model(derived),
         finish_model(derived),
-        ContributedEvent(
-            session_id="session",
-            call_id=source.call_id,
-            origin_id="policy",
-            origin_version="1",
-            hook="model_call",
-            phase="before",
-            name="note",
-            value="not conversation",
-        ),
         start_model(source),
         parent_result,
     )
@@ -76,7 +65,7 @@ def test_conversation_input_excludes_processing_local_output(
     session = session.accept(
         followup, request, UserInputEvent(session_id="session", content="Too late for this call")
     )
-    root_input = prepare_model_input(request, session, tools)
+    root_input = prepare_model_context(request, session, tools)
     assert root_input.events == (message, parent_result, followup)
     assert root_input.prompt is None and root_input.model == settings
     assert root_input.tools == tools
@@ -84,24 +73,30 @@ def test_conversation_input_excludes_processing_local_output(
     assert source.call_id not in session.calls
 
 
+@spec(
+    given="local model work without a task",
+    when="preparing input",
+    then="reject it",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("MOD-001")
 def test_processing_local_model_requires_an_explicit_prompt(policy_session):
-    """Given local model work without a task, when preparing input, then reject it."""
     session, source = policy_session
     child = session.calls[source.call_id].derive(
         ModelCallRequestEvent(session_id="session"), point="policy", key="work"
     )
     session = session.accept(child)
     with pytest.raises(ValueError):
-        prepare_model_input(child, session, ())
+        prepare_model_context(child, session, ())
 
 
+@spec(
+    given="derived work",
+    when="its request is substituted",
+    then="preparation rejects it",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("CAL-002", "MOD-002")
 @pytest.mark.parametrize("changes", [{"prompt": "Different work"}, {"event_id": "another-request"}])
 def test_model_preparation_cannot_substitute_a_committed_derived_request(policy_session, changes):
-    """Given derived work, when its request is substituted, then preparation rejects it."""
     session, source = policy_session
     child = session.calls[source.call_id].derive(
         ModelCallRequestEvent(session_id="session", prompt="Original work"),
@@ -110,12 +105,16 @@ def test_model_preparation_cannot_substitute_a_committed_derived_request(policy_
     )
     session = session.accept(child)
     with pytest.raises(ValueError):
-        prepare_model_input(replace(child, **changes), session, ())
-    assert prepare_model_input(child, session, ()).prompt == "Original work"
+        prepare_model_context(replace(child, **changes), session, ())
+    assert prepare_model_context(child, session, ()).prompt == "Original work"
 
 
+@spec(
+    given="malformed conversation events",
+    when="preparing model input",
+    then="reject them",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("MOD-002")
 @pytest.mark.parametrize(
     "fault",
     [
@@ -135,8 +134,7 @@ def test_model_preparation_cannot_substitute_a_committed_derived_request(policy_
         "unknown",
     ],
 )
-def test_model_input_requires_a_complete_unambiguous_conversation(finish_model, fault):
-    """Given malformed conversation events, when preparing model input, then reject them."""
+def test_model_context_requires_a_complete_unambiguous_conversation(finish_model, fault):
     request = ModelCallRequestEvent(session_id="session")
     proposed = finish_model(
         request, tool_calls=(ModelToolCall(tool_call_id="read", name="read", arguments={}),)
@@ -193,19 +191,21 @@ def test_model_input_requires_a_complete_unambiguous_conversation(finish_model, 
         ),
     }[fault]
     with pytest.raises(ValueError):
-        ModelInput(events=events)
-    assert ModelInput(events=(proposed, tool, receipt)).events == (proposed, tool, receipt)
+        ModelContext(events=events)
+    assert ModelContext(events=(proposed, tool, receipt)).events == (proposed, tool, receipt)
 
 
+@spec(
+    given="a prepared Call",
+    when="later input arrives",
+    then="its pinned input remains unchanged",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("MOD-002")
-@pytest.mark.diagram("harness/execution/call-execution.activity:before")
-def test_derived_result_and_later_input_do_not_change_fixed_model_input(
+def test_derived_result_and_later_input_do_not_change_fixed_model_context(
     policy_session, start_model, finish_model
 ):
-    """Given a prepared Call, when later input arrives, then its pinned input remains unchanged."""
     session, parent = policy_session
-    prepared = prepare_model_input(parent, session, ())
+    prepared = prepare_model_context(parent, session, ())
     derived = session.calls[parent.call_id].derive(
         ModelCallRequestEvent(session_id="session", prompt="Inspect"),
         point="policy",
@@ -217,36 +217,37 @@ def test_derived_result_and_later_input_do_not_change_fixed_model_input(
         start_model(derived),
         finish_model(derived),
     )
-    resumed = prepare_model_input(parent, session, ())
+    resumed = prepare_model_context(parent, session, ())
     assert resumed == prepared
     assert not session.calls[parent.call_id].waiting
 
 
+@spec(
+    given="recorded tool choices",
+    when="preparing input",
+    then="only that ordered catalog is used",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("PRO-002", "MOD-001")
 @pytest.mark.parametrize("choices", [None, (), ("search",), ("search", "read")])
 def test_model_catalog_respects_recorded_tool_choices(make_session, choices):
-    """Given recorded tool choices, when preparing input, then only that ordered catalog is used."""
     request = ModelCallRequestEvent(session_id="session")
     session = make_session(request, config=SessionChoices(tools=choices))
     tools = tuple(ToolDefinition(name=name) for name in ("read", "search"))
-    prepared = prepare_model_input(request, session, tools)
+    prepared = prepare_model_context(request, session, tools)
     assert tuple(tool.name for tool in prepared.tools) == (
         ("read", "search") if choices is None else choices
     )
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("MOD-001", "MOD-002", "EXT-002")
-@pytest.mark.mechanism("ModelInput", "ModelInputProjector")
-@pytest.mark.diagram(
-    "harness/execution/contracts.class:input",
-    "harness/extensions/contracts.class:projection",
+@spec(
+    given="ordered projectors",
+    when="preparing input",
+    then="compose without mutating history",
 )
+@pytest.mark.contract
 def test_projection_pipeline_runs_in_order_and_preserves_session_history(
     make_session, start_model, finish_model
 ):
-    """Given ordered projectors, when preparing input, then compose without mutating history."""
     first_user = UserInputEvent(session_id="session", content="First")
     first_request = ModelCallRequestEvent(session_id="session")
     first_result = finish_model(first_request, content="Reply")
@@ -265,26 +266,26 @@ def test_projection_pipeline_runs_in_order_and_preserves_session_history(
     tools = tuple(ToolDefinition(name=name) for name in ("read", "write", "search"))
     order: list[str] = []
 
-    def compose_prompt(s, req, model_input):
+    def compose_prompt(s, req, model_context):
         order.append("prompt")
         assert req == request and s.session_id == "session"
-        return replace(model_input, system_prompt=f"{model_input.system_prompt}\nStage1")
+        return replace(model_context, system_prompt=f"{model_context.system_prompt}\nStage1")
 
-    def summarize_history(s, req, model_input):
+    def summarize_history(s, req, model_context):
         order.append("history")
-        assert model_input.system_prompt == "Base\nStage1"
+        assert model_context.system_prompt == "Base\nStage1"
         summary = UserInputEvent(session_id=s.session_id, content="[Summary of earlier turns]")
-        return replace(model_input, events=(summary, model_input.events[-1]))
+        return replace(model_context, events=(summary, model_context.events[-1]))
 
-    def disclose_tools(s, req, model_input):
+    def disclose_tools(s, req, model_context):
         order.append("tools")
         return replace(
-            model_input,
-            system_prompt=f"{model_input.system_prompt}\nStage3",
-            tools=tuple(tool for tool in model_input.tools if tool.name != "write"),
+            model_context,
+            system_prompt=f"{model_context.system_prompt}\nStage3",
+            tools=tuple(tool for tool in model_context.tools if tool.name != "write"),
         )
 
-    projected = prepare_model_input(
+    projected = prepare_model_context(
         request,
         session,
         tools,
@@ -300,12 +301,13 @@ def test_projection_pipeline_runs_in_order_and_preserves_session_history(
     assert session.history == history_before
 
 
+@spec(
+    given="projectors mutating inputs",
+    when="preparing input",
+    then="isolate caller state",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("MOD-002", "EXT-002")
-@pytest.mark.mechanism("ModelInput", "ModelInputProjector")
-@pytest.mark.diagram("harness/extensions/contracts.class:projection")
 def test_projection_pipeline_isolates_session_history_and_tools_from_mutation(make_session):
-    """Given projectors mutating inputs, when preparing input, then isolate caller state."""
     request = ModelCallRequestEvent(session_id="session")
     session = make_session(
         UserInputEvent(session_id="session", content="Hello"),
@@ -319,34 +321,36 @@ def test_projection_pipeline_isolates_session_history_and_tools_from_mutation(ma
         ),
     )
 
-    def mutating_history_copy(s, req, model_input):
+    def mutating_history_copy(s, req, model_context):
         s.history[0].metadata["nested"]["count"] = 999
-        return model_input
+        return model_context
 
-    prepare_model_input(request, session, tools, projectors=(mutating_history_copy,))
+    prepare_model_context(request, session, tools, projectors=(mutating_history_copy,))
     assert session.history[0].metadata == {"nested": {"count": 1}}
 
-    def mutating_tool_schema(s, req, model_input):
-        model_input.tools[0].input_schema["properties"]["path"]["type"] = "number"
-        return model_input
+    def mutating_tool_schema(s, req, model_context):
+        model_context.tools[0].input_schema["properties"]["path"]["type"] = "number"
+        return model_context
 
     with pytest.raises(ValueError, match="tool"):
-        prepare_model_input(request, session, tools, projectors=(mutating_tool_schema,))
+        prepare_model_context(request, session, tools, projectors=(mutating_tool_schema,))
     assert tools[0].input_schema["properties"]["path"]["type"] == "string"
 
-    def mutating_internal_history(s, req, model_input):
+    def mutating_internal_history(s, req, model_context):
         s._history[0].metadata["nested"]["count"] = 999
-        return model_input
+        return model_context
 
     with pytest.raises(ValueError, match="mutate"):
-        prepare_model_input(request, session, tools, projectors=(mutating_internal_history,))
+        prepare_model_context(request, session, tools, projectors=(mutating_internal_history,))
     assert session.history[0].metadata == {"nested": {"count": 1}}
 
 
+@spec(
+    given="a projector violating post-projection invariants",
+    when="preparing input",
+    then="reject",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("MOD-001", "MOD-002", "EXT-002")
-@pytest.mark.mechanism("ModelInput", "ModelInputProjector")
-@pytest.mark.diagram("harness/extensions/contracts.class:projection")
 @pytest.mark.parametrize(
     ("fault", "expected_error"),
     [
@@ -369,7 +373,6 @@ def test_projection_pipeline_isolates_session_history_and_tools_from_mutation(ma
 def test_projection_pipeline_rejects_invalid_projections(
     make_session, policy_session, fault, expected_error
 ):
-    """Given a projector violating post-projection invariants, when preparing input, then reject."""
     tools = (
         ToolDefinition(
             name="read",
@@ -448,20 +451,18 @@ def test_projection_pipeline_rejects_invalid_projections(
         ),
     }
     with pytest.raises(expected_error):
-        prepare_model_input(request, session, tools, projectors=projectors_by_fault[fault])
+        prepare_model_context(request, session, tools, projectors=projectors_by_fault[fault])
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("EVT-003", "MOD-001", "MOD-002", "EXT-002")
-@pytest.mark.mechanism("ModelInput", "ModelInputProjector")
-@pytest.mark.diagram(
-    "harness/execution/contracts.class:input",
-    "harness/extensions/contracts.class:projection",
+@spec(
+    given="external inputs",
+    when="preparing input",
+    then="honor request boundary and projectors",
 )
-def test_external_input_projects_into_bounded_model_input_and_supports_projectors(
+@pytest.mark.contract
+def test_external_input_projects_into_bounded_model_context_and_supports_projectors(
     make_session, policy_session
 ):
-    """Given external inputs, when preparing input, then honor request boundary and projectors."""
     first = ExternalInputEvent(
         session_id="session",
         event_id="ext-before",
@@ -479,14 +480,14 @@ def test_external_input_projects_into_bounded_model_input_and_supports_projector
     request = ModelCallRequestEvent(session_id="session")
     session = make_session(first, request, later)
 
-    prepared = prepare_model_input(request, session, ())
+    prepared = prepare_model_context(request, session, ())
     assert prepared.events == (first,)
     assert prepared.prompt is None
 
-    def enrich_external(s, req, model_input):
-        assert model_input.events == (first,)
+    def enrich_external(s, req, model_context):
+        assert model_context.events == (first,)
         return replace(
-            model_input,
+            model_context,
             system_prompt="Include external context",
             events=(
                 UserInputEvent(
@@ -496,16 +497,16 @@ def test_external_input_projects_into_bounded_model_input_and_supports_projector
             ),
         )
 
-    projected = prepare_model_input(request, session, (), projectors=(enrich_external,))
+    projected = prepare_model_context(request, session, (), projectors=(enrich_external,))
     assert projected.system_prompt == "Include external context"
     assert len(projected.events) == 1 and isinstance(projected.events[0], UserInputEvent)
 
     with pytest.raises(ValueError):
-        ModelInput(
+        ModelContext(
             events=(first, ExternalInputEvent(session_id="other", source="s", name="n", value=1))
         )
     with pytest.raises(ValueError):
-        ModelInput(events=(first, first))
+        ModelContext(events=(first, first))
 
     policy, source = policy_session
     local = policy.calls[source.call_id].derive(
@@ -514,18 +515,19 @@ def test_external_input_projects_into_bounded_model_input_and_supports_projector
         key="local",
     )
     policy = policy.accept(first, local)
-    local_input = prepare_model_input(local, policy, ())
+    local_input = prepare_model_context(local, policy, ())
     assert local_input.events == () and local_input.prompt == "Local task"
 
 
+@spec(
+    given="out-of-order concurrent tool results in history",
+    when="prepare_model_context projects them",
+    then="order tool results to match the model proposal order",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("MOD-002", "RUN-014")
-@pytest.mark.mechanism("ModelInput")
-@pytest.mark.diagram("harness/execution/contracts.class:input")
-def test_prepare_model_input_canonicalizes_out_of_order_concurrent_tool_results(
+def test_prepare_model_context_canonicalizes_out_of_order_concurrent_tool_results(
     make_session, start_model, finish_model, receipt_time
 ):
-    """Given out-of-order concurrent tool results, then project them in model proposal order."""
     from duraagent.harness.domain import CallStartedEvent
     from duraagent.harness.runtime import ToolResultSpec
 
@@ -579,7 +581,7 @@ def test_prepare_model_input_canonicalizes_out_of_order_concurrent_tool_results(
         res2,
         m2,
     )
-    prepared = prepare_model_input(m2, session, ())
+    prepared = prepare_model_context(m2, session, ())
     assert prepared.events == (
         user,
         model_result,

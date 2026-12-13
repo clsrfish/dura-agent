@@ -17,6 +17,7 @@ from duraagent.harness.extensions.builtin.triggers import (
     compute_webhook_signature,
     verify_webhook_signature,
 )
+from tests._support.spec import spec
 
 
 def _utc(
@@ -31,6 +32,11 @@ def _utc(
 
 
 class TestCronSchedule:
+    @spec(
+        given="a weekday 15-minute cron",
+        when="computing next fire",
+        then="skip evenings/weekends",
+    )
     def test_next_fire_every_15_minutes_and_step_ranges(self):
         sched = CronSchedule.parse("*/15 9-17 * * 1-5")
         # 2026-06-01 is a Monday.
@@ -39,6 +45,11 @@ class TestCronSchedule:
         # Friday 17:45 skips weekend to Monday 09:00.
         assert sched.next_fire_after(_utc(2026, 6, 5, 17, 45)) == _utc(2026, 6, 8, 9, 0)
 
+    @spec(
+        given="named cron fields and DOM/DOW",
+        when="computing next fire",
+        then="apply OR rules",
+    )
     def test_named_months_weekdays_and_dom_dow_or_semantics(self):
         # Standard cron: when both DOM and DOW are restricted, either matches.
         sched = CronSchedule.parse("0 8 15 jun mon")
@@ -48,6 +59,11 @@ class TestCronSchedule:
         sun = CronSchedule.parse("30 10 * * 7")
         assert sun.next_fire_after(_utc(2026, 6, 6, 12, 0)) == _utc(2026, 6, 7, 10, 30)
 
+    @spec(
+        given="timezone and Feb 29 crons",
+        when="computing next fire",
+        then="align UTC/leap day",
+    )
     def test_timezone_and_leap_day(self):
         # 09:00 Asia/Shanghai (UTC+8) == 01:00 UTC.
         shanghai = CronSchedule.parse("0 9 * * *", timezone="Asia/Shanghai")
@@ -56,6 +72,11 @@ class TestCronSchedule:
         leap = CronSchedule.parse("0 0 29 2 *")
         assert leap.next_fire_after(_utc(2026, 1, 1, 0, 0)) == _utc(2028, 2, 29, 0, 0)
 
+    @spec(
+        given="invalid cron or timezone",
+        when="parsing CronSchedule",
+        then="raise ValueError",
+    )
     @pytest.mark.parametrize(
         ("expr", "tz"),
         [
@@ -90,6 +111,11 @@ class TestMisfirePolicies:
             updated_at=now,
         )
 
+    @spec(
+        given="overdue interval triggers",
+        when="computing due slots",
+        then="honor misfire policy",
+    )
     def test_interval_skip_fire_once_and_catch_up(self):
         due = _utc(2026, 6, 1, 10, 0)
         now = _utc(2026, 6, 1, 10, 4, 30)  # 4.5 minutes late -> 5 due slots (10:00..10:04)
@@ -120,6 +146,11 @@ class TestMisfirePolicies:
         )
         assert nxt_catch == _utc(2026, 6, 1, 10, 5)
 
+    @spec(
+        given="a due one-shot trigger",
+        when="computing due slots",
+        then="emit once and complete",
+    )
     def test_once_trigger_completes_after_due(self):
         due = _utc(2026, 6, 1, 10, 0)
         trigger = TriggerDefinition(
@@ -142,6 +173,11 @@ class TestMisfirePolicies:
 
 
 class TestWebhookSignatures:
+    @spec(
+        given="HMAC-SHA256 webhook signatures",
+        when="verified",
+        then="accept valid and reject bad",
+    )
     def test_hmac_sha256_verification_and_rejection(self):
         body = b'{"event":"deploy","env":"prod"}'
         secret = "whsec_super_secret_key_123"
@@ -170,6 +206,11 @@ class TestWebhookSignatures:
 
 
 class TestNamespaceIsolation:
+    @spec(
+        given="identical IDs in two namespaces",
+        when="managing triggers",
+        then="isolate them",
+    )
     def test_two_namespaces_cannot_read_modify_or_collide_on_triggers_or_fires(self):
         store = SqliteTriggerStore(":memory:")
         store.initialize()

@@ -20,6 +20,7 @@ from duraagent.harness.domain.value_objects import (
 )
 from duraagent.harness.extensions.builtin import ApprovalRule, builtin
 from duraagent.harness.runtime import Await, Continue, ExecutionPoint, Reject
+from tests._support.spec import spec
 
 
 def approval_point():
@@ -67,6 +68,11 @@ def _session_with_tool_call(tool_name: str, arguments: dict | None = None):
     return session.accept(request), request
 
 
+@spec(
+    given="an unselected tool or inquire call",
+    when="intercepted",
+    then="continue without asking",
+)
 @pytest.mark.parametrize("names", [(), ("delete",)])
 @pytest.mark.parametrize("tool_name", ["inquire", "read"])
 async def test_approval_is_opt_in_and_does_not_intercept_its_inquiry(names, tool_name):
@@ -75,6 +81,11 @@ async def test_approval_is_opt_in_and_does_not_intercept_its_inquiry(names, tool
     assert await approval.intercept(session, request.call_id, approval_point()) == Continue()
 
 
+@spec(
+    given="a model call request",
+    when="tool approval runs",
+    then="raise ValueError",
+)
 async def test_tool_approval_rejects_model_call():
     (approval,) = builtin(require_approval=("delete",)).tool_call
     request = ModelCallRequestEvent(session_id="session")
@@ -83,6 +94,11 @@ async def test_tool_approval_rejects_model_call():
         await approval.intercept(session, request.call_id, approval_point())
 
 
+@spec(
+    given="ordered approval rules",
+    when="tools are intercepted",
+    then="deny, allow, or inquire",
+)
 async def test_declarative_rules_match_tool_globs_and_arguments_in_order():
     ext = builtin(
         default_action="ask",
@@ -135,6 +151,11 @@ def _complete_tool_call(session: Session, call_id: str, result: dict) -> Session
     )
 
 
+@spec(
+    given="allow_session in history",
+    when="replayed",
+    then="allow tool but still enforce deny",
+)
 async def test_allow_session_answer_is_durable_in_history_and_cannot_bypass_deny():
     ext = builtin(
         require_approval=("run_shell",),
@@ -193,6 +214,11 @@ async def test_allow_session_answer_is_durable_in_history_and_cannot_bypass_deny
     )
 
 
+@spec(
+    given="invalid approval rules",
+    when="parsing ApprovalRule.from_json",
+    then="raise ValueError",
+)
 @pytest.mark.parametrize(
     "bad_rule",
     [

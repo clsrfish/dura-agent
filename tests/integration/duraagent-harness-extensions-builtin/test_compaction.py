@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import pytest
 
 from duraagent.harness.domain import (
-    ContributedEvent,
+    ContextCompactedEvent,
     ModelCallRequestEvent,
     ModelResponseMetadata,
     ModelSettings,
@@ -25,13 +25,13 @@ from duraagent.harness.extensions.api import (
     ToolDefinition,
 )
 from duraagent.harness.extensions.builtin.compaction import (
-    COMPACTION_EVENT_NAME,
     CompactionConfig,
     compaction,
     register,
 )
 from duraagent.harness.runtime import ModelResponse, SessionBindingError, create_runtime
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
+from tests._support.spec import spec
 
 pytestmark = pytest.mark.contract
 
@@ -51,10 +51,10 @@ class ScriptedProvider(MockModelProvider):
         self.conversation_inputs = []
         self.summary_inputs = []
 
-    async def complete(self, model_input, *, session_id, call_id):
-        self.requests.append(model_input)
-        if model_input.prompt is not None:
-            self.summary_inputs.append(model_input)
+    async def complete(self, model_context, *, session_id, call_id):
+        self.requests.append(model_context)
+        if model_context.prompt is not None:
+            self.summary_inputs.append(model_context)
             if not self._summary_responses:
                 raise AssertionError("Unexpected compaction summary call")
             next_item = self._summary_responses.pop(0)
@@ -71,7 +71,7 @@ class ScriptedProvider(MockModelProvider):
                 metadata=next_item.metadata,
             )
 
-        self.conversation_inputs.append(model_input)
+        self.conversation_inputs.append(model_context)
         if not self._conversation_responses:
             raise AssertionError("Unexpected conversation model call")
         next_item = self._conversation_responses.pop(0)
@@ -93,16 +93,14 @@ def _model_with_window(window: int) -> ModelSettings:
     return ModelSettings(name=MOCK_MODEL.name, context_window_tokens=window)
 
 
-@pytest.mark.requirement("CMP-001", "ARC-005", "MOD-001", "MOD-002", "DEP-003")
-@pytest.mark.builtin("Context compaction")
-@pytest.mark.diagram(
-    "extensions/builtin/compaction.sequence:compact",
-    "extensions/builtin/compaction.sequence:projection",
+@spec(
+    given="conversation history approaching context_window_tokens",
+    when="compaction runs",
+    then="record a durable compaction fact, preserve full history, and project across restarts",
 )
 async def test_compaction_records_durable_fact_preserves_history_and_projects_across_restart(
     make_runtime,
 ):
-    """When approaching context_window_tokens, compact durably and project across restarts."""
     config = CompactionConfig(trigger_ratio=0.8, keep_recent_events=2, chars_per_token=4)
     ext = compaction(config)
     provider = ScriptedProvider(
@@ -169,19 +167,17 @@ async def test_compaction_records_durable_fact_preserves_history_and_projects_ac
     assert "Turn one message" not in projected_texts
     assert "Turn three message" in projected_texts
 
-    # Full raw Session.history is preserved alongside the durable ContributedEvent.
+    # Full raw Session.history is preserved alongside the durable ContextCompactedEvent.
     session = await runtime.restore(session_id="s")
     raw_user_messages = [
         event.content for event in session.history if isinstance(event, UserInputEvent)
     ]
     assert raw_user_messages == ["Turn one message", "Turn two message", "Turn three message"]
     compaction_events = [
-        event
-        for event in session.history
-        if isinstance(event, ContributedEvent) and event.name == COMPACTION_EVENT_NAME
+        event for event in session.history if isinstance(event, ContextCompactedEvent)
     ]
     assert len(compaction_events) == 1
-    assert compaction_events[0].value["summary"] == "Compacted summary of turn one"
+    assert compaction_events[0].summary == "Compacted summary of turn one"
 
     # Restart with a fresh runtime: next turn projects deterministically without re-summarizing.
     provider_after_restart = ScriptedProvider(
@@ -216,14 +212,12 @@ async def test_compaction_records_durable_fact_preserves_history_and_projects_ac
     assert "Turn four message" in restarted_users
 
 
-@pytest.mark.requirement("CMP-001", "MOD-002")
-@pytest.mark.builtin("Context compaction")
-@pytest.mark.diagram(
-    "extensions/builtin/compaction.sequence:compact",
-    "extensions/builtin/compaction.sequence:projection",
+@spec(
+    given="history containing ModelResultEvent tool calls and ToolResultEvents",
+    when="compaction selects a boundary",
+    then="never split a tool call from its tool results",
 )
 async def test_compaction_preserves_tool_call_and_result_boundaries(make_runtime):
-    """Compaction never splits a ModelResultEvent(tool_calls=...) from its ToolResultEvents."""
 
     async def echo(arguments: EchoArguments, context):
         return {"echoed": arguments.text + "R" * 100}
@@ -290,14 +284,12 @@ async def test_compaction_preserves_tool_call_and_result_boundaries(make_runtime
     )
 
 
-@pytest.mark.requirement("CMP-001", "EVT-004")
-@pytest.mark.builtin("Context compaction")
-@pytest.mark.diagram(
-    "extensions/builtin/compaction.sequence:compact",
-    "extensions/builtin/compaction.sequence:projection",
+@spec(
+    given="a Session with an existing compaction summary",
+    when="a second compaction triggers",
+    then="fold the prior summary incrementally and supersede it in ModelContext projection",
 )
 async def test_successive_compactions_fold_prior_summary_incrementally(make_runtime):
-    """A second compaction folds the first summary and supersedes it in ModelInput projection."""
     ext = compaction(CompactionConfig(trigger_ratio=0.8, keep_recent_events=1, chars_per_token=4))
     provider = ScriptedProvider(
         conversation_responses=[
@@ -345,19 +337,15 @@ async def test_successive_compactions_fold_prior_summary_incrementally(make_runt
     assert "SUMMARY_V1" in provider.summary_inputs[1].prompt
     assert "Msg 2" in provider.summary_inputs[1].prompt
 
-    # Latest ModelInput receives SUMMARY_V2 (superseding SUMMARY_V1) and only Msg 3.
+    # Latest ModelContext receives SUMMARY_V2 (superseding SUMMARY_V1) and only Msg 3.
     final_input = provider.conversation_inputs[-1]
     assert "SUMMARY_V2" in final_input.system_prompt
     assert "SUMMARY_V1" not in final_input.system_prompt
     assert [e.content for e in final_input.events if isinstance(e, UserInputEvent)] == ["Msg 3"]
 
     session = await runtime.restore(session_id="s")
-    compactions = [
-        event
-        for event in session.history
-        if isinstance(event, ContributedEvent) and event.name == COMPACTION_EVENT_NAME
-    ]
-    assert [c.value["summary"] for c in compactions] == ["SUMMARY_V1", "SUMMARY_V2"]
+    compactions = [event for event in session.history if isinstance(event, ContextCompactedEvent)]
+    assert [c.summary for c in compactions] == ["SUMMARY_V1", "SUMMARY_V2"]
     assert [e.content for e in session.history if isinstance(e, UserInputEvent)] == [
         "Msg 1",
         "Msg 2",
@@ -365,14 +353,12 @@ async def test_successive_compactions_fold_prior_summary_incrementally(make_runt
     ]
 
 
-@pytest.mark.requirement("CMP-001", "DEP-002", "RUN-003")
-@pytest.mark.builtin("Context compaction")
-@pytest.mark.diagram(
-    "extensions/builtin/compaction.sequence:compact",
-    "extensions/builtin/compaction.sequence:projection",
+@spec(
+    given="a crash during a derived compaction summarization call",
+    when="the Runtime restarts",
+    then="recover cleanly without deriving duplicate summarization",
 )
 async def test_crash_mid_compaction_recovers_without_duplicate_summarization(make_runtime):
-    """A crash during the derived compaction call resumes cleanly without re-deriving."""
     config = CompactionConfig(trigger_ratio=0.8, keep_recent_events=1, chars_per_token=4)
     first_provider = ScriptedProvider(
         conversation_responses=[
@@ -407,10 +393,7 @@ async def test_crash_mid_compaction_recovers_without_duplicate_summarization(mak
         if isinstance(event, ModelCallRequestEvent) and event.origin is not None
     ]
     assert len(derived_requests) == 1
-    assert not any(
-        isinstance(event, ContributedEvent) and event.name == COMPACTION_EVENT_NAME
-        for event in mid_crash.history
-    )
+    assert not any(isinstance(event, ContextCompactedEvent) for event in mid_crash.history)
 
     # Restart with a fresh runtime instance, resume, and verify completion.
     resumed_provider = ScriptedProvider(
@@ -452,11 +435,12 @@ async def test_crash_mid_compaction_recovers_without_duplicate_summarization(mak
     ] == ["Msg 2"]
 
 
-@pytest.mark.requirement("CMP-001", "EXT-001", "EXT-003")
-@pytest.mark.builtin("Context compaction")
-@pytest.mark.diagram("extensions/builtin/compaction.sequence:compact")
+@spec(
+    given="a persisted compaction binding",
+    when="config drifts or ExtensionRegistry supplies per-session config",
+    then="reject drift and honor registry wiring",
+)
 async def test_compaction_binding_rejects_config_change_and_supports_registry(make_store):
-    """SessionBinding rejects config drift; ExtensionRegistry wires per-session config."""
     store = make_store()
     registry = ExtensionRegistry()
     register(registry)
@@ -514,3 +498,82 @@ async def test_compaction_binding_rejects_config_change_and_supports_registry(ma
     await mismatched.initialize()
     with pytest.raises(SessionBindingError):
         await mismatched.run(session_id="s")
+
+
+@spec(
+    given="a Session with compacted history",
+    when="builtin.compaction is uninstalled",
+    then="core still projects compacted ModelContext deterministically",
+)
+async def test_compacted_history_projects_deterministically_after_extension_is_uninstalled(
+    make_store,
+):
+    store = make_store()
+    config = CompactionConfig(trigger_ratio=0.8, keep_recent_events=1, chars_per_token=4)
+    first_provider = ScriptedProvider(
+        conversation_responses=[
+            ModelResponse(
+                session_id="t",
+                call_id="t",
+                content="Answer one",
+                metadata=ModelResponseMetadata(input_tokens=85, output_tokens=10),
+            ),
+            ModelResponse(
+                session_id="t",
+                call_id="t",
+                content="Answer two",
+                metadata=ModelResponseMetadata(input_tokens=30, output_tokens=10),
+            ),
+        ],
+        summary_responses=[
+            ModelResponse(session_id="t", call_id="t", content="Durable summary without extension"),
+        ],
+    )
+    runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        extensions=(first_provider.extension(), compaction(config)),
+        default_session_config=SessionChoices(
+            system_prompt="Base instructions",
+            model=_model_with_window(100),
+        ),
+    )
+    await runtime.initialize()
+    await runtime.submit_message(session_id="s", content="Turn one message")
+    await runtime.run(session_id="s")
+    await runtime.submit_message(session_id="s", content="Turn two message")
+    await runtime.run(session_id="s")
+
+    # Simulate uninstalling builtin.compaction by rebinding the Session without it.
+    uninstalled_provider = ScriptedProvider(
+        conversation_responses=[
+            ModelResponse(
+                session_id="t",
+                call_id="t",
+                content="Answer three after uninstall",
+                metadata=ModelResponseMetadata(input_tokens=35, output_tokens=10),
+            ),
+        ],
+        summary_responses=[],
+    )
+    uninstalled_runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        extensions=(uninstalled_provider.extension(),),
+        default_session_config=SessionChoices(
+            system_prompt="Base instructions",
+            model=_model_with_window(100),
+        ),
+    )
+    await uninstalled_runtime.initialize()
+    await uninstalled_runtime.update_session_binding(session_id="s")
+
+    await uninstalled_runtime.submit_message(session_id="s", content="Turn three message")
+    await uninstalled_runtime.run(session_id="s")
+
+    projected = uninstalled_provider.conversation_inputs[0]
+    assert "Base instructions" in projected.system_prompt
+    assert "Durable summary without extension" in projected.system_prompt
+    user_texts = [event.content for event in projected.events if isinstance(event, UserInputEvent)]
+    assert "Turn one message" not in user_texts
+    assert user_texts == ["Turn two message", "Turn three message"]

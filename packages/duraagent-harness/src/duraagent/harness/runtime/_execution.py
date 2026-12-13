@@ -14,7 +14,7 @@ from duraagent.harness.domain import (
     CallReportTransformedEvent,
     CallRetryScheduledEvent,
     CallStartedEvent,
-    ContributedEvent,
+    ContextCompactedEvent,
     ExternalInputEvent,
     ModelCall,
     ModelCallRequestEvent,
@@ -60,7 +60,7 @@ from ._contracts import (
     ToolInvocation,
     parse_model_selector,
 )
-from ._model_input import prepare_model_input
+from ._model_context import prepare_model_context
 from ._observation import _bind_observation_context
 from ._ports import RuntimeStore, ToolExecutions
 from ._providers import resolve_provider
@@ -921,16 +921,16 @@ class SessionExecution:
             request = call.request
             if not isinstance(request, ModelCallRequestEvent):
                 raise TypeError("Model execution requires a model request")
-            model_input = prepare_model_input(
+            model_context = prepare_model_context(
                 request,
                 session,
                 tuple(tool.definition for tool in self.composition.tools.values()),
-                projectors=tuple(self.composition.model_input_projectors),
+                projectors=tuple(self.composition.model_context_projectors),
             )
             provider_id = ""
             provider_type = ""
             try:
-                selector_provider, _, _ = parse_model_selector(model_input.model.name)
+                selector_provider, _, _ = parse_model_selector(model_context.model.name)
                 binding = self.composition.providers.get(selector_provider)
                 if binding is not None:
                     provider_id = binding.provider_id
@@ -939,7 +939,7 @@ class SessionExecution:
                 pass
             model_invocation = ModelInvocation(
                 request=request,
-                model_input=model_input,
+                model_context=model_context,
                 provider_id=provider_id,
                 provider_type=provider_type,
             )
@@ -967,9 +967,9 @@ class SessionExecution:
                     boundary_error = error
                     raise
                 invoked = True
-                provider = resolve_provider(self.composition.providers, model_input.model.name)
+                provider = resolve_provider(self.composition.providers, model_context.model.name)
                 response = await provider.complete(
-                    model_input, session_id=session.session_id, call_id=request.call_id
+                    model_context, session_id=session.session_id, call_id=request.call_id
                 )
                 if not isinstance(response, ModelResponse):
                     raise TypeError("The terminal Provider must return a ModelResponse")
@@ -1258,17 +1258,15 @@ class SessionExecution:
         events: list[Event], call: ModelCall | ToolCall, point: ExecutionPoint
     ) -> None:
         for event in events:
-            if type(event) is not ContributedEvent:
-                raise ValueError(
-                    "Interceptor may contribute descriptive Events, not lifecycle commands"
-                )
+            if type(event) is not ContextCompactedEvent:
+                raise ValueError("Interceptor may only contribute core-defined descriptive Events")
             if (
-                event.session_id != call.request.session_id
+                point.hook != "model_call"
+                or point.phase not in {"before", "after"}
+                or event.session_id != call.request.session_id
                 or event.call_id != call.request.call_id
                 or event.origin_id != point.origin_id
                 or event.origin_version != point.origin_version
-                or event.hook != point.hook
-                or event.phase != point.phase
             ):
                 raise ValueError("Interceptor contribution changed its bound origin")
 

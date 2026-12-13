@@ -13,6 +13,7 @@ from duraagent.clients.cli.transport import HttpConnection
 from duraagent.harness.runtime import ModelResponse
 from duraagent.harness.testing import MockModelProvider
 from duraagent.services.protocol import RequestError
+from tests._support.spec import spec
 
 TOKEN = "test-only-service-token-not-a-credential"
 
@@ -44,11 +45,14 @@ async def _run_cli(url: str, *args: str) -> tuple[int, str, str]:
     return process.returncode or 0, out.decode(), err.decode()
 
 
-@pytest.mark.requirement("SVC-001", "SVC-006")
+@spec(
+    given="Service lifecycle endpoints",
+    when="Sessions are renamed, archived, unarchived, and searched across Runtime restarts",
+    then="preserve state and store isolation",
+)
 async def test_service_lifecycle_rename_archive_search_and_restart_persistence(
     make_runtime, make_store, serve
 ):
-    """Rename, archive/unarchive, search, and store isolation survive Runtime restarts."""
     shared_store = make_store("lifecycle")
     other_store = make_store("other-tenant")
     provider = MockModelProvider([ModelResponse(session_id="t", call_id="t", content="ok")])
@@ -115,9 +119,12 @@ async def test_service_lifecycle_rename_archive_search_and_restart_persistence(
     assert [item["session_id"] for item in await restarted_conn.sessions()] == ["s-alpha", "s-beta"]
 
 
-@pytest.mark.requirement("SVC-001", "EXT-006")
+@spec(
+    given="builtin.session enabled on the Service",
+    when="a turn runs",
+    then="expose session state to the model and persist model-initiated title updates",
+)
 async def test_service_session_extension_lets_model_update_session_title(make_runtime, serve):
-    """When builtin.session is enabled, the model sees session state and can set the title."""
     from duraagent.harness.domain import ModelToolCall
     from duraagent.harness.extensions.api import ExtensionRegistry, ExtensionSpec
     from duraagent.harness.extensions.builtin import register as register_builtin
@@ -159,9 +166,15 @@ async def test_service_session_extension_lets_model_update_session_title(make_ru
     assert "'Memory Leak Investigation'" in provider.requests[1].system_prompt
 
 
-@pytest.mark.requirement("SVC-006")
+@spec(
+    given="Service Sessions",
+    when=(
+        "CLI rename, archive, unarchive, and list --include-archived --query run in plain text and "
+        "JSON modes"
+    ),
+    then="reflect lifecycle state cleanly",
+)
 async def test_cli_lifecycle_subcommands_plain_text_and_json(make_runtime, serve):
-    """CLI session rename, archive, unarchive, and list --include-archived --query work cleanly."""
     runtime, _ = await make_runtime(MockModelProvider([]))
     await runtime.create_session(session_id="s1")
     await runtime.create_session(session_id="s2", metadata={"title": "Keep Active"})

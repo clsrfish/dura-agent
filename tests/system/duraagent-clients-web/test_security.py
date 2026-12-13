@@ -20,6 +20,7 @@ from tests._support.browser import (
     select_session,
 )
 from tests._support.browser import browser_page as browser_page
+from tests._support.spec import spec
 
 pytestmark = pytest.mark.contract
 
@@ -53,11 +54,14 @@ async def _assert_no_persisted_secrets(page) -> None:
     assert await page.context.cookies() == []
 
 
-@pytest.mark.requirement("WEB-001", "WEB-002", "WEB-007")
+@spec(
+    given="XSS payloads embedded in Markdown, tool arguments/results, and session titles",
+    when="rendering Conversation View and Agent View",
+    then="all payloads are neutralized and no injected script executes",
+)
 async def test_xss_payloads_in_markdown_tool_calls_and_agent_view_never_execute(
     make_runtime, serve, browser_page
 ):
-    """Given XSS payloads in Markdown, tool args/results, and session titles, no script executes."""
 
     async def untrusted_tool(args: UntrustedArgs, _context):
         return {"echo": args.payload, "raw_html": XSS_TOOL_RESULT}
@@ -159,11 +163,14 @@ async def test_xss_payloads_in_markdown_tool_calls_and_agent_view_never_execute(
         assert await page.locator("[style]").count() == 0
 
 
-@pytest.mark.requirement("WEB-002", "WEB-006")
+@spec(
+    given="an authenticated Web UI session using HTTP writes, Session WS, and Runtime WS",
+    when="inspecting browser storage and reloading the page",
+    then="the Bearer token is never written to localStorage, sessionStorage, cookies, or URLs",
+)
 async def test_bearer_token_stays_in_memory_only_across_http_websockets_and_reload(
     make_runtime, serve, browser_page
 ):
-    """Given HTTP writes, Session WS, Runtime WS, and reload, Bearer token is never persisted."""
     provider = MockModelProvider(
         [ModelResponse(session_id="template", call_id="template", content="Ack")]
     )
@@ -208,11 +215,14 @@ async def test_bearer_token_stays_in_memory_only_across_http_websockets_and_relo
         await _assert_no_persisted_secrets(page)
 
 
-@pytest.mark.requirement("WEB-002", "WEB-005")
+@spec(
+    given="an uncertain write and active Bearer token on one Service URL",
+    when="switching the connection to a different Service URL",
+    then="drafts, pending retries, and Bearer tokens are isolated from the new Service",
+)
 async def test_switching_service_url_isolates_drafts_retries_and_bearer_tokens(
     make_runtime, make_store, browser_page
 ):
-    """Switching Service URL after an uncertain write must isolate drafts, retries, and tokens."""
     token_a = "service-a-bearer-token-value-32chars-minimum"
     token_b = "service-b-bearer-token-value-32chars-minimum"
     runtime_a, _ = await make_runtime(

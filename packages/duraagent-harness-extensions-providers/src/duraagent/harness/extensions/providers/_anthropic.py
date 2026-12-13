@@ -21,8 +21,8 @@ from duraagent.harness.domain import (
 from duraagent.harness.domain._validation import Json, finite_json, matches_schema, nonblank
 from duraagent.harness.runtime import (
     EphemeralUpdate,
+    ModelContext,
     ModelDescriptor,
-    ModelInput,
     ModelResponse,
     emit_ephemeral,
     has_ephemeral_subscribers,
@@ -36,7 +36,7 @@ from ._common import (
     send_json_request,
     send_sse_or_json_request,
     strict_json_object,
-    validate_model_input,
+    validate_model_context,
     validate_provider_config,
     validate_tool_name,
     wire_id,
@@ -117,7 +117,7 @@ def _append_assistant_blocks(messages: list[dict[str, Json]], blocks: list[Json]
     messages.append({"role": "assistant", "content": blocks})
 
 
-def _build_messages(value: ModelInput) -> list[Json]:
+def _build_messages(value: ModelContext) -> list[Json]:
     messages: list[dict[str, Json]] = []
     origins = {
         event.call_id: event.origin
@@ -282,7 +282,7 @@ def _parse_response(
     *,
     session_id: str,
     call_id: str,
-    value: ModelInput,
+    value: ModelContext,
     raw: dict[str, Json],
 ) -> ModelResponse:
     if raw.get("role") != "assistant":
@@ -444,10 +444,10 @@ class AnthropicProvider:
         return tuple(descriptors)
 
     async def complete(
-        self, model_input: ModelInput, *, session_id: str, call_id: str
+        self, model_context: ModelContext, *, session_id: str, call_id: str
     ) -> ModelResponse:
-        value, model_id = validate_model_input(
-            model_input,
+        value, model_id = validate_model_context(
+            model_context,
             session_id=session_id,
             call_id=call_id,
             provider_id=self.provider_id,

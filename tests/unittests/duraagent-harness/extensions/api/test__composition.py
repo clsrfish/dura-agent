@@ -1,3 +1,5 @@
+"""Extension composition ordering, tool resolution, and canonical SessionBinding."""
+
 from dataclasses import replace
 
 import pytest
@@ -7,17 +9,16 @@ from duraagent.harness.domain import Session, SessionCreatedEvent
 from duraagent.harness.extensions.api import Extension, ProviderBinding
 from duraagent.harness.runtime import SessionConfigurationError
 from tests._support.model_catalog import contribution, runtime
+from tests._support.spec import spec
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("MOD-003", "EXT-002", "EXT-003")
-@pytest.mark.mechanism("BoundProvider", "ProviderBinding", "Composition")
-@pytest.mark.diagram(
-    "harness/extensions/contracts.class:contributions",
-    "harness/extensions/contracts.class:binding",
+@spec(
+    given="declared providers",
+    when="persisted",
+    then="retain their identities, types and owners",
 )
+@pytest.mark.contract
 def test_provider_contributions_are_required_and_round_trip_as_detached_session_bindings():
-    """Given declared providers, when persisted, then retain their identities, types and owners."""
     extension = Extension(
         id="models", version="2", config={"limit": 4}, providers=(contribution(),)
     )
@@ -38,11 +39,14 @@ def test_provider_contributions_are_required_and_round_trip_as_detached_session_
     )
 
 
+@spec(
+    given="colliding instance names",
+    when="composed",
+    then="no adapter is silently preferred",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("MOD-003", "EXT-002")
 @pytest.mark.parametrize("within_bundle", [False, True])
 def test_duplicate_provider_ids_are_rejected_even_across_adapter_types(within_bundle):
-    """Given colliding instance names, when composed, then no adapter is silently preferred."""
     first = contribution()
     second = contribution(provider_type="different")
     extensions = (
@@ -57,22 +61,22 @@ def test_duplicate_provider_ids_are_rejected_even_across_adapter_types(within_bu
         runtime(*extensions)
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("EXT-002", "EXT-003", "MOD-001")
-@pytest.mark.mechanism("ModelInputProjector", "Composition")
-@pytest.mark.diagram(
-    "harness/extensions/contracts.class:projection",
-    "harness/extensions/contracts.class:binding",
+@spec(
+    given="model-input projector extensions",
+    when="composed",
+    then="preserve order in binding",
 )
-def test_model_input_projectors_bind_in_declaration_order():
-    """Given model-input projector extensions, when composed, then preserve order in binding."""
-    first = Extension(id="first", version="1", model_input=(lambda s, r, m: m,))
-    second = Extension(id="second", version="1", model_input=(lambda s, r, m: m, lambda s, r, m: m))
+@pytest.mark.contract
+def test_model_context_projectors_bind_in_declaration_order():
+    first = Extension(id="first", version="1", model_context=(lambda s, r, m: m,))
+    second = Extension(
+        id="second", version="1", model_context=(lambda s, r, m: m, lambda s, r, m: m)
+    )
     composed = runtime(first, second).composition
-    assert len(composed.model_input_projectors) == 3
+    assert len(composed.model_context_projectors) == 3
     assert [item.points for item in composed.binding.extensions] == [
-        ("model_input:0",),
-        ("model_input:0", "model_input:1"),
+        ("model_context:0",),
+        ("model_context:0", "model_context:1"),
     ]
     assert all(item.required for item in composed.binding.extensions)
     reordered = runtime(second, first).composition
@@ -80,15 +84,13 @@ def test_model_input_projectors_bind_in_declaration_order():
     assert composed.binding.matches(reordered.binding)
 
 
-@pytest.mark.contract
-@pytest.mark.requirement("EXT-002", "EXT-003", "RUN-013")
-@pytest.mark.mechanism("Interceptor", "Composition")
-@pytest.mark.diagram(
-    "harness/extensions/contracts.class:retry",
-    "harness/extensions/contracts.class:binding",
+@spec(
+    given="on_error interceptor contributions",
+    when="Composition builds",
+    then="compose and bind them in canonical order",
 )
+@pytest.mark.contract
 def test_on_error_interceptors_compose_in_canonical_order():
-    """Given on_error interceptor contributions, compose them in canonical order and bind them."""
     from duraagent.harness.runtime import Continue
 
     class _OnError:
@@ -119,10 +121,13 @@ def test_on_error_interceptors_compose_in_canonical_order():
     assert composed.binding.extensions[1].points == ("model_call:intercept", "tool_call:intercept")
 
 
+@spec(
+    given="callable dynamic tool providers",
+    when="Composition resolves tools",
+    then="bind resolved tools and reject duplicate names",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EXT-002", "EXT-003")
 def test_dynamic_tools_provider_composes_tools_and_rejects_conflicts():
-    """Given callable tools, Composition resolves tools, binds them, and rejects duplicates."""
     from tests._support.extension_contracts import tool
 
     catalog = []
@@ -147,10 +152,13 @@ def test_dynamic_tools_provider_composes_tools_and_rejects_conflicts():
         runtime(invalid)
 
 
+@spec(
+    given="the same extensions supplied in different orders",
+    when="Composition builds",
+    then="produce an identical canonical SessionBinding",
+)
 @pytest.mark.contract
-@pytest.mark.requirement("EXT-002", "EXT-003")
 def test_composition_canonicalizes_extension_order_for_deterministic_binding():
-    """Given extensions in any order, Composition yields identical canonical SessionBinding."""
     from dataclasses import dataclass
 
     from duraagent.harness.extensions.api import BoundTool, ToolDefinition

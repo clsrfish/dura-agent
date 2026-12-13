@@ -11,7 +11,7 @@ import httpx
 
 from duraagent.harness.domain import ModelToolCall, ToolResultEvent
 from duraagent.harness.extensions.builtin import register
-from duraagent.harness.extensions.github_copilot._provider import GitHubCopilotProvider
+from duraagent.harness.extensions.github_copilot import GitHubCopilotProvider
 from duraagent.harness.runtime import ModelResponse
 from tests._support import local_tools
 from tests._support.service_harness import main
@@ -28,9 +28,9 @@ def run() -> int:
         with journal.open("a") as output:
             output.write(json.dumps({"kind": kind, "pid": os.getpid(), **values}) + "\n")
 
-    async def complete(self, model_input, *, session_id, call_id):
+    async def complete(self, model_context, *, session_id, call_id):
         record("model", call_id=call_id)
-        last = model_input.events[-1]
+        last = model_context.events[-1]
         if isinstance(last, ToolResultEvent):
             return ModelResponse(
                 session_id=session_id,

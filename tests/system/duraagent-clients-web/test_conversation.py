@@ -21,6 +21,7 @@ from tests._support.browser import (
     select_session,
     wait_for_event,
 )
+from tests._support.spec import spec
 
 pytestmark = pytest.mark.contract
 
@@ -41,11 +42,14 @@ async def _select(page, address, service_url, identity="saved", runtime="main"):
     await expect(page.locator("#selected")).to_have_text(identity)
 
 
-@pytest.mark.requirement("WEB-001", "WEB-002")
+@spec(
+    given="assistant Markdown containing code blocks, tables, links, and XSS payloads",
+    when="rendering the conversation view in a real browser",
+    then="Markdown renders with syntax highlighting and copy controls while blocking XSS",
+)
 async def test_markdown_rendering_syntax_highlight_copy_and_xss_safety(
     make_runtime, serve, browser_page
 ):
-    """Given Markdown with code, tables, links, and XSS payloads, render safely."""
     md = "\n".join(
         [
             "# Deployment Summary",
@@ -104,11 +108,17 @@ async def test_markdown_rendering_syntax_highlight_copy_and_xss_safety(
         await screenshot(page, "web-conversation-markdown.png")
 
 
-@pytest.mark.requirement("WEB-004", "WEB-005")
+@spec(
+    given="the docked conversation composer",
+    when="pressing Shift+Enter, pressing Enter during IME composition, and pressing Enter normally",
+    then=(
+        "Shift+Enter inserts a newline, IME Enter does not submit, and plain Enter sends the "
+        "message"
+    ),
+)
 async def test_composer_enter_shift_enter_and_ime_composition_safety(
     make_runtime, serve, browser_page
 ):
-    """Given the docked composer, Shift+Enter adds newline, IME Enter does not send, Enter sends."""
     provider = MockModelProvider(
         [ModelResponse(session_id="template", call_id="template", content="Got multiline!")]
     )
@@ -149,9 +159,12 @@ async def test_composer_enter_shift_enter_and_ime_composition_safety(
         assert len(provider.requests) == 1
 
 
-@pytest.mark.requirement("WEB-004")
+@spec(
+    given="the Web UI with an active runtime connection",
+    when="clicking New Session, configuring options, and submitting the first prompt",
+    then="the centered composer creates the session and docks to the bottom",
+)
 async def test_one_click_new_session_and_custom_title_options(make_runtime, serve, browser_page):
-    """New Session centers composer with config and slides to bottom on Enter."""
     reasoning_model = ModelDescriptor(
         provider_id=MODEL.provider_id,
         provider_type=MODEL.provider_type,
@@ -258,11 +271,14 @@ async def test_one_click_new_session_and_custom_title_options(make_runtime, serv
         await expect(inspector).to_be_hidden()
 
 
-@pytest.mark.requirement("WEB-007", "WEB-008")
+@spec(
+    given="a session invoking a tool that requires user approval",
+    when="viewing the conversation timeline and clicking Approve inline",
+    then="the tool row is collapsible and inline approval resumes execution",
+)
 async def test_collapsible_tool_timeline_and_inline_approval_card(
     make_runtime, serve, browser_page
 ):
-    """Given a tool requiring approval, show collapsible tool row and inline Approve button."""
     executed = []
 
     async def echo_handler(args: EchoArgs, _context):
@@ -344,11 +360,17 @@ async def test_collapsible_tool_timeline_and_inline_approval_card(
         await screenshot(page, "web-conversation-tools-approval.png")
 
 
-@pytest.mark.requirement("WEB-004")
+@spec(
+    given="an active session with a turn currently running",
+    when="clicking the Stop button and then sending a follow-up message",
+    then=(
+        "the running turn cancels, renders TurnCancelledEvent under strict CSP, and accepts "
+        "follow-ups"
+    ),
+)
 async def test_stop_button_cancels_running_turn_renders_interrupt_and_allows_followup(
     make_runtime, serve, browser_page
 ):
-    """Stop button cancels a running turn, renders TurnCancelledEvent, and stays CSP-clean."""
 
     class GatedWebProvider(MockModelProvider):
         def __init__(self) -> None:
@@ -356,7 +378,7 @@ async def test_stop_button_cancels_running_turn_renders_interrupt_and_allows_fol
             self.started = asyncio.Event()
             self.calls = 0
 
-        async def complete(self, model_input, *, session_id: str, call_id: str) -> ModelResponse:
+        async def complete(self, model_context, *, session_id: str, call_id: str) -> ModelResponse:
             self.calls += 1
             if self.calls == 1:
                 self.started.set()
@@ -408,10 +430,15 @@ async def test_stop_button_cancels_running_turn_renders_interrupt_and_allows_fol
         )
 
 
-@pytest.mark.requirement("WEB-001", "WEB-003")
+@spec(
+    given="a session with a turn currently running",
+    when="sending a follow-up steering message mid- run on desktop and mobile",
+    then=(
+        "a live queued indicator appears, clears when consumed, and keeps strict CSP with zero "
+        "overflow"
+    ),
+)
 async def test_web_mid_run_steering_queues_and_clears_live(make_runtime, serve, browser_page):
-    """Sending a follow-up while a turn is running shows a live queued indicator that clears
-    when consumed, preserves strict CSP, and keeps zero overflow on desktop and mobile."""
 
     class GatedSteeringWebProvider(MockModelProvider):
         def __init__(self) -> None:
@@ -420,7 +447,7 @@ async def test_web_mid_run_steering_queues_and_clears_live(make_runtime, serve, 
             self.release_first = asyncio.Event()
             self.calls = 0
 
-        async def complete(self, model_input, *, session_id: str, call_id: str) -> ModelResponse:
+        async def complete(self, model_context, *, session_id: str, call_id: str) -> ModelResponse:
             self.calls += 1
             if self.calls == 1:
                 self.first_started.set()

@@ -6,10 +6,16 @@ from unittest.mock import Mock
 import pytest
 
 from duraagent.services import bootstrap
+from tests._support.spec import spec
 
 TOKEN = "test-only-service-token-not-a-credential"
 
 
+@spec(
+    given="a valid TOML file and missing path",
+    when="loaded",
+    then="settings apply or raise error",
+)
 def test_explicit_toml_and_allowlisted_registration(tmp_path):
     path = tmp_path / "duraagent.toml"
     path.write_text(
@@ -47,6 +53,11 @@ require_approval = ["add"]
         bootstrap.load_toml_config(tmp_path / "missing.toml")
 
 
+@spec(
+    given="an invalid TOML file",
+    when="serve runs",
+    then="it exits 1 before starting or storage",
+)
 @pytest.mark.parametrize(
     "raw",
     [
@@ -91,6 +102,11 @@ def test_invalid_file_fails_before_server_or_storage(tmp_path, monkeypatch, caps
     assert capsys.readouterr() == ("", "")
 
 
+@spec(
+    given="a short service token",
+    when="serve runs",
+    then="it logs an error and skips startup",
+)
 def test_short_service_token_is_logged_before_starting_server(monkeypatch, capsys, caplog):
     monkeypatch.setenv("DURA_AGENT_TOKEN", "too-short")
     run_app = Mock()
@@ -107,6 +123,11 @@ def test_short_service_token_is_logged_before_starting_server(monkeypatch, capsy
     run_app.assert_not_called()
 
 
+@spec(
+    given="no DURA_AGENT_TOKEN",
+    when="serve runs locally",
+    then="it binds to 127.0.0.1",
+)
 def test_missing_service_token_starts_local_unauthenticated_server(monkeypatch, tmp_path):
     monkeypatch.delenv("DURA_AGENT_TOKEN", raising=False)
     captured = {}
@@ -120,6 +141,11 @@ def test_missing_service_token_starts_local_unauthenticated_server(monkeypatch, 
     assert captured["kwargs"]["host"] == "127.0.0.1"
 
 
+@spec(
+    given="a web app runtime",
+    when="startup and cleanup run",
+    then="it starts and closes",
+)
 async def test_runtime_lifetime_starts_and_closes_runtime():
     events: list[str] = []
 
@@ -148,6 +174,11 @@ async def test_runtime_lifetime_starts_and_closes_runtime():
     assert events == ["start", "close"]
 
 
+@spec(
+    given="a valid allowed origin",
+    when="create_app is called",
+    then="the application is created",
+)
 @pytest.mark.parametrize(
     "origin",
     [
@@ -169,6 +200,11 @@ def test_create_app_accepts_valid_allowed_origins(origin):
     assert app is not None
 
 
+@spec(
+    given="an invalid allowed origin",
+    when="create_app is called",
+    then="ValueError is raised",
+)
 @pytest.mark.parametrize(
     "origin",
     [
@@ -205,6 +241,11 @@ def test_create_app_rejects_invalid_allowed_origins(origin):
         )
 
 
+@spec(
+    given="a bare string allowed_origins",
+    when="create_app is called",
+    then="ValueError is raised",
+)
 def test_create_app_rejects_bare_string_allowed_origins():
     with pytest.raises(ValueError):
         bootstrap.create_app(
@@ -214,6 +255,11 @@ def test_create_app_rejects_bare_string_allowed_origins():
         )
 
 
+@spec(
+    given="repeatable --allow-origin flags",
+    when="serve runs",
+    then="origins are normalized",
+)
 async def test_cli_parses_repeatable_allow_origin(tmp_path, monkeypatch):
     monkeypatch.setenv("DURA_AGENT_TOKEN", TOKEN)
     captured: dict[str, object] = {}
@@ -257,6 +303,11 @@ async def test_cli_parses_repeatable_allow_origin(tmp_path, monkeypatch):
     assert captured["allowed_origins"] == ("http://127.0.0.1:5173", "https://app.example.com")
 
 
+@spec(
+    given="an invalid --allow-origin flag",
+    when="serve runs",
+    then="it exits 1 before startup",
+)
 def test_cli_rejects_invalid_allow_origin_before_starting_server(
     tmp_path, monkeypatch, capsys, caplog
 ):
@@ -284,6 +335,11 @@ def test_cli_rejects_invalid_allow_origin_before_starting_server(
     assert capsys.readouterr() == ("", "")
 
 
+@spec(
+    given="extension overrides",
+    when="reconciled",
+    then="bundles load and disabled stay off",
+)
 def test_reconcile_service_extensions_auto_discovers_installed_bundles_and_respects_disable(
     tmp_path,
 ):

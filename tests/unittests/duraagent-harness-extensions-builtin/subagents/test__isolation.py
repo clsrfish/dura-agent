@@ -11,6 +11,7 @@ from duraagent.harness.extensions.builtin.subagents import (
     cleanup_isolated_workspace,
     prepare_isolated_workspace,
 )
+from tests._support.spec import spec
 
 
 def _init_git_repo(repo_dir: Path) -> None:
@@ -38,6 +39,11 @@ def _init_git_repo(repo_dir: Path) -> None:
     )
 
 
+@spec(
+    given="a git repo",
+    when="preparing and cleaning a worktree",
+    then="isolate and remove branch",
+)
 async def test_worktree_isolation_creates_isolated_branch_and_cleans_up(tmp_path: Path):
     repo = tmp_path / "repo"
     _init_git_repo(repo)
@@ -83,6 +89,11 @@ async def test_worktree_isolation_creates_isolated_branch_and_cleans_up(tmp_path
     assert branches == ""
 
 
+@spec(
+    given="a scratch dir",
+    when="preparing and cleaning a tempdir",
+    then="create and remove it",
+)
 async def test_tempdir_isolation_creates_and_cleans_up_directory(tmp_path: Path):
     base_dir = tmp_path / "scratch"
     isolation = await prepare_isolated_workspace(
@@ -101,6 +112,11 @@ async def test_tempdir_isolation_creates_and_cleans_up_directory(tmp_path: Path)
     assert not target.exists()
 
 
+@spec(
+    given="a non-git directory",
+    when="preparing a worktree workspace",
+    then="ValueError is raised",
+)
 async def test_worktree_isolation_rejects_non_git_directory(tmp_path: Path):
     plain_dir = tmp_path / "not-a-repo"
     plain_dir.mkdir()

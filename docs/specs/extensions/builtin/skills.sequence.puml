@@ -17,17 +17,17 @@ Skills --> Harness : absolute effective roots; ordinary BoundTools\noptional Ski
 note over Skills, Files
   No implicit HOME/repository scan, symlinks or nonregular files.
   No duplicate canonical names, malformed YAML repair or silent skips.
-  Selected bodies/resources stay out of model input.
+  Selected bodies/resources stay out of model context.
 end note
 ' @contract-end
 ' @contract disclosure SKL-002 SKL-003
 Harness -> Skills : reconstruct saved config; check execution binding compatibility
-Harness -> Harness : prepare model input through projection pipeline\nselected tools; skills projector injects names/descriptions into system_prompt
+Harness -> Harness : prepare model context through projection pipeline\nselected tools; skills projector injects names/descriptions into system_prompt
 Harness -> Skills : real load_skill(name), after normal approval if required
 Skills -> Files : anchored read (and bound fingerprint check when pin_snapshot=true)
 Files --> Skills : complete SKILL.md and relative resource metadata
 Skills --> Harness : instructions and metadata via durable ToolResult
-Harness -> Harness : next model input includes accepted instructions
+Harness -> Harness : next model context includes accepted instructions
 Harness -> Skills : real read_skill_resource(name, relative_path)
 Skills -> Files : anchored bounded UTF-8 read (and fingerprint check when pinned)
 Files --> Skills : requested text, or explicit unsupported/missing/changed error

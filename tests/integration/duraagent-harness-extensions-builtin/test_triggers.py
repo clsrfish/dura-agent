@@ -1,5 +1,7 @@
-"""Integration tests for durable Trigger extension: SQLite persistence, restart recovery,
-idempotent deduplication, webhook verification, and end-to-end Session wake-up."""
+"""Durable Trigger extension persistence, deduplication, and Session wake-up.
+
+Covers SQLite restart recovery, webhook verification, and idempotent scheduling.
+"""
 
 from __future__ import annotations
 
@@ -19,6 +21,7 @@ from duraagent.harness.extensions.builtin.triggers import (
 from duraagent.harness.runtime import ModelResponse, create_runtime
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.infrastructure.storage.sqlite import SqliteStore
+from tests._support.spec import spec
 
 
 def _reply(text: str) -> ModelResponse:
@@ -37,9 +40,12 @@ class _MutableClock:
         return self.current
 
 
+@spec(
+    given="persisted cron and interval triggers",
+    when="the process and Runtime restart",
+    then="reload triggers and wake target Sessions with ExternalInputEvent(source='scheduler')",
+)
 async def test_cron_and_interval_triggers_survive_restart_and_wake_session(tmp_path):
-    """Persisted triggers survive process/Runtime restart and wake target Sessions with
-    structured ExternalInputEvent(source='scheduler')."""
     clock = _MutableClock(datetime(2026, 6, 1, 9, 0, tzinfo=UTC))
     triggers_db = tmp_path / "triggers.db"
 
@@ -128,9 +134,12 @@ async def test_cron_and_interval_triggers_survive_restart_and_wake_session(tmp_p
         assert any(isinstance(e, ModelResultEvent) for e in session.history)
 
 
+@spec(
+    given="duplicate scheduled or webhook trigger deliveries sharing an idempotency key",
+    when="delivered",
+    then="deduplicate them without double-waking the target Session",
+)
 async def test_duplicate_trigger_deliveries_are_deduplicated_without_double_waking(tmp_path):
-    """Duplicate scheduled or webhook deliveries with the same idempotency key never
-    double-wake the target Session."""
     clock = _MutableClock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC))
     store = SqliteStore(location=tmp_path / "runtime", now=clock)
     await store.initialize()

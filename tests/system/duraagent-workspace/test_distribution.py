@@ -16,6 +16,7 @@ from packaging.utils import canonicalize_name
 from tests._support.distribution import inspect, install, run
 from tests._support.distribution import wheels as wheels
 from tests._support.paths import HARNESS_SUPPORT, ROOT, TESTS
+from tests._support.spec import spec
 
 HARNESS_PROJECT = TESTS / "unittests" / "duraagent-harness"
 MEMBERS = {
@@ -59,11 +60,12 @@ def environment(tmp_path):
     return directory / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
-@pytest.mark.requirement("ARC-001", "ARC-002", "ARC-003", "ARC-004")
-@pytest.mark.architecture("Harness", "Service", "Service protocol", "Client")
-@pytest.mark.diagram("architecture/packages.component:dependencies")
+@spec(
+    given="wheels",
+    when="inspecting payloads",
+    then="files and dependencies have distinct owners",
+)
 def test_wheels_own_disjoint_files_and_declare_independent_dependencies(wheels):
-    """Given wheels, when inspecting payloads, then files and dependencies have distinct owners."""
     assert set(wheels) == set(MEMBERS)
     owners = {}
     shared = {
@@ -104,13 +106,14 @@ def test_wheels_own_disjoint_files_and_declare_independent_dependencies(wheels):
     assert not any(name.startswith("duraagent/services/infrastructure/llm/") for name in owners)
 
 
-@pytest.mark.requirement("ARC-001", "ARC-004")
-@pytest.mark.architecture("Harness")
-@pytest.mark.diagram("architecture/packages.component:dependencies")
+@spec(
+    given="only the Harness wheel",
+    when="used outside the repo",
+    then="all Harness criteria pass",
+)
 def test_harness_wheel_meets_acceptance_criteria_without_service_or_clients(
     wheels, environment, tmp_path
 ):
-    """Given only the Harness wheel, when used outside the repo, then all Harness criteria pass."""
     install(environment, wheels, "duraagent-harness", "pytest")
     import_evidence = inspect(
         environment,
@@ -164,7 +167,7 @@ print(json.dumps({
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(TESTS / name, destination)
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    pytest_options = pyproject["tool"]["pytest"]["ini_options"]
+    pytest_options = pyproject["tool"]["pytest"]
     markers = "\n".join(pytest_options["markers"])
 
     def write_isolated_ini(destination, *, pythonpath):
@@ -172,7 +175,9 @@ print(json.dumps({
         configuration["pytest"] = {
             "testpaths": ".",
             "pythonpath": str(pythonpath),
-            "addopts": " ".join(pytest_options["addopts"]),
+            "strict": "true",
+            "collect_imported_tests": "false",
+            "addopts": "--import-mode=importlib",
             "consider_namespace_packages": "true",
             "markers": "\n" + markers,
         }
@@ -231,11 +236,12 @@ print(json.dumps({
     (cases / "execution.log").write_text(result)
 
 
-@pytest.mark.requirement("ARC-002", "ARC-003", "ARC-004")
-@pytest.mark.architecture("Service", "Service protocol", "Client")
-@pytest.mark.diagram("architecture/packages.component:dependencies")
+@spec(
+    given="protocol and CLI wheels",
+    when="installing them",
+    then="no Harness or host is needed",
+)
 def test_protocol_and_cli_install_without_harness_or_server(wheels, environment):
-    """Given protocol and CLI wheels, when installing them, then no Harness or host is needed."""
     install(environment, wheels, "duraagent-services-protocol")
     inspect(
         environment,
@@ -294,13 +300,14 @@ assert find_spec("opentelemetry") is None
     run(str(environment), "-I", "-m", "duraagent.services", "--help", cwd=environment.parent)
 
 
-@pytest.mark.requirement("ARC-001", "ARC-004", "EXT-001", "EXT-002", "MOD-003")
-@pytest.mark.architecture("Concrete extension", "Harness")
-@pytest.mark.diagram("architecture/packages.component:dependencies")
+@spec(
+    given="an isolated provider wheel",
+    when="registered and removed",
+    then="preserve Harness",
+)
 def test_provider_wheel_constructs_offline_without_service_clients_or_eager_sdk_loading(
     wheels, environment
 ):
-    """Given an isolated provider wheel, when registered and removed, then preserve Harness."""
     install(environment, wheels, "duraagent-harness-extensions-github-copilot")
     inspect(
         environment,
@@ -364,11 +371,12 @@ assert find_spec("duraagent.harness.extensions.github_copilot") is None
     )
 
 
-@pytest.mark.requirement("ARC-001", "ARC-004", "ARC-005", "TEL-001", "SKL-001", "SKL-002")
-@pytest.mark.architecture("Harness", "Concrete extension", "Builtin extension")
-@pytest.mark.diagram("architecture/packages.component:dependencies")
+@spec(
+    given="the builtin wheel",
+    when="installed and removed",
+    then="Harness stays independent",
+)
 def test_builtin_installs_without_service_and_can_be_removed_independently(wheels, environment):
-    """Given the builtin wheel, when installed and removed, then Harness stays independent."""
     install(environment, wheels, "duraagent-harness-extensions-builtin")
     inspect(
         environment,
@@ -473,13 +481,14 @@ assert find_spec("duraagent.harness.extensions.builtin") is None
     )
 
 
-@pytest.mark.requirement("ARC-001", "ARC-004", "EXT-001", "EXT-002")
-@pytest.mark.architecture("Harness", "Concrete extension")
-@pytest.mark.diagram("architecture/packages.component:dependencies")
+@spec(
+    given="the workspace tools wheel",
+    when="installed and removed",
+    then="Harness stays intact",
+)
 def test_workspace_extension_wheel_installs_with_harness_only_and_can_be_removed(
     wheels, environment
 ):
-    """Given the workspace tools wheel, when installed and removed, then Harness stays intact."""
     install(environment, wheels, "duraagent-harness-extensions-workspace")
     inspect(
         environment,

@@ -1,3 +1,5 @@
+"""Parallel sibling tool execution, deterministic joins, partial failure, and recovery."""
+
 import asyncio
 from dataclasses import dataclass
 
@@ -17,6 +19,7 @@ from duraagent.harness.domain import (
 from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
 from duraagent.harness.runtime import Await, Continue, ModelResponse
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
+from tests._support.spec import spec
 
 pytestmark = pytest.mark.contract
 
@@ -86,17 +89,14 @@ class _ApprovalGate:
         return Await(calls=(inquiry,))
 
 
-@pytest.mark.requirement("RUN-014", "MOD-002", "RUN-006")
-@pytest.mark.mechanism("TurnState", "ModelInput")
-@pytest.mark.diagram(
-    "harness/execution/session-execution.activity:selection",
-    "harness/execution/session-execution.activity:progress",
-    "harness/execution/contracts.class:turn",
+@spec(
+    given="sibling tool calls from one model result",
+    when="the batch executes",
+    then="overlap execution concurrently and join results in proposal order",
 )
 async def test_sibling_tool_calls_execute_concurrently_and_join_in_deterministic_order(
     make_runtime,
 ):
-    """Given sibling tools from one model result, then overlap them and join in proposal order."""
     both_entered = asyncio.Event()
     entered = 0
     release_first = asyncio.Event()
@@ -162,14 +162,12 @@ async def test_sibling_tool_calls_execute_concurrently_and_join_in_deterministic
     assert len(model_requests) == 2
 
 
-@pytest.mark.requirement("RUN-014", "RUN-004", "RUN-006")
-@pytest.mark.mechanism("TurnState")
-@pytest.mark.diagram(
-    "harness/execution/session-execution.activity:selection",
-    "harness/execution/session-execution.activity:progress",
+@spec(
+    given="one sibling tool failing retryably in a parallel batch",
+    when="the turn resumes",
+    then="settle the healthy sibling and retry only the failed sibling",
 )
 async def test_parallel_tool_partial_failure_and_retry_settles_siblings_cleanly(make_runtime):
-    """Given one sibling failing retryably, then the other settles and resume retries only it."""
     both_entered = asyncio.Event()
     entered = 0
     invocations: dict[str, int] = {"flaky": 0, "stable": 0}
@@ -230,13 +228,12 @@ async def test_parallel_tool_partial_failure_and_retry_settles_siblings_cleanly(
     ]
 
 
-@pytest.mark.requirement("RUN-014", "DEP-002", "RUN-006")
-@pytest.mark.diagram(
-    "harness/execution/session-execution.activity:suspend",
-    "harness/execution/session-execution.activity:selection",
+@spec(
+    given="one sibling tool awaiting external approval",
+    when="the batch executes",
+    then="allow its sibling tool to complete independently",
 )
 async def test_parallel_tool_await_on_one_sibling_allows_other_sibling_to_complete(make_runtime):
-    """Given one sibling awaiting external approval, then its sibling still completes."""
     invocations: list[str] = []
 
     async def write_tool(arguments: KeyArguments, context) -> str:
@@ -302,14 +299,12 @@ async def test_parallel_tool_await_on_one_sibling_allows_other_sibling_to_comple
     ]
 
 
-@pytest.mark.requirement("RUN-014", "RUN-006", "SES-005")
-@pytest.mark.mechanism("TurnState")
-@pytest.mark.diagram(
-    "harness/execution/session-execution.activity:selection",
-    "harness/execution/contracts.class:turn",
+@spec(
+    given="more sibling tool calls than remaining turn budget",
+    when="the turn runs",
+    then="cap execution at the budget, emit TurnLimitReachedEvent, and resume cleanly",
 )
 async def test_parallel_tool_turn_limit_accounting_caps_batch_and_resumes_cleanly(make_runtime):
-    """Given more sibling tools than remaining turn budget, then cap and emit turn limit."""
     executed: list[str] = []
 
     async def work(arguments: KeyArguments, context) -> str:
@@ -360,14 +355,12 @@ async def test_parallel_tool_turn_limit_accounting_caps_batch_and_resumes_cleanl
     ]
 
 
-@pytest.mark.requirement("RUN-014", "RUN-004", "EXT-012")
-@pytest.mark.mechanism("TurnState")
-@pytest.mark.diagram(
-    "harness/execution/execution-recovery.activity:completed",
-    "harness/execution/session-execution.activity:progress",
+@spec(
+    given="a crash mid-batch after one sibling commits",
+    when="recovery runs",
+    then="re-execute only the unfinished sibling tool",
 )
 async def test_parallel_tool_crash_recovery_reexecutes_only_unfinished_sibling(make_runtime):
-    """Given crash mid-batch after one sibling commits, then recovery runs only the other."""
     both_started = asyncio.Event()
     started = 0
     fast_committed = asyncio.Event()
@@ -458,11 +451,12 @@ async def test_parallel_tool_crash_recovery_reexecutes_only_unfinished_sibling(m
     ]
 
 
-@pytest.mark.requirement("RUN-014", "RUN-004")
-@pytest.mark.mechanism("TurnState")
-@pytest.mark.diagram("harness/execution/session-execution.activity:progress")
+@spec(
+    given="sibling 0 hitting a version conflict and sibling 1 raising an error",
+    when="batch errors resolve",
+    then="surface sibling 1's primary error",
+)
 async def test_parallel_tool_batch_error_priority_beats_version_conflict(make_runtime):
-    """Given sibling 0 version conflict and sibling 1 error, then raise sibling 1's error."""
     wrapper_entered = asyncio.Event()
     sibling_failed = asyncio.Event()
     proceed_wrapper = asyncio.Event()

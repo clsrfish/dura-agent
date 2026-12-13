@@ -1,3 +1,5 @@
+"""Console host and multi-client runtime sharing."""
+
 import asyncio
 import json
 import os
@@ -20,6 +22,7 @@ from duraagent.services.infrastructure.storage.sqlite import SqliteStore
 from tests._support import local_tools
 from tests._support.paths import ROOT
 from tests._support.shared_runtime_example import shared_runtime
+from tests._support.spec import spec
 
 
 def register_provider(registry, provider):
@@ -91,6 +94,11 @@ async def network_hosts():
         yield open_host
 
 
+@spec(
+    given="invalid module args",
+    when="run",
+    then="it exits 1 with only the error on stderr",
+)
 @pytest.mark.parametrize(
     ("module", "arguments", "message"),
     [
@@ -119,6 +127,11 @@ def test_command_errors_remain_on_stderr_without_logging_configuration(module, a
     assert result.stderr == f"error: {message}\n"
 
 
+@spec(
+    given="two runtimes with the same session ID",
+    when="restarted",
+    then="each keeps its store",
+)
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX asynchronous pipes")
 def test_host_console_entrypoint_keeps_distinct_stores_and_restores_after_restart(tmp_path):
     arguments = [
@@ -161,6 +174,11 @@ def test_host_console_entrypoint_keeps_distinct_stores_and_restores_after_restar
     assert invoke("left session status same\nright session status same\nquit\n") == reports[2:]
 
 
+@spec(
+    given="an idle console host",
+    when="SIGINT arrives",
+    then="it exits 130 with Interrupted",
+)
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX terminal input and signals")
 def test_idle_host_exits_on_interrupt_without_a_blocked_input_thread(tmp_path):
     with subprocess.Popen(
@@ -184,6 +202,11 @@ def test_idle_host_exits_on_interrupt_without_a_blocked_input_thread(tmp_path):
                 process.wait(timeout=5)
 
 
+@spec(
+    given="a live host",
+    when="console and Python clients drive it",
+    then="state is shared",
+)
 async def test_live_host_shares_runtimes_across_console_and_python_clients(
     tmp_path, monkeypatch, capsys, network_hosts
 ):
@@ -310,6 +333,11 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
     assert [len(provider.requests) for provider in providers] == [2, 2]
 
 
+@spec(
+    given="a failing HTTP provider",
+    when="sending a message",
+    then="host and console stay up",
+)
 async def test_provider_failure_over_http_keeps_console_and_host_available(
     tmp_path, monkeypatch, capsys, network_hosts
 ):

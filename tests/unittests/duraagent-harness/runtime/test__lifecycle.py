@@ -13,10 +13,15 @@ from duraagent.harness.runtime import (
     session_archived_at,
     session_title,
 )
+from tests._support.spec import spec
 
 
+@spec(
+    given="user prompts of varying whitespace and length",
+    when="derive_session_title runs",
+    then="return concise readable titles",
+)
 def test_derive_session_title_normalizes_whitespace_and_truncates_cleanly():
-    """Given prompts of varying shape, derive concise readable titles."""
     assert derive_session_title("") is None
     assert derive_session_title("   \n\t  ") is None
     assert derive_session_title("  Fix   login\n  bug  ") == "Fix login bug"
@@ -29,8 +34,12 @@ def test_derive_session_title_normalizes_whitespace_and_truncates_cleanly():
     assert not derived[:-3].endswith(" ")
 
 
+@spec(
+    given="session metadata dictionaries",
+    when="lifecycle accessors and query matchers run",
+    then="extract title and archive flags and match queries accurately",
+)
 def test_lifecycle_metadata_accessors_and_query_matching():
-    """Given session metadata dicts, extract title/archive flags and match queries."""
     assert session_title({}) is None
     assert session_title({"title": "   "}) is None
     assert session_title({"title": "  Roadmap  "}) == "Roadmap"

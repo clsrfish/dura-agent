@@ -6,8 +6,14 @@ import pytest
 
 from duraagent.harness.extensions.api import ExtensionRegistry, ExtensionSpec
 from duraagent.harness.extensions.builtin.subagents import SubagentsConfig, register, subagents
+from tests._support.spec import spec
 
 
+@spec(
+    given="subagents factory and registry",
+    when="resolved",
+    then="expose tools, hooks, and config",
+)
 def test_subagents_extension_factory_and_registry():
     ext = subagents()
     assert ext.id == "builtin.subagents"
@@ -48,6 +54,11 @@ def test_subagents_extension_factory_and_registry():
     }
 
 
+@spec(
+    given="invalid subagents config",
+    when="building SubagentsConfig",
+    then="raise ValueError",
+)
 @pytest.mark.parametrize(
     "kwargs",
     [

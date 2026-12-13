@@ -6,7 +6,7 @@ from dataclasses import replace
 from duraagent.harness.domain import ModelSettings
 from duraagent.harness.extensions.api import BoundProvider, Extension
 from duraagent.harness.runtime._contracts import ModelDescriptor, ModelResponse
-from duraagent.harness.runtime._model_input import ModelInput
+from duraagent.harness.runtime._model_context import ModelContext
 
 MOCK_MODEL = ModelSettings(name="mock/vendor/model")
 
@@ -24,7 +24,7 @@ class MockModelProvider:
         self._models = tuple(models)
         self.provider_id = provider_id
         self.provider_type = provider_type
-        self.requests: list[ModelInput] = []
+        self.requests: list[ModelContext] = []
 
     def extension(self) -> Extension:
         return Extension(
@@ -41,9 +41,9 @@ class MockModelProvider:
         return deepcopy(self._models)
 
     async def complete(
-        self, model_input: ModelInput, *, session_id: str, call_id: str
+        self, model_context: ModelContext, *, session_id: str, call_id: str
     ) -> ModelResponse:
-        self.requests.append(deepcopy(model_input))
+        self.requests.append(deepcopy(model_context))
         if not self._responses:
             raise AssertionError("Scripted model responses exhausted")
         response = self._responses.popleft()

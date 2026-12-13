@@ -5,16 +5,17 @@ import subprocess
 import tomllib
 from typing import get_args
 
-import pytest
-
 from duraagent.services.protocol import contracts
 from tests._support.paths import ROOT
+from tests._support.spec import spec
 
 
-@pytest.mark.requirement("ARC-004")
-@pytest.mark.diagram("architecture/packages.component:dependencies")
+@spec(
+    given="the root pyproject.toml workspace configuration",
+    when="workspace members are inspected",
+    then="resolve each member with its own distribution metadata",
+)
 def test_workspace_is_virtual_and_resolves_independent_distribution_members():
-    """Check that each uv workspace member declares its own package metadata."""
     manifest = tomllib.loads((ROOT / "pyproject.toml").read_text())
     settings = manifest["tool"]["uv"]
     assert settings["package"] is False
@@ -96,9 +97,12 @@ def _read_ts_declarations() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
     return interfaces, unions
 
 
-@pytest.mark.requirement("SVC-001")
+@spec(
+    given="Web TypeScript resource definitions and services-protocol contracts",
+    when="compared",
+    then="keep resource interfaces and literal unions aligned",
+)
 def test_web_client_types_match_services_protocol_contracts():
-    """Keep Web TypeScript resource interfaces and literal unions aligned with services-protocol."""
     ts_interfaces, ts_unions = _read_ts_declarations()
 
     shared_interfaces = [

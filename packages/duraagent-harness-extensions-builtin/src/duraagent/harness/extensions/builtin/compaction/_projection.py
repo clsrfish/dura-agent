@@ -1,4 +1,4 @@
-"""Pure conversation grouping, token estimation, and ModelInput projection helpers."""
+"""Pure conversation grouping, token estimation, and ModelContext projection helpers."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 
 from duraagent.harness.domain import (
     CallStartedEvent,
-    ContributedEvent,
+    ContextCompactedEvent,
     ExternalInputEvent,
     ModelCallRequestEvent,
     ModelResultEvent,
@@ -18,13 +18,12 @@ from duraagent.harness.domain import (
 )
 from duraagent.harness.runtime import (
     ConversationEvent,
-    ModelInput,
+    ModelContext,
     canonicalize_conversation_events,
 )
 
 INTERCEPTOR_ID = "context-compaction"
 INTERCEPTOR_VERSION = "1"
-COMPACTION_EVENT_NAME = "context_compacted"
 DERIVATION_KEY = "compact"
 
 
@@ -35,7 +34,7 @@ class CompactionRecord:
     history_index: int
     through_event_id: str
     summary: str
-    summary_call_id: str
+    summary_call_id: str | None
 
 
 def is_compaction_request(request: ModelCallRequestEvent) -> bool:
@@ -48,34 +47,14 @@ def is_compaction_request(request: ModelCallRequestEvent) -> bool:
     )
 
 
-def _parse_compaction_event(event: ContributedEvent, history_index: int) -> CompactionRecord | None:
-    if (
-        event.origin_id != INTERCEPTOR_ID
-        or event.hook != "model_call"
-        or event.phase != "before"
-        or event.name != COMPACTION_EVENT_NAME
-        or not isinstance(event.value, dict)
-    ):
-        return None
-    through_event_id = event.value.get("through_event_id")
-    summary = event.value.get("summary")
-    summary_call_id = event.value.get("summary_call_id")
-    if (
-        not isinstance(through_event_id, str)
-        or not through_event_id.strip()
-        or not isinstance(summary, str)
-        or not summary.strip()
-        or not isinstance(summary_call_id, str)
-        or not summary_call_id.strip()
-    ):
-        return None
+def _to_compaction_record(event: ContextCompactedEvent, history_index: int) -> CompactionRecord:
     return CompactionRecord(
         event_id=event.event_id,
         call_id=event.call_id,
         history_index=history_index,
-        through_event_id=through_event_id,
-        summary=summary,
-        summary_call_id=summary_call_id,
+        through_event_id=event.through_event_id,
+        summary=event.summary,
+        summary_call_id=event.summary_call_id,
     )
 
 
@@ -91,21 +70,17 @@ def latest_compaction_for_request(
             continue
         if isinstance(event, CallStartedEvent) and event.call_id == request.call_id:
             break
-        if isinstance(event, ContributedEvent):
+        if isinstance(event, ContextCompactedEvent):
             if seen_request and event.call_id != request.call_id:
                 continue
-            record = _parse_compaction_event(event, index)
-            if record is not None:
-                latest = record
+            latest = _to_compaction_record(event, index)
     return latest
 
 
 def has_compaction_for_call(session: Session, call_id: str) -> bool:
     return any(
-        isinstance(event, ContributedEvent)
-        and event.call_id == call_id
-        and _parse_compaction_event(event, index) is not None
-        for index, event in enumerate(session.history)
+        isinstance(event, ContextCompactedEvent) and event.call_id == call_id
+        for event in session.history
     )
 
 
@@ -333,21 +308,9 @@ def format_compaction_prompt(
 def project_compacted_input(
     session: Session,
     request: ModelCallRequestEvent,
-    model_input: ModelInput,
-) -> ModelInput:
-    """Project durable compaction summaries into ModelInput without mutating Session history."""
-    if model_input.prompt is not None:
-        if is_compaction_request(request):
-            return replace(model_input, tools=())
-        return model_input
-
-    record = latest_compaction_for_request(session, request)
-    if record is None:
-        return model_input
-
-    remaining = slice_after_event(session, model_input.events, record.through_event_id)
-    section = f"Compacted conversation summary:\n{record.summary}"
-    system_prompt = (
-        f"{model_input.system_prompt}\n\n{section}" if model_input.system_prompt else section
-    )
-    return replace(model_input, events=remaining, system_prompt=system_prompt)
+    model_context: ModelContext,
+) -> ModelContext:
+    """Strip tools on derived summarization calls; core owns compaction projection."""
+    if model_context.prompt is not None and is_compaction_request(request):
+        return replace(model_context, tools=())
+    return model_context

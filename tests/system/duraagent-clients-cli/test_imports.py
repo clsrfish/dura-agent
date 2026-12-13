@@ -1,8 +1,17 @@
+"""CLI packaging and import isolation."""
+
 import os
 import subprocess
 import sys
 
+from tests._support.spec import spec
 
+
+@spec(
+    given="core modules are blocked",
+    when="importing the CLI",
+    then="parser and console load",
+)
 def test_client_imports_without_core_implementations():
     script = """
 import sys

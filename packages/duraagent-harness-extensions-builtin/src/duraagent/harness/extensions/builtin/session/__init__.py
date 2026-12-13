@@ -15,7 +15,7 @@ from duraagent.harness.extensions.api import (
     ToolContext,
     ToolDefinition,
 )
-from duraagent.harness.runtime import ModelInput
+from duraagent.harness.runtime import ModelContext
 
 __all__ = ["SessionToolsConfig", "register", "session_tools"]
 
@@ -146,7 +146,7 @@ def session_tools(config: SessionToolsConfig | None = None) -> Extension:
             "metadata": visible,
         }
 
-    def project_session_context(session, request, model_input: ModelInput) -> ModelInput:
+    def project_session_context(session, request, model_context: ModelContext) -> ModelContext:
         del request
         title = _current_title(session.metadata)
         extra_metadata = {
@@ -158,7 +158,7 @@ def session_tools(config: SessionToolsConfig | None = None) -> Extension:
             rendered = json.dumps(extra_metadata, ensure_ascii=False, sort_keys=True)
             lines.append(f"Session metadata: {rendered}")
         if settings.auto_title_hint and any(
-            tool.name == "update_session_metadata" for tool in model_input.tools
+            tool.name == "update_session_metadata" for tool in model_context.tools
         ):
             lines.append(
                 "You may call `update_session_metadata` to set a concise `title` when the "
@@ -166,9 +166,11 @@ def session_tools(config: SessionToolsConfig | None = None) -> Extension:
             )
         section = "\n".join(lines)
         system_prompt = (
-            f"{model_input.system_prompt}\n\n{section}" if model_input.system_prompt else section
+            f"{model_context.system_prompt}\n\n{section}"
+            if model_context.system_prompt
+            else section
         )
-        return replace(model_input, system_prompt=system_prompt)
+        return replace(model_context, system_prompt=system_prompt)
 
     get_info_tool = BoundTool(
         definition=ToolDefinition(
@@ -222,7 +224,7 @@ def session_tools(config: SessionToolsConfig | None = None) -> Extension:
         version="1",
         config=ext_config,
         tools=(get_info_tool, update_metadata_tool),
-        model_input=(project_session_context,),
+        model_context=(project_session_context,),
     )
 
 

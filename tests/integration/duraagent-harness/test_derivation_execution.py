@@ -8,7 +8,7 @@ import pytest
 
 from duraagent.harness.domain import (
     CallStartedEvent,
-    ContributedEvent,
+    ContextCompactedEvent,
     ModelCallRequestEvent,
     ModelResultEvent,
     ModelToolCall,
@@ -24,22 +24,17 @@ from duraagent.harness.extensions.api import (
 )
 from duraagent.harness.runtime import Await, Continue, ModelResponse
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
+from tests._support.spec import spec
 
 pytestmark = pytest.mark.contract
 
 
-@pytest.mark.requirement("EXT-008", "EXT-009", "DEP-003", "DEP-004", "SES-004", "ARC-001")
-@pytest.mark.architecture("Runtime")
-@pytest.mark.mechanism("Interceptor")
-@pytest.mark.diagram(
-    "harness/extensions/contracts.class:interception",
-    "harness/execution/call-execution.activity:derive",
-    "harness/execution/call-execution.activity:before",
-    "harness/execution/call-execution.activity:final",
-    "harness/execution/execution-recovery.activity:derived-continuation",
+@spec(
+    given="two processing points",
+    when="restarted",
+    then="each resumes with only its own results",
 )
 async def test_before_reentry_keeps_results_local_and_preserves_partial_registration(make_runtime):
-    """Given two processing points, when restarted, then each resumes with only its own results."""
     from duraagent.harness.domain import ResumeRequestedEvent
 
     visits = []
@@ -77,15 +72,13 @@ async def test_before_reentry_keeps_results_local_and_preserves_partial_registra
                 assert found.result is not None
             return Continue(
                 events=(
-                    ContributedEvent(
+                    ContextCompactedEvent(
                         session_id=session.session_id,
                         call_id=call_id,
                         origin_id=point.origin_id,
                         origin_version=point.origin_version,
-                        hook=point.hook,
-                        phase=point.phase,
-                        name="checked",
-                        value=self.id,
+                        through_event_id=session.history[0].event_id,
+                        summary=f"checked:{self.id}",
                     ),
                 )
             )
@@ -136,12 +129,14 @@ async def test_before_reentry_keeps_results_local_and_preserves_partial_registra
     assert visits.count(("beta", ())) == 1
 
 
-@pytest.mark.requirement("DEP-003", "DEP-004", "RUN-003")
-@pytest.mark.diagram("harness/execution/session-execution.activity:suspend")
+@spec(
+    given="an accepted derived request",
+    when="its acknowledgement is lost",
+    then="resume one Call",
+)
 async def test_derived_request_commit_survives_lost_ack_without_a_companion_wait(
     make_runtime, make_store, store_proxy
 ):
-    """Given an accepted derived request, when its acknowledgement is lost, then resume one Call."""
 
     class Interrupt(store_proxy):
         async def append(self, **kwargs):
@@ -199,20 +194,14 @@ async def test_derived_request_commit_survives_lost_ack_without_a_companion_wait
     assert len(provider.requests) == 2
 
 
-@pytest.mark.requirement(
-    "DEP-002", "DEP-003", "MOD-001", "EXT-008", "RUN-002", "RUN-003", "EXT-005"
-)
-@pytest.mark.terms("Derivation", "Waiting for derived calls")
-@pytest.mark.diagram(
-    "harness/domain/session-progress.activity:session",
-    "harness/domain/session-progress.activity:proposals",
-    "harness/execution/execution-recovery.activity:staged-result",
-    "harness/execution/call-execution.activity:consumer-wait",
+@spec(
+    given="local Model/Tool work",
+    when="staging is interrupted",
+    then="resume only its recipient",
 )
 async def test_local_model_tool_results_resume_the_same_point_after_staging_interruption(
     make_runtime, make_store, store_proxy
 ):
-    """Given local Model/Tool work, when staging is interrupted, then resume only its recipient."""
     effects = []
     before_visits = []
     received = []

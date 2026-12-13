@@ -14,8 +14,14 @@ from duraagent.harness.extensions.providers import (
     openai_compatible,
     register,
 )
+from tests._support.spec import spec
 
 
+@spec(
+    given="provider configs with keys",
+    when="built",
+    then="api_key is redacted from config",
+)
 def test_extension_factories_redact_api_key_from_bound_config():
     oa = openai(OpenAIConfig(api_key="sk-secret", models=["gpt-4o"]))
     assert oa.id == "providers.openai"
@@ -44,6 +50,11 @@ def test_extension_factories_redact_api_key_from_bound_config():
     assert ant.providers[0].provider_type == "anthropic"
 
 
+@spec(
+    given="registered providers",
+    when="resolving specs",
+    then="all three extensions build",
+)
 def test_registry_builds_all_three_provider_extensions():
     registry = ExtensionRegistry()
     specs = {spec.id: spec for spec in register(registry)}
@@ -83,6 +94,11 @@ def test_registry_builds_all_three_provider_extensions():
     )
 
 
+@spec(
+    given="out-of-bounds provider config values",
+    when="validated",
+    then="ValueError raises",
+)
 @pytest.mark.parametrize(
     ("factory", "kwargs"),
     [

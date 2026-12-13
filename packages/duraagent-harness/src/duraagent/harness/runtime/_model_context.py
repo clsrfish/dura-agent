@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING
 from duraagent.harness.domain._validation import json_equal, revalidated
 from duraagent.harness.domain.aggregate_roots import Session
 from duraagent.harness.domain.events import (
+    CallStartedEvent,
+    ContextCompactedEvent,
     ExternalInputEvent,
     ModelCallRequestEvent,
     ModelResultEvent,
@@ -21,11 +23,11 @@ from duraagent.harness.domain.events import (
 from duraagent.harness.domain.value_objects import ModelSettings, ModelToolCall, ToolDefinition
 
 if TYPE_CHECKING:
-    from duraagent.harness.extensions.api._contracts import ModelInputProjector
+    from duraagent.harness.extensions.api._contracts import ModelContextProjector
 
 
 @dataclass(frozen=True, kw_only=True)
-class ModelInput:
+class ModelContext:
     events: tuple[
         UserInputEvent
         | ExternalInputEvent
@@ -45,9 +47,9 @@ class ModelInput:
         ):
             raise ValueError("Model instructions and prompts must be text")
         if not isinstance(self.model, ModelSettings):
-            raise ValueError("Model input requires explicit model settings")
+            raise ValueError("Model context requires explicit model settings")
         if any(not isinstance(tool, ToolDefinition) for tool in self.tools):
-            raise ValueError("Model input requires a validated tool catalog")
+            raise ValueError("Model context requires a validated tool catalog")
         if len({tool.name for tool in self.tools}) != len(self.tools):
             raise ValueError("Model tool names must be unique")
         events = tuple(revalidated(event) for event in self.events)
@@ -166,13 +168,46 @@ def canonicalize_conversation_events(
     return tuple(ordered)
 
 
-def prepare_model_input(
+def _latest_compaction_for_request(
+    session: Session, request: ModelCallRequestEvent
+) -> ContextCompactedEvent | None:
+    latest: ContextCompactedEvent | None = None
+    seen_request = False
+    for event in session.history:
+        if event.event_id == request.event_id:
+            seen_request = True
+            continue
+        if isinstance(event, CallStartedEvent) and event.call_id == request.call_id:
+            break
+        if isinstance(event, ContextCompactedEvent):
+            if seen_request and event.call_id != request.call_id:
+                continue
+            latest = event
+    return latest
+
+
+def _slice_after_event(
+    session: Session,
+    events: tuple[ConversationEvent, ...],
+    through_event_id: str,
+) -> tuple[ConversationEvent, ...]:
+    for index, event in enumerate(events):
+        if event.event_id == through_event_id:
+            return events[index + 1 :]
+    history_positions = {event.event_id: index for index, event in enumerate(session.history)}
+    cutoff = history_positions.get(through_event_id)
+    if cutoff is None:
+        return events
+    return tuple(event for event in events if history_positions.get(event.event_id, -1) > cutoff)
+
+
+def prepare_model_context(
     request: ModelCallRequestEvent,
     session: Session,
     tools: tuple[ToolDefinition, ...],
     *,
-    projectors: tuple[ModelInputProjector, ...] = (),
-) -> ModelInput:
+    projectors: tuple[ModelContextProjector, ...] = (),
+) -> ModelContext:
     call = session.calls.get(request.call_id)
     if not isinstance(request, ModelCallRequestEvent) or call is None or call.request != request:
         raise ValueError("Model preparation requires the exact accepted request")
@@ -233,10 +268,20 @@ def prepare_model_input(
         if call.start is not None
         else session.config.model
     )
-    base = ModelInput(
-        events=canonicalize_conversation_events(events),
+    conversation_events = canonicalize_conversation_events(events)
+    system_prompt = session.config.system_prompt
+    if not is_local:
+        compaction = _latest_compaction_for_request(session, request)
+        if compaction is not None:
+            conversation_events = _slice_after_event(
+                session, conversation_events, compaction.through_event_id
+            )
+            section = f"Compacted conversation summary:\n{compaction.summary}"
+            system_prompt = f"{system_prompt}\n\n{section}" if system_prompt else section
+    base = ModelContext(
+        events=conversation_events,
         prompt=request.prompt if is_local else None,
-        system_prompt=session.config.system_prompt,
+        system_prompt=system_prompt,
         model=effective_model,
         tools=tools,
     )
@@ -247,7 +292,7 @@ def prepare_model_input(
     current = base
     for projector in projectors:
         if not callable(projector):
-            raise TypeError("Model input projector must be callable")
+            raise TypeError("Model context projector must be callable")
         session_copy = deepcopy(session)
         request_copy = deepcopy(request)
         current_copy = deepcopy(current)
@@ -255,9 +300,9 @@ def prepare_model_input(
         if not json_equal(session_copy.history, baseline_history) or not json_equal(
             request_copy, request
         ):
-            raise ValueError("ModelInput projector must not mutate Session history or request")
-        if not isinstance(projected, ModelInput):
-            raise TypeError("ModelInput projector must return a ModelInput")
+            raise ValueError("ModelContext projector must not mutate Session history or request")
+        if not isinstance(projected, ModelContext):
+            raise TypeError("ModelContext projector must return a ModelContext")
         projected = revalidated(projected)
         if any(event.session_id != session.session_id for event in projected.events):
             raise ValueError("Projected conversation events must belong to the owning Session")
@@ -269,11 +314,11 @@ def prepare_model_input(
         elif projected.prompt is not None:
             raise ValueError("Conversation input must not set a processing-local prompt")
         if projected.model != base.model:
-            raise ValueError("ModelInput projector must not change Session model settings")
+            raise ValueError("ModelContext projector must not change Session model settings")
         if any(
             tool.name not in allowed_tools or not json_equal(tool, allowed_tools[tool.name])
             for tool in projected.tools
         ):
-            raise ValueError("ModelInput projector introduced or altered an unauthorized tool")
+            raise ValueError("ModelContext projector introduced or altered an unauthorized tool")
         current = projected
     return current

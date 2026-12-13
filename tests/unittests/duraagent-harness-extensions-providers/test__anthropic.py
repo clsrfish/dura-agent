@@ -23,10 +23,15 @@ from duraagent.harness.extensions.providers import (
     AnthropicProvider,
     ProviderHTTPError,
 )
-from duraagent.harness.runtime import ModelInput
+from duraagent.harness.runtime import ModelContext
+from tests._support.spec import spec
 
 
-@pytest.mark.requirement("MOD-001", "MOD-002", "MOD-003", "MOD-004")
+@spec(
+    given="events and tools",
+    when="Anthropic completes",
+    then="messages and usage map cleanly",
+)
 async def test_anthropic_complete_maps_messages_tools_and_cached_usage():
     captured: list[dict] = []
 
@@ -77,7 +82,7 @@ async def test_anthropic_complete_maps_messages_tools_and_cached_usage():
         },
     )
     origin = CallOrigin(call_id="m1", status="completed", point="result", key="tu1")
-    model_input = ModelInput(
+    model_context = ModelContext(
         system_prompt="Follow specs.",
         model=ModelSettings(name="anthropic/anthropic/claude-sonnet-4-20250514"),
         tools=(tool,),
@@ -105,7 +110,7 @@ async def test_anthropic_complete_maps_messages_tools_and_cached_usage():
         ),
     )
 
-    response = await provider.complete(model_input, session_id="s1", call_id="m2")
+    response = await provider.complete(model_context, session_id="s1", call_id="m2")
     assert response.outcome == "succeeded"
     assert response.content == "Checking now."
     assert response.stop_reason == "tool_calls"
@@ -127,7 +132,13 @@ async def test_anthropic_complete_maps_messages_tools_and_cached_usage():
     assert '"source":"ci"' in user_blocks[1]["text"]
 
 
+@spec(
+    given="an HTTP 529 response",
+    when="completing",
+    then="ProviderHTTPError exposes retry",
+)
 async def test_anthropic_raises_structured_http_error_on_overload():
+
     def overloaded(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             529,
@@ -139,17 +150,21 @@ async def test_anthropic_raises_structured_http_error_on_overload():
         AnthropicConfig(api_key="sk-ant-test", models=["claude-sonnet-4-20250514"]),
         transport=httpx.MockTransport(overloaded),
     )
-    model_input = ModelInput(
+    model_context = ModelContext(
         model=ModelSettings(name="anthropic/anthropic/claude-sonnet-4-20250514"),
         events=(UserInputEvent(session_id="s1", content="Hello"),),
     )
     with pytest.raises(ProviderHTTPError) as exc_info:
-        await provider.complete(model_input, session_id="s1", call_id="m1")
+        await provider.complete(model_context, session_id="s1", call_id="m1")
     assert exc_info.value.status_code == 529
     assert exc_info.value.retry_after == "4"
 
 
-@pytest.mark.requirement("MOD-002", "MOD-003")
+@spec(
+    given="empty event text",
+    when="Anthropic completes",
+    then="empty text blocks are omitted",
+)
 async def test_anthropic_omits_empty_text_blocks_for_assistant_and_user_events():
     captured: list[dict] = []
 
@@ -171,7 +186,7 @@ async def test_anthropic_omits_empty_text_blocks_for_assistant_and_user_events()
         AnthropicConfig(api_key="sk-ant-test", models=["claude-sonnet-4-20250514"]),
         transport=httpx.MockTransport(handler),
     )
-    model_input = ModelInput(
+    model_context = ModelContext(
         model=ModelSettings(name="anthropic/anthropic/claude-sonnet-4-20250514"),
         events=(
             UserInputEvent(session_id="s1", content="First"),
@@ -181,7 +196,7 @@ async def test_anthropic_omits_empty_text_blocks_for_assistant_and_user_events()
         ),
     )
 
-    response = await provider.complete(model_input, session_id="s1", call_id="m2")
+    response = await provider.complete(model_context, session_id="s1", call_id="m2")
     assert response.content == "ok"
     messages = captured[0]["messages"]
     assert messages == [
@@ -199,7 +214,11 @@ async def test_anthropic_omits_empty_text_blocks_for_assistant_and_user_events()
                 assert block["text"] != ""
 
 
-@pytest.mark.requirement("MOD-001", "MOD-004")
+@spec(
+    given="paginated models with a repeated cursor",
+    when="listing",
+    then="pagination halts",
+)
 async def test_anthropic_models_paginates_and_guards_against_repeated_cursor():
     seen_urls: list[str] = []
 
@@ -241,7 +260,11 @@ async def test_anthropic_models_paginates_and_guards_against_repeated_cursor():
     ]
 
 
-@pytest.mark.requirement("MOD-001")
+@spec(
+    given="file and image blocks",
+    when="Anthropic completes",
+    then="they translate to API",
+)
 async def test_anthropic_complete_translates_user_content_blocks():
     from duraagent.harness.domain import ContentBlock
 
@@ -265,7 +288,7 @@ async def test_anthropic_complete_translates_user_content_blocks():
         AnthropicConfig(api_key="sk-ant-test", models=["claude-sonnet-4-20250514"]),
         transport=httpx.MockTransport(handler),
     )
-    model_input = ModelInput(
+    model_context = ModelContext(
         model=ModelSettings(name="anthropic/anthropic/claude-sonnet-4-20250514"),
         events=(
             UserInputEvent(
@@ -278,7 +301,7 @@ async def test_anthropic_complete_translates_user_content_blocks():
             ),
         ),
     )
-    result = await provider.complete(model_input, session_id="s1", call_id="m1")
+    result = await provider.complete(model_context, session_id="s1", call_id="m1")
     assert result.content == "Seen."
     blocks = captured[0]["messages"][0]["content"]
     assert blocks[0] == {"type": "text", "text": "Look here"}

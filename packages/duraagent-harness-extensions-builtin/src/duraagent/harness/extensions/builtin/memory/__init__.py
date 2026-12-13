@@ -79,7 +79,7 @@ def memory(
             active_store.close()
 
     tools = build_memory_tools(active_store, settings) if settings.expose_tools else ()
-    model_input = (
+    model_context = (
         (build_memory_projector(active_store, settings),) if settings.inject_context else ()
     )
 
@@ -181,7 +181,7 @@ def memory(
         version="1",
         config=asdict(settings),
         tools=tools,
-        model_input=model_input,
+        model_context=model_context,
         actions=actions,
         start=start,
         stop=stop,

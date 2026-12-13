@@ -6,6 +6,7 @@ from importlib.util import resolve_name
 import pytest
 
 from tests._support.paths import HARNESS_SUPPORT, ROOT, TESTS
+from tests._support.spec import spec
 
 PACKAGES = ROOT / "packages"
 HARNESS = PACKAGES / "duraagent-harness" / "src" / "duraagent" / "harness"
@@ -41,11 +42,12 @@ def within(name, package):
     return name == package or name.startswith(f"{package}.")
 
 
-@pytest.mark.requirement("ARC-001")
-@pytest.mark.architecture("Harness", "Infrastructure port", "Infrastructure adapter")
-@pytest.mark.diagram("architecture/layers.component:harness")
+@spec(
+    given="duraagent-harness source modules",
+    when="imports are inspected",
+    then="find no dependencies on host, client, or concrete adapter packages",
+)
 def test_harness_does_not_import_host_clients_or_concrete_adapters():
-    """Keep Harness imports independent of outer packages."""
     imports = dependencies(HARNESS, "duraagent.harness")
     external = (
         "duraagent.services",
@@ -77,13 +79,15 @@ def test_harness_does_not_import_host_clients_or_concrete_adapters():
     assert not coupled, f"Harness depends on outer packages: {coupled}"
 
 
-@pytest.mark.requirement("ARC-001")
-@pytest.mark.architecture("Harness", "Runtime")
-@pytest.mark.diagram("architecture/layers.component:harness")
+@spec(
+    given="inner package layers",
+    when="imports are inspected",
+    then="reject any dependency on outer execution or test driver packages",
+)
 @pytest.mark.parametrize(
     ("layer", "forbidden"),
     [
-        (
+        pytest.param(
             "domain",
             (
                 "duraagent.harness.runtime",
@@ -92,12 +96,12 @@ def test_harness_does_not_import_host_clients_or_concrete_adapters():
                 "duraagent.harness.testing",
                 "asyncio",
             ),
+            id="domain",
         ),
-        ("runtime", ("duraagent.harness.testing",)),
+        pytest.param("runtime", ("duraagent.harness.testing",), id="runtime"),
     ],
 )
 def test_inner_layers_do_not_depend_on_execution_or_test_drivers(layer, forbidden):
-    """Reject dependencies from inner layers to outer layers."""
     imports = dependencies(HARNESS / layer, f"duraagent.harness.{layer}")
     violations = {
         path: sorted(
@@ -108,11 +112,12 @@ def test_inner_layers_do_not_depend_on_execution_or_test_drivers(layer, forbidde
     assert not any(violations.values()), f"Inner layer depends outward: {violations}"
 
 
-@pytest.mark.requirement("ARC-005")
-@pytest.mark.architecture("Builtin extension")
-@pytest.mark.diagram("architecture/packages.component:builtin")
+@spec(
+    given="duraagent-harness-extensions-builtin source modules",
+    when="imports are inspected",
+    then="find no dependencies on Service or client packages",
+)
 def test_builtin_does_not_depend_on_service_or_clients():
-    """Keep builtin independent of the Service host and clients."""
     root = (
         PACKAGES / "duraagent-harness-extensions-builtin/src/duraagent/harness/extensions/builtin"
     )
@@ -132,11 +137,12 @@ def test_builtin_does_not_depend_on_service_or_clients():
     assert not any(forbidden.values()), f"Builtin depends on host or clients: {forbidden}"
 
 
-@pytest.mark.requirement("ARC-001", "ARC-004", "MOD-003")
-@pytest.mark.architecture("Concrete extension", "Harness", "Infrastructure adapter")
-@pytest.mark.diagram("architecture/packages.component:dependencies")
+@spec(
+    given="duraagent-harness-extensions-providers source modules",
+    when="imports are inspected",
+    then="depend only on Harness and httpx",
+)
 def test_providers_extension_does_not_depend_on_service_clients_or_other_extensions():
-    """Keep the providers package dependent only on Harness and httpx."""
     root = PACKAGES / (
         "duraagent-harness-extensions-providers/src/duraagent/harness/extensions/providers"
     )
@@ -156,11 +162,12 @@ def test_providers_extension_does_not_depend_on_service_clients_or_other_extensi
     assert not any(violations.values()), f"Providers depend on outer packages: {violations}"
 
 
-@pytest.mark.requirement("ARC-001", "ARC-004", "MOD-003")
-@pytest.mark.architecture("Concrete extension", "Harness", "Infrastructure adapter")
-@pytest.mark.diagram("architecture/packages.component:dependencies")
+@spec(
+    given="duraagent-harness-extensions-github-copilot source modules",
+    when="imports are inspected",
+    then="depend on Harness without outer DuraAgent packages",
+)
 def test_copilot_extension_does_not_depend_on_service_clients_or_builtin():
-    """Allow the provider package to depend on Harness, not outer DuraAgent packages."""
     root = PACKAGES / (
         "duraagent-harness-extensions-github-copilot/src/duraagent/harness/extensions/github_copilot"
     )
@@ -177,11 +184,12 @@ def test_copilot_extension_does_not_depend_on_service_clients_or_builtin():
     assert not any(violations.values()), f"Provider depends on outer packages: {violations}"
 
 
-@pytest.mark.requirement("ARC-001", "ARC-004")
-@pytest.mark.architecture("Concrete extension", "Harness")
-@pytest.mark.diagram("architecture/packages.component:dependencies")
+@spec(
+    given="duraagent-harness-extensions-workspace source modules",
+    when="imports are inspected",
+    then="depend only on Harness and the Python standard library",
+)
 def test_workspace_extension_does_not_depend_on_service_clients_or_other_extensions():
-    """Keep the workspace tools extension dependent only on Harness and stdlib."""
     root = PACKAGES / (
         "duraagent-harness-extensions-workspace/src/duraagent/harness/extensions/workspace"
     )
@@ -201,11 +209,12 @@ def test_workspace_extension_does_not_depend_on_service_clients_or_other_extensi
     )
 
 
-@pytest.mark.requirement("ARC-001", "ARC-004")
-@pytest.mark.architecture("Concrete extension", "Harness")
-@pytest.mark.diagram("architecture/packages.component:dependencies")
+@spec(
+    given="duraagent-harness-extensions-mcp source modules",
+    when="imports are inspected",
+    then="depend only on Harness, httpx, and the Python standard library",
+)
 def test_mcp_extension_does_not_depend_on_service_clients_or_other_extensions():
-    """Keep the MCP client extension dependent only on Harness, httpx, and stdlib."""
     root = PACKAGES / ("duraagent-harness-extensions-mcp/src/duraagent/harness/extensions/mcp")
     imports = dependencies(root, "duraagent.harness.extensions.mcp")
     forbidden = (
@@ -223,13 +232,12 @@ def test_mcp_extension_does_not_depend_on_service_clients_or_other_extensions():
     assert not any(violations.values()), f"MCP extension depends on outer packages: {violations}"
 
 
-@pytest.mark.requirement("ARC-002")
-@pytest.mark.architecture(
-    "Service", "Service interfaces", "Service application", "Service protocol"
+@spec(
+    given="duraagent-services interface modules",
+    when="imports are inspected",
+    then="delegate inward without host composition or infrastructure dependencies",
 )
-@pytest.mark.diagram("architecture/layers.component:service")
 def test_service_interfaces_delegate_inward_without_host_or_infrastructure_dependencies():
-    """Keep host composition and direct Runtime dependencies out of endpoints."""
     imports = dependencies(SERVICE / "interfaces", "duraagent.services.interfaces")
     forbidden = (
         "duraagent.harness",
@@ -246,11 +254,12 @@ def test_service_interfaces_delegate_inward_without_host_or_infrastructure_depen
     assert not any(violations.values()), f"Interfaces bypass application use cases: {violations}"
 
 
-@pytest.mark.requirement("ARC-002")
-@pytest.mark.architecture("Service", "Infrastructure adapter", "Service protocol")
-@pytest.mark.diagram("architecture/layers.component:service")
+@spec(
+    given="Service and services-protocol modules",
+    when="imports are inspected",
+    then="follow inward dependency directions only",
+)
 def test_service_and_protocol_do_not_import_outer_implementations():
-    """Check Service and protocol imports follow inward dependency directions."""
     imports = dependencies(SERVICE, "duraagent.services")
     assert not any(
         within(name, "duraagent.clients")
@@ -293,13 +302,12 @@ def test_service_and_protocol_do_not_import_outer_implementations():
         )
 
 
-@pytest.mark.requirement("ARC-002")
-@pytest.mark.architecture(
-    "Service", "Service application", "Service protocol", "Infrastructure adapter"
+@spec(
+    given="Service application modules",
+    when="imports are inspected",
+    then="depend only on inward contracts rather than interfaces or concrete adapters",
 )
-@pytest.mark.diagram("architecture/layers.component:service")
 def test_service_application_is_independent_of_interfaces_and_concrete_adapters():
-    """Keep Service use cases dependent on inward contracts."""
     imports = dependencies(SERVICE / "application", "duraagent.services.application")
     outer = (
         "duraagent.services.interfaces",
@@ -318,9 +326,11 @@ def test_service_application_is_independent_of_interfaces_and_concrete_adapters(
     assert not any(forbidden.values()), f"Service application depends outward: {forbidden}"
 
 
-@pytest.mark.requirement("ARC-003")
-@pytest.mark.architecture("Client", "Service protocol", "Client connection")
-@pytest.mark.diagram("architecture/layers.component:clients")
+@spec(
+    given="client packages and client tests",
+    when="imports are inspected",
+    then="find no dependencies on Harness or Service implementation modules",
+)
 @pytest.mark.parametrize(
     ("root", "package"),
     [
@@ -329,7 +339,6 @@ def test_service_application_is_independent_of_interfaces_and_concrete_adapters(
     ],
 )
 def test_clients_do_not_depend_on_harness_or_service_implementation_objects(root, package):
-    """Keep client code and tests independent of Harness and Service implementations."""
     files = (
         [
             *(path for directory in CLIENT_CHECKS for path in directory.rglob("*.py")),
@@ -358,6 +367,11 @@ def test_clients_do_not_depend_on_harness_or_service_implementation_objects(root
     assert not forbidden, f"Clients bypass the Service protocol boundary: {forbidden}"
 
 
+@spec(
+    given="relative and aliased outward imports in Python source",
+    when="dependency evidence is collected",
+    then="detect every outward dependency",
+)
 @pytest.mark.parametrize(
     "source",
     [
@@ -369,7 +383,6 @@ def test_clients_do_not_depend_on_harness_or_service_implementation_objects(root
     ],
 )
 def test_dependency_evidence_includes_relative_and_aliased_imports(tmp_path, source):
-    """Recognize outward dependencies across supported import spellings."""
     root = tmp_path / "nested"
     root.mkdir()
     (root / "module.py").write_text(source)
@@ -377,6 +390,11 @@ def test_dependency_evidence_includes_relative_and_aliased_imports(tmp_path, sou
     assert any(within(name, "duraagent.harness.runtime") for name in imports["nested/module.py"])
 
 
+@spec(
+    given="inward imports and similarly named third-party packages",
+    when="dependency evidence is collected",
+    then="accept valid imports without false positives",
+)
 @pytest.mark.parametrize(
     "source",
     [
@@ -387,7 +405,6 @@ def test_dependency_evidence_includes_relative_and_aliased_imports(tmp_path, sou
     ],
 )
 def test_dependency_evidence_distinguishes_inward_and_similarly_named_imports(tmp_path, source):
-    """Accept inward imports and avoid confusing similarly named packages."""
     nested = tmp_path / "nested"
     nested.mkdir()
     (nested / "__init__.py").write_text(source)
@@ -397,11 +414,12 @@ def test_dependency_evidence_distinguishes_inward_and_similarly_named_imports(tm
     )
 
 
-@pytest.mark.requirement("ARC-001", "ARC-004")
-@pytest.mark.architecture("Harness")
-@pytest.mark.diagram("architecture/layers.component:harness")
+@spec(
+    given="pure Harness contract tests and shared fixtures",
+    when="imports are inspected",
+    then="find no imports of outer workspace packages",
+)
 def test_pure_harness_contracts_and_shared_fixtures_do_not_import_outer_packages():
-    """Keep pure Harness scenarios and fixtures independent of outer packages."""
     imports = dependencies(
         TESTS,
         "tests",
@@ -431,8 +449,12 @@ def test_pure_harness_contracts_and_shared_fixtures_do_not_import_outer_packages
     )
 
 
+@spec(
+    given="missing or empty package directories",
+    when="architecture dependency checks run",
+    then="fail rather than reporting false conformance",
+)
 def test_missing_or_empty_packages_cannot_count_as_architecture_conformance(tmp_path):
-    """Fail dependency checks when the implementation being checked is missing."""
     with pytest.raises(AssertionError, match="Missing required package"):
         dependencies(tmp_path / "missing", "service")
     with pytest.raises(AssertionError, match="Missing implementation"):

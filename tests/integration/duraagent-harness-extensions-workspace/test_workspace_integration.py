@@ -17,10 +17,15 @@ from duraagent.harness.extensions.workspace import (
 )
 from duraagent.harness.runtime import ModelResponse, SessionBindingError
 from duraagent.harness.testing import MockModelProvider
+from tests._support.spec import spec
 
 
+@spec(
+    given="the workspace tools extension in a Harness Runtime",
+    when="write, edit, read, glob, grep, and shell tools execute",
+    then="all operations complete end to end",
+)
 async def test_workspace_tools_end_to_end_in_runtime(make_runtime, tmp_path):
-    """Run write, edit, read, glob, grep, and shell tools through Harness Runtime."""
     ext = workspace(WorkspaceConfig(root=str(tmp_path), max_output_chars=200))
     py = sys.executable
     provider = MockModelProvider(
@@ -102,11 +107,15 @@ async def test_workspace_tools_end_to_end_in_runtime(make_runtime, tmp_path):
     assert len(shell_result["stdout"]) <= 200
 
 
+@spec(
+    given="workspace tools with builtin ToolApproval enabled",
+    when="read-only vs write/shell tools run",
+    then="run read-only tools immediately and pause write/shell tools for approval",
+)
 @pytest.mark.parametrize("approved", [True, False])
 async def test_workspace_tools_integrate_with_builtin_tool_approval(
     make_runtime, tmp_path, approved
 ):
-    """Read-only tools run without approval; write/shell tools pause for builtin ToolApproval."""
     (tmp_path / "existing.txt").write_text("hello\n")
     extensions = (
         workspace(WorkspaceConfig(root=str(tmp_path))),
@@ -190,8 +199,12 @@ async def test_workspace_tools_integrate_with_builtin_tool_approval(
         assert not (tmp_path / "created.txt").exists()
 
 
+@spec(
+    given="a persisted Session bound to a workspace root",
+    when="restored with a different workspace root",
+    then="fail with SessionBindingError",
+)
 async def test_workspace_root_binding_cannot_change_on_restore(make_runtime, tmp_path):
-    """Changing workspace root across session restore fails SessionBindingError."""
     root_a = tmp_path / "a"
     root_b = tmp_path / "b"
     root_a.mkdir()
@@ -216,8 +229,12 @@ class _CustomArgs:
     size: int
 
 
+@spec(
+    given="OutputTruncationInterceptor enabled alongside unrelated extension tools",
+    when="a non-workspace tool returns a large report",
+    then="leave its report untouched",
+)
 async def test_workspace_truncation_does_not_mutate_non_workspace_tools(make_runtime, tmp_path):
-    """OutputTruncationInterceptor must leave unrelated extension tool reports untouched."""
 
     async def big_payload(arguments: _CustomArgs, context):
         return {"content": "Z" * arguments.size}

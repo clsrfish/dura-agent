@@ -13,10 +13,11 @@ from aiohttp.test_utils import TestServer
 from duraagent.clients.cli.transport import HttpConnection
 from duraagent.harness.domain import ExternalInputEvent, ModelToolCall, SessionChoices
 from duraagent.harness.extensions.builtin.subagents import subagents
-from duraagent.harness.runtime import ModelInput, ModelResponse, create_runtime
+from duraagent.harness.runtime import ModelContext, ModelResponse, create_runtime
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.bootstrap import create_app
 from duraagent.services.protocol import RequestError, RuntimeObservationItem
+from tests._support.spec import spec
 
 TOKEN = "test-only-service-token-not-a-credential"
 
@@ -40,6 +41,11 @@ async def _next_matching(
     return match, seen
 
 
+@spec(
+    given="bad auth, queries, or writes on /v1/events",
+    when="connected",
+    then="WS rejects",
+)
 async def test_runtime_events_rejects_unauthenticated_unknown_runtime_and_queries(
     make_runtime, serve
 ):
@@ -89,6 +95,11 @@ async def test_runtime_events_rejects_unauthenticated_unknown_runtime_and_querie
     assert runtime.has_runtime_subscribers() is False
 
 
+@spec(
+    given="a runtime subscriber",
+    when="a session runs and waits",
+    then="transitions stream",
+)
 async def test_runtime_events_streams_created_metadata_and_waiting_idle_transitions(
     make_runtime, external_tool, serve
 ):
@@ -186,8 +197,13 @@ async def test_runtime_events_streams_created_metadata_and_waiting_idle_transiti
     assert runtime.has_runtime_subscribers() is False
 
 
+@spec(
+    given="a parent spawning a subagent",
+    when="observing /v1/events",
+    then="child and wake stream",
+)
 async def test_runtime_events_streams_child_session_spawned_by_builtin_subagents(make_store):
-    type CompleteFn = Callable[[ModelInput, str, str], Awaitable[ModelResponse]]
+    type CompleteFn = Callable[[ModelContext, str, str], Awaitable[ModelResponse]]
 
     class RoutingProvider(MockModelProvider):
         def __init__(self, handler: CompleteFn) -> None:
@@ -195,13 +211,13 @@ async def test_runtime_events_streams_child_session_spawned_by_builtin_subagents
             self._handler = handler
 
         async def complete(
-            self, model_input: ModelInput, *, session_id: str, call_id: str
+            self, model_context: ModelContext, *, session_id: str, call_id: str
         ) -> ModelResponse:
-            return await self._handler(model_input, session_id, call_id)
+            return await self._handler(model_context, session_id, call_id)
 
-    async def handler(model_input: ModelInput, session_id: str, call_id: str) -> ModelResponse:
+    async def handler(model_context: ModelContext, session_id: str, call_id: str) -> ModelResponse:
         if session_id == "parent":
-            ext_events = [e for e in model_input.events if isinstance(e, ExternalInputEvent)]
+            ext_events = [e for e in model_context.events if isinstance(e, ExternalInputEvent)]
             if ext_events:
                 return ModelResponse(
                     session_id=session_id,
@@ -281,6 +297,11 @@ async def test_runtime_events_streams_child_session_spawned_by_builtin_subagents
         assert runtime.has_runtime_subscribers() is False
 
 
+@spec(
+    given="a slow /v1/events client",
+    when="shutting down",
+    then="runtime runs and WS closes",
+)
 async def test_slow_runtime_ws_client_never_blocks_runtime_and_shutdown_closes_socket(
     make_runtime, caplog
 ):
@@ -311,6 +332,11 @@ async def test_slow_runtime_ws_client_never_blocks_runtime_and_shutdown_closes_s
     assert runtime.has_runtime_subscribers() is False
 
 
+@spec(
+    given="external events",
+    when="replayed or waiting",
+    then="idempotency and attention hold",
+)
 async def test_external_event_ingress_idempotency_wakeup_attribution_and_attention(
     make_runtime, external_tool, serve
 ):
