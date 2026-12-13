@@ -203,10 +203,10 @@ async def test_runtime_events_streams_created_metadata_and_waiting_idle_transiti
     then="child and wake stream",
 )
 async def test_runtime_events_streams_child_session_spawned_by_builtin_subagents(make_store):
-    type CompleteFn = Callable[[ModelContext, str, str], Awaitable[ModelResponse]]
-
     class RoutingProvider(MockModelProvider):
-        def __init__(self, handler: CompleteFn) -> None:
+        def __init__(
+            self, handler: Callable[[ModelContext, str, str], Awaitable[ModelResponse]]
+        ) -> None:
             super().__init__([])
             self._handler = handler
 

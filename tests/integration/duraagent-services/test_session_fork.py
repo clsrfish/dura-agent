@@ -12,7 +12,7 @@ import pytest
 
 from duraagent.clients.cli.transport import HttpConnection
 from duraagent.harness.domain import ModelResultEvent, ModelToolCall, UserInputEvent
-from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
+from duraagent.harness.extensions.api import BoundTool, Extension, Json, ToolContext, ToolDefinition
 from duraagent.harness.runtime import (
     InvalidForkBoundaryError,
     ModelResponse,
@@ -182,8 +182,8 @@ async def test_fork_http_endpoint_errors_idempotency_and_cli(make_runtime, make_
     class EchoArgs:
         text: str = ""
 
-    async def echo_tool(args: EchoArgs, _ctx) -> dict:
-        return {"echo": args.text}
+    async def echo_tool(arguments: EchoArgs, context: ToolContext) -> Json:
+        return {"echo": arguments.text}
 
     provider = MockModelProvider(
         [

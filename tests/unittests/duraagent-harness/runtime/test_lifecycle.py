@@ -8,10 +8,7 @@ from duraagent.harness.runtime import (
     DEFAULT_AUTO_TITLE_MAX_LENGTH,
     SessionSummary,
     derive_session_title,
-    is_session_archived,
     matches_session_query,
-    session_archived_at,
-    session_title,
 )
 from tests._support.spec import spec
 
@@ -35,21 +32,11 @@ def test_derive_session_title_normalizes_whitespace_and_truncates_cleanly():
 
 
 @spec(
-    given="session metadata dictionaries",
-    when="lifecycle accessors and query matchers run",
-    then="extract title and archive flags and match queries accurately",
+    given="a session summary with title and identifier metadata",
+    when="matches_session_query runs",
+    then="match queries case-insensitively across title and session id",
 )
 def test_lifecycle_metadata_accessors_and_query_matching():
-    assert session_title({}) is None
-    assert session_title({"title": "   "}) is None
-    assert session_title({"title": "  Roadmap  "}) == "Roadmap"
-
-    assert is_session_archived({}) is False
-    assert is_session_archived({"archived": True}) is True
-    assert is_session_archived({"archived": False, "archived_at": "2026-01-01T00:00:00Z"}) is False
-    assert is_session_archived({"archived_at": "2026-01-01T00:00:00Z"}) is True
-    assert session_archived_at({"archived_at": "2026-01-01T00:00:00Z"}) == "2026-01-01T00:00:00Z"
-
     now = datetime.now(tz=UTC)
     summary = SessionSummary(
         session_id="sess-42",

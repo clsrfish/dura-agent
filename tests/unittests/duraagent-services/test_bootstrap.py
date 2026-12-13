@@ -4,8 +4,11 @@ import logging
 from unittest.mock import Mock
 
 import pytest
+from aiohttp import web
 
 from duraagent.services import bootstrap
+from duraagent.services.application.triggers import TriggerManager
+from duraagent.services.config import ConfigError, load_toml_config
 from tests._support.spec import spec
 
 TOKEN = "test-only-service-token-not-a-credential"
@@ -33,7 +36,7 @@ require_approval = ["add"]
 """,
         encoding="utf-8",
     )
-    config = bootstrap.load_toml_config(path)
+    config = load_toml_config(path)
     profile = config.select_profile()
     assert profile.session.model.name == "default"
     assert profile.session.model.reasoning_effort == "high"
@@ -49,8 +52,8 @@ require_approval = ["add"]
         "default_action": "allow",
         "rules": [],
     }
-    with pytest.raises(bootstrap.ConfigError):
-        bootstrap.load_toml_config(tmp_path / "missing.toml")
+    with pytest.raises(ConfigError):
+        load_toml_config(tmp_path / "missing.toml")
 
 
 @spec(
@@ -78,7 +81,7 @@ def test_invalid_file_fails_before_server_or_storage(tmp_path, monkeypatch, caps
     def forbidden(*args, **kwargs):
         pytest.fail("An invalid configuration must not start the host")
 
-    monkeypatch.setattr(bootstrap.web, "run_app", forbidden)
+    monkeypatch.setattr(web, "run_app", forbidden)
     assert (
         bootstrap.main(
             [
@@ -110,7 +113,7 @@ def test_invalid_file_fails_before_server_or_storage(tmp_path, monkeypatch, caps
 def test_short_service_token_is_logged_before_starting_server(monkeypatch, capsys, caplog):
     monkeypatch.setenv("DURA_AGENT_TOKEN", "too-short")
     run_app = Mock()
-    monkeypatch.setattr(bootstrap.web, "run_app", run_app)
+    monkeypatch.setattr(web, "run_app", run_app)
     assert bootstrap.main(["serve"]) == 1
     assert caplog.record_tuples == [
         (
@@ -136,7 +139,7 @@ def test_missing_service_token_starts_local_unauthenticated_server(monkeypatch, 
         captured["kwargs"] = kwargs
         coro.close()
 
-    monkeypatch.setattr(bootstrap.web, "run_app", run_app)
+    monkeypatch.setattr(web, "run_app", run_app)
     assert bootstrap.main(["--data-dir", str(tmp_path), "serve"]) == 0
     assert captured["kwargs"]["host"] == "127.0.0.1"
 
@@ -279,7 +282,7 @@ async def test_cli_parses_repeatable_allow_origin(tmp_path, monkeypatch):
 
     monkeypatch.setattr(bootstrap, "create_service_runtime", fake_create_service_runtime)
     monkeypatch.setattr(bootstrap, "create_app", fake_create_app)
-    monkeypatch.setattr(bootstrap.web, "run_app", fake_run_app)
+    monkeypatch.setattr(web, "run_app", fake_run_app)
 
     assert (
         bootstrap.main(
@@ -313,7 +316,7 @@ def test_cli_rejects_invalid_allow_origin_before_starting_server(
 ):
     monkeypatch.setenv("DURA_AGENT_TOKEN", TOKEN)
     run_app = Mock()
-    monkeypatch.setattr(bootstrap.web, "run_app", run_app)
+    monkeypatch.setattr(web, "run_app", run_app)
 
     assert (
         bootstrap.main(
@@ -381,6 +384,5 @@ def test_reconcile_service_extensions_auto_discovers_installed_bundles_and_respe
     # TriggerManager is exposed explicitly via Extension.services rather than start.__self__.
     by_ext_id = {ext.id: ext for ext in registry.resolve_all(specs)}
     assert any(
-        isinstance(service, bootstrap.TriggerManager)
-        for service in by_ext_id["builtin.triggers"].services
+        isinstance(service, TriggerManager) for service in by_ext_id["builtin.triggers"].services
     )

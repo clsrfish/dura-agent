@@ -9,7 +9,7 @@ from aiohttp.test_utils import TestServer
 from playwright.async_api import expect
 
 from duraagent.harness.domain import ModelToolCall
-from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
+from duraagent.harness.extensions.api import BoundTool, Extension, Json, ToolContext, ToolDefinition
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import ModelDescriptor, ModelResponse
 from duraagent.harness.testing import MockModelProvider
@@ -309,8 +309,8 @@ async def test_strict_csp_compliance_zero_inline_styles_and_in_memory_token(
         if path.is_file() and path.suffix in {".ts", ".tsx"}:
             assert "dangerouslySetInnerHTML" not in path.read_text(encoding="utf-8"), str(path)
 
-    async def ping_handler(args: PingArgs, _context):
-        return {"pong": args.note}
+    async def ping_handler(arguments: PingArgs, context: ToolContext) -> Json:
+        return {"pong": arguments.note}
 
     extensions = (
         Extension(

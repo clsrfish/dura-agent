@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from duraagent.harness.domain import SessionChoices
+from duraagent.harness.domain import SessionChoices, SessionCreatedEvent
 from duraagent.harness.runtime import ModelResponse, create_runtime
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.application.runtime import RuntimeEndpoint
@@ -76,7 +76,11 @@ async def test_status_does_not_mix_old_history_with_a_newly_consumed_inbox(tmp_p
     assert refreshed["pending_inputs"] == []
     assert refreshed["calls"] == []
     history = await RuntimeEndpoint(reader).history(session_id="session")
-    assert history[-1]["event"]["record"]["fields"]["content"] == "done"
+    last_record = history[-1]["event"]["record"]
+    assert isinstance(last_record, dict)
+    last_fields = last_record["fields"]
+    assert isinstance(last_fields, dict)
+    assert last_fields["content"] == "done"
     assert len(provider.requests) == 1
 
 
@@ -129,8 +133,14 @@ async def test_snapshot_inspection_is_read_only_and_does_not_take_execution_owne
     finally:
         connection.set_trace_callback(None)
         await store.release_run(session_id="session", owner="held")
-    original.history[0].event.metadata["nested"]["value"] = "changed"
-    assert (await store.read_snapshot(session_id="session")).history[0].event.metadata == {
+    created_event = original.history[0].event
+    assert isinstance(created_event, SessionCreatedEvent)
+    nested = created_event.metadata["nested"]
+    assert isinstance(nested, dict)
+    nested["value"] = "changed"
+    reread_event = (await store.read_snapshot(session_id="session")).history[0].event
+    assert isinstance(reread_event, SessionCreatedEvent)
+    assert reread_event.metadata == {
         "nested": {"value": "original"},
     }
 

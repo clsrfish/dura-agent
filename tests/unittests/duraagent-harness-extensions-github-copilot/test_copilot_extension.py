@@ -80,4 +80,9 @@ def test_typed_multiple_instance_configuration_constructs_only_stateless_adapter
         ]
     }
     assert [item.provider_id for item in extension.providers] == ["work", "personal"]
-    assert [item.provider.timeout for item in extension.providers] == [10.0, 45.0]
+    assert all(isinstance(item.provider, GitHubCopilotProvider) for item in extension.providers)
+    assert [
+        item.provider.timeout
+        for item in extension.providers
+        if isinstance(item.provider, GitHubCopilotProvider)
+    ] == [10.0, 45.0]

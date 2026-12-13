@@ -128,7 +128,9 @@ async def test_live_service_http_responses_satisfy_cli_wire_contracts(tmp_path):
         await runner.setup()
         site = web.TCPSite(runner, "127.0.0.1", 0)
         await site.start()
-        port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+        sockets = getattr(site._server, "sockets", None)
+        assert sockets
+        port = sockets[0].getsockname()[1]
         connection = HttpConnection(f"http://127.0.0.1:{port}", token=TOKEN)
 
         try:
@@ -141,6 +143,7 @@ async def test_live_service_http_responses_satisfy_cli_wire_contracts(tmp_path):
             updated_ext = await connection.update_extension(
                 extension_id="sample", config={"mode": "safe"}
             )
+            assert updated_ext["extension"] is not None
             assert updated_ext["extension"]["id"] == "sample"
 
             created = await connection.create(session_id="s1", model="mock/vendor/model")

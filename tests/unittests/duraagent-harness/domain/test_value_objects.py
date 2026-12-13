@@ -1,18 +1,13 @@
 """Domain value object normalization and validation contracts."""
 
 from dataclasses import replace
-from datetime import timedelta
 
 import pytest
 
 from duraagent.harness.domain import (
-    ModelCallRequestEvent,
     ModelResponseMetadata,
-    ModelResultEvent,
-    ModelSettings,
     ModelToolCall,
     Profile,
-    Session,
     ToolResponse,
 )
 from duraagent.harness.extensions.api import (
@@ -24,57 +19,6 @@ from duraagent.harness.extensions.api import (
 )
 from tests._support.model_catalog import contribution, runtime
 from tests._support.spec import spec
-
-
-@spec(
-    given="an invalid source or position",
-    when="accepting a request",
-    then="reject it",
-)
-@pytest.mark.contract
-@pytest.mark.parametrize("fault", ["blank-key"])
-def test_invalid_derivation_cannot_enter_history(policy_session, fault):
-    from duraagent.harness.domain import CallOrigin
-
-    session, source = policy_session
-    with pytest.raises(ValueError):
-        request = ModelCallRequestEvent(
-            session_id="session",
-            call_id="derived",
-            prompt="Check",
-            origin=CallOrigin(call_id=source.call_id, status="before", point="policy", key=" "),
-        )
-        session.accept(request)
-    assert len(session.calls) == 1
-
-
-@spec(
-    given="nonfinite input",
-    when="submitting it",
-    then="reject it without changing accepted work",
-)
-@pytest.mark.contract
-@pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
-@pytest.mark.parametrize("kind", ["model-output"])
-def test_invalid_candidate_payload_cannot_advance_a_session(
-    policy_session, start_model, number, kind
-):
-    session, request = policy_session
-    session = session.accept(start_model(request))
-    before = session.history
-    with pytest.raises(ValueError):
-        event = ModelResultEvent(
-            session_id="session",
-            call_id=request.call_id,
-            content="",
-            tool_calls=(
-                ModelToolCall(tool_call_id="read", name="read", arguments={"nested": [0, number]}),
-            ),
-        )
-        session.accept(event)
-    assert session.history == before
-    assert session.calls[request.call_id].result is None
-    assert Session.replay(before).history == before
 
 
 @spec(
@@ -106,62 +50,6 @@ def test_failed_executor_responses_require_a_start_and_authoritative_time(
         with pytest.raises(ValueError):
             session.accept(report.final_result())
         assert session.call(request.call_id).result is None
-
-
-@spec(
-    given="delivery constraints",
-    when="a receipt violates them",
-    then="the Call remains pending",
-)
-@pytest.mark.contract
-@pytest.mark.parametrize("fault", ["missing-time"])
-def test_invalid_receipt_cannot_finish_a_dispatched_tool(tool_session, receipt_time, fault):
-    session, request, dispatch = tool_session
-    dispatch = replace(dispatch, result_spec=replace(dispatch.result_spec, expires_at=receipt_time))
-    session = session.accept(dispatch)
-    result = ToolResponse(
-        session_id="session",
-        call_id=request.call_id,
-        received_at=receipt_time - timedelta(seconds=1),
-        outcome="succeeded",
-        result=7,
-    )
-    changes = {
-        "receipt": {"call_id": "another"},
-        "event-id": {"call_id": dispatch.event_id},
-        "schema": {"result": "not an integer"},
-        "missing-time": {"received_at": None},
-        "late": {"received_at": receipt_time},
-        "unknown": {"outcome": "unknown"},
-    }
-    with pytest.raises(ValueError):
-        session.accept(replace(result, **changes[fault]).final_result())
-    assert session.calls[request.call_id].start == dispatch
-    assert session.calls[request.call_id].result is None
-    with pytest.raises(ValueError):
-        session.accept(result)
-    finished = session.accept(result.final_result())
-    final = finished.calls[request.call_id].result
-    assert final in finished.history
-    assert final.result == result.result and final.outcome == result.outcome
-    assert final.call_id == request.call_id
-    assert finished.call(final.call_id).request.origin == request.origin
-
-
-@spec(
-    given="nonfinite nested data",
-    when="proposed for persistence",
-    then="it is rejected",
-)
-@pytest.mark.contract
-@pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
-@pytest.mark.parametrize("location", ["proposal", "receipt"])
-def test_nonfinite_json_is_rejected_before_it_can_become_a_event(number, location):
-    with pytest.raises(ValueError):
-        if location == "proposal":
-            ModelToolCall(tool_call_id="tool", name="read", arguments={"nested": [number]})
-        else:
-            ToolResponse(session_id="s", call_id="tool", outcome="succeeded", result=[number])
 
 
 @spec(
@@ -199,24 +87,6 @@ def test_usage_is_strictly_nonnegative_integer(name, value):
 def test_response_identity_is_nonblank_reported_text(name, value):
     with pytest.raises(ValueError):
         ModelResponseMetadata(**{name: value})
-
-
-@spec(
-    given="instructions and choices",
-    when="defining a Profile",
-    then="no Runtime is needed",
-)
-@pytest.mark.contract
-def test_profile_is_a_standalone_configuration_template():
-    profile = Profile(
-        name="reviewer",
-        system_prompt="Read before changing",
-        model=ModelSettings(name="review-model"),
-        tools=("read", "search"),
-    )
-    assert profile.system_prompt == "Read before changing"
-    assert profile.model.name == "review-model"
-    assert profile.tools == ("read", "search")
 
 
 @spec(

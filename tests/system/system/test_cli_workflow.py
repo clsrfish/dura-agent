@@ -31,6 +31,7 @@ from duraagent.harness.extensions.api import (
     BoundTool,
     Extension,
     ExtensionSpec,
+    Json,
     ToolDefinition,
 )
 from duraagent.harness.extensions.builtin import builtin
@@ -109,7 +110,7 @@ def install_extension(monkeypatch):
             registry.register(extension.id, extension.version, Settings, lambda config: extension)
             return ExtensionSpec(id=extension.id, version=extension.version)
 
-        module.build = register
+        monkeypatch.setattr(module, "build", register, raising=False)
         monkeypatch.setitem(sys.modules, module.__name__, module)
         return ("--extension", "cli_capabilities:build")
 
@@ -147,7 +148,8 @@ def test_create_send_and_idempotent_resume_use_fixed_choices(invoke, store, prov
     code, report, error = invoke("session", "send", "demo", "2 + 3?", "--event-id", "message-1")
     assert code == 0 and not error
     assert report == {"session_id": "demo", "created": True, "event_id": "message-1"}
-    assert restored(store).history[-1].content == "5"
+    last = restored(store).history[-1]
+    assert isinstance(last, ModelResultEvent) and last.content == "5"
     original = restored(store).history
     code, report, _ = invoke(
         "session", "send", "demo", "ignored replacement", "--event-id", "message-1"
@@ -221,7 +223,10 @@ class Approval:
     id = "approval"
     version = "1"
     phases = ("before",)
-    binding: ClassVar[dict[str, object]] = {}
+
+    @property
+    def binding(self) -> dict[str, Json]:
+        return {}
 
     async def intercept(self, session, call_id, point, *, report=None):
         request = session.derive_call(
@@ -292,7 +297,9 @@ def test_inquiry_receipts_preserve_protocol_and_resume(
     )
     assert code == 0 and report["created"]
     assert restored(store).quiescent and len(requests) == int(approved)
-    assert restored(store).history[-1].outcome == ("succeeded" if approved else "failed")
+    last = restored(store).history[-1]
+    assert isinstance(last, ModelResultEvent)
+    assert last.outcome == ("succeeded" if approved else "failed")
     answer = next(
         event
         for event in restored(store).history
@@ -350,8 +357,10 @@ def test_incomplete_model_report_fails_without_exposing_partial_output(invoke, s
     assert code == 0 and report["created"]
     report = invoke("session", "status", "demo")[1]
     assert report["calls"] == []
-    assert restored(store).history[-1].content is None
-    assert restored(store).history[-1].outcome == "failed"
+    last = restored(store).history[-1]
+    assert isinstance(last, ModelResultEvent)
+    assert last.content is None
+    assert last.outcome == "failed"
     assert invoke("session", "resume", "demo")[0] == 0
     assert len(requests) == 1
 
@@ -370,7 +379,10 @@ def test_after_policy_recovery_reuses_known_staged_result(
         id = "after"
         version = "1"
         phases = ("after",)
-        binding: ClassVar[dict[str, object]] = {}
+
+        @property
+        def binding(self) -> dict[str, Json]:
+            return {}
 
         async def intercept(self, session, call_id, point, *, report=None):
             if self.broken:
@@ -382,7 +394,8 @@ def test_after_policy_recovery_reuses_known_staged_result(
     provider[1].append({"content": "authoritative"})
     code, _, error = invoke(*flags, "session", "send", "demo", "work")
     assert code == 0
-    assert restored(store).active_call.result is None
+    active_call = restored(store).active_call
+    assert active_call is not None and active_call.result is None
     BrokenAfter.broken = False
     code, report, error = invoke(*flags, "session", "resume", "demo")
     assert code == 0 and not error
@@ -516,7 +529,9 @@ def test_lost_tool_reply_retries_the_same_execution_without_repeating_the_effect
     code, _, _ = invoke(*flags, "session", "send", "demo", "add")
     assert code == 0
     code, report, _ = invoke(*flags, "session", "resume", "demo")
-    assert code == 0 and report["created"] and restored(store).history[-1].content == "5"
+    last = restored(store).history[-1]
+    assert code == 0 and report["created"] and isinstance(last, ModelResultEvent)
+    assert last.content == "5"
     assert effects == [4] and len(provider[0]) == 2
     assert len(call_ids) == 2 and len(set(call_ids)) == 1
 
@@ -674,5 +689,5 @@ def test_module_entrypoint_restores_completed_history_in_a_new_process(invoke, s
     result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["created"]
-    assert before[-1].content == "persisted"
+    assert isinstance(before[-1], ModelResultEvent) and before[-1].content == "persisted"
     assert restored(store).history[:-1] == before

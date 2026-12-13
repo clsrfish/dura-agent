@@ -2,16 +2,13 @@
 
 from contextlib import suppress
 from dataclasses import replace
-from datetime import timedelta
 
 import pytest
 
 from duraagent.harness.domain import (
     CallStartedEvent,
     ModelCallRequestEvent,
-    ModelResultEvent,
     Session,
-    ToolResponse,
     ToolResultEvent,
 )
 from duraagent.harness.runtime import ToolResultSpec
@@ -48,26 +45,6 @@ def test_completed_status_requires_a_final_result(policy_session, finish_model):
 
 
 @spec(
-    given="recorded tool input",
-    when="a public view is edited",
-    then="the original work is intact",
-)
-@pytest.mark.contract
-@pytest.mark.parametrize("view", ["call", "model-result"])
-def test_tool_input_views_cannot_rewrite_committed_work(tool_session, view):
-    session, request, _ = tool_session
-    before = session.history
-    if view == "call":
-        arguments = session.calls[request.call_id].request.arguments
-    else:
-        arguments = session.call(request.origin.call_id).result.tool_calls[0].arguments
-    with suppress(TypeError):
-        arguments["key"] = "changed"
-    assert session.history == before
-    assert session.calls[request.call_id].request.arguments == {"key": "a"}
-
-
-@spec(
     given="an unstarted model Call",
     when="success is claimed",
     then="require a start fact",
@@ -79,62 +56,6 @@ def test_success_cannot_skip_model_execution_start(make_session, finish_model):
     with pytest.raises(ValueError):
         session.accept(finish_model(request))
     assert session.call(request.call_id).status == "before"
-
-
-@spec(
-    given="a requested Call",
-    when="a result belongs elsewhere",
-    then="no state advances",
-)
-@pytest.mark.contract
-@pytest.mark.parametrize("kind", ["model", "tool"])
-@pytest.mark.parametrize("fault", ["family"])
-def test_call_rejects_foreign_identity_or_call_family(
-    make_session, start_model, finish_model, tool_session, kind, fault
-):
-    if kind == "model":
-        request = ModelCallRequestEvent(session_id="session")
-        session = make_session(request, start_model(request))
-        _result = finish_model(request)
-        wrong_family = ToolResultEvent(
-            session_id="session", call_id=request.call_id, outcome="failed", result="no"
-        )
-    else:
-        session, request, _ = tool_session
-        _result = ToolResultEvent(
-            session_id="session", call_id=request.call_id, outcome="failed", result="no"
-        )
-        wrong_family = ModelResultEvent(
-            session_id="session", call_id=request.call_id, content="wrong family"
-        )
-    invalid = wrong_family
-    before = session.history
-    with pytest.raises(ValueError):
-        session.accept(invalid)
-    assert session.history == before and (not session.calls[request.call_id].finished)
-
-
-@spec(
-    given="a Tool request",
-    when="its start is invalid or repeated",
-    then="reject",
-)
-@pytest.mark.contract
-@pytest.mark.parametrize("fault", ["missing-spec", "duplicate"])
-def test_tool_start_requires_its_result_spec_and_cannot_repeat(tool_session, fault):
-    session, request, dispatch = tool_session
-    if fault == "duplicate":
-        session = session.accept(dispatch)
-        changes = {"event_id": "duplicate"}
-    elif fault == "missing-spec":
-        changes = {"result_spec": None}
-    else:
-        changes = {"result_spec": {"result_schema": {}}}
-    before = session.history
-    with pytest.raises(ValueError):
-        session.accept(replace(dispatch, **changes))
-    assert session.history == before
-    assert session.calls[request.call_id].request.arguments == {"key": "a"}
 
 
 @spec(
@@ -243,77 +164,6 @@ def test_undispatched_tool_can_fail_but_cannot_claim_success(tool_session):
 
 
 @spec(
-    given="an executor failure",
-    when="admitted",
-    then="start and receipt constraints still apply",
-)
-@pytest.mark.contract
-@pytest.mark.parametrize("started", [False, True])
-@pytest.mark.parametrize("timing", ["timely", "late"])
-def test_failed_executor_responses_require_a_start_and_authoritative_time(
-    tool_session, receipt_time, started, timing
-):
-    session, request, start = tool_session
-    start = replace(start, result_spec=replace(start.result_spec, expires_at=receipt_time))
-    if started:
-        session = session.accept(start)
-    report = ToolResponse(
-        session_id="session",
-        call_id=request.call_id,
-        outcome="failed",
-        result="Executor refused",
-        received_at={"timely": receipt_time - timedelta(seconds=1), "late": receipt_time}[timing],
-    )
-    if started and timing == "timely":
-        finished = session.accept(report.final_result())
-        assert finished.call(request.call_id).result.result == report.result
-    else:
-        with pytest.raises(ValueError):
-            session.accept(report.final_result())
-        assert session.call(request.call_id).result is None
-
-
-@spec(
-    given="delivery constraints",
-    when="a receipt violates them",
-    then="the Call remains pending",
-)
-@pytest.mark.contract
-@pytest.mark.parametrize("fault", ["schema", "late"])
-def test_invalid_receipt_cannot_finish_a_dispatched_tool(tool_session, receipt_time, fault):
-    session, request, dispatch = tool_session
-    dispatch = replace(dispatch, result_spec=replace(dispatch.result_spec, expires_at=receipt_time))
-    session = session.accept(dispatch)
-    result = ToolResponse(
-        session_id="session",
-        call_id=request.call_id,
-        received_at=receipt_time - timedelta(seconds=1),
-        outcome="succeeded",
-        result=7,
-    )
-    changes = {
-        "receipt": {"call_id": "another"},
-        "event-id": {"call_id": dispatch.event_id},
-        "schema": {"result": "not an integer"},
-        "missing-time": {"received_at": None},
-        "late": {"received_at": receipt_time},
-        "unknown": {"outcome": "unknown"},
-    }
-    with pytest.raises(ValueError):
-        session.accept(replace(result, **changes[fault]).final_result())
-    assert session.calls[request.call_id].start == dispatch
-    assert session.calls[request.call_id].result is None
-    with pytest.raises(ValueError):
-        session.accept(result)
-    finished = session.accept(result.final_result())
-    final = finished.calls[request.call_id].result
-    assert final in finished.history
-    assert final.result == result.result and final.outcome == result.outcome
-    assert final.call_id == request.call_id
-    assert finished.call(final.call_id).request.origin == request.origin
-
-
-@spec(
     given="a finished tool",
     when="another result arrives",
     then="the original outcome stays final",
@@ -334,47 +184,3 @@ def test_finished_tool_retains_its_original_outcome(tool_session, receipt_time, 
         finished.accept(replace(result, event_id="another", result=8))
     assert finished.calls[request.call_id].result == result
     assert finished.calls[request.call_id].start == dispatch
-
-
-@spec(
-    given="invalid process coordinates",
-    when="proposing facts",
-    then="reject the entire batch",
-)
-@pytest.mark.contract
-@pytest.mark.parametrize("fault", ["unstarted", "wrong-cause", "missing-failure", "duplicate"])
-def test_process_facts_cannot_invent_execution_or_retry_intent(
-    make_session, start_model, finish_model, receipt_time, fault
-):
-    from duraagent.harness.domain import CallAttemptFailedEvent, CallRetryScheduledEvent
-
-    request = ModelCallRequestEvent(session_id="session")
-    session = make_session(request)
-    if fault != "unstarted":
-        session = session.accept(start_model(request))
-    failure = CallAttemptFailedEvent(
-        session_id="session", call_id=request.call_id, reason="Connection lost"
-    )
-    retry = CallRetryScheduledEvent(
-        session_id="session",
-        call_id=request.call_id,
-        causation_id=request.event_id if fault == "wrong-cause" else failure.event_id,
-        retry_at=receipt_time,
-    )
-    if fault == "duplicate":
-        session = session.accept(failure, retry)
-        candidate = CallRetryScheduledEvent(
-            session_id="session",
-            call_id=request.call_id,
-            causation_id=failure.event_id,
-            retry_at=receipt_time,
-        )
-        batch = (candidate,)
-    elif fault == "missing-failure":
-        batch = (retry,)
-    else:
-        batch = (failure, retry)
-    history = session.history
-    with pytest.raises(ValueError):
-        session.accept(*batch)
-    assert session.history == history

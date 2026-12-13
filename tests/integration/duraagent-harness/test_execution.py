@@ -19,6 +19,8 @@ from duraagent.harness.extensions.api import (
     Extension,
     ExtensionRegistry,
     ExtensionSpec,
+    Json,
+    ToolContext,
     ToolDefinition,
 )
 from duraagent.harness.runtime import (
@@ -170,7 +172,7 @@ async def test_terminal_provider_gets_prepared_input_and_cannot_derive_work(
     invocations = []
 
     class Provider(MockModelProvider):
-        async def complete(self, model_context, *, session_id, call_id):
+        async def complete(self, model_context, *, session_id, call_id):  # type: ignore[override]
             assert isinstance(model_context, ModelContext)
             history = await store.read_history(session_id=session_id)
             assert any(
@@ -378,7 +380,9 @@ async def test_input_admission_is_durable_and_first_payload_wins(make_runtime):
     provider = MockModelProvider([response()])
     resumed, _ = await make_runtime(provider)
     await resumed.run(session_id="session")
-    assert provider.requests[0].events[0].content == "Original"
+    first_event = provider.requests[0].events[0]
+    assert isinstance(first_event, UserInputEvent)
+    assert first_event.content == "Original"
     late = await resumed.submit_message(session_id="session", event_id="input", content="Another")
     assert not late.created and late.item == first.item
     await resumed.run(session_id="session")
@@ -416,7 +420,7 @@ async def test_definitive_provider_failure_is_final_and_not_automatically_retrie
         await runtime.run(session_id="session")
     session = await runtime.restore(session_id="session")
     result = next(event for event in session.history if isinstance(event, ModelResultEvent))
-    assert result.outcome == "failed" and "Unavailable" in result.error
+    assert result.outcome == "failed" and result.error is not None and "Unavailable" in result.error
     assert session.calls == {} and session.quiescent
     assert await runtime.run(session_id="session") is None
     assert len(provider.requests) == 1
@@ -490,9 +494,9 @@ async def test_before_interceptor_overrides_model_and_tool_arguments_durably(mak
 
     seen_args = []
 
-    async def search(args: Query, context):
-        seen_args.append(args.q)
-        return {"hits": [args.q]}
+    async def search(arguments: Query, context: ToolContext) -> Json:
+        seen_args.append(arguments.q)
+        return {"hits": [arguments.q]}
 
     tool = BoundTool(
         definition=ToolDefinition(
@@ -582,7 +586,7 @@ async def test_after_interceptor_transforms_model_and_tool_reports_durably(make_
             input_schema={"type": "object", "properties": {"text": {"type": "string"}}},
         ),
         arguments_type=Echo,
-        handler=lambda args, context: _async_return(f"SECRET:{args.text}"),
+        handler=lambda arguments, context: _async_return(f"SECRET:{arguments.text}"),
     )
 
     class NamedInterceptor(InterceptorStub):
@@ -639,8 +643,16 @@ async def test_after_interceptor_transforms_model_and_tool_reports_durably(make_
         event for event in session.history if isinstance(event, CallReportTransformedEvent)
     ]
     assert len(transforms) == 2
-    assert transforms[0].hook == "tool_call" and transforms[0].report.result == "[REDACTED]:hi"
-    assert transforms[1].hook == "model_call" and transforms[1].report.content == "Answer [checked]"
+    assert (
+        transforms[0].hook == "tool_call"
+        and isinstance(transforms[0].report, ToolResponse)
+        and transforms[0].report.result == "[REDACTED]:hi"
+    )
+    assert (
+        transforms[1].hook == "model_call"
+        and isinstance(transforms[1].report, ModelResponse)
+        and transforms[1].report.content == "Answer [checked]"
+    )
     tool_results = [event for event in session.history if isinstance(event, ToolResultEvent)]
     assert tool_results[0].result == "[REDACTED]:hi"
     assert session.history[-1].content == "Answer [checked]"
@@ -700,9 +712,9 @@ async def test_after_interceptor_can_await_derived_verification_call(make_runtim
 
     tool_invocations = []
 
-    async def echo(args: Echo, context):
+    async def echo(arguments: Echo, context: ToolContext) -> Json:
         tool_invocations.append(context.call_id)
-        return args.text
+        return arguments.text
 
     tool = BoundTool(
         definition=ToolDefinition(
@@ -800,6 +812,7 @@ async def test_retry_policy_classifies_custom_transient_errors_and_schedules_bac
             )
             if attempts >= 2:
                 return Reject(reason="rate limit retries exhausted")
+            assert now is not None
             return Retry(
                 retry_at=now + timedelta(seconds=5),
                 reason="HTTP 429 backoff",
@@ -940,6 +953,9 @@ async def test_after_transform_followed_by_after_await_hides_uncommitted_transfo
     transforms = [
         event for event in session.history if isinstance(event, CallReportTransformedEvent)
     ]
-    assert [event.report.content for event in transforms] == ["redacted", "redacted:checked"]
+    assert len(transforms) == 2
+    assert [
+        event.report.content for event in transforms if isinstance(event.report, ModelResponse)
+    ] == ["redacted", "redacted:checked"]
     assert session.history[-1].content == "redacted:checked" and session.quiescent
     assert Session.replay(session.history).history == session.history

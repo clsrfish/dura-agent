@@ -317,8 +317,12 @@ def test_derivation_attaches_source_without_changing_requested_work(policy_sessi
     assert request.origin.point == "policy" and request.origin.key == "check"
     assert proposal.origin is None
     if kind == "model":
+        assert isinstance(request, ModelCallRequestEvent)
+        assert isinstance(proposal, ModelCallRequestEvent)
         assert request.prompt == proposal.prompt
     else:
+        assert isinstance(request, ToolCallRequestEvent)
+        assert isinstance(proposal, ToolCallRequestEvent)
         assert request.name == proposal.name and request.arguments == proposal.arguments
 
 
@@ -439,7 +443,7 @@ def test_requests_alone_block_source_until_all_results_exist(
         assert session.calls[source.call_id].waiting == (index == 0)
     assert session.calls[source.call_id].result is None
     assert session.calls[source.call_id].status == "before"
-    assert session.active_call.request == source
+    assert session.active_call is not None and session.active_call.request == source
     settled = session.accept(start_model(source), finish_model(source))
     assert settled.quiescent and settled.calls == {}
 
@@ -525,7 +529,7 @@ def test_model_result_derives_multiple_tools_without_reopening_source(
             key=proposal.tool_call_id,
         )
         session = Session.replay(session.accept(tool).history)
-        assert tool.origin.status == "completed"
+        assert tool.origin is not None and tool.origin.status == "completed"
         assert session.calls[model.call_id].status == "completed"
         assert session.calls[model.call_id].result == result
         assert not session.calls[model.call_id].waiting
@@ -570,6 +574,7 @@ def test_local_model_model_tool_calls_inherit_the_processing_recipient(
     with pytest.raises(ValueError):
         session.accept(finish_model(source))
     tool = session.next_request()
+    assert tool is not None and tool.origin is not None
     assert tool.kind == "tool" and tool.origin.call_id == model.call_id
     assert tool.origin.status == "completed" and tool.origin.point == "result"
     session = session.accept(tool)
@@ -832,7 +837,7 @@ def test_input_and_query_mutation_cannot_change_existing_or_prepared_sessions(ma
         session.history[0].metadata["labels"],
     ):
         with suppress(AttributeError, TypeError):
-            values.append("changed")
+            values.append("changed")  # type: ignore[union-attr]
     assert session.history == before and prepared.history == after
     assert session.metadata == prepared.metadata == {"labels": ["original"]}
     assert session.binding.tools[0].input_schema == {"enum": ["a"]}
@@ -915,12 +920,16 @@ def test_every_serialized_conversation_prefix_replays_to_the_same_domain_state(
                 assert left == right
             else:
                 if left.kind == "tool":
+                    assert isinstance(left, ToolCallRequestEvent)
+                    assert isinstance(right, ToolCallRequestEvent)
                     assert (left.origin, left.name, left.arguments) == (
                         right.origin,
                         right.name,
                         right.arguments,
                     )
                 else:
+                    assert isinstance(left, ModelCallRequestEvent)
+                    assert isinstance(right, ModelCallRequestEvent)
                     assert left.prompt == right.prompt
     assert incremental.active_call is None and incremental.next_request() is None
 
@@ -1064,6 +1073,7 @@ def test_quiescence_retires_entities_but_preserves_facts_and_identity(
     continued = restored.accept(followup)
     assert not continued.quiescent and continued.calls == {}
     next_request = continued.next_request()
+    assert isinstance(next_request, ModelCallRequestEvent)
     assert next_request.call_id != request.call_id
     continued = continued.accept(next_request)
     assert prepare_model_context(next_request, continued, ()).events == (
@@ -1361,9 +1371,9 @@ def test_model_proposed_tool_input_cannot_be_replaced(tool_session, change):
     before_request = Session.replay(requested_session.history[:-1])
     with pytest.raises(ValueError):
         before_request.accept(replace(request, **change))
-    assert before_request.call(request.origin.call_id).result.tool_calls[0].arguments == {
-        "key": "a"
-    }
+    model_result = before_request.call(request.origin.call_id).result
+    assert isinstance(model_result, ModelResultEvent)
+    assert model_result.tool_calls[0].arguments == {"key": "a"}
 
 
 @spec(
@@ -1432,11 +1442,11 @@ def test_model_tool_call_requires_an_accepted_request_before_execution(tool_sess
     requested, request, dispatch = tool_session
     proposed = Session.replay(requested.history[:-1])
     assert request.call_id not in proposed.calls
-    assert (
-        proposed.call(request.origin.call_id).result.tool_calls[0].tool_call_id
-        == request.origin.key
-    )
-    assert proposed.next_request().origin == request.origin
+    model_result = proposed.call(request.origin.call_id).result
+    assert isinstance(model_result, ModelResultEvent)
+    assert model_result.tool_calls[0].tool_call_id == request.origin.key
+    next_req = proposed.next_request()
+    assert next_req is not None and next_req.origin == request.origin
     assert request.call_id not in proposed.calls
     accepted = proposed.accept(request)
     call = accepted.calls[request.call_id]
@@ -2092,10 +2102,12 @@ def test_concurrent_sibling_tool_calls_replay_and_join_before_next_model_call(
     assert isinstance(next_model, ModelCallRequestEvent) and next_model.origin is None
     replayed_concurrent = Session.replay(decode_event(encode_event(e)) for e in concurrent.history)
     assert replayed_concurrent.history == concurrent.history
-    assert replayed_concurrent.calls[req1.call_id].result is not None
-    assert replayed_concurrent.calls[req1.call_id].result.outcome == "failed"
-    assert replayed_concurrent.calls[req2.call_id].result is not None
-    assert replayed_concurrent.calls[req2.call_id].result.outcome == "succeeded"
+    res1_replayed = replayed_concurrent.calls[req1.call_id].result
+    assert res1_replayed is not None
+    assert res1_replayed.outcome == "failed"
+    res2_replayed = replayed_concurrent.calls[req2.call_id].result
+    assert res2_replayed is not None
+    assert res2_replayed.outcome == "succeeded"
 
     # Legacy sequential history still replays cleanly and yields the same settled join state.
     sequential = base.accept(req1, start1, res1, req2, start2, res2)

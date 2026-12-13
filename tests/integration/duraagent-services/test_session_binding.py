@@ -13,6 +13,7 @@ from duraagent.harness.extensions.api import (
     Extension,
     ExtensionRegistry,
     ExtensionSpec,
+    Json,
 )
 from duraagent.harness.runtime import (
     Continue,
@@ -45,7 +46,7 @@ class _PolicyInterceptor:
         self.id = "policy"
         self.version = version
         self.phases = ("before",)
-        self.binding = {"mode": mode}
+        self.binding: dict[str, Json] = {"mode": mode}
 
     async def intercept(self, session, call_id, point, report=None):
         return Continue()

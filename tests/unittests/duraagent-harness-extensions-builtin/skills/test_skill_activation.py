@@ -4,6 +4,7 @@ from dataclasses import asdict
 
 import pytest
 
+from duraagent.harness.domain import ModelCallRequestEvent, Session, SessionCreatedEvent
 from duraagent.harness.extensions.api import ExtensionRegistry, ExtensionSpec, typed_value
 from duraagent.harness.extensions.builtin.skills import SkillsConfig, register, skills
 from duraagent.harness.runtime import SessionBindingError
@@ -39,6 +40,7 @@ def test_config_is_typed_canonical_and_snapshot_is_not_saved(tmp_path, monkeypat
     elsewhere.mkdir()
     monkeypatch.chdir(elsewhere)
     second = registry.resolve(spec)
+    assert isinstance(first.tools, tuple) and isinstance(second.tools, tuple)
     assert first.config == second.config and first.tools[0].definition == second.tools[0].definition
     assert first.tools[0].definition.binding == {}
     assert "Original instructions" not in str(first.tools[0].definition)
@@ -51,6 +53,7 @@ def test_config_is_typed_canonical_and_snapshot_is_not_saved(tmp_path, monkeypat
             )
         )
     )
+    assert isinstance(pinned.tools, tuple)
     assert set(pinned.tools[0].definition.binding) == {"catalog_sha256"}
 
 
@@ -112,6 +115,7 @@ async def test_activation_resources_optional_data_binary_and_scripts_are_read_on
     ] == ""
     with pytest.raises(ValueError, match="Unsupported"):
         await invoke(extension, "read_skill_resource", name="sample", path="image.bin")
+    assert isinstance(extension.tools, tuple)
     assert {tool.definition.name for tool in extension.tools} == {
         "load_skill",
         "read_skill_resource",
@@ -137,6 +141,7 @@ async def test_unknown_and_unselected_names_and_missing_resources_are_explicit(t
     with pytest.raises(ValueError, match="Duplicate selected"):
         SkillsConfig(roots=[str(tmp_path)], selected=["first", "\uff46\uff49\uff52\uff53\uff54"])
     empty = skills(SkillsConfig(roots=[str(tmp_path)], selected=[]))
+    assert isinstance(empty.tools, tuple)
     assert "Catalog (JSON):" not in empty.tools[0].definition.description
     assert len(empty.model_context) == 1
 
@@ -174,6 +179,7 @@ async def test_bound_version_detects_bytes_entries_provenance_and_permission_cha
     with pytest.raises(SessionBindingError):
         await invoke(extension, "load_skill", name="sample")
     newer = skills(SkillsConfig(roots=[str(tmp_path)], pin_snapshot=True))
+    assert isinstance(newer.tools, tuple) and isinstance(extension.tools, tuple)
     assert newer.tools[0].definition.binding != extension.tools[0].definition.binding
 
 
@@ -187,23 +193,26 @@ async def test_unpinned_skills_allow_valid_updates_and_reject_unsafe_sources(tmp
 
     extension = skills(SkillsConfig(roots=[str(tmp_path)]))
     projector = extension.model_context[0]
+    assert isinstance(extension.tools, tuple)
     base_input = ModelContext(
         system_prompt="Base",
         tools=tuple(tool.definition for tool in extension.tools),
     )
-    assert projector(None, None, base_input).system_prompt == "Base"
+    session = Session((SessionCreatedEvent(session_id="s"),))
+    request = ModelCallRequestEvent(session_id="s")
+    assert projector(session, request, base_input).system_prompt == "Base"
 
     skill = write_skill(tmp_path)
     resource = skill / "note.txt"
     resource.write_text("old")
-    projected = projector(None, None, base_input)
+    projected = projector(session, request, base_input)
     assert '"name": "sample"' in projected.system_prompt
 
     (skill / "SKILL.md").write_text(
         "---\nname: sample\ndescription: Edited description\n---\nUpdated.\n"
     )
     resource.write_text("updated")
-    projected_after_edit = projector(None, None, base_input)
+    projected_after_edit = projector(session, request, base_input)
     assert '"description": "Edited description"' in projected_after_edit.system_prompt
 
     loaded = await invoke(extension, "load_skill", name="sample")
@@ -215,7 +224,7 @@ async def test_unpinned_skills_allow_valid_updates_and_reject_unsafe_sources(tmp
     resource.unlink()
     resource.symlink_to(tmp_path / "outside")
     with pytest.raises(SessionBindingError):
-        projector(None, None, base_input)
+        projector(session, request, base_input)
     with pytest.raises(SessionBindingError):
         await invoke(extension, "read_skill_resource", name="sample", path="note.txt")
 

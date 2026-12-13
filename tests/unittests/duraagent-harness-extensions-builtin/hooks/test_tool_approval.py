@@ -1,6 +1,7 @@
 """Focused tests for the independently packaged builtin extension."""
 
 from datetime import UTC, datetime
+from typing import Protocol, runtime_checkable
 
 import pytest
 
@@ -11,6 +12,7 @@ from duraagent.harness.domain import (
     ModelToolCall,
     Session,
     SessionCreatedEvent,
+    ToolCallRequestEvent,
     ToolResultEvent,
 )
 from duraagent.harness.domain.value_objects import (
@@ -21,6 +23,18 @@ from duraagent.harness.domain.value_objects import (
 from duraagent.harness.extensions.builtin import ApprovalRule, builtin
 from duraagent.harness.runtime import Await, Continue, ExecutionPoint, Reject
 from tests._support.spec import spec
+
+
+@runtime_checkable
+class _BeforeInterceptor(Protocol):
+    async def intercept(
+        self,
+        session: Session,
+        call_id: str,
+        point: ExecutionPoint,
+        *,
+        report: object = None,
+    ) -> object: ...
 
 
 def approval_point():
@@ -77,6 +91,7 @@ def _session_with_tool_call(tool_name: str, arguments: dict | None = None):
 @pytest.mark.parametrize("tool_name", ["inquire", "read"])
 async def test_approval_is_opt_in_and_does_not_intercept_its_inquiry(names, tool_name):
     (approval,) = builtin(require_approval=names).tool_call
+    assert isinstance(approval, _BeforeInterceptor)
     session, request = _session_with_tool_call(tool_name)
     assert await approval.intercept(session, request.call_id, approval_point()) == Continue()
 
@@ -88,6 +103,7 @@ async def test_approval_is_opt_in_and_does_not_intercept_its_inquiry(names, tool
 )
 async def test_tool_approval_rejects_model_call():
     (approval,) = builtin(require_approval=("delete",)).tool_call
+    assert isinstance(approval, _BeforeInterceptor)
     request = ModelCallRequestEvent(session_id="session")
     session = Session((SessionCreatedEvent(session_id="session"), request))
     with pytest.raises(ValueError, match="requires a Tool Call"):
@@ -114,6 +130,7 @@ async def test_declarative_rules_match_tool_globs_and_arguments_in_order():
         ),
     )
     (approval,) = ext.tool_call
+    assert isinstance(approval, _BeforeInterceptor)
 
     # Explicit deny with custom reason
     s1, r1 = _session_with_tool_call("run_shell", {"command": "rm -rf /tmp/foo"})
@@ -133,7 +150,9 @@ async def test_declarative_rules_match_tool_globs_and_arguments_in_order():
     res4 = await approval.intercept(s4, r4.call_id, approval_point())
     assert isinstance(res4, Await)
     assert len(res4.calls) == 1
-    assert res4.calls[0].name == "inquire"
+    inquiry = res4.calls[0]
+    assert isinstance(inquiry, ToolCallRequestEvent)
+    assert inquiry.name == "inquire"
 
 
 def _complete_tool_call(session: Session, call_id: str, result: dict) -> Session:
@@ -166,6 +185,7 @@ async def test_allow_session_answer_is_durable_in_history_and_cannot_bypass_deny
         ),
     )
     (approval,) = ext.tool_call
+    assert isinstance(approval, _BeforeInterceptor)
 
     # First call asks for approval
     session, req1 = _session_with_tool_call("run_shell", {"command": "echo hi"})

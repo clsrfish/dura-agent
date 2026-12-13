@@ -294,7 +294,7 @@ async def test_cancel_session_and_usage_metrics_wire_contract_parity(snapshot):
         for state in get_args(SessionExecutionState.__value__):
             responses["cancel"] = {**valid_cancel, "execution_state": state}
             assert (await conn.cancel(session_id="session"))["execution_state"] == state
-        assert (await conn.status(session_id="session"))["usage"] == valid_usage
+        assert (await conn.status(session_id="session")).get("usage") == valid_usage
 
         for bad_cancel in (
             {**valid_cancel, "execution_state": "unknown"},

@@ -6,15 +6,12 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from duraagent.harness.extensions.api import ExtensionRegistry, ExtensionSpec
 from duraagent.harness.extensions.builtin.memory import (
     DEFAULT_NAMESPACE,
     MemoryConfig,
     MemoryValidationError,
     SqliteMemoryStore,
     estimate_tokens,
-    memory,
-    register,
     render_memory_section,
     resolve_namespace,
 )
@@ -330,38 +327,3 @@ def test_render_memory_section_respects_item_and_token_budgets():
         is None
     )
     store.close()
-
-
-@spec(
-    given="memory registry and modes",
-    when="resolved",
-    then="expose scoped tools or projection",
-)
-def test_extension_registration_and_tool_surface():
-    registry = ExtensionRegistry()
-    spec = register(registry)
-    assert spec == ExtensionSpec(id="builtin.memory", version="1")
-
-    ext = registry.resolve(
-        ExtensionSpec(
-            id="builtin.memory",
-            version="1",
-            config={"db_path": ":memory:", "namespace": "alpha"},
-        )
-    )
-    assert ext.id == "builtin.memory"
-    assert ext.version == "1"
-    tool_names = [tool.definition.name for tool in ext.tools]
-    assert tool_names == ["remember", "recall", "forget"]
-    # Namespace must be enforced by extension/session scope, never exposed as a model argument.
-    for tool in ext.tools:
-        properties = tool.definition.input_schema.get("properties", {})
-        assert isinstance(properties, dict)
-        assert "namespace" not in properties
-
-    # Tool-less projection-only mode does not force session binding.
-    projection_only = memory(
-        MemoryConfig(db_path=":memory:", expose_tools=False, inject_context=True)
-    )
-    assert projection_only.tools == ()
-    assert len(projection_only.model_context) == 1

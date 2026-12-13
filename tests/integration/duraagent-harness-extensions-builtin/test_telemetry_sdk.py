@@ -29,6 +29,7 @@ from duraagent.harness.extensions.api import (
     BoundTool,
     Extension,
     ExtensionRegistry,
+    Json,
     ToolDefinition,
 )
 from duraagent.harness.extensions.builtin.telemetry import (
@@ -392,9 +393,10 @@ async def test_runtime_shutdown_cancellation_flushes_closes_and_resume_starts_ne
     entered = asyncio.Event()
 
     class Provider(MockModelProvider):
-        async def complete(self, model_context, *, session_id, call_id):
+        async def complete(self, model_context, *, session_id, call_id) -> ModelResponse:
             entered.set()
             await asyncio.Event().wait()
+            raise RuntimeError("unreachable")
 
     runtime, store, _ = await build(Provider([]), config=TelemetryConfig(enabled=True))
     await runtime.submit_message(session_id="s", content=SECRET)
@@ -588,7 +590,7 @@ async def test_derived_work_is_actual_local_work_with_source_identity_not_a_fake
 ):
     _, spans, _, _ = observed
 
-    async def perform(arguments, context):
+    async def perform(arguments, context) -> Json:
         return {"done": True}
 
     class _Derive:
@@ -872,7 +874,7 @@ async def test_nested_runtime_admission_has_its_own_scope_even_with_shared_exten
     nested = []
     runtime_ids = set()
 
-    async def bridge(arguments, context):
+    async def bridge(arguments, context) -> Json:
         owner = current_observation_context()
         assert owner is not None
         runtime_ids.add(owner.runtime_id)

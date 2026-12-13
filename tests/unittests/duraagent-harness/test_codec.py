@@ -9,6 +9,7 @@ from duraagent.harness.codec import decode_event, decode_report, encode_event, e
 from duraagent.harness.domain import (
     ModelCallRequestEvent,
     ModelResponseMetadata,
+    ModelResultEvent,
     Session,
     UserInputEvent,
 )
@@ -55,6 +56,7 @@ def test_event_roundtrip_preserves_owner_identity_and_distinct_causal_roles():
     )
     restored = decode_event(encode_event(event))
     assert restored == event
+    assert isinstance(restored, UserInputEvent)
     assert (
         restored.session_id,
         restored.event_id,
@@ -86,6 +88,7 @@ def test_derived_request_codec_preserves_immutable_processing_coordinates(policy
         key="inspect",
     )
     restored = decode_event(encode_event(request))
+    assert isinstance(restored, ModelCallRequestEvent)
     assert restored == request and restored.origin == request.origin
     replayed = Session.replay(session.accept(restored).history)
     assert replayed.calls[source.call_id].waiting
@@ -137,11 +140,15 @@ def test_metadata_survives_report_codec_final_result_and_session_replay(make_ses
     request = ModelCallRequestEvent(session_id="session", call_id="model")
     session = make_session(request, start_model(request))
     recovered = decode_report(encode_report(response))
+    assert isinstance(recovered, ModelResponse)
     assert recovered.metadata == metadata
     final = decode_event(encode_event(recovered.final_result()))
+    assert isinstance(final, ModelResultEvent)
     assert final.metadata == metadata and final.stop_reason == "stop"
     replayed = Session.replay(session.accept(final).history)
-    assert replayed.history[-1].metadata == metadata
+    last_event = replayed.history[-1]
+    assert isinstance(last_event, ModelResultEvent)
+    assert last_event.metadata == metadata
     assert replace(response, metadata=ModelResponseMetadata()).metadata.input_tokens is None
     payload = json.loads(encode_report(response))
     payload["record"]["fields"]["metadata"]["fields"]["output_tokens"] = True

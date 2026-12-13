@@ -9,6 +9,7 @@ from duraagent.harness.extensions.api import (
     BoundProvider,
     BoundTool,
     Extension,
+    Json,
     ToolContext,
     ToolDefinition,
 )
@@ -103,7 +104,7 @@ async def test_ephemeral_updates_flow_from_provider_and_tool_without_persisting_
                 stop_reason="stop",
             )
 
-    async def echo_tool(arguments: EchoArgs, context: ToolContext):
+    async def echo_tool(arguments: EchoArgs, context: ToolContext) -> Json:
         context.emit_progress("halfway", data={"percent": 50})
         context.emit_progress("almost done", data={"percent": 90})
         return {"echoed": arguments.v}

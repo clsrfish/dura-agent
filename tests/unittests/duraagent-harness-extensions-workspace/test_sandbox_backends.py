@@ -91,8 +91,12 @@ async def test_workspace_run_shell_delegates_to_custom_sandbox_backend(tmp_path)
             sandbox_options={"label": "docker-mock", "image": "python:3.14"},
         )
     )
+    assert isinstance(ext.tools, tuple)
     tools = {t.definition.name: t for t in ext.tools}
-    result = await tools["run_shell"].handler(RunShellArguments(command="echo hi"), _ctx())
+    handler = tools["run_shell"].handler
+    assert handler is not None
+    result = await handler(RunShellArguments(command="echo hi"), _ctx())
+    assert isinstance(result, dict)
 
     assert _LAST_BACKEND is not None
     assert len(_LAST_BACKEND.requests) == 1
@@ -122,20 +126,25 @@ async def test_macos_sandbox_allows_workspace_writes_and_blocks_outside_writes(t
     assert not outside.exists()
 
     ext = workspace(WorkspaceConfig(root=str(ws_dir), sandbox="macos-sandbox"))
+    assert isinstance(ext.tools, tuple)
     tools = {t.definition.name: t for t in ext.tools}
+    handler = tools["run_shell"].handler
+    assert handler is not None
 
-    inside_res = await tools["run_shell"].handler(
+    inside_res = await handler(
         RunShellArguments(command="printf ok > inside.txt && cat inside.txt"),
         _ctx(),
     )
+    assert isinstance(inside_res, dict)
     assert inside_res["sandbox"] == "macos-sandbox"
     assert inside_res["exit_code"] == 0
     assert inside_res["stdout"] == "ok"
     assert (ws_dir / "inside.txt").read_text() == "ok"
 
-    outside_res = await tools["run_shell"].handler(
+    outside_res = await handler(
         RunShellArguments(command=f'printf nope > "{outside}"'),
         _ctx(),
     )
+    assert isinstance(outside_res, dict)
     assert outside_res["exit_code"] != 0
     assert not outside.exists()

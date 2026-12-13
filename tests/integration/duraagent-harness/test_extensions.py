@@ -71,7 +71,7 @@ async def test_composition_rejects_colliding_names_and_invalid_interception_phas
 ):
     first, second = (Rule("same"), Rule("same"))
     if fault == "callback":
-        first.intercept = None
+        first.intercept = None  # type: ignore[method-assign]
     if "phase" in fault:
         first.phases = {
             "empty-phase": (),
@@ -232,6 +232,7 @@ async def test_profile_selected_events_keep_interceptor_origin(make_runtime):
 
     class Contributor(Rule):
         phases = ("after",)
+        limit: int = 0
 
         async def intercept(self, session, call_id, point, *, report=None):
             assert session.call(call_id).result is None and report is not None
@@ -328,8 +329,16 @@ async def test_wrappers_cannot_replace_fixed_input_or_result_ownership(make_runt
 async def test_participant_cannot_impersonate_another_valid_bound_point(make_runtime, contribution):
     from duraagent.harness.runtime import Await
 
-    class Impersonator(Rule):
+    class Impersonator:
+        version = "1"
         phases = ("before",)
+
+        def __init__(self, identity="rule"):
+            self.id = identity
+
+        @property
+        def binding(self):
+            return {}
 
         async def intercept(self, session, call_id, point, *, report=None):
             assert point.origin_id == "first"
@@ -394,7 +403,7 @@ async def test_observer_failure_is_reported_without_rewriting_events_or_replayin
         observed.append(envelope.event.event_id)
         if isinstance(envelope.event, ModelResultEvent):
             with suppress(AttributeError, TypeError):
-                envelope.event.content = "Observer rewrite"
+                envelope.event.content = "Observer rewrite"  # type: ignore[misc]
         raise RuntimeError("observer unavailable")
 
     runtime, _ = await make_runtime(
@@ -458,7 +467,10 @@ async def test_extension_model_context_projectors_run_in_order_and_bind_to_sessi
     await runtime.run(session_id="session")
     assert len(provider.requests) == 1
     assert provider.requests[0].system_prompt == "[first][second]"
-    assert [event.content for event in provider.requests[0].events] == ["Projected prompt"]
+    assert len(provider.requests[0].events) == 1
+    assert [
+        event.content for event in provider.requests[0].events if isinstance(event, UserInputEvent)
+    ] == ["Projected prompt"]
     saved = await runtime.restore(session_id="session")
     assert [event.content for event in saved.history if isinstance(event, UserInputEvent)] == [
         "Original prompt"

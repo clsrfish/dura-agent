@@ -61,7 +61,7 @@ def _http_json(
     body: dict[str, Any] | None = None,
     *,
     timeout: float = 10.0,
-) -> dict[str, Any]:
+) -> Any:
     data = None if body is None else json.dumps(body).encode("utf-8")
     headers = {"Authorization": f"Bearer {TOKEN}"}
     if data is not None:

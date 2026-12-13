@@ -8,7 +8,7 @@ import pytest
 from playwright.async_api import expect
 
 from duraagent.harness.domain import ModelToolCall
-from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
+from duraagent.harness.extensions.api import BoundTool, Extension, Json, ToolContext, ToolDefinition
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import ModelDescriptor, ModelResponse
 from duraagent.harness.testing import MockModelProvider
@@ -281,9 +281,9 @@ async def test_collapsible_tool_timeline_and_inline_approval_card(
 ):
     executed = []
 
-    async def echo_handler(args: EchoArgs, _context):
-        executed.append(args.text)
-        return {"echoed": args.text}
+    async def echo_handler(arguments: EchoArgs, context: ToolContext) -> Json:
+        executed.append(arguments.text)
+        return {"echoed": arguments.text}
 
     extensions = (
         Extension(

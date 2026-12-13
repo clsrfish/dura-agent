@@ -1,6 +1,7 @@
 from duraagent.harness.domain.value_objects import ToolResultSpec
 
 from ._contracts import (
+    Activation,
     Await,
     CancellationResult,
     Continue,
@@ -72,6 +73,7 @@ __all__ = [
     "DEFAULT_AUTO_TITLE_MAX_LENGTH",
     "FORK_SOURCE_METADATA_KEY",
     "TITLE_METADATA_KEY",
+    "Activation",
     "Await",
     "CancellationResult",
     "Continue",

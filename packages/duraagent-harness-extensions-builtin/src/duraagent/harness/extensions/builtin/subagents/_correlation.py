@@ -9,7 +9,7 @@ from uuid import UUID, uuid5
 
 from duraagent.harness.domain import Event, ExternalInputEvent, ModelResultEvent, Session
 from duraagent.harness.domain._validation import Json, nonblank
-from duraagent.harness.runtime._contracts import Activation
+from duraagent.harness.runtime import Activation
 
 from ._config import (
     SUBAGENT_COMPLETED_EVENT_NAME,

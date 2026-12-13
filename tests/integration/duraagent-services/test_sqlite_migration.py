@@ -21,7 +21,7 @@ from duraagent.harness.domain import (
     ToolResultEvent,
     UserInputEvent,
 )
-from duraagent.harness.extensions.api import BoundTool, Extension, ToolContext, ToolDefinition
+from duraagent.harness.extensions.api import BoundTool, Extension, Json, ToolContext, ToolDefinition
 from duraagent.harness.runtime import ModelResponse, create_runtime
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.infrastructure.storage.sqlite import (
@@ -81,9 +81,9 @@ def _echo_extension(calls: list[str]) -> Extension:
     class EchoArgs:
         text: str
 
-    async def run_echo(args: EchoArgs, context: ToolContext) -> dict[str, str]:
-        calls.append(args.text)
-        return {"echoed": args.text}
+    async def run_echo(arguments: EchoArgs, context: ToolContext) -> Json:
+        calls.append(arguments.text)
+        return {"echoed": arguments.text}
 
     return Extension(
         id="tools",

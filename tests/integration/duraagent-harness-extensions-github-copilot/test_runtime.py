@@ -92,14 +92,18 @@ async def test_runtime_keeps_tool_execution_and_recovery_ownership(
     assert len(calls) == before
     if incomplete:
         assert restored.active_call is None and effects == []
-        assert restored.history[-1].outcome == "failed"
+        last = restored.history[-1]
+        assert isinstance(last, ModelResultEvent)
+        assert last.outcome == "failed"
         assert not any(
             isinstance(event, CallStartedEvent) and event.result_spec is not None
             for event in restored.history
         )
     else:
         assert restored.active_call is None and effects == [2]
-        assert len(calls) == 2 and restored.history[-1].content == "3"
+        last = restored.history[-1]
+        assert isinstance(last, ModelResultEvent)
+        assert len(calls) == 2 and last.content == "3"
         assert json.loads(calls[1]["messages"][-1]["content"]) == {
             "outcome": "succeeded",
             "result": 3,
@@ -123,7 +127,7 @@ async def test_real_litellm_response_evidence_survives_runtime_rejection_and_rec
     async def send(client, request, **kwargs):
         assert request.url.host == "api.githubcopilot.com"
         requests.append(request)
-        message = {"role": "assistant", "content": "unaccepted-partial-content"}
+        message: dict[str, object] = {"role": "assistant", "content": "unaccepted-partial-content"}
         if reason != "stop":
             message["tool_calls"] = wire_calls()
         return httpx.Response(
@@ -139,7 +143,7 @@ async def test_real_litellm_response_evidence_survives_runtime_rejection_and_rec
             },
         )
 
-    async def add(arguments, **kwargs):
+    async def add(arguments, context):
         effects.append(arguments.value)
         return arguments.value + 1
 
@@ -156,8 +160,9 @@ async def test_real_litellm_response_evidence_survives_runtime_rejection_and_rec
             try:
                 report = await call_next()
             except BaseException as error:
-                if getattr(error, "report", None) is not None:
-                    outcomes.append(error.report)
+                error_report = getattr(error, "report", None)
+                if error_report is not None:
+                    outcomes.append(error_report)
                 raise
             outcomes.append(report)
             return report

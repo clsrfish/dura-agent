@@ -12,7 +12,7 @@ from duraagent.harness.domain import (
     ToolResultEvent,
     TurnCancelledEvent,
 )
-from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
+from duraagent.harness.extensions.api import BoundTool, Extension, Json, ToolContext, ToolDefinition
 from duraagent.harness.runtime import ModelResponse
 from duraagent.harness.testing import MockModelProvider
 from tests._support.spec import spec
@@ -110,7 +110,7 @@ async def test_cancel_mid_tool_call_signals_tool_settles_unaccepted_batch_and_al
     tool_started = asyncio.Event()
     tool_saw_cancel = asyncio.Event()
 
-    async def slow_tool(args: SleepArgs, context) -> dict[str, str]:
+    async def slow_tool(arguments: SleepArgs, context: ToolContext) -> Json:
         tool_started.set()
         try:
             await context.cancelled.wait()

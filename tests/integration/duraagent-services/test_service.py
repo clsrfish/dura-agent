@@ -17,10 +17,22 @@ from duraagent.harness.domain import ModelToolCall
 from duraagent.harness.runtime import ModelDescriptor, ModelResponse
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.bootstrap import create_app
-from duraagent.services.protocol import RequestError
+from duraagent.services.protocol import HistoryItem, Json, RequestError
 from tests._support.spec import spec
 
 TOKEN = "test-only-service-token-not-a-credential"
+
+
+def _record(item: HistoryItem) -> dict[str, Json]:
+    record = item["event"]["record"]
+    assert isinstance(record, dict)
+    return record
+
+
+def _record_fields(item: HistoryItem) -> dict[str, Json]:
+    fields = _record(item)["fields"]
+    assert isinstance(fields, dict)
+    return fields
 
 
 def client(url):
@@ -298,7 +310,7 @@ async def test_continuation_admits_resume_and_streams_one_new_limit_notification
     assert len(resumes) == 1 and resumes[0].event_id
     assert len({notice.turn_id for notice in notices}) == 2
     assert all(notice.operations == notice.limit == 1 for notice in notices)
-    assert sum(item["event"]["record"]["type"] == "UserInputEvent" for item in expected) == 1
+    assert sum(_record(item)["type"] == "UserInputEvent" for item in expected) == 1
     assert any(call.start is not None for call in session.calls.values())
     if request_kind == "identified":
         assert resumes[0].event_id == "resume"
@@ -422,7 +434,7 @@ async def test_rest_resources_preserve_harness_creation_admission_and_final_resu
     await runtime.wait_idle(session_id=session_id)
     history = await connection.history(session_id=session_id)
     assert all(set(item) == {"index", "recorded_at", "event"} for item in history)
-    assert [item["event"]["record"]["type"] for item in history] == [
+    assert [_record(item)["type"] for item in history] == [
         "SessionCreatedEvent",
         "UserInputEvent",
         "ModelCallRequestEvent",
@@ -430,8 +442,8 @@ async def test_rest_resources_preserve_harness_creation_admission_and_final_resu
         "ModelResultEvent",
     ]
     assert all(item["event"]["version"] == 1 for item in history)
-    assert history[1]["event"]["record"]["fields"]["event_id"] == "input"
-    assert history[-1]["event"]["record"]["fields"]["content"] == "done"
+    assert _record_fields(history[1])["event_id"] == "input"
+    assert _record_fields(history[-1])["content"] == "done"
     settled = await connection.status(session_id=session_id)
     assert set(settled) == set(created)
     assert settled["calls"] == [] and settled["version"] == len(history)
@@ -703,7 +715,7 @@ async def test_client_deduplicates_history_and_live_overlap_without_losing_event
             assert item["index"] == len(local)
             local.append(item)
         assert local == expected
-        assert local[-1]["event"]["record"]["fields"]["content"] == "live"
+        assert _record_fields(local[-1])["content"] == "live"
 
 
 @spec(
@@ -799,12 +811,12 @@ async def test_admission_returns_before_execution_and_client_disconnect_does_not
         assert resource["calls"][0]["result"] is None
         assert not release.is_set()
         history = await connection.history(session_id="session")
-        assert history[1]["event"]["record"]["fields"]["event_id"] == receipt["event_id"]
+        assert _record_fields(history[1])["event_id"] == receipt["event_id"]
     finally:
         release.set()
     await asyncio.wait_for(runtime.wait_idle(session_id="session"), timeout=5)
     history = await connection.history(session_id="session")
-    assert history[-1]["event"]["record"]["fields"]["content"] == "done"
+    assert _record_fields(history[-1])["content"] == "done"
     assert len(requests) == 1
 
 
@@ -851,9 +863,13 @@ async def test_request_failure_is_visible_in_history_and_live_events_without_com
         history = await connection.history(session_id="session")
         pushed = [await asyncio.wait_for(anext(stream), timeout=5) for _ in history[len(before) :]]
     assert pushed == history[len(before) :]
-    facts = [item["event"]["record"] for item in history]
+    facts = [_record(item) for item in history]
     failures = [fact for fact in facts if fact["type"] == "CallAttemptFailedEvent"]
-    assert len(failures) == 1 and "timed out" in failures[0]["fields"]["reason"]
+    assert len(failures) == 1
+    failure_fields = failures[0]["fields"]
+    assert isinstance(failure_fields, dict)
+    reason = failure_fields["reason"]
+    assert isinstance(reason, str) and "timed out" in reason
     assert not any(fact["type"] == "ModelResultEvent" for fact in facts)
     assert (await runtime.restore(session_id="session")).active_call.status == "executing"
     assert len(provider.requests) == 1
@@ -954,15 +970,20 @@ async def test_send_message_accepts_optional_content_blocks_and_validates_payloa
     await asyncio.wait_for(runtime.wait_idle(session_id="attach-s1"), timeout=5)
     history = await connection.history(session_id="attach-s1")
     user_events = [
-        item["event"]["record"]["fields"]
-        for item in history
-        if item["event"]["record"]["type"] == "UserInputEvent"
+        _record_fields(item) for item in history if _record(item)["type"] == "UserInputEvent"
     ]
     assert len(user_events) == 1
-    encoded_blocks = user_events[0]["content_blocks"]["tuple"]
+    content_blocks = user_events[0]["content_blocks"]
+    assert isinstance(content_blocks, dict)
+    encoded_blocks = content_blocks["tuple"]
+    assert isinstance(encoded_blocks, list)
     assert len(encoded_blocks) == 2
-    assert encoded_blocks[0]["fields"]["name"] == "log.txt"
-    assert encoded_blocks[1]["fields"]["media_type"] == "image/png"
+    first_block, second_block = encoded_blocks
+    assert isinstance(first_block, dict) and isinstance(second_block, dict)
+    first_fields, second_fields = first_block["fields"], second_block["fields"]
+    assert isinstance(first_fields, dict) and isinstance(second_fields, dict)
+    assert first_fields["name"] == "log.txt"
+    assert second_fields["media_type"] == "image/png"
 
 
 @spec(

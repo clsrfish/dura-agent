@@ -22,6 +22,7 @@ from duraagent.harness.extensions.api import (
     Extension,
     ExtensionRegistry,
     ExtensionSpec,
+    Json,
     ToolDefinition,
 )
 from duraagent.harness.extensions.builtin.compaction import (
@@ -219,7 +220,7 @@ async def test_compaction_records_durable_fact_preserves_history_and_projects_ac
 )
 async def test_compaction_preserves_tool_call_and_result_boundaries(make_runtime):
 
-    async def echo(arguments: EchoArguments, context):
+    async def echo(arguments: EchoArguments, context) -> Json:
         return {"echoed": arguments.text + "R" * 100}
 
     tool_ext = Extension(

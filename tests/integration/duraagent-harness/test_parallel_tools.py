@@ -16,7 +16,7 @@ from duraagent.harness.domain import (
     ToolResultEvent,
     TurnLimitReachedEvent,
 )
-from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
+from duraagent.harness.extensions.api import BoundTool, Extension, Json, ToolDefinition
 from duraagent.harness.runtime import Await, Continue, ModelResponse
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from tests._support.spec import spec
@@ -29,7 +29,7 @@ class KeyArguments:
     key: str
 
 
-def _key_schema() -> dict[str, object]:
+def _key_schema() -> dict[str, Json]:
     return {
         "type": "object",
         "properties": {"key": {"type": "string"}},

@@ -197,7 +197,7 @@ async def test_description_limit_includes_parsed_whitespace(tmp_path, style, len
 )
 @pytest.mark.parametrize("value", ["\ud800", "\udfff", "\ud800\udc00"])
 def test_decoded_frontmatter_strings_must_be_utf8(tmp_path, field, value):
-    fields = {"name": "sample", "description": "Sample"}
+    fields: dict[str, object] = {"name": "sample", "description": "Sample"}
     if field == "metadata-key":
         fields["metadata"] = {value: "valid"}
     elif field == "metadata-value":

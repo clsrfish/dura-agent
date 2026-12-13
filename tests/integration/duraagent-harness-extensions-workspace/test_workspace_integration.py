@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import pytest
 
 from duraagent.harness.domain import ModelToolCall, ToolResultEvent
-from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
+from duraagent.harness.extensions.api import BoundTool, Extension, Json, ToolContext, ToolDefinition
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.extensions.workspace import (
     WRITE_TOOL_NAMES,
@@ -104,7 +104,9 @@ async def test_workspace_tools_end_to_end_in_runtime(make_runtime, tmp_path):
     )
     assert shell_result["exit_code"] == 0
     assert shell_result["truncated"] is True
-    assert len(shell_result["stdout"]) <= 200
+    stdout = shell_result["stdout"]
+    assert isinstance(stdout, str)
+    assert len(stdout) <= 200
 
 
 @spec(
@@ -236,7 +238,7 @@ class _CustomArgs:
 )
 async def test_workspace_truncation_does_not_mutate_non_workspace_tools(make_runtime, tmp_path):
 
-    async def big_payload(arguments: _CustomArgs, context):
+    async def big_payload(arguments: _CustomArgs, context: ToolContext) -> Json:
         return {"content": "Z" * arguments.size}
 
     custom_ext = Extension(

@@ -147,9 +147,13 @@ async def test_cross_session_recall_and_prompt_injection_survive_full_restart(tm
     assert payload["count"] == 1
     memories = payload["memories"]
     assert isinstance(memories, list)
-    assert memories[0]["key"] == "deploy-region"
-    assert memories[0]["source_session_id"] == "session-a"
-    assert "eu-central-1" in memories[0]["content"]
+    first_memory = memories[0]
+    assert isinstance(first_memory, dict)
+    assert first_memory["key"] == "deploy-region"
+    assert first_memory["source_session_id"] == "session-a"
+    content = first_memory["content"]
+    assert isinstance(content, str)
+    assert "eu-central-1" in content
 
 
 @spec(

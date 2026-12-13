@@ -58,7 +58,12 @@ class Settings:
 def test_invalid_typed_configuration_is_rejected_before_factory(data):
     built = []
     registry = ExtensionRegistry()
-    registry.register("test", "1", Settings, lambda settings: built.append(settings))
+
+    def factory(settings: Settings) -> Extension:
+        built.append(settings)
+        return Extension(id="test", version="1", run=(forward,))
+
+    registry.register("test", "1", Settings, factory)
     with pytest.raises(ValueError):
         registry.resolve(ExtensionSpec(id="test", version="1", config=data))
     assert built == []
@@ -184,7 +189,12 @@ def test_typed_dependency_revalidation_preserves_cause_and_cancellation(failure_
                 raise failure
 
     built = []
-    registry.register("sample", "1", Config, lambda config: built.append(config))
+
+    def factory(config: Config) -> Extension:
+        built.append(config)
+        return Extension(id="sample", version="1", run=(forward,))
+
+    registry.register("sample", "1", Config, factory)
     declaration = registry.configure(ExtensionSpec(id="sample", version="1"))
     armed = True
     with pytest.raises(
@@ -273,7 +283,7 @@ def test_extension_defaults_are_validated_before_the_factory_runs():
 
     @dataclass(frozen=True)
     class InvalidDefaults:
-        limit: int = "3"
+        limit: int = "3"  # type: ignore[assignment]
 
     built = []
 

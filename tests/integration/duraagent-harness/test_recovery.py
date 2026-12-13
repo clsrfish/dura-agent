@@ -3,7 +3,7 @@
 import asyncio
 from dataclasses import dataclass, replace
 from datetime import timedelta
-from typing import ClassVar
+from typing import Any
 
 import pytest
 
@@ -19,7 +19,13 @@ from duraagent.harness.domain import (
     ToolResponse,
     ToolResultEvent,
 )
-from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
+from duraagent.harness.extensions.api import (
+    BoundTool,
+    Extension,
+    Json,
+    ToolContext,
+    ToolDefinition,
+)
 from duraagent.harness.runtime import (
     Continue,
     ModelResponse,
@@ -82,12 +88,15 @@ class Gate:
     id = "gate"
     version = "1"
     phases = ("before",)
-    binding: ClassVar[dict[str, object]] = {}
 
     def __init__(self):
         self.calls = []
 
-    async def intercept(self, session, call_id, point, *, report=None):
+    @property
+    def binding(self) -> dict[str, Json]:
+        return {}
+
+    async def intercept(self, session, call_id, point, *, report=None) -> Any:
         self.calls.append(call_id)
         return Continue()
 
@@ -1496,6 +1505,7 @@ async def test_resume_arranges_missing_retry_without_bringing_forward_scheduled_
         await runtime.run(session_id="session")
     failed = await runtime.restore(session_id="session")
     call = failed.active_call
+    retry = None
     if scheduled:
         retry = CallRetryScheduledEvent(
             session_id="session",
@@ -1520,6 +1530,7 @@ async def test_resume_arranges_missing_retry_without_bringing_forward_scheduled_
     await runtime.run(session_id="session")
     if scheduled:
         assert len(provider.requests) == 1
+        assert retry is not None
         storage_clock.current = retry.retry_at
         await runtime.run(session_id="session")
     settled = await runtime.restore(session_id="session")
@@ -1614,9 +1625,12 @@ async def test_report_admitted_inside_wrapper_prevents_terminal_invocation(
         if isinstance(event, ModelResultEvent | ToolResultEvent) and event.call_id == visits[0]
     )
     assert result.outcome == "succeeded"
-    assert (result.content if kind == "model" else result.result) == (
-        "received" if kind == "model" else 7
-    )
+    if kind == "model":
+        assert isinstance(result, ModelResultEvent)
+        assert result.content == "received"
+    else:
+        assert isinstance(result, ToolResultEvent)
+        assert result.result == 7
     assert (await store.read_turn(session_id="session")).operations == (
         1 if kind == "model" else 2 if retry else 3
     )
@@ -1899,7 +1913,7 @@ async def test_report_admission_respects_previously_recorded_tool_output(
 async def test_conflicting_local_output_cannot_poison_an_admitted_tool_report(make_runtime):
     effects = []
 
-    async def write(arguments, context):
+    async def write(arguments: ValueArguments, context: ToolContext) -> Json:
         effects.append(context.call_id)
         await runtime.submit_tool_result(
             session_id=context.session_id, call_id=context.call_id, result=7
@@ -1969,6 +1983,7 @@ async def test_before_overrides_after_await_and_report_transforms_recover_across
             if point.phase == "before":
                 before_tool_runs += 1
                 return Continue(arguments={"value": "sanitized"})
+            assert report is not None
             received = session.call(call_id).received(point.point)
             if not received:
                 return Await(
@@ -2024,6 +2039,7 @@ async def test_before_overrides_after_await_and_report_transforms_recover_across
     assert before_model_runs == 1 and len(provider.requests) == 0
 
     # Restart across every remaining single-operation turn with a fresh Runtime instance.
+    restarted = None
     for _ in range(8):
         restarted, _ = await make_runtime(
             provider,
@@ -2037,6 +2053,7 @@ async def test_before_overrides_after_await_and_report_transforms_recover_across
         await restarted.submit_event(ResumeRequestedEvent(session_id="session"))
         await restarted.run(session_id="session")
 
+    assert restarted is not None
     settled = await restarted.restore(session_id="session")
     assert settled.quiescent
     # First model call did not re-run before after crash; 3 total model calls = 3 before runs.
@@ -2047,7 +2064,11 @@ async def test_before_overrides_after_await_and_report_transforms_recover_across
     transforms = [
         event for event in settled.history if isinstance(event, CallReportTransformedEvent)
     ]
-    assert len(transforms) == 1 and transforms[0].report.result == 10
+    assert (
+        len(transforms) == 1
+        and isinstance(transforms[0].report, ToolResponse)
+        and transforms[0].report.result == 10
+    )
     tool_result = next(event for event in settled.history if isinstance(event, ToolResultEvent))
     assert tool_result.result == 10
     assert Session.replay(settled.history).history == settled.history
@@ -2094,6 +2115,7 @@ async def test_retry_policy_scheduled_backoff_survives_restart_without_rerunning
 
         async def intercept(self, session, call_id, point, *, report=None, error=None, now=None):
             if isinstance(error, ServiceUnavailableError):
+                assert now is not None
                 return Retry(
                     retry_at=now + timedelta(seconds=15),
                     reason="HTTP 503 backoff",

@@ -8,6 +8,7 @@ from duraagent.harness.domain import (
     CallOrigin,
     ExternalInputEvent,
     ModelCallRequestEvent,
+    ModelResultEvent,
     ModelSettings,
     ModelToolCall,
     SessionChoices,
@@ -152,6 +153,7 @@ def test_model_context_requires_a_complete_unambiguous_conversation(finish_model
         arguments={},
         origin=CallOrigin(call_id=request.call_id, status="completed", point="result", key="read"),
     )
+    assert tool.origin is not None
     message = UserInputEvent(session_id="session", content="Hello")
     events = {
         "mixed-sessions": (message, UserInputEvent(session_id="foreign", content="Other")),
@@ -293,7 +295,12 @@ def test_projection_pipeline_runs_in_order_and_preserves_session_history(
     )
     assert order == ["prompt", "history", "tools"]
     assert projected.system_prompt == "Base\nStage1\nStage3"
-    assert [event.content for event in projected.events] == [
+    assert len(projected.events) == 2
+    assert [
+        event.content
+        for event in projected.events
+        if isinstance(event, (UserInputEvent, ModelResultEvent))
+    ] == [
         "[Summary of earlier turns]",
         "Second",
     ]
@@ -334,7 +341,11 @@ def test_projection_pipeline_isolates_session_history_and_tools_from_mutation(ma
 
     with pytest.raises(ValueError, match="tool"):
         prepare_model_context(request, session, tools, projectors=(mutating_tool_schema,))
-    assert tools[0].input_schema["properties"]["path"]["type"] == "string"
+    properties = tools[0].input_schema["properties"]
+    assert isinstance(properties, dict)
+    path_schema = properties["path"]
+    assert isinstance(path_schema, dict)
+    assert path_schema["type"] == "string"
 
     def mutating_internal_history(s, req, model_context):
         s._history[0].metadata["nested"]["count"] = 999

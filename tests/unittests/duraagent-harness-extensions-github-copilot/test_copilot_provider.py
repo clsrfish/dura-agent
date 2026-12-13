@@ -4,12 +4,14 @@ import asyncio
 import json
 from copy import deepcopy
 from itertools import pairwise
+from typing import Any, cast
 
 import httpx
 import pytest
 
 from duraagent.harness.domain import (
     CallOrigin,
+    Event,
     ModelResultEvent,
     ModelSettings,
     ModelToolCall,
@@ -432,7 +434,7 @@ async def test_provider_requires_nonblank_execution_identity(completion, fault):
 async def test_history_pairs_response_scoped_ids_and_preserves_failures(litellm, completion):
     calls, responses = completion
     responses.append(output(litellm))
-    events = [UserInputEvent(session_id="session", content="Calculate")]
+    events: list[Event] = [UserInputEvent(session_id="session", content="Calculate")]
     for model_call in ("first", "second"):
         events.extend(
             (
@@ -577,7 +579,9 @@ async def test_interleaved_inputs_during_open_tool_calls_are_deferred_after_tool
 )
 async def test_tool_calls_are_proposals_not_effects(litellm, completion):
     _, responses = completion
-    responses.append(output(litellm, content=None, reason="tool_calls", calls=wire_calls()))
+    responses.append(
+        output(litellm, content=cast(Any, None), reason="tool_calls", calls=wire_calls())
+    )
     result = await GitHubCopilotProvider().complete(
         model_context(tools=(TOOL,)), session_id="session", call_id="current"
     )
@@ -681,7 +685,7 @@ async def test_malformed_responses_are_not_success_shaped(litellm, completion, f
 )
 async def test_refusal_is_an_explicit_failure(litellm, completion):
     _, responses = completion
-    responses.append(output(litellm, content=None, refusal="Cannot comply"))
+    responses.append(output(litellm, content=cast(Any, None), refusal="Cannot comply"))
     result = await GitHubCopilotProvider().complete(
         model_context(), session_id="session", call_id="current"
     )

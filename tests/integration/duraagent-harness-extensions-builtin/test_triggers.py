@@ -118,7 +118,12 @@ async def test_cron_and_interval_triggers_survive_restart_and_wake_session(tmp_p
     async with runtime2:
         # Both persisted triggers are visible after restart.
         recovered = engine2.list_triggers()
-        assert {item["name"] for item in recovered} == {"five-min-check", "heartbeat"}
+        recovered_names: set[str] = set()
+        for item in recovered:
+            name = item["name"]
+            assert isinstance(name, str)
+            recovered_names.add(name)
+        assert recovered_names == {"five-min-check", "heartbeat"}
 
         deliveries = await engine2.tick()
         assert len(deliveries) == 2

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import pytest
 
 from duraagent.harness.domain import (
@@ -30,11 +28,12 @@ from duraagent.harness.extensions.builtin.subagents import (
     is_outcome_delivered,
     session_depth,
 )
+from duraagent.harness.runtime import Activation
 from tests._support.spec import spec
 
 
-def _activation(state: str):
-    return SimpleNamespace(state=state)
+def _activation(state: str) -> Activation:
+    return Activation(state=state)
 
 
 @spec(

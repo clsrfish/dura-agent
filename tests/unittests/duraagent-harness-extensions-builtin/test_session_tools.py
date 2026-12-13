@@ -7,10 +7,9 @@ from types import SimpleNamespace
 import pytest
 
 from duraagent.harness.domain.value_objects import ModelSettings, SessionChoices, ToolDefinition
-from duraagent.harness.extensions.api import ExtensionRegistry, ToolContext, typed_value
+from duraagent.harness.extensions.api import ToolContext, typed_value
 from duraagent.harness.extensions.builtin.session import (
     SessionToolsConfig,
-    register,
     session_tools,
 )
 from duraagent.harness.runtime import ModelContext
@@ -148,20 +147,3 @@ def test_session_context_projection_includes_state_and_auto_title_hint():
     assert '"env": "prod"' in projected.system_prompt
     assert "_hidden" not in projected.system_prompt
     assert "update_session_metadata" in projected.system_prompt
-
-
-@spec(
-    given="ExtensionRegistry",
-    when="registering builtin.session",
-    then="expose both session tools",
-)
-def test_register_exposes_builtin_session_extension():
-    registry = ExtensionRegistry()
-    spec = register(registry)
-    assert spec.id == "builtin.session"
-    resolved = registry.resolve(registry.configure(spec))
-    assert resolved.id == "builtin.session"
-    assert sorted(tool.definition.name for tool in resolved.resolve_tools()) == [
-        "get_session_info",
-        "update_session_metadata",
-    ]

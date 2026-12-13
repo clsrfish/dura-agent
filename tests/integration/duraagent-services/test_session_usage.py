@@ -9,9 +9,10 @@ from datetime import timedelta
 from duraagent.clients.cli.transport import HttpConnection
 from duraagent.harness.domain import ContextCompactedEvent, ModelResponseMetadata, ModelToolCall
 from duraagent.harness.domain.value_objects import ToolDefinition
-from duraagent.harness.extensions.api import BoundTool, Extension
+from duraagent.harness.extensions.api import BoundTool, Extension, Json, ToolContext
 from duraagent.harness.runtime import Continue, ModelDescriptor, ModelResponse
 from duraagent.harness.testing import MockModelProvider
+from duraagent.services.protocol import SessionResource
 from tests._support.spec import spec
 
 TOKEN = "test-only-service-token-not-a-credential"
@@ -31,7 +32,9 @@ class EchoArgs:
     text: str
 
 
-async def _wait_until_idle(client: HttpConnection, session_id: str, timeout: float = 10.0) -> dict:
+async def _wait_until_idle(
+    client: HttpConnection, session_id: str, timeout: float = 10.0
+) -> SessionResource:
     deadline = asyncio.get_running_loop().time() + timeout
     while asyncio.get_running_loop().time() < deadline:
         snapshot = await client.status(session_id=session_id)
@@ -53,7 +56,7 @@ async def test_session_usage_metrics_aggregate_tokens_tool_durations_and_survive
 ):
     shared_store = make_store("session-usage-restart")
 
-    async def slow_echo(arguments: EchoArgs, _context=None) -> dict:
+    async def slow_echo(arguments: EchoArgs, context: ToolContext) -> Json:
         storage_clock.current += timedelta(milliseconds=125)
         return {"echoed": arguments.text}
 
@@ -147,6 +150,7 @@ async def test_session_usage_metrics_aggregate_tokens_tool_durations_and_survive
     await client.send(session_id="usage-1", content="Follow up after compaction")
     snapshot = await _wait_until_idle(client, "usage-1")
 
+    assert "usage" in snapshot
     usage = snapshot["usage"]
     assert usage["input_tokens"] == 3600
     assert usage["output_tokens"] == 400
@@ -170,4 +174,5 @@ async def test_session_usage_metrics_aggregate_tokens_tool_durations_and_survive
     url2 = await serve(restarted_runtime)
     client2 = HttpConnection(url2, token=TOKEN)
     persisted = await client2.status(session_id="usage-1")
+    assert "usage" in persisted
     assert persisted["usage"] == usage

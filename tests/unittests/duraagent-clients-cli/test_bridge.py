@@ -66,11 +66,16 @@ class FakeConnection:
         return [
             {
                 "session_id": item["session_id"],
-                "state": item["state"],
+                "model": None,
                 "metadata": item["metadata"],
-                "archived": False,
-                "active_calls": len(item["calls"]),
-                "history_length": item["history_length"],
+                "execution_state": "waiting" if item["calls"] else "idle",
+                "waiting_call_count": len(item["calls"]),
+                "pending_input_count": len(item.get("pending_inputs", [])),
+                "last_wake_source": None,
+                "needs_attention": bool(item["calls"]),
+                "can_resume": False,
+                "created_at": "",
+                "updated_at": "",
             }
             for item in self.session_map.values()
         ]

@@ -1,6 +1,7 @@
 """Behavioral tests for context compaction ModelContext projection and atomic split boundaries."""
 
 from datetime import UTC, datetime
+from typing import Protocol, runtime_checkable
 
 from duraagent.harness.domain import (
     CallOrigin,
@@ -30,6 +31,18 @@ from duraagent.harness.runtime import (
     prepare_model_context,
 )
 from tests._support.spec import spec
+
+
+@runtime_checkable
+class _BeforeInterceptor(Protocol):
+    async def intercept(
+        self,
+        session: Session,
+        call_id: str,
+        point: ExecutionPoint,
+        *,
+        report: object = None,
+    ) -> object: ...
 
 
 def _tool_exchange(session_id: str, model_call_id: str, tool_call_id: str, name: str):
@@ -127,10 +140,14 @@ async def test_compaction_keeps_atomic_tool_group_and_interleaved_external_input
             next_req,
         )
     )
-    decision = await ext.model_call[0].intercept(session, next_req.call_id, _before_point(ext))
+    interceptor = ext.model_call[0]
+    assert isinstance(interceptor, _BeforeInterceptor)
+    decision = await interceptor.intercept(session, next_req.call_id, _before_point(ext))
     assert isinstance(decision, Await)
     assert len(decision.calls) == 1
-    derived_prompt = decision.calls[0].prompt or ""
+    derived = decision.calls[0]
+    assert isinstance(derived, ModelCallRequestEvent)
+    derived_prompt = derived.prompt or ""
     assert "a" * 80 in derived_prompt
     assert "tick" not in derived_prompt
     assert ModelContext(events=(m_res, trq, ext_ev, trs)).events == (m_res, trq, ext_ev, trs)
@@ -178,7 +195,9 @@ async def test_compaction_derived_call_strips_tools_and_core_projects_compacted_
             m2_req,
         )
     )
-    decision = await ext.model_call[0].intercept(session, m2_req.call_id, _before_point(ext))
+    interceptor = ext.model_call[0]
+    assert isinstance(interceptor, _BeforeInterceptor)
+    decision = await interceptor.intercept(session, m2_req.call_id, _before_point(ext))
     assert isinstance(decision, Await)
     derived = decision.calls[0]
     assert isinstance(derived, ModelCallRequestEvent)
@@ -271,7 +290,9 @@ async def test_compaction_ignores_pre_compaction_usage_metadata():
             m3_req,
         )
     )
+    interceptor = ext.model_call[0]
+    assert isinstance(interceptor, _BeforeInterceptor)
     assert isinstance(
-        await ext.model_call[0].intercept(session, m3_req.call_id, _before_point(ext)),
+        await interceptor.intercept(session, m3_req.call_id, _before_point(ext)),
         Continue,
     )

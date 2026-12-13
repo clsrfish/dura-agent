@@ -6,13 +6,15 @@ import http.server
 import json
 import threading
 import weakref
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Protocol, runtime_checkable
 
 import pytest
 
 from duraagent.harness.domain import ModelToolCall, SessionChoices
-from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
+from duraagent.harness.extensions.api import BoundTool, Extension, Json, ToolDefinition
 from duraagent.harness.extensions.builtin.telemetry import TelemetryConfig, telemetry
 from duraagent.harness.runtime import ModelResponse, create_runtime
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
@@ -21,6 +23,13 @@ from tests._support.otlp import collector as collector
 from tests._support.otlp import logs as otlp_logs
 from tests._support.otlp import spans as otlp_spans
 from tests._support.spec import spec
+
+
+@runtime_checkable
+class _AroundInterceptor(Protocol):
+    async def around(
+        self, context: object, call_next: Callable[[], Awaitable[object]]
+    ) -> object: ...
 
 
 @dataclass(frozen=True)
@@ -113,8 +122,9 @@ async def test_buffers_keep_exactly_the_declared_capacity_and_diagnose_overflow(
     requests, _ = collector
     telemetry_ext = telemetry(TelemetryConfig(enabled=True, exporter="otlp_http"))
     telemetry_around = telemetry_ext.tool_call[0]
+    assert isinstance(telemetry_around, _AroundInterceptor)
 
-    async def noop(arguments, context):
+    async def noop(arguments, context) -> Json:
         return {"ok": True}
 
     class _BurstToolInterceptor:

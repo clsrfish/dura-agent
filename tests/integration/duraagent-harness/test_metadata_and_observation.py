@@ -17,6 +17,7 @@ from duraagent.harness.domain import (
 from duraagent.harness.extensions.api import (
     BoundTool,
     Extension,
+    Json,
     ToolContext,
     ToolDefinition,
 )
@@ -173,7 +174,7 @@ async def test_concurrent_metadata_update_and_tool_runtime_handle_during_active_
     class NoArgs:
         pass
 
-    async def blocking_tool(_args: NoArgs, context: ToolContext):
+    async def blocking_tool(arguments: NoArgs, context: ToolContext) -> Json:
         assert context.runtime is not None
         started.set()
         await proceed.wait()

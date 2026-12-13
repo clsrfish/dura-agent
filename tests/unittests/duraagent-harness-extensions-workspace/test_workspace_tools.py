@@ -41,8 +41,9 @@ from duraagent.harness.runtime import Continue, ExecutionPoint
 from tests._support.spec import spec
 
 
-def _tool_map(root: Path, **kwargs: Any):
+def _tool_map(root: Path, **kwargs: Any) -> dict[str, Any]:
     ext = workspace(WorkspaceConfig(root=str(root), **kwargs))
+    assert isinstance(ext.tools, tuple)
     return {tool.definition.name: tool for tool in ext.tools}
 
 
@@ -74,6 +75,7 @@ def test_config_and_registry_validation(tmp_path):
         )
     )
     extension = registry.resolve(configured)
+    assert isinstance(extension.tools, tuple)
     assert tuple(tool.definition.name for tool in extension.tools) == WORKSPACE_TOOL_NAMES
     assert extension.config["root"] == str(tmp_path.resolve())
     assert extension.config["default_timeout_seconds"] == 5.0
@@ -487,6 +489,9 @@ async def test_output_truncation_interceptor_scopes_to_workspace_and_preserves_m
     kept_matches = decision_grep.report.result["matches"]
     assert isinstance(kept_matches, list) and len(kept_matches) < 9
     assert all(
-        isinstance(item, dict) and item["path"] == "a.py" and "[truncated]" not in item["text"]
+        isinstance(item, dict)
+        and item["path"] == "a.py"
+        and isinstance(item["text"], str)
+        and "[truncated]" not in item["text"]
         for item in kept_matches
     )

@@ -18,6 +18,7 @@ from duraagent.harness.domain import (
 from duraagent.harness.extensions.api import (
     BoundTool,
     Extension,
+    Json,
     ToolDefinition,
 )
 from duraagent.harness.extensions.builtin import builtin
@@ -203,7 +204,7 @@ async def test_external_approval_wait_and_restart_do_not_create_tool_effect_span
     class NoArguments:
         pass
 
-    async def perform(arguments, context):
+    async def perform(arguments, context) -> Json:
         effects.append(context.call_id)
         return {"done": True}
 
@@ -291,7 +292,7 @@ async def test_staged_results_recover_without_repeating_invocation_telemetry(
     class Arguments:
         pass
 
-    async def perform(arguments, context):
+    async def perform(arguments, context) -> Json:
         effects.append(context.call_id)
         return {"done": True}
 

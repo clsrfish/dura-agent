@@ -35,7 +35,7 @@ def test_provider_capabilities_cannot_be_optional_or_missing_the_provider_port()
     with pytest.raises(TypeError, match="operations"):
         replace(contribution(), provider=object())
     with pytest.raises(TypeError, match="BoundProvider"):
-        Extension(id="models", version="1", providers=(object(),))
+        Extension(id="models", version="1", providers=(object(),))  # type: ignore[arg-type]
 
 
 @spec(

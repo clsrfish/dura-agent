@@ -5,6 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -180,17 +181,20 @@ def _make_item(
     module_doc: str | None = "Demo Feature.",
     cls_doc: str | None = None,
     cls_name: str | None = None,
-    marker: pytest.Mark | None = None,
+    marker: pytest.Mark | pytest.MarkDecorator | None = None,
     params: dict[str, object] | None = None,
-):
+) -> pytest.Item:
     cls = SimpleNamespace(__doc__=cls_doc, __name__=cls_name) if cls_name else None
     callspec = SimpleNamespace(params=params) if params is not None else None
-    return SimpleNamespace(
-        nodeid=nodeid,
-        module=SimpleNamespace(__doc__=module_doc),
-        cls=cls,
-        callspec=callspec,
-        get_closest_marker=lambda name: marker if name == "spec" else None,
+    return cast(
+        pytest.Item,
+        SimpleNamespace(
+            nodeid=nodeid,
+            module=SimpleNamespace(__doc__=module_doc),
+            cls=cls,
+            callspec=callspec,
+            get_closest_marker=lambda name: marker if name == "spec" else None,
+        ),
     )
 
 

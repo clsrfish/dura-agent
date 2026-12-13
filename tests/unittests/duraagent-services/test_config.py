@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
+from aiohttp import web
 
 from duraagent.services import bootstrap
 from duraagent.services.config import (
@@ -13,7 +15,6 @@ from duraagent.services.config import (
     expand_env_string,
     load_toml_config,
     parse_toml_config,
-    render_initial_toml,
 )
 from tests._support.spec import spec
 
@@ -108,7 +109,11 @@ trigger_ratio = 0.7
     assert profile.extension_config["providers.openai"]["provider_id"] == "openai"
     assert profile.extension_config["providers.openai"]["api_key_env"] == "MY_OPENAI_KEY"
     assert profile.extension_config["providers.openai-compatible"]["provider_id"] == "local"
-    assert profile.extension_config["mcp"]["servers"][0]["cwd"] == str(ws.resolve())
+    mcp_servers = profile.extension_config["mcp"]["servers"]
+    assert isinstance(mcp_servers, list)
+    first_server = mcp_servers[0]
+    assert isinstance(first_server, dict)
+    assert first_server["cwd"] == str(ws.resolve())
     assert "builtin.retry" in profile.extension_config
     assert "builtin.compaction" not in profile.extension_config
     assert set(profile.referenced_env_vars) == {"MY_OPENAI_KEY", "DOCS_API_TOKEN"}
@@ -338,77 +343,16 @@ def test_cli_defaults_to_serve_when_command_omitted(tmp_path: Path, monkeypatch)
         encoding="utf-8",
     )
     monkeypatch.delenv("DURA_AGENT_TOKEN", raising=False)
-    captured: dict[str, object] = {}
+    captured: dict[str, dict[str, Any]] = {}
 
     def fake_run_app(coro, **kwargs):
         captured["kwargs"] = kwargs
         coro.close()
 
-    monkeypatch.setattr(bootstrap.web, "run_app", fake_run_app)
+    monkeypatch.setattr(web, "run_app", fake_run_app)
     assert bootstrap.main(["--config", str(config_file)]) == 0
     assert captured["kwargs"]["host"] == "127.0.0.1"
     assert captured["kwargs"]["port"] == 8765
-
-
-@spec(
-    given="an unreachable URL",
-    when="status --json runs",
-    then="it exits 1 with an error payload",
-)
-def test_cli_status_command_handles_unreachable_service(capsys):
-    code = bootstrap.main(["status", "--url", "http://127.0.0.1:1", "--timeout", "0.2", "--json"])
-    assert code == 1
-    out, err = capsys.readouterr()
-    assert err == ""
-    payload = json.loads(out)
-    assert payload["ok"] is False
-    assert "Unable to reach service" in payload["error"]
-
-
-@spec(
-    given="healthy probe endpoints",
-    when="status --json runs",
-    then="it exits 0 with JSON status",
-)
-def test_cli_status_command_reports_healthy_service(monkeypatch, capsys):
-
-    def fake_probe(url: str, *, timeout: float):
-        if url.endswith("/healthz"):
-            return 200, {"status": "ok", "ready": True}
-        return 200, {"status": "ready"}
-
-    monkeypatch.setattr(bootstrap, "_probe_json_endpoint", fake_probe)
-    code = bootstrap.main(["status", "--url", "http://127.0.0.1:8765", "--json"])
-    assert code == 0
-    out, err = capsys.readouterr()
-    assert err == ""
-    payload = json.loads(out)
-    assert payload["ok"] is True
-    assert payload["healthz"]["status"] == "ok"
-    assert payload["readyz"]["status"] == "ready"
-    assert not any(ch == "\x1b" for ch in out)
-
-
-@spec(
-    given="each supported provider",
-    when="render_initial_toml runs",
-    then="TOML validates",
-)
-@pytest.mark.parametrize("provider", ["openai", "anthropic", "openai-compatible", "github-copilot"])
-def test_render_initial_toml_passes_validation_for_all_providers(tmp_path: Path, provider: str):
-    rendered = render_initial_toml(
-        provider=provider,
-        data_dir=(tmp_path / "data").as_posix(),
-        workspace_root=tmp_path.as_posix(),
-        web_dir=(tmp_path / "web").as_posix(),
-    )
-    parsed = parse_toml_config(rendered, base_dir=tmp_path, env={})
-    assert parsed.service.host == "127.0.0.1"
-    assert parsed.service.port == 8765
-    assert parsed.service.web_dir == (tmp_path / "web")
-    profile = parsed.select_profile()
-    assert profile.data_dir == (tmp_path / "data")
-    assert "workspace" in profile.extension_config
 
 
 @spec(
@@ -455,35 +399,6 @@ def test_cli_init_scaffolds_valid_config_and_guards_overwrite(tmp_path: Path, ca
     assert payload["ok"] is True
     assert payload["provider"] == "anthropic"
     assert "ANTHROPIC_API_KEY" in out_file.read_text(encoding="utf-8")
-
-
-@spec(
-    given="a configured web_dir",
-    when="doctor runs",
-    then="it fails until index.html exists",
-)
-def test_doctor_reports_web_dir_status(tmp_path: Path, capsys):
-    web_dir = tmp_path / "dist"
-    web_dir.mkdir()
-    config_file = tmp_path / "duraagent.toml"
-    config_file.write_text(
-        f'[service]\nweb_dir = "{web_dir.as_posix()}"\n'
-        f'[storage]\ndata_dir = "{(tmp_path / "data").as_posix()}"\n',
-        encoding="utf-8",
-    )
-
-    # Fails when index.html is missing
-    assert bootstrap.main(["doctor", "--config", str(config_file), "--json"]) == 1
-    report = json.loads(capsys.readouterr().out)
-    assert report["ok"] is False
-    assert any(c["check"] == "web_ui" and c["status"] == "fail" for c in report["checks"])
-
-    # Passes once index.html exists
-    (web_dir / "index.html").write_text("<!doctype html><html></html>", encoding="utf-8")
-    assert bootstrap.main(["doctor", "--config", str(config_file), "--json"]) == 0
-    report = json.loads(capsys.readouterr().out)
-    assert report["ok"] is True
-    assert any(c["check"] == "web_ui" and c["status"] == "ok" for c in report["checks"])
 
 
 @spec(

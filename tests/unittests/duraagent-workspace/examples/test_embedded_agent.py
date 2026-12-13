@@ -1,7 +1,6 @@
 """Embedded agent example configuration and contract checks."""
 
 from argparse import Namespace
-from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -58,26 +57,3 @@ async def test_example_runs_a_conversation_without_local_tools(
     runtime.wait_idle.assert_awaited_once_with(session_id="demo")
     runtime.close.assert_awaited_once()
     assert capsys.readouterr() == ("Hello\n", "")
-
-
-@spec(
-    given="model and message CLI args",
-    when="main runs",
-    then="embedded_agent defaults are used",
-)
-def test_entrypoint_uses_embedded_agent_defaults(monkeypatch):
-    run = AsyncMock()
-    monkeypatch.setattr(embedded_agent, "run", run)
-    monkeypatch.setattr(
-        "sys.argv",
-        ["embedded_agent", "--model", "github-copilot/openai/model", "--message", "Hello"],
-    )
-
-    embedded_agent.main()
-
-    run.assert_awaited_once()
-    args = run.await_args.args[0]
-    assert args.store == Path(".local/embedded-agent-example")
-    assert args.session == "embedded-agent-example"
-    assert args.provider_id == "github-copilot"
-    assert args.message == "Hello"

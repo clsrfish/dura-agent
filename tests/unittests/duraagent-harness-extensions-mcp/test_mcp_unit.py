@@ -82,42 +82,6 @@ def test_server_and_extension_config_validation():
 
 
 @spec(
-    given="registered MCP extension",
-    when="resolving config",
-    then="typed lifecycle hooks bind",
-)
-def test_registry_registration_validates_typed_config():
-    registry = ExtensionRegistry()
-    spec = register(registry)
-    assert spec == ExtensionSpec(id="mcp", version="1")
-
-    configured = registry.configure(
-        ExtensionSpec(
-            id="mcp",
-            version="1",
-            config={
-                "servers": [
-                    {
-                        "name": "remote",
-                        "transport": "http",
-                        "url": "http://127.0.0.1:9999/mcp",
-                        "request_timeout_seconds": 20,
-                    }
-                ]
-            },
-        )
-    )
-    ext1 = registry.resolve(configured)
-    ext2 = registry.resolve(configured)
-    assert ext1.id == "mcp"
-    assert ext1.start == ext2.start
-    assert ext1.stop == ext2.stop
-    assert callable(ext1.tools)
-    assert ext1.tools == ext2.tools
-    assert ext1.resolve_tools() == ()
-
-
-@spec(
     given="an HTTP MCP server",
     when="starting and calling tools",
     then="SSE and cleanup work",

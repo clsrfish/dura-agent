@@ -16,7 +16,7 @@ from duraagent.harness.domain import (
     ToolCallRequestEvent,
     ToolResultEvent,
 )
-from duraagent.harness.extensions.api import ExtensionRegistry, ExtensionSpec
+from duraagent.harness.extensions.api import ExtensionRegistry, ExtensionSpec, Json
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.extensions.mcp import (
     MCP_PROTOCOL_VERSION,
@@ -438,7 +438,7 @@ async def test_registered_mcp_extension_works_via_extension_registry(
     await store.initialize()
 
     monkeypatch.setenv("DURA_MCP_TEST_SECRET", "top-secret-v1")
-    spec_config = {
+    spec_config: dict[str, Json] = {
         "servers": [
             {
                 "name": "docs",

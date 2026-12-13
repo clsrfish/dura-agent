@@ -7,6 +7,7 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import cast
 
 from duraagent.harness.domain import (
     ModelCallRequestEvent,
@@ -17,7 +18,13 @@ from duraagent.harness.domain import (
     ToolResultEvent,
 )
 from duraagent.harness.extensions.api import BoundProvider, BoundTool, Extension, ToolDefinition
-from duraagent.harness.runtime import ModelDescriptor, ModelResponse, create_runtime
+from duraagent.harness.runtime import (
+    ModelDescriptor,
+    ModelResponse,
+    RuntimeStore,
+    ToolExecutions,
+    create_runtime,
+)
 from duraagent.services.testing import create_store
 
 
@@ -114,8 +121,8 @@ async def main():
 
     ports = Boundaries()
     runtime = create_runtime(
-        store=ports,
-        tool_executions=ports,
+        store=cast(RuntimeStore, ports),
+        tool_executions=cast(ToolExecutions, ports),
         default_session_config=SessionChoices(model=ModelSettings(name="process/test/recovery")),
         extensions=(
             Extension(

@@ -88,7 +88,10 @@ async def test_concurrent_client_creation_has_one_winner(
     for endpoint in endpoints:
         assert (await endpoint.status(session_id="same"))["config"] == succeeded[0]["config"]
     assert await store.pending_inputs(session_id="same") == ()
-    assert all(not runtime.composition.providers["mock"].provider.requests for runtime in runtimes)
+    for rt in runtimes:
+        mock_provider = rt.composition.providers["mock"].provider
+        assert isinstance(mock_provider, MockModelProvider)
+        assert not mock_provider.requests
 
 
 @spec(

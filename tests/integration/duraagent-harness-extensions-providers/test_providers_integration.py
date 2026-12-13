@@ -17,7 +17,7 @@ from duraagent.harness.domain import (
     ModelSettings,
     SessionChoices,
 )
-from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
+from duraagent.harness.extensions.api import BoundTool, Extension, Json, ToolContext, ToolDefinition
 from duraagent.harness.extensions.builtin.retry import RetryConfig, retry
 from duraagent.harness.extensions.providers import (
     AnthropicConfig,
@@ -38,7 +38,7 @@ class EchoArgs:
 
 
 def _echo_extension() -> Extension:
-    async def handle(arguments: EchoArgs, _context) -> dict[str, str]:
+    async def handle(arguments: EchoArgs, context: ToolContext) -> Json:
         return {"echo": arguments.text.upper()}
 
     return Extension(

@@ -3,18 +3,26 @@
 import asyncio
 import json
 from dataclasses import asdict, dataclass, field
+from typing import Any
 
 import pytest
 from aiohttp import ClientSession
 
 from duraagent.clients import cli
 from duraagent.clients.cli.transport import HttpConnection
-from duraagent.harness.domain import ModelResultEvent, ModelSettings, ModelToolCall, SessionChoices
+from duraagent.harness.domain import (
+    ModelResultEvent,
+    ModelSettings,
+    ModelToolCall,
+    SessionChoices,
+    ToolCallRequestEvent,
+)
 from duraagent.harness.extensions.api import (
     BoundTool,
     Extension,
     ExtensionRegistry,
     ExtensionSpec,
+    Json,
     ToolDefinition,
 )
 from duraagent.harness.extensions.builtin import register as register_builtin
@@ -53,7 +61,7 @@ class Settings:
             raise ValueError("limit must be positive")
 
 
-def registry(*, settings_type=Settings, version="1", observed=None, builds=None):
+def registry(*, settings_type: type[Any] = Settings, version="1", observed=None, builds=None):
     result = ExtensionRegistry()
 
     def factory(settings):
@@ -78,6 +86,7 @@ def registry(*, settings_type=Settings, version="1", observed=None, builds=None)
                 )
 
         async def observe(entry, call_next):
+            assert observed is not None
             observed.append((entry.event.session_id, settings.label))
             return await call_next(entry)
 
@@ -108,13 +117,11 @@ async def answer(runtime, identity):
     await runtime.submit_message(session_id=identity, content="Show accepted configuration")
     await runtime.run(session_id=identity)
     session = await runtime.restore(session_id=identity)
-    return json.loads(
-        next(
-            event.content
-            for event in reversed(session.history)
-            if isinstance(event, ModelResultEvent)
-        )
+    content = next(
+        event.content for event in reversed(session.history) if isinstance(event, ModelResultEvent)
     )
+    assert content is not None
+    return json.loads(content)
 
 
 @spec(
@@ -145,7 +152,9 @@ async def test_global_session_overrides_isolate_concurrent_execution_and_replace
     overridden = await runtime.create_session(session_id="override", extension_config=overrides)
     values["tags"].append("mutated")
     overrides["configured"]["nested"]["second"] = 0
-    overridden.binding.extensions[0].config["tags"].append("mutated")
+    overridden_tags = overridden.binding.extensions[0].config["tags"]
+    assert isinstance(overridden_tags, list)
+    overridden_tags.append("mutated")
     first, second = await asyncio.gather(answer(runtime, "global"), answer(runtime, "override"))
     assert first == {
         "limit": 7,
@@ -342,7 +351,9 @@ async def test_factory_fault_is_an_internal_failure_not_a_configuration_rejectio
     selected.register("configured", "1", Settings, build)
     store = make_store()
     runtime = await configured(store, selected=selected)
-    overrides = {"configured": {"label": "explode", "optional": "configuration-value-not-for-logs"}}
+    overrides: dict[str, dict[str, Json]] = {
+        "configured": {"label": "explode", "optional": "configuration-value-not-for-logs"}
+    }
     if operation == "restore":
         await runtime.create_session(session_id="saved", extension_config=overrides)
     before = await store.read_history(session_id="saved")
@@ -688,7 +699,7 @@ async def test_builtin_approval_configuration_changes_actual_session_effects(mak
     inquiry = next(
         call
         for call in guarded.calls.values()
-        if call.request.kind == "tool" and call.request.name == "inquire"
+        if isinstance(call.request, ToolCallRequestEvent) and call.request.name == "inquire"
     )
     assert inquiry.status == "executing" and effects == ["unguarded"]
     assert (await runtime.restore(session_id="unguarded")).quiescent

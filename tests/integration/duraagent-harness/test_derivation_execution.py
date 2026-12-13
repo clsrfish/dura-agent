@@ -2,7 +2,6 @@
 
 import asyncio
 from dataclasses import dataclass
-from typing import ClassVar
 
 import pytest
 
@@ -42,10 +41,10 @@ async def test_before_reentry_keeps_results_local_and_preserves_partial_registra
     class Check:
         version = "1"
         phases = ("before",)
-        binding: ClassVar[dict] = {}
 
         def __init__(self, identity):
             self.id = identity
+            self.binding = {}
 
         async def intercept(self, session, call_id, point, *, report=None):
             call = session.call(call_id)
@@ -152,7 +151,10 @@ async def test_derived_request_commit_survives_lost_ack_without_a_companion_wait
         id = "check"
         version = "1"
         phases = ("before",)
-        binding: ClassVar[dict] = {}
+
+        @property
+        def binding(self):
+            return {}
 
         async def intercept(self, session, call_id, point, *, report=None):
             call = session.call(call_id)
@@ -236,7 +238,10 @@ async def test_local_model_tool_results_resume_the_same_point_after_staging_inte
         id = "check"
         version = "1"
         phases = ("before",)
-        binding: ClassVar[dict] = {}
+
+        @property
+        def binding(self):
+            return {}
 
         async def intercept(self, session, call_id, execution_point, *, report=None):
             if session.call(call_id).request.origin is not None:

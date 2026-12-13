@@ -18,7 +18,10 @@ from tests._support.service_harness import main
 
 
 def approval(registry):
-    return replace(register(registry), config={"require_approval": ["add"]})
+    return tuple(
+        replace(spec, config={"require_approval": ["add"]}) if spec.id == "builtin" else spec
+        for spec in register(registry)
+    )
 
 
 def run() -> int:

@@ -6,7 +6,7 @@ import pytest
 from playwright.async_api import expect
 
 from duraagent.harness.domain import ExternalInputEvent, ModelToolCall
-from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
+from duraagent.harness.extensions.api import BoundTool, Extension, Json, ToolContext, ToolDefinition
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.runtime import ModelDescriptor, ModelResponse
 from duraagent.harness.testing import MockModelProvider
@@ -270,9 +270,9 @@ async def test_background_subagent_approval_bubbles_up_to_owning_foreground_sess
 ):
     executed: list[str] = []
 
-    async def echo_handler(args: EchoArgs, _context):
-        executed.append(args.text)
-        return {"echoed": args.text}
+    async def echo_handler(arguments: EchoArgs, context: ToolContext) -> Json:
+        executed.append(arguments.text)
+        return {"echoed": arguments.text}
 
     extensions = (
         Extension(
@@ -397,9 +397,9 @@ async def test_global_needs_attention_queue_and_one_click_approval(
 ):
     executed: list[str] = []
 
-    async def echo_handler(args: EchoArgs, _context):
-        executed.append(args.text)
-        return {"echoed": args.text}
+    async def echo_handler(arguments: EchoArgs, context: ToolContext) -> Json:
+        executed.append(arguments.text)
+        return {"echoed": arguments.text}
 
     extensions = (
         Extension(
@@ -568,9 +568,9 @@ async def test_agent_view_live_external_event_lifecycle_and_disconnect_disables_
     release_gate = asyncio.Event()
     executed: list[str] = []
 
-    async def gated_handler(args: EchoArgs, _context):
-        executed.append(args.text)
-        return {"ran": args.text}
+    async def gated_handler(arguments: EchoArgs, context: ToolContext) -> Json:
+        executed.append(arguments.text)
+        return {"ran": arguments.text}
 
     class GatedModelProvider(MockModelProvider):
         async def complete(self, model_context, *, session_id, call_id):

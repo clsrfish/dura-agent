@@ -86,7 +86,8 @@ async def test_interceptor_points_keep_same_keys_and_results_independent_across_
     checks = Extension(
         id="checks",
         version="1",
-        **{f"{family}_call": (make_check(0), make_check(1))},
+        model_call=(make_check(0), make_check(1)) if family == "model" else (),
+        tool_call=(make_check(0), make_check(1)) if family == "tool" else (),
     )
     extensions = (local_tools.extension(), checks)
     scripted = [response("result-0"), response("result-1"), response("done")]
@@ -95,6 +96,7 @@ async def test_interceptor_points_keep_same_keys_and_results_independent_across_
     provider = MockModelProvider(scripted)
     store = SqliteStore(location=tmp_path, now=lambda: datetime.now(UTC))
     await store.initialize()
+    session = None
     for turn in range(12):
         runtime = create_runtime(
             store=store,
@@ -110,6 +112,7 @@ async def test_interceptor_points_keep_same_keys_and_results_independent_across_
         session = await runtime.restore(session_id="session")
         if session.next_request() is None:
             break
+    assert session is not None
     assert session.next_request() is None
     assert len(provider.requests) == (3 if family == "model" else 4)
     derived = [
@@ -120,7 +123,10 @@ async def test_interceptor_points_keep_same_keys_and_results_independent_across_
         and event.origin.status == "before"
     ]
     assert len(derived) == 2 and session.calls == {} and session.quiescent
-    assert {request.origin.point for request in derived} == {"check-0", "check-1"}
+    assert {request.origin.point for request in derived if request.origin is not None} == {
+        "check-0",
+        "check-1",
+    }
     assert all(not points or points == (point,) for point, points in visits)
 
 
@@ -234,10 +240,13 @@ async def test_after_interceptor_corruption_cannot_replace_staged_output(tmp_pat
     await runtime.submit_message(session_id="session", content="Work")
     with pytest.raises((TypeError, ValueError)):
         await runtime.run(session_id="session")
-    assert (await runtime.restore(session_id="session")).active_call.result is None
+    restored = await runtime.restore(session_id="session")
+    assert restored.active_call is not None and restored.active_call.result is None
     await runtime.run(session_id="session")
     finished = await runtime.restore(session_id="session")
-    assert finished.history[-1].content == "Original" and finished.quiescent
+    last_event = finished.history[-1]
+    assert isinstance(last_event, ModelResultEvent)
+    assert last_event.content == "Original" and finished.quiescent
     assert len(provider.requests) == 1
 
 
@@ -272,7 +281,9 @@ async def test_observer_corruption_and_failure_cannot_replace_committed_output(t
     await runtime.run(session_id="session")
     finished = await runtime.restore(session_id="session")
     assert observed == [finished.history[-1].event_id]
-    assert finished.history[-1].content == "Original" and finished.quiescent
+    last_event = finished.history[-1]
+    assert isinstance(last_event, ModelResultEvent)
+    assert last_event.content == "Original" and finished.quiescent
     assert "observer unavailable" in caplog.text
     assert len(provider.requests) == 1
 

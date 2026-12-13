@@ -17,7 +17,7 @@ from duraagent.harness.domain import (
     TurnLimitReachedEvent,
     UserInputEvent,
 )
-from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
+from duraagent.harness.extensions.api import BoundTool, Extension, Json, ToolContext, ToolDefinition
 from duraagent.harness.runtime import (
     InputAlreadyConsumedError,
     ModelResponse,
@@ -138,7 +138,7 @@ async def test_mid_tool_steering_delivers_after_tool_result_in_next_model_step(m
     tool_started = asyncio.Event()
     release_tool = asyncio.Event()
 
-    async def gated_tool(arguments: GateArgs, _context) -> dict[str, str]:
+    async def gated_tool(arguments: GateArgs, context: ToolContext) -> Json:
         tool_started.set()
         await release_tool.wait()
         return {"done": arguments.label}

@@ -236,6 +236,8 @@ def test_approval_is_scoped_to_each_tool_call_not_the_whole_session(application)
         if isinstance(event, ToolCallRequestEvent) and event.name == "add"
     ]
     assert len(requests) == 2 and requests[0].call_id != requests[1].call_id
-    assert requests[0].origin.key == requests[1].origin.key == "addition"
-    assert requests[0].origin.call_id != requests[1].origin.call_id
+    origin0, origin1 = requests[0].origin, requests[1].origin
+    assert origin0 is not None and origin1 is not None
+    assert origin0.key == origin1.key == "addition"
+    assert origin0.call_id != origin1.call_id
     assert [item["kind"] for item in effects()].count("tool") == 2

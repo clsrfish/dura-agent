@@ -16,6 +16,7 @@ from duraagent.harness.extensions.api import (
     BoundProvider,
     BoundTool,
     Extension,
+    Json,
     ToolContext,
     ToolDefinition,
 )
@@ -29,10 +30,22 @@ from duraagent.harness.runtime import (
 )
 from duraagent.harness.testing import MOCK_MODEL
 from duraagent.services.bootstrap import create_app
-from duraagent.services.protocol import EphemeralUpdateItem
+from duraagent.services.protocol import EphemeralUpdateItem, HistoryItem
 from tests._support.spec import spec
 
 TOKEN = "test-only-service-token-not-a-credential"
+
+
+def _record(item: HistoryItem) -> dict[str, Json]:
+    record = item["event"]["record"]
+    assert isinstance(record, dict)
+    return record
+
+
+def _record_fields(item: HistoryItem) -> dict[str, Json]:
+    fields = _record(item)["fields"]
+    assert isinstance(fields, dict)
+    return fields
 
 
 @dataclass(frozen=True)
@@ -105,7 +118,7 @@ async def test_service_ws_streams_ephemeral_without_persisting_and_reconnect_cat
                 stop_reason="stop",
             )
 
-    async def work_tool(arguments: WorkArgs, context: ToolContext):
+    async def work_tool(arguments: WorkArgs, context: ToolContext) -> Json:
         context.emit_progress("running step", data={"n": arguments.n})
         await asyncio.sleep(0.01)
         return {"ok": True}
@@ -167,11 +180,9 @@ async def test_service_ws_streams_ephemeral_without_persisting_and_reconnect_cat
             async for item in stream:
                 durable_events.append(item)
                 renderer.handle_event(item)
-                record = item["event"]["record"]
-                if (
-                    record["type"] == "ModelResultEvent"
-                    and record["fields"].get("content") == "All done!"
-                ):
+                record = _record(item)
+                fields = _record_fields(item)
+                if record["type"] == "ModelResultEvent" and fields.get("content") == "All done!":
                     break
 
         # CLI StreamRenderer unwraps real Service codec envelopes without duplicating text
@@ -197,11 +208,11 @@ async def test_service_ws_streams_ephemeral_without_persisting_and_reconnect_cat
         # Ephemeral chunks were NEVER persisted in SQLite / REST history
         history = await conn.history(session_id="s1")
         assert all(item["index"] == i for i, item in enumerate(history))
-        record_types = [item["event"]["record"]["type"] for item in history]
+        record_types = [_record(item)["type"] for item in history]
         assert "EphemeralUpdate" not in record_types
         assert "running step" not in str(history)
-        assert history[-1]["event"]["record"]["type"] == "ModelResultEvent"
-        assert history[-1]["event"]["record"]["fields"]["content"] == "All done!"
+        assert _record(history[-1])["type"] == "ModelResultEvent"
+        assert _record_fields(history[-1])["content"] == "All done!"
 
         # Reconnect starts at durable tail without replaying stale ephemeral chunks
         reconnected_ephemerals: list[EphemeralUpdateItem] = []
@@ -300,12 +311,12 @@ async def test_disconnected_or_slow_ws_client_never_blocks_harness_execution(mak
             history = []
             while asyncio.get_running_loop().time() < deadline:
                 history = await conn.history(session_id="s-burst")
-                if history and history[-1]["event"]["record"]["type"] == "ModelResultEvent":
+                if history and _record(history[-1])["type"] == "ModelResultEvent":
                     break
                 await asyncio.sleep(0.02)
 
-            assert history[-1]["event"]["record"]["type"] == "ModelResultEvent"
-            assert history[-1]["event"]["record"]["fields"]["content"] == "burst complete"
+            assert _record(history[-1])["type"] == "ModelResultEvent"
+            assert _record_fields(history[-1])["content"] == "burst complete"
             assert not runtime.has_ephemeral_subscribers("other-session")
 
         # After closing WS, subscriber is cleaned up

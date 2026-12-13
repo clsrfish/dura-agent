@@ -18,6 +18,7 @@ from duraagent.harness.extensions.api import (
     Extension,
     ExtensionRegistry,
     ExtensionSpec,
+    Json,
 )
 from duraagent.harness.extensions.builtin import builtin
 from duraagent.harness.extensions.builtin.skills import SkillsConfig, register, skills
@@ -53,7 +54,7 @@ def write_skill(root, name="sample", *, body=BODY, resource=RESOURCE):
 
 
 def response(tool=None, *, name="sample", path="references/note.txt"):
-    arguments = {"name": name}
+    arguments: dict[str, Json] = {"name": name}
     if tool == "read_skill_resource":
         arguments["path"] = path
     return ModelResponse(
@@ -109,9 +110,11 @@ class SkillProvider(MockModelProvider):
             assert "SKILL_PRIVATE_INSTRUCTIONS" not in serialized
             assert "RESOURCE_PRIVATE_TEXT" not in serialized
         elif len(completed) == 1:
-            assert completed[0].result["instructions"] == BODY
+            first_result = completed[0].result
+            assert isinstance(first_result, dict)
+            assert first_result["instructions"] == BODY
             assert "RESOURCE_PRIVATE_TEXT" not in serialized
-            assert completed[0].result["resources"] == [
+            assert first_result["resources"] == [
                 {"path": "references/note.txt", "bytes": len(RESOURCE.encode()), "format": "utf-8"}
             ]
         else:
@@ -300,7 +303,7 @@ async def test_scoped_roots_selection_and_tool_choices_remain_isolated(tmp_path,
 
     class PerSession(MockModelProvider):
         async def complete(self, model_context, *, session_id, call_id):
-            self.requests.append((session_id, model_context))
+            self.requests.append(model_context)
             result = [event for event in model_context.events if isinstance(event, ToolResultEvent)]
             name = "alpha" if session_id == "first" else "beta"
             catalog = next(tool for tool in model_context.tools if tool.name == "load_skill")
@@ -310,7 +313,9 @@ async def test_scoped_roots_selection_and_tool_choices_remain_isolated(tmp_path,
             other = "beta" if name == "alpha" else "alpha"
             assert f'"name": "{other}"' not in model_context.system_prompt
             if result:
-                assert result[0].result["instructions"] == f"{name}-body"
+                first_result = result[0].result
+                assert isinstance(first_result, dict)
+                assert first_result["instructions"] == f"{name}-body"
             return replace(
                 response(None if result else "load_skill", name=name),
                 session_id=session_id,
@@ -437,6 +442,7 @@ async def test_skill_tools_derive_real_approval_wait_and_resume_across_restart(
     ]
     assert [item.call_id for item in model_results] == [source.request.call_id]
     if approved:
+        assert isinstance(result.result, dict)
         assert result.result["instructions" if tool_name == "load_skill" else "text"] == (
             BODY if tool_name == "load_skill" else RESOURCE
         )
@@ -520,8 +526,14 @@ async def test_default_skills_resume_safely_across_valid_edits_and_reject_unsafe
     await resumed.run(session_id="s")
     completed = await resumed.restore(session_id="s")
     results = [event for event in completed.history if isinstance(event, ToolResultEvent)]
-    assert results[0].result["instructions"].endswith("Updated guidance.\n")
-    assert results[1].result["text"] == "Updated resource.\n"
+    first_result = results[0].result
+    second_result = results[1].result
+    assert isinstance(first_result, dict)
+    assert isinstance(second_result, dict)
+    instructions = first_result["instructions"]
+    assert isinstance(instructions, str)
+    assert instructions.endswith("Updated guidance.\n")
+    assert second_result["text"] == "Updated resource.\n"
     assert '"name": "added"' in provider.requests[0].system_prompt
 
     resource = skill / "references" / "note.txt"
@@ -730,8 +742,13 @@ async def test_staged_and_completed_skill_results_recover_without_reloading_effe
     await resumed.run(session_id="s")
     completed = await resumed.restore(session_id="s")
     results = [event for event in completed.history if isinstance(event, ToolResultEvent)]
-    assert len(results) == 2 and results[0].result["instructions"] == BODY
-    assert results[1].result["text"] == RESOURCE
+    assert len(results) == 2
+    first_result = results[0].result
+    second_result = results[1].result
+    assert isinstance(first_result, dict)
+    assert isinstance(second_result, dict)
+    assert first_result["instructions"] == BODY
+    assert second_result["text"] == RESOURCE
     assert invocations == ["load_skill", "read_skill_resource"]
     assert len(initial.requests) == 1 and len(provider.requests) == 2
     await resumed.run(session_id="s")
@@ -847,7 +864,11 @@ async def test_bad_skill_override_rejected_before_creation(tmp_path, make_store)
     write_skill(root)
     store = make_store()
     runtime = await configured(store, [root], MockModelProvider([]))
-    for values in ({"roots": [str(tmp_path / "missing")]}, {"selected": ["missing"]}):
+    bad_configs: tuple[dict[str, Json], ...] = (
+        {"roots": [str(tmp_path / "missing")]},
+        {"selected": ["missing"]},
+    )
+    for values in bad_configs:
         with pytest.raises(SessionConfigurationError):
             await runtime.create_session(
                 session_id="bad", extension_config={"builtin.skills": values}

@@ -188,6 +188,9 @@ def test_idle_host_exits_on_interrupt_without_a_blocked_input_thread(tmp_path):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     ) as process:
+        assert process.stdin is not None
+        assert process.stdout is not None
+        assert process.stderr is not None
         try:
             ready, _, _ = select.select([process.stderr], [], [], 10)
             assert ready and process.stderr.read(6) == b"dura> "

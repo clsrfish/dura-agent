@@ -3,6 +3,7 @@
 import asyncio
 import json
 
+from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from duraagent.clients.cli.transport import HttpConnection
@@ -58,7 +59,7 @@ require_approval = ["delete"]
 
         asyncio.run(exercise())
 
-    monkeypatch.setattr(bootstrap.web, "run_app", run_app)
+    monkeypatch.setattr(web, "run_app", run_app)
     assert (
         bootstrap.main(
             [

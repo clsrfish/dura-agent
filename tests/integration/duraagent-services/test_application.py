@@ -426,7 +426,9 @@ async def test_runtime_endpoint_returns_detached_json_data(tmp_path):
     inquiry = next(
         call for call in waiting["calls"] if call["kind"] == "tool" and call["start"] is not None
     )
-    inquiry["start"].clear()
+    start = inquiry["start"]
+    assert start is not None
+    start.clear()
     inquiry["request"].clear()
     waiting["config"]["model"]["name"] = "changed"
     refreshed = await connection.status(session_id="session")

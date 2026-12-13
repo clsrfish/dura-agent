@@ -6,10 +6,12 @@ import logging
 from dataclasses import replace
 from datetime import UTC, datetime
 from threading import Barrier
+from typing import cast
 
 import pytest
 
 from duraagent.clients.cli import console
+from duraagent.clients.cli.transport import Connection
 from duraagent.harness.domain import (
     ModelToolCall,
     SessionChoices,
@@ -128,6 +130,8 @@ async def test_concurrent_receipts_deduplicate_equal_results_and_reject_conflict
     assert sum(item.created for item in admissions) == 1
     assert len(conflicts) == int(values[0] != values[1]), outcomes
     winner = next(item for item in admissions if item.created)
+    assert isinstance(winner.response, ToolResponse)
+    assert isinstance(winner.response.result, dict)
     assert await store.read_response(session_id="session", call_id=inquiry.request.call_id) == (
         winner.response
     )
@@ -174,7 +178,7 @@ async def test_console_remains_connected_after_receipt_conflict(waiting, capsys)
         yield "shared session status session"
         yield "quit"
 
-    await console.run({"shared": RuntimeEndpoint(runtime)}, commands())
+    await console.run({"shared": cast(Connection, RuntimeEndpoint(runtime))}, commands())
     output = capsys.readouterr()
     assert "[invalid_request]" in output.err
     receipt, end = json.JSONDecoder().raw_decode(output.out)

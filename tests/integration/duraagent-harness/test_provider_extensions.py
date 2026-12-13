@@ -20,6 +20,7 @@ from duraagent.harness.extensions.api import (
     BoundProvider,
     Extension,
     ExtensionRegistry,
+    Json,
 )
 from duraagent.harness.runtime import (
     ModelDescriptor,
@@ -63,7 +64,7 @@ async def test_two_provider_instances_use_global_and_session_settings_without_cr
         config=global_config,
         registry=registration(attempts=attempts, catalogs=catalogs),
     )
-    overrides = {
+    overrides: dict[str, dict[str, Json]] = {
         "models": {
             "instances": [
                 {"provider_id": "work", "label": "session-work"},
@@ -79,8 +80,16 @@ async def test_two_provider_instances_use_global_and_session_settings_without_cr
     )
     assert attempts == catalogs == []
     global_config["instances"][0]["label"] = "mutated"
-    overrides["models"]["instances"][1]["label"] = "mutated"
-    personal.binding.extensions[0].config["instances"][1]["label"] = "mutated"
+    override_instances = overrides["models"]["instances"]
+    assert isinstance(override_instances, list)
+    override_second = override_instances[1]
+    assert isinstance(override_second, dict)
+    override_second["label"] = "mutated"
+    personal_instances = personal.binding.extensions[0].config["instances"]
+    assert isinstance(personal_instances, list)
+    personal_second = personal_instances[1]
+    assert isinstance(personal_second, dict)
+    personal_second["label"] = "mutated"
     assert [model.name for model in await runtime.models()] == [
         "work/vendor/model",
         "personal/vendor/model",
@@ -104,7 +113,11 @@ async def test_two_provider_instances_use_global_and_session_settings_without_cr
         ("work", "global"),
         ("personal", "override"),
     }
-    assert work.binding.extensions[0].config["instances"][0]["label"] == "global-work"
+    work_instances = work.binding.extensions[0].config["instances"]
+    assert isinstance(work_instances, list)
+    work_first = work_instances[0]
+    assert isinstance(work_first, dict)
+    assert work_first["label"] == "global-work"
     assert runtime.defaults.model.name == "work/vendor/model"
 
 
@@ -147,7 +160,11 @@ async def test_restoration_and_retry_keep_the_accepted_instance_config_input_and
         session_id="new",
         config=SessionChoices(model=ModelSettings(name="today/vendor/model")),
     )
-    assert fresh.binding.extensions[0].config["instances"][0]["label"] == "new-default"
+    fresh_instances = fresh.binding.extensions[0].config["instances"]
+    assert isinstance(fresh_instances, list)
+    fresh_first = fresh_instances[0]
+    assert isinstance(fresh_first, dict)
+    assert fresh_first["label"] == "new-default"
 
 
 @spec(

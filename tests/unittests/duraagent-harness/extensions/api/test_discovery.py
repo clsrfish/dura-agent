@@ -87,12 +87,18 @@ def test_dataclass_json_schema_reflects_types_defaults_and_metadata():
         "description": "How aggressively to run",
         "default": "safe",
     }
-    assert props["enabled_tags"]["type"] == "array"
-    assert props["enabled_tags"]["default"] == ["a"]
-    assert props["api_key_env"]["type"] == ["string", "null"]
-    assert props["api_key_env"]["x-secret"] is True
-    assert props["nested"]["type"] == "object"
-    assert props["nested"]["required"] == ["name"]
+    enabled_tags = props["enabled_tags"]
+    assert isinstance(enabled_tags, dict)
+    assert enabled_tags["type"] == "array"
+    assert enabled_tags["default"] == ["a"]
+    api_key_env = props["api_key_env"]
+    assert isinstance(api_key_env, dict)
+    assert api_key_env["type"] == ["string", "null"]
+    assert api_key_env["x-secret"] is True
+    nested = props["nested"]
+    assert isinstance(nested, dict)
+    assert nested["type"] == "object"
+    assert nested["required"] == ["name"]
 
 
 @spec(

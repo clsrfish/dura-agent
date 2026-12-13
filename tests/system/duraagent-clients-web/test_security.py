@@ -7,7 +7,7 @@ from aiohttp.test_utils import TestServer
 from playwright.async_api import expect
 
 from duraagent.harness.domain import ModelToolCall
-from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
+from duraagent.harness.extensions.api import BoundTool, Extension, Json, ToolContext, ToolDefinition
 from duraagent.harness.runtime import ModelDescriptor, ModelResponse
 from duraagent.harness.testing import MockModelProvider
 from duraagent.services.bootstrap import create_app as service_app
@@ -63,8 +63,8 @@ async def test_xss_payloads_in_markdown_tool_calls_and_agent_view_never_execute(
     make_runtime, serve, browser_page
 ):
 
-    async def untrusted_tool(args: UntrustedArgs, _context):
-        return {"echo": args.payload, "raw_html": XSS_TOOL_RESULT}
+    async def untrusted_tool(arguments: UntrustedArgs, context: ToolContext) -> Json:
+        return {"echo": arguments.payload, "raw_html": XSS_TOOL_RESULT}
 
     extensions = (
         Extension(

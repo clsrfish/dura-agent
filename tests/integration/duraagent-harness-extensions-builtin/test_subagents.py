@@ -16,6 +16,7 @@ from duraagent.harness.domain import (
     SessionChoices,
     ToolCallRequestEvent,
     ToolResultEvent,
+    UserInputEvent,
 )
 from duraagent.harness.extensions.api import (
     BoundTool,
@@ -262,7 +263,11 @@ async def test_parallel_spawn_multiple_children_in_single_turn(make_runtime):
                 content=f"Combined: {','.join(outputs)}",
             )
         prompt = next(
-            (e.content for e in model_context.events if hasattr(e, "content")),
+            (
+                e.content
+                for e in model_context.events
+                if isinstance(e, UserInputEvent | ModelResultEvent)
+            ),
             "",
         )
         return ModelResponse(
@@ -724,13 +729,15 @@ async def test_get_subagent_status_and_list_subagents(make_runtime):
             )
             assert isinstance(status_result, dict)
             assert isinstance(list_result, dict)
+            listed = list_result["subagents"]
+            assert isinstance(listed, list)
             return ModelResponse(
                 session_id=session_id,
                 call_id=call_id,
                 content=(
                     f"status={status_result['status']} "
                     f"output={status_result['output']} "
-                    f"count={len(list_result['subagents'])}"
+                    f"count={len(listed)}"
                 ),
             )
         return ModelResponse(session_id=session_id, call_id=call_id, content="hello-world")
@@ -848,8 +855,8 @@ class _FailingToolArgs:
 )
 async def test_child_recoverable_tool_error_delivers_completed(make_runtime):
 
-    async def boom_tool(args: _FailingToolArgs, context: ToolContext) -> str:
-        raise RuntimeError(args.reason)
+    async def boom_tool(arguments: _FailingToolArgs, context: ToolContext) -> str:
+        raise RuntimeError(arguments.reason)
 
     boom_ext = Extension(
         id="test.boom",

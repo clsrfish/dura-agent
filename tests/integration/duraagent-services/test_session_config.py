@@ -156,7 +156,8 @@ async def test_live_session_config_update_applies_to_next_turn_and_persists_acro
                 break
         async for evt in session_stream:
             received_session_events.append(evt)
-            if evt["event"]["record"]["type"] == "SessionConfigUpdatedEvent":
+            record = evt["event"]["record"]
+            if isinstance(record, dict) and record["type"] == "SessionConfigUpdatedEvent":
                 break
 
     assert any(

@@ -1,12 +1,12 @@
 """Builtin approval consumes ordinary inquiry Tool results through public APIs."""
 
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import Any
 
 import pytest
 
 from duraagent.harness.domain import ModelToolCall, ToolCallRequestEvent, ToolResultEvent
-from duraagent.harness.extensions.api import BoundTool, Extension, ToolDefinition
+from duraagent.harness.extensions.api import BoundTool, Extension, Json, ToolDefinition
 from duraagent.harness.runtime import Continue, ModelResponse
 from duraagent.harness.testing import MockModelProvider
 from tests._support.spec import spec
@@ -51,7 +51,10 @@ async def test_approval_derives_one_inquiry_and_interprets_its_result_after_rest
         id = "remaining"
         version = "1"
         phases = ("before",)
-        binding: ClassVar[dict] = {}
+
+        @property
+        def binding(self) -> dict[str, Json]:
+            return {}
 
         async def intercept(self, session, call_id, point, *, report=None):
             if session.call(call_id).request.name == "delete":
@@ -217,7 +220,7 @@ async def test_model_proposed_inquiry_uses_receipts_and_returns_to_conversation(
         call_id=inquiry.request.call_id,
         result={"answer": "a.txt"},
     )
-    invalid = dict(fields)
+    invalid: dict[str, Any] = dict(fields)
     invalid[
         {
             "session": "session_id",

@@ -4,12 +4,15 @@ import asyncio
 import json
 import os
 from datetime import UTC, datetime
+from typing import cast
 from unittest.mock import AsyncMock
 
 import pytest
 
 from duraagent.clients import cli
+from duraagent.clients.cli.transport import Connection
 from duraagent.harness.domain import (
+    ModelResultEvent,
     ModelSettings,
     ModelToolCall,
     SessionChoices,
@@ -89,7 +92,7 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(
     )
     await runtime.initialize()
     await host(runtime)
-    connection = RuntimeEndpoint(runtime)
+    connection = cast(Connection, RuntimeEndpoint(runtime))
     assert (
         await cli.execute(
             cli.parser().parse_args(
@@ -122,10 +125,16 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(
     inquiry = next(
         call for call in report["calls"] if call["kind"] == "tool" and call["start"] is not None
     )
-    call_id = inquiry["start"]["record"]["fields"]["call_id"]
-    assert (await runtime.inspect(session_id="shared")).calls[
-        inquiry["call_id"]
-    ].start.call_id == call_id
+    inquiry_start = inquiry["start"]
+    assert isinstance(inquiry_start, dict)
+    record = inquiry_start["record"]
+    assert isinstance(record, dict)
+    fields = record["fields"]
+    assert isinstance(fields, dict)
+    call_id = fields["call_id"]
+    inspected_start = (await runtime.inspect(session_id="shared")).calls[inquiry["call_id"]].start
+    assert inspected_start is not None
+    assert inspected_start.call_id == call_id
     assert effects == []
 
     api_run = asyncio.create_task(
@@ -157,6 +166,7 @@ async def test_cli_and_python_api_share_one_core_and_one_execution(
     )
     assert json.loads(capsys.readouterr().out)["created"]
     await runtime.wait_idle(session_id="shared")
+    assert isinstance(before[-1], ModelResultEvent)
     assert before[-1].content == "5"
     assert (await runtime.inspect(session_id="shared")).history[:-1] == before
     assert len([event for event in before if isinstance(event, ToolResultEvent)]) == 2
@@ -187,7 +197,7 @@ async def test_clients_can_choose_session_models_without_mutating_shared_default
     )
     await runtime.initialize()
     await host(runtime)
-    connection = RuntimeEndpoint(runtime)
+    connection = cast(Connection, RuntimeEndpoint(runtime))
     await cli.execute(
         cli.parser().parse_args(
             [
