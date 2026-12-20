@@ -75,5 +75,5 @@ Your own extension must supply `delete`. `builtin()` alone provides `inquire`.
 | Telemetry | [Telemetry package](src/duraagent/harness/extensions/builtin/telemetry/) | [Builtin capabilities](../../docs/ubiquitous-language.md#builtin-extension-vocabulary) |
 
 See the [Harness API](../duraagent-harness/README.md) for extension composition and
-the [installed acceptance](../../tests/acceptance/system/test_recovery.py) for a
+the [installed acceptance](../../tests/system/system/test_installed_recovery.py) for a
 combined Skills/approval/telemetry example.

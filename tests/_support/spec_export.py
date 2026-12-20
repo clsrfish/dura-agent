@@ -15,9 +15,8 @@ from tests._support.spec import SPEC_MARK_NAME, Spec
 
 LANGUAGE_DOC = ROOT / "docs" / "ubiquitous-language.md"
 
-LEVEL_ORDER = ("acceptance", "system", "integration", "unittests")
+LEVEL_ORDER = ("system", "integration", "unittests")
 LEVEL_TITLES = {
-    "acceptance": "Acceptance Specifications",
     "system": "System Specifications",
     "integration": "Integration Specifications",
     "unittests": "Unit Specifications",

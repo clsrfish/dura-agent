@@ -400,7 +400,7 @@ def test_spec_plugin_hooks_and_cli_export(request: pytest.FixtureRequest, tmp_pa
     then=[
         "none import private duraagent internals or bypass unconditionally",
         (
-            "every collected test across all four levels has a valid Feature docstring and typed "
+            "every collected test across all three levels has a valid Feature docstring and typed "
             "@spec(...)"
         ),
     ],

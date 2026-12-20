@@ -1,8 +1,9 @@
-"""Release acceptance: users recover approved work through independently installed clients.
+"""Installed-client recovery across host restarts.
 
-WEB-009 requires browser/CLI history agreement and no repeated effects across
-host restarts. The composed workflow also accepts saved Skills and telemetry
-settings under SKL-003 and TEL-001/002, rather than testing registration alone.
+Independently installed CLI, browser, and Service processes recover pending
+approvals, preserve session-scoped Skills, approval policies, and OTLP
+telemetry settings across restarts, and keep client histories aligned without
+replaying completed effects.
 """
 
 import asyncio
@@ -48,9 +49,50 @@ pytestmark = [pytest.mark.contract, pytest.mark.acceptance]
 
 
 @spec(
-    given="stock composition",
-    when="defaults and hosts change",
-    then="saved work finishes once",
+    given=[
+        (
+            "independently installed Service, CLI, and Web processes configured with a "
+            "multi-provider model catalog, pinned Skills, tool-approval gates for load_skill and "
+            "read_skill_resource, and OTLP HTTP telemetry"
+        ),
+        (
+            "two active Sessions—one inheriting global defaults with no telemetry content capture "
+            "and one overriding Skill root, provider instance, and telemetry service name with "
+            "content capture—paused on pending read_skill_resource approval after load_skill "
+            "completes"
+        ),
+    ],
+    when=[
+        (
+            "the Service and Web hosts stop, global defaults switch to new Skills, unguarded "
+            "tools, and a new telemetry service name, and the hosts restart"
+        ),
+        (
+            "duplicate message and approval receipts are replayed, pending approvals are answered "
+            "via CLI and Web (including while Web observation is stopped and reconnected), new "
+            "Sessions run including one against an HTTP 503 OTLP collector, invalid extension "
+            "configurations are submitted, and pinned Skill files are later modified or deleted "
+            "before another restart"
+        ),
+    ],
+    then=[
+        (
+            "existing Sessions restore their persisted configuration, pending approval inquiries, "
+            "and identical CLI, API, and Web histories without re-executing completed model or "
+            "Skill calls, and duplicate receipts return created=false"
+        ),
+        (
+            "completed Sessions export isolated OTLP traces and committed-event logs under their "
+            "own service names and content-capture policies without leaking secrets, while OTLP "
+            "503 errors do not block Session completion"
+        ),
+        (
+            "new Sessions adopt the updated global defaults, invalid extension configurations "
+            "return HTTP 400 without creating Sessions, and mutating or deleting pinned Skill "
+            "files causes subsequent turns on pinned Sessions to fail with HTTP 409 "
+            "binding_mismatch without altering history or blocking unaffected Sessions"
+        ),
+    ],
 )
 async def test_installed_combination_preserves_scoped_effects_approval_and_telemetry_on_restart(
     installed_product, tmp_path, browser_page, collector
@@ -784,9 +826,27 @@ async def test_installed_combination_preserves_scoped_effects_approval_and_telem
 
 
 @spec(
-    given="installed clients and pending approval",
-    when="hosts restart",
-    then="recover once",
+    given=(
+        "independently installed Service, CLI, and Web processes running a Session that has "
+        "recorded one initial effect and is paused on a pending approval inquiry for "
+        "guarded_effect"
+    ),
+    when=(
+        "the Service restarts and the browser reconnects under <recovery> recovery, the pending "
+        "approval is submitted in the browser, a duplicate approval receipt is sent via CLI, an "
+        "offline continuation is sent after another restart while observation is stopped, and the "
+        "Web server restarts and the browser reloads"
+    ),
+    then=[
+        (
+            "browser and CLI histories remain identical and contiguous across every restart, "
+            "reconnect, and reload without persisting credentials or drafts in browser storage"
+        ),
+        (
+            "each side-effecting tool executes exactly once, duplicate receipts return "
+            "created=false, and offline continuations complete and appear upon reconnection"
+        ),
+    ],
 )
 @pytest.mark.parametrize("recovery", ["automatic", "explicit"])
 async def test_installed_browser_and_cli_recover_durable_approval_across_process_restarts(

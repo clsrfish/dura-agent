@@ -9,7 +9,12 @@ fixtures.
 | `unittests` | Isolated domain rules, modules, and defensive regressions |
 | `integration` | Cooperation between real components, adapters, storage, or transport |
 | `system` | End-to-end application, browser, process, and installed-wheel flows |
-| `acceptance` | Consumer acceptance goals against documented delivery criteria |
+
+Orthogonal pytest markers cut across these three directory levels:
+
+- `@pytest.mark.contract` — behavioral contract tests across any level.
+- `@pytest.mark.acceptance` — release-gate consumer acceptance goals against
+  documented delivery criteria.
 
 ## Philosophy
 
@@ -73,7 +78,8 @@ section to failure reports, and provides native `--check-specs` and
 
 ```bash
 uv run --no-sync pytest --check-specs
-uv run --no-sync pytest --export-spec=/tmp/dura-agent-spec.md tests/acceptance tests/system
+uv run --no-sync pytest --export-spec=/tmp/dura-agent-spec.md tests/system
+uv run --no-sync pytest -m acceptance --export-spec=/tmp/acceptance.md
 uv run --no-sync pytest -m contract --export-spec=/tmp/contracts.md
 ```
 
@@ -83,6 +89,7 @@ uv run --no-sync pytest -m contract --export-spec=/tmp/contracts.md
 uv run --no-sync pytest                                # full suite
 uv run --no-sync pytest tests/unittests                # one level
 uv run --no-sync pytest tests/integration/duraagent-services  # one owner
+uv run --no-sync pytest -m acceptance                  # release-gate acceptance goals
 uv run --no-sync pytest -m contract                    # behavioral contracts only
 ```
 
