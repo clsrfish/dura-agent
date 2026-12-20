@@ -1,7 +1,8 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, vi } from "vitest";
 import type { ExtensionResource } from "../api/types";
 import { SettingsModal } from "../components/SettingsModal";
+import { spec } from "./spec";
 
 afterEach(cleanup);
 
@@ -68,75 +69,85 @@ function makeSampleExtensions(): ExtensionResource[] {
   ];
 }
 
-describe("SettingsModal", () => {
-  it("aggregates providers and tools across extensions, runs actions, and removes missing extensions", async () => {
-    const items = makeSampleExtensions();
-    const onListExtensions = vi.fn().mockResolvedValue(items);
-    const onUpdateExtension = vi.fn().mockResolvedValue({
-      extension: null,
-      removed: true,
-      restart_required: false,
-    });
-    const onInvokeExtensionAction = vi.fn().mockResolvedValue({
-      extension_id: "github-copilot",
-      action: "auth-status",
-      result: { authenticated: true },
-    });
+describe("Settings modal extension management", () => {
+  spec(
+    {
+      given: "an open SettingsModal connected to a runtime with provider, tool, and missing extensions",
+      when: "the user navigates Providers, Tools & Approval, and Extensions, invokes an action, and removes the missing entry",
+      then: [
+        "it aggregates provider and tool settings across extensions",
+        "it displays the invoked action result and removes the missing extension from the list",
+      ],
+    },
+    async () => {
+      const items = makeSampleExtensions();
+      const onListExtensions = vi.fn().mockResolvedValue(items);
+      const onUpdateExtension = vi.fn().mockResolvedValue({
+        extension: null,
+        removed: true,
+        restart_required: false,
+      });
+      const onInvokeExtensionAction = vi.fn().mockResolvedValue({
+        extension_id: "github-copilot",
+        action: "auth-status",
+        result: { authenticated: true },
+      });
 
-    render(
-      <SettingsModal
-        open={true}
-        connected={true}
-        serviceUrl="http://127.0.0.1:8765"
-        statusLabel="Connected"
-        onClose={vi.fn()}
-        onRefreshConnection={vi.fn()}
-        onDisconnectConnection={vi.fn()}
-        onListExtensions={onListExtensions}
-        onUpdateExtension={onUpdateExtension}
-        onInvokeExtensionAction={onInvokeExtensionAction}
-      />,
-    );
-
-    // Default section is Providers: shows github-copilot
-    await waitFor(() => {
-      expect(screen.getByText("Model Providers")).toBeTruthy();
-      expect(screen.getByLabelText("Default Model")).toBeTruthy();
-    });
-
-    // Tools & Approval aggregates tools and approval policy
-    fireEvent.click(screen.getByRole("button", { name: /Tools & Approval/i }));
-    expect(screen.getByText("ask_user")).toBeTruthy();
-    expect(screen.getByLabelText("Default Action")).toBeTruthy();
-
-    // Extensions view: invoke action on github-copilot
-    fireEvent.click(screen.getByRole("button", { name: /^Extensions/i }));
-    await waitFor(() => {
-      expect(screen.getByText("auth-status")).toBeTruthy();
-    });
-    fireEvent.click(screen.getByRole("button", { name: /Run/i }));
-    await waitFor(() => {
-      expect(onInvokeExtensionAction).toHaveBeenCalledWith(
-        "github-copilot",
-        "auth-status",
-        {},
-        expect.any(AbortSignal),
+      render(
+        <SettingsModal
+          open={true}
+          connected={true}
+          serviceUrl="http://127.0.0.1:8765"
+          statusLabel="Connected"
+          onClose={vi.fn()}
+          onRefreshConnection={vi.fn()}
+          onDisconnectConnection={vi.fn()}
+          onListExtensions={onListExtensions}
+          onUpdateExtension={onUpdateExtension}
+          onInvokeExtensionAction={onInvokeExtensionAction}
+        />,
       );
-      expect(screen.getByText(/"authenticated": true/)).toBeTruthy();
-    });
 
-    // Remove missing extension
-    fireEvent.click(screen.getByRole("button", { name: /ghost/i }));
-    fireEvent.click(screen.getByRole("button", { name: /Remove entry/i }));
-    await waitFor(() => {
-      expect(onUpdateExtension).toHaveBeenCalledWith(
-        "ghost",
-        { enabled: false },
-        expect.any(AbortSignal),
-      );
-    });
-    await waitFor(() => {
-      expect(screen.queryByRole("button", { name: /ghost/i })).toBeNull();
-    });
-  });
+      // Default section is Providers: shows github-copilot
+      await waitFor(() => {
+        expect(screen.getByText("Model Providers")).toBeTruthy();
+        expect(screen.getByLabelText("Default Model")).toBeTruthy();
+      });
+
+      // Tools & Approval aggregates tools and approval policy
+      fireEvent.click(screen.getByRole("button", { name: /Tools & Approval/i }));
+      expect(screen.getByText("ask_user")).toBeTruthy();
+      expect(screen.getByLabelText("Default Action")).toBeTruthy();
+
+      // Extensions view: invoke action on github-copilot
+      fireEvent.click(screen.getByRole("button", { name: /^Extensions/i }));
+      await waitFor(() => {
+        expect(screen.getByText("auth-status")).toBeTruthy();
+      });
+      fireEvent.click(screen.getByRole("button", { name: /Run/i }));
+      await waitFor(() => {
+        expect(onInvokeExtensionAction).toHaveBeenCalledWith(
+          "github-copilot",
+          "auth-status",
+          {},
+          expect.any(AbortSignal),
+        );
+        expect(screen.getByText(/"authenticated": true/)).toBeTruthy();
+      });
+
+      // Remove missing extension
+      fireEvent.click(screen.getByRole("button", { name: /ghost/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Remove entry/i }));
+      await waitFor(() => {
+        expect(onUpdateExtension).toHaveBeenCalledWith(
+          "ghost",
+          { enabled: false },
+          expect.any(AbortSignal),
+        );
+      });
+      await waitFor(() => {
+        expect(screen.queryByRole("button", { name: /ghost/i })).toBeNull();
+      });
+    },
+  );
 });

@@ -1,6 +1,7 @@
 """Spec-as-Code guardrails enforcing public-contract isolation and test hygiene."""
 
 import ast
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -421,3 +422,26 @@ def test_all_tests_follow_spec_as_code_guardrails(subtests: pytest.Subtests):
         check=False,
     )
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+@spec(
+    given="all Web frontend Vitest suites under packages/duraagent-clients-web/src/__tests__/",
+    when="audited for Spec-as-Code compliance",
+    then=(
+        "every test file declares Given-When-Then specs via spec(...) "
+        "with no bare it()/test() or skips"
+    ),
+)
+def test_web_vitest_suites_follow_spec_as_code_guardrails(subtests: pytest.Subtests):
+    web_tests_dir = ROOT / "packages" / "duraagent-clients-web" / "src" / "__tests__"
+    test_files = sorted(web_tests_dir.glob("*.test.ts*"))
+    assert test_files, f"No Web Vitest files found under {web_tests_dir}"
+    bare_test_re = re.compile(r"(?m)^\s*(?:it|test)(?:\.(?:skip|only|todo))?\s*\(")
+    for path in test_files:
+        label = path.relative_to(ROOT).as_posix()
+        with subtests.test(msg=label):
+            source = path.read_text(encoding="utf-8")
+            assert "spec(" in source, f"{label}: missing spec(...) Given-When-Then declarations"
+            assert not bare_test_re.search(source), (
+                f"{label}: use spec({{ given, when, then }}, ...) instead of bare it()/test()"
+            )
