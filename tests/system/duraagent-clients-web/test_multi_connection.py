@@ -1,4 +1,4 @@
-"""Multi-connection / multi-Runtime Web UI E2E contract tests."""
+"""Multi-runtime Web UI connections, switching, cross-runtime attention, and disconnect."""
 
 import pytest
 from aiohttp.test_utils import TestServer

@@ -1,4 +1,4 @@
-"""Web UI E2E tests for event-sourced Session Forking, lineage badge, CSP, and responsive layout."""
+"""Event-sourced Session forking and lineage navigation in the Web UI."""
 
 from __future__ import annotations
 

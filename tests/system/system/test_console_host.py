@@ -95,9 +95,12 @@ async def network_hosts():
 
 
 @spec(
-    given="invalid module args",
-    when="run",
-    then="it exits 1 with only the error on stderr",
+    given="invalid arguments or environment for the CLI or Service module",
+    when="running the module entrypoint",
+    then=(
+        "it exits with status 1, writes nothing to stdout, and prints only the formatted error "
+        "to stderr"
+    ),
 )
 @pytest.mark.parametrize(
     ("module", "arguments", "message"),
@@ -128,9 +131,11 @@ def test_command_errors_remain_on_stderr_without_logging_configuration(module, a
 
 
 @spec(
-    given="two runtimes with the same session ID",
-    when="restarted",
-    then="each keeps its store",
+    given="a console host managing two runtimes with the same Session ID",
+    when="creating Sessions in both runtimes and restarting the host process",
+    then=(
+        "each runtime keeps its own isolated store and restores its distinct Session configuration"
+    ),
 )
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX asynchronous pipes")
 def test_host_console_entrypoint_keeps_distinct_stores_and_restores_after_restart(tmp_path):
@@ -175,9 +180,9 @@ def test_host_console_entrypoint_keeps_distinct_stores_and_restores_after_restar
 
 
 @spec(
-    given="an idle console host",
-    when="SIGINT arrives",
-    then="it exits 130 with Interrupted",
+    given="an idle console host waiting at its prompt",
+    when="receiving SIGINT",
+    then="it exits cleanly with status 130 and prints Interrupted on stderr",
 )
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX terminal input and signals")
 def test_idle_host_exits_on_interrupt_without_a_blocked_input_thread(tmp_path):
@@ -206,9 +211,12 @@ def test_idle_host_exits_on_interrupt_without_a_blocked_input_thread(tmp_path):
 
 
 @spec(
-    given="a live host",
-    when="console and Python clients drive it",
-    then="state is shared",
+    given="a live host serving two runtimes to both console and Python HTTP clients",
+    when="creating Sessions, approving one tool call, and denying another across both clients",
+    then=(
+        "both clients observe shared live execution state, idempotent inputs, and isolated "
+        "per-runtime stores"
+    ),
 )
 async def test_live_host_shares_runtimes_across_console_and_python_clients(
     tmp_path, monkeypatch, capsys, network_hosts
@@ -337,9 +345,12 @@ async def test_live_host_shares_runtimes_across_console_and_python_clients(
 
 
 @spec(
-    given="a failing HTTP provider",
-    when="sending a message",
-    then="host and console stay up",
+    given="a live console host whose model provider raises an error",
+    when="sending a message from the console",
+    then=(
+        "the failed ModelResultEvent is recorded and both the console and HTTP host remain "
+        "responsive"
+    ),
 )
 async def test_provider_failure_over_http_keeps_console_and_host_available(
     tmp_path, monkeypatch, capsys, network_hosts

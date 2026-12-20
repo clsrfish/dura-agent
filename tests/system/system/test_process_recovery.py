@@ -78,9 +78,9 @@ def assert_completed(state, root):
 
 
 @spec(
-    given="a worker killed at a boundary",
-    when="a new worker runs",
-    then="it finishes once",
+    given="a worker process killed at a durable execution boundary",
+    when="the lease expires and a new worker process runs",
+    then="the Session finishes from durable evidence with the tool effect applied exactly once",
 )
 @pytest.mark.parametrize(
     "boundary",
@@ -108,9 +108,12 @@ def test_killed_process_recovers_only_from_durable_evidence(worker, tmp_path, bo
 
 
 @spec(
-    given="a live owner holding a lease",
-    when="another process runs",
-    then="it cannot advance",
+    given="a live worker holding the active lease at a staged model boundary",
+    when="a second worker process attempts to advance the Session before the owner resumes",
+    then=(
+        "the second process does not advance or execute effects while the original owner finishes "
+        "cleanly"
+    ),
 )
 def test_second_process_cannot_advance_a_session_with_a_live_owner(worker, tmp_path):
     owner = worker("model-staged")

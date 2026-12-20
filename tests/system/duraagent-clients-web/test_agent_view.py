@@ -145,8 +145,11 @@ async def test_agent_view_tree_live_runtime_updates_and_cycle_safety(
 
 @spec(
     given="foreground and background sessions in the same runtime",
-    when="inspecting session grouping and attempting to mutate a background session",
-    then="session mode remains immutable and background sessions are read-only in the UI",
+    when="inspecting the sidebar, background tasks, new-session composer, and Agent View",
+    then=(
+        "only foreground sessions appear in the sidebar, modes remain immutable, and background "
+        "sessions are read-only"
+    ),
 )
 async def test_foreground_background_creation_grouping_immutable_mode_and_readonly_inspection(
     make_runtime, serve, browser_page
@@ -488,7 +491,7 @@ async def test_global_needs_attention_queue_and_one_click_approval(
 @spec(
     given="desktop and mobile browser viewports",
     when="rendering Agent View and the Needs Attention popover",
-    then="all panels fit with zero horizontal overflow",
+    then="all panels fit with zero horizontal overflow and zero inline styles",
 )
 async def test_agent_view_and_attention_queue_zero_overflow_desktop_and_mobile(
     make_runtime, serve, browser_page

@@ -1,4 +1,4 @@
-"""Inquiry answers through Chrome, the loopback transport and real durable builtin work."""
+"""Web UI inquiry answering, approval receipts, draft preservation, and receipt validation."""
 
 import asyncio
 from dataclasses import dataclass
@@ -79,9 +79,9 @@ def inquiry(page, call_id):
 
 
 @spec(
-    given="a started inquiry",
-    when="answered",
-    then="admit exactly one value and continue",
+    given="a Session waiting on a started inquiry with unsafe prompt text",
+    when="submitting a text or JSON answer via the Web UI",
+    then="exactly one answer value is admitted safely without XSS and the conversation continues",
 )
 @pytest.mark.parametrize(
     ("mode", "draft", "answer"),
@@ -135,9 +135,11 @@ async def test_inquiry_answers_exact_json_and_continues_conversation(
 
 
 @spec(
-    given="durable approval work",
-    when="answered after restart",
-    then="only true permits effects",
+    given="a Session paused on a derived approval inquiry across a Service restart",
+    when="submitting boolean or text answers with or without a lost initial receipt",
+    then=(
+        "only boolean true permits the gated tool effect once and lost receipts retry idempotently"
+    ),
 )
 @pytest.mark.parametrize("answer", [True, False, "true"])
 @pytest.mark.parametrize("lost", [False, True])
@@ -254,9 +256,12 @@ async def test_approval_answers_only_derived_inquiry_after_runtime_service_resta
 
 
 @spec(
-    given="a lost receipt",
-    when="retry is rejected",
-    then="retain uncertainty and deduplication",
+    given="an inquiry answer whose first receipt is lost after admission",
+    when="a retry is rejected with 400, 401, or 409 and the user reconnects to retry again",
+    then=(
+        "uncertainty is retained across rejections and disconnect until the idempotent retry "
+        "confirms admission"
+    ),
 )
 @pytest.mark.parametrize("rejection", [400, 401, 409])
 async def test_lost_answer_retry_retains_unknown_across_later_rejection_and_disconnect(
@@ -317,9 +322,9 @@ async def test_lost_answer_retry_retains_unknown_across_later_rejection_and_disc
 
 
 @spec(
-    given="ambiguous replies",
-    when="submitting an answer",
-    then="retain uncertainty",
+    given="a Service returning a 5xx, malformed, or mismatched inquiry receipt",
+    when="submitting an inquiry answer in the Web UI",
+    then="the UI reports unknown status and offers retry without claiming admission",
 )
 @pytest.mark.parametrize("case", ["5xx", "malformed", "bad-session", "empty-event", "bad-created"])
 async def test_ambiguous_answer_receipt_never_claims_admission(
@@ -364,9 +369,12 @@ async def test_ambiguous_answer_receipt_never_claims_admission(
 
 
 @spec(
-    given="a draft",
-    when="another client completes its Call",
-    then="hide controls without sending",
+    given="an inquiry with invalid JSON drafts and an unsent local draft",
+    when="another client completes the inquiry Call on the Service",
+    then=(
+        "invalid JSON is blocked client-side and the answer controls hide without sending the "
+        "unsent draft"
+    ),
 )
 async def test_json_validation_and_other_client_completion_never_send_local_draft(
     make_runtime, serve, browser_page
@@ -403,9 +411,12 @@ async def test_json_validation_and_other_client_completion_never_send_local_draf
 
 
 @spec(
-    given="a pending answer",
-    when="selection or observation changes",
-    then="isolate late receipts",
+    given="an in-flight inquiry answer submission",
+    when="switching Sessions, disconnecting, or stopping observation before the receipt arrives",
+    then=(
+        "the late receipt stays isolated to its original inquiry without disrupting selection or "
+        "stopped streams"
+    ),
 )
 @pytest.mark.parametrize("change", ["session", "disconnect", "stop"])
 async def test_late_answer_preserves_selection_authority_stop_and_full_catalog(
@@ -470,9 +481,12 @@ async def test_late_answer_preserves_selection_authority_stop_and_full_catalog(
 
 
 @spec(
-    given="inquiry editing",
-    when="another write refreshes",
-    then="retain focus until completion",
+    given="a user actively typing in an inquiry answer field",
+    when="another write triggers a directory and Session refresh",
+    then=(
+        "focus, cursor position, and draft text are preserved unless another client completed "
+        "that inquiry"
+    ),
 )
 @pytest.mark.parametrize("operation", ["answer", "send"])
 @pytest.mark.parametrize("completed", [False, True])
@@ -586,9 +600,9 @@ async def test_write_followup_refresh_keeps_inquiry_focus_cursor_and_typing(
 
 
 @spec(
-    given="multiple inquiries",
-    when="facts and selections change",
-    then="preserve each draft",
+    given="a Session with two concurrent pending inquiries",
+    when="live facts arrive, Session selection changes, and one inquiry is submitted",
+    then="each inquiry preserves its own draft text, focus, and submission controls independently",
 )
 async def test_multiple_inquiry_drafts_focus_and_target_independence_on_live_updates(
     make_runtime, serve, browser_page
@@ -619,9 +633,9 @@ async def test_multiple_inquiry_drafts_focus_and_target_independence_on_live_upd
 
 
 @spec(
-    given="unsupported inquiry facts",
-    when="rendered",
-    then="retain JSON without answer controls",
+    given="a Session snapshot containing unsupported or inconsistent inquiry Call facts",
+    when="rendering the Session in the Web UI",
+    then="raw snapshot JSON remains visible with a notice and no answer form is shown",
 )
 @pytest.mark.parametrize(
     "fault",
@@ -691,9 +705,9 @@ async def test_unrecognized_or_inconsistent_inquiry_facts_have_no_answer_form(
 
 
 @spec(
-    given="stale or foreign targets",
-    when="submitting",
-    then="reject without overwriting facts",
+    given="an inquiry answer targeting an already-completed, foreign, or stale Call ID",
+    when="submitting the answer through the Web UI",
+    then="the Service rejects the request with invalid_request without overwriting committed facts",
 )
 @pytest.mark.parametrize("fault", ["conflicting", "foreign", "start-id"])
 async def test_service_rejects_conflicting_foreign_and_stale_answers_without_overwrite(

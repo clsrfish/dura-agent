@@ -1,4 +1,4 @@
-"""Web UI E2E tests for session lifecycle: auto-title, inline rename, archive/restore, search."""
+"""Web UI session lifecycle: auto-title, inline rename, archive and restore, and sidebar search."""
 
 from __future__ import annotations
 

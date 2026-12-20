@@ -1,4 +1,4 @@
-"""Browser tests for live ephemeral progress rendering, reconciliation, and reconnect catch-up."""
+"""Live ephemeral progress rendering, durable commit reconciliation, and reconnect catch-up."""
 
 from __future__ import annotations
 
@@ -50,9 +50,12 @@ def _history_event(index: int, event_type: str, fields: dict[str, Any]) -> dict[
 
 
 @spec(
-    given="a live stream",
-    when="deltas commit and disconnect",
-    then="UI clears and catches up",
+    given="a live WebSocket stream emitting model deltas and tool progress",
+    when="durable result events commit and a later in-flight stream drops and reconnects",
+    then=(
+        "ephemeral entries clear upon durable commit and reconnect catches up missed history "
+        "cleanly"
+    ),
 )
 async def test_web_renders_ephemeral_deltas_clears_on_commit_and_recovers_on_reconnect(
     browser_page,

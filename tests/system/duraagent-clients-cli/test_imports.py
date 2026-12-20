@@ -8,9 +8,9 @@ from tests._support.spec import spec
 
 
 @spec(
-    given="core modules are blocked",
-    when="importing the CLI",
-    then="parser and console load",
+    given="Harness, Service implementation, and LiteLLM modules are unavailable",
+    when="importing the CLI parser and console entrypoints",
+    then="both modules load and parse commands without core implementations",
 )
 def test_client_imports_without_core_implementations():
     script = """

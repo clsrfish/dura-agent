@@ -1,4 +1,4 @@
-"""Web UI E2E tests for live mid-session model/reasoning switching, CSP, and responsive layout."""
+"""Live mid-session model and reasoning-effort switching in the Web UI."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Installed-distribution contracts, independent of editable source imports."""
+"""Independent wheel packaging and isolated distribution installation."""
 
 import json
 import os
@@ -61,9 +61,12 @@ def environment(tmp_path):
 
 
 @spec(
-    given="wheels",
-    when="inspecting payloads",
-    then="files and dependencies have distinct owners",
+    given="built wheels for all workspace members",
+    when="inspecting wheel payloads and package metadata",
+    then=(
+        "each wheel owns disjoint namespace files and declares only versioned, independent "
+        "dependencies"
+    ),
 )
 def test_wheels_own_disjoint_files_and_declare_independent_dependencies(wheels):
     assert set(wheels) == set(MEMBERS)
@@ -107,9 +110,9 @@ def test_wheels_own_disjoint_files_and_declare_independent_dependencies(wheels):
 
 
 @spec(
-    given="only the Harness wheel",
-    when="used outside the repo",
-    then="all Harness criteria pass",
+    given="only the duraagent-harness wheel installed in an isolated environment",
+    when="running the Harness contract suite outside the repository",
+    then="Harness runs without Service, Clients, or extensions and passes every contract test",
 )
 def test_harness_wheel_meets_acceptance_criteria_without_service_or_clients(
     wheels, environment, tmp_path
@@ -237,9 +240,12 @@ print(json.dumps({
 
 
 @spec(
-    given="protocol and CLI wheels",
-    when="installing them",
-    then="no Harness or host is needed",
+    given="an isolated environment installing protocol, CLI, and Service wheels incrementally",
+    when="importing each package and invoking its CLI help",
+    then=(
+        "protocol and CLI operate without Harness or Service, and Service operates without "
+        "extensions"
+    ),
 )
 def test_protocol_and_cli_install_without_harness_or_server(wheels, environment):
     install(environment, wheels, "duraagent-services-protocol")
@@ -301,9 +307,12 @@ assert find_spec("opentelemetry") is None
 
 
 @spec(
-    given="an isolated provider wheel",
-    when="registered and removed",
-    then="preserve Harness",
+    given="only the GitHub Copilot provider extension wheel installed with Harness",
+    when="configuring provider instances offline and later uninstalling the wheel",
+    then=(
+        "provider setup avoids network and eager SDK loading, and uninstalling leaves Harness "
+        "intact"
+    ),
 )
 def test_provider_wheel_constructs_offline_without_service_clients_or_eager_sdk_loading(
     wheels, environment
@@ -372,9 +381,9 @@ assert find_spec("duraagent.harness.extensions.github_copilot") is None
 
 
 @spec(
-    given="the builtin wheel",
-    when="installed and removed",
-    then="Harness stays independent",
+    given="only the builtin extension wheel installed with Harness",
+    when="resolving inquiry, skills, and telemetry capabilities and later uninstalling the wheel",
+    then="builtin capabilities work without Service and uninstalling leaves Harness intact",
 )
 def test_builtin_installs_without_service_and_can_be_removed_independently(wheels, environment):
     install(environment, wheels, "duraagent-harness-extensions-builtin")
@@ -482,9 +491,12 @@ assert find_spec("duraagent.harness.extensions.builtin") is None
 
 
 @spec(
-    given="the workspace tools wheel",
-    when="installed and removed",
-    then="Harness stays intact",
+    given="only the workspace tools extension wheel installed with Harness",
+    when="registering workspace tools and later uninstalling the wheel",
+    then=(
+        "workspace tools resolve without Service or other extensions and uninstalling leaves "
+        "Harness intact"
+    ),
 )
 def test_workspace_extension_wheel_installs_with_harness_only_and_can_be_removed(
     wheels, environment

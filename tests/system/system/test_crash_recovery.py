@@ -1,4 +1,4 @@
-"""System tests verifying real-process SIGKILL crash recovery across daemon restarts."""
+"""Real-process SIGKILL crash recovery across Service daemon restarts."""
 
 from __future__ import annotations
 
@@ -246,9 +246,9 @@ def _wait_session_condition(
 
 
 @spec(
-    given="SIGKILL during a model call",
-    when="the daemon restarts",
-    then="continuation finishes",
+    given="a Service daemon killed with SIGKILL during an in-flight model call",
+    when="restarting the daemon on the same store and posting a continuation",
+    then="the interrupted Session resumes and completes the model turn cleanly",
 )
 def test_sigkill_mid_model_call_recovers_after_daemon_restart(tmp_path: Path):
     first_request_arrived = threading.Event()
@@ -339,9 +339,11 @@ def test_sigkill_mid_model_call_recovers_after_daemon_restart(tmp_path: Path):
 
 
 @spec(
-    given="SIGKILL during tool execution",
-    when="the daemon restarts",
-    then="the turn completes",
+    given="a Service daemon killed with SIGKILL while a shell tool subprocess is executing",
+    when="restarting the daemon on the same store and posting a continuation",
+    then=(
+        "the Session recovers the interrupted tool turn and completes the follow-up model response"
+    ),
 )
 def test_sigkill_mid_tool_execution_recovers_after_daemon_restart(tmp_path: Path):
     marker_file = tmp_path / "workspace" / "tool_started.marker"
@@ -444,9 +446,12 @@ def test_sigkill_mid_tool_execution_recovers_after_daemon_restart(tmp_path: Path
 
 
 @spec(
-    given="SIGKILL while awaiting approval",
-    when="restarted and approved",
-    then="the tool runs",
+    given="a Service daemon killed with SIGKILL while a Session awaits tool approval",
+    when="restarting the daemon and submitting an approval receipt for the pending inquiry",
+    then=(
+        "the pending inquiry survives restart, the tool executes only after approval, and the "
+        "turn completes"
+    ),
 )
 def test_sigkill_pending_approval_preserves_inquiry_and_executes_after_restart(tmp_path: Path):
 

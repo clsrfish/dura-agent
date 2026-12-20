@@ -12,9 +12,9 @@ from tests._support.spec import spec
 
 
 @spec(
-    given="a completed run",
-    when="resuming without input",
-    then="it prints without model work",
+    given="an embedded Harness runtime that has completed a user turn",
+    when="re-running the example without new input",
+    then="it prints the persisted answer without invoking the model again",
 )
 async def test_example_uses_real_runtime_and_resumes_without_new_model_work(
     litellm, completion, tmp_path, capsys

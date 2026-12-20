@@ -83,9 +83,12 @@ def create(command):
 
 
 @spec(
-    given="an inquiry across CLI runs",
-    when="answered",
-    then="only true runs the tool once",
+    given="a Session waiting on a tool approval inquiry across separate CLI processes",
+    when="answering the inquiry with a receipt and re-submitting resume or duplicate receipts",
+    then=(
+        "only JSON true executes the tool once across processes, and duplicate receipts are "
+        "idempotent"
+    ),
 )
 @pytest.mark.parametrize("answer", ["true", "false", '"false"', "1", "null", '{"approved":true}'])
 def test_approval_workflow_survives_separate_cli_processes(application, answer):
@@ -186,9 +189,9 @@ def test_approval_workflow_survives_separate_cli_processes(application, answer):
 
 
 @spec(
-    given="an approved tool call",
-    when="the same tool runs again",
-    then="a new inquiry is made",
+    given="a Session where one invocation of an approval-gated tool was approved",
+    when="a second turn invokes the same tool again",
+    then="a distinct approval inquiry is created and required before the second tool call runs",
 )
 def test_approval_is_scoped_to_each_tool_call_not_the_whole_session(application):
     command, session, effects = application

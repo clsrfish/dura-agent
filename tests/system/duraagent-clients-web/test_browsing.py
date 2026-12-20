@@ -1,4 +1,4 @@
-"""Browser acceptance through the real loopback Web host and public Service resources."""
+"""Web UI session browsing, input admission, and live event stream synchronization."""
 
 import asyncio
 import json
@@ -71,9 +71,12 @@ pytestmark = pytest.mark.contract
 
 
 @spec(
-    given="persisted work",
-    when="browsing and refreshing",
-    then="read facts without executing",
+    given="persisted Sessions with unsafe content and special-character IDs",
+    when="browsing, refreshing, reloading, and disconnecting in the Web UI",
+    then=(
+        "saved history renders safely without executing models, storing tokens, or retaining data "
+        "after disconnect"
+    ),
 )
 async def test_real_browser_reads_saved_sessions_history_and_clears_authority(
     make_runtime, make_store, serve, browser_page
@@ -149,9 +152,9 @@ async def test_real_browser_reads_saved_sessions_history_and_clears_authority(
 
 
 @spec(
-    given="rejected reads",
-    when="browsing",
-    then="show errors rather than empty data",
+    given="unauthorized credentials, a storage failure, or an unreachable Service",
+    when="connecting or refreshing in the Web UI",
+    then="explicit error states appear without leaking internal details or faking empty data",
 )
 async def test_browser_reports_auth_storage_failures_and_unavailable_service(
     make_runtime, serve, browser_page, monkeypatch
@@ -184,9 +187,15 @@ async def test_browser_reports_auth_storage_failures_and_unavailable_service(
 
 
 @spec(
-    given="unusual data",
-    when="read",
-    then="reject invalid envelopes but retain unknown facts",
+    given=(
+        "Service responses with empty lists, malformed payloads, redirects, invalid order, or "
+        "unknown event types"
+    ),
+    when="reading sessions and history in the Web UI",
+    then=(
+        "invalid envelopes are rejected with error states while unknown event facts remain "
+        "visible as safe JSON"
+    ),
 )
 @pytest.mark.parametrize(
     "case",
@@ -281,9 +290,9 @@ async def test_browser_validates_responses_and_keeps_unrecognized_facts_visible(
 
 
 @spec(
-    given="pending reads",
-    when="selection or authority changes",
-    then="old results never reappear",
+    given="an in-flight history read for a slow Session",
+    when="switching to another Session, refreshing, or disconnecting before the slow read finishes",
+    then="the delayed response is discarded and never overwrites the current view or cleared state",
 )
 async def test_browser_switch_refresh_and_disconnect_invalidate_delayed_reads(
     make_runtime, make_store, serve, browser_page, monkeypatch
@@ -344,9 +353,9 @@ async def test_browser_switch_refresh_and_disconnect_invalidate_delayed_reads(
 
 
 @spec(
-    given="a delayed directory failure",
-    when="reconnecting elsewhere",
-    then="keep the new view",
+    given="a delayed session-directory failure from a previous Service connection",
+    when="disconnecting and connecting to a different Service before the old failure settles",
+    then="the late failure is ignored and the new connection's Session view remains intact",
 )
 async def test_runtime_directory_races_and_old_failures_cannot_clear_a_new_connection(
     make_runtime, make_store, serve, browser_page, monkeypatch
@@ -411,9 +420,9 @@ async def fill_creation(page, prompt="Start session"):
 
 
 @spec(
-    given="two provider instances",
-    when="browser creation overrides one",
-    then="execution uses it",
+    given="a Service exposing two distinct provider instances",
+    when="selecting a specific provider model in New Session and sending a prompt",
+    then="the created Session executes against the chosen provider instance and its configuration",
 )
 async def test_browser_selects_a_contributed_provider_and_executes_its_session_configuration(
     make_store,
@@ -452,9 +461,12 @@ async def test_browser_selects_a_contributed_provider_and_executes_its_session_c
 
 
 @spec(
-    given="host defaults",
-    when="creating",
-    then="distinguish absent and explicit values",
+    given="a Runtime configured with global default Session choices and extension settings",
+    when="creating Sessions with default versus explicitly chosen model capabilities in the Web UI",
+    then=(
+        "omitted settings inherit host defaults while explicit reasoning and context choices are "
+        "persisted"
+    ),
 )
 async def test_browser_configuration_inherits_globals_and_exposes_minimal_controls(
     make_store,
@@ -555,9 +567,15 @@ async def test_browser_configuration_inherits_globals_and_exposes_minimal_contro
 
 
 @spec(
-    given="advertised models",
-    when="creating and sending",
-    then="select and display saved facts",
+    given="a Runtime advertising a reasoning-capable model",
+    when=(
+        "creating a Session and double-clicking Send with unsafe text while the request is in "
+        "flight"
+    ),
+    then=(
+        "the input is admitted once, rendered safely without XSS, and displays the deterministic "
+        "reply"
+    ),
 )
 async def test_browser_creates_with_advertised_model_and_sends_without_double_admission(
     make_runtime, serve, browser_page
@@ -637,9 +655,11 @@ async def test_browser_creates_with_advertised_model_and_sends_without_double_ad
 
 
 @spec(
-    given="lost replies after admission",
-    when="explicitly retried",
-    then="reuse one durable input",
+    given="a send or resume request whose HTTP response is lost after Service admission",
+    when="refreshing, switching Sessions, reconnecting, and clicking Retry original input",
+    then=(
+        "the retry resends the exact original input_id and payload, confirming idempotent admission"
+    ),
 )
 @pytest.mark.parametrize("operation", ["send", "resume"])
 async def test_browser_lost_receipt_retry_reuses_original_identity_and_payload(
@@ -709,9 +729,12 @@ async def test_browser_lost_receipt_retry_reuses_original_identity_and_payload(
 
 
 @spec(
-    given="a created Session with a lost response",
-    when="retried",
-    then="show session_exists",
+    given="a Session creation whose HTTP response is lost after the Session was created",
+    when="retrying the original creation request",
+    then=(
+        "the UI reports session_exists without treating the conflict as success or overwriting "
+        "history"
+    ),
 )
 async def test_browser_uncertain_creation_conflict_is_never_success_or_overwrite(
     make_runtime, serve, browser_page
@@ -776,9 +799,14 @@ async def test_browser_uncertain_creation_conflict_is_never_success_or_overwrite
 
 
 @spec(
-    given="missing or invalid models",
-    when="selecting a Runtime",
-    then="disable creation only",
+    given=(
+        "a Service whose model catalog is empty, fails with an error, or returns malformed entries"
+    ),
+    when="connecting to the Service in the Web UI",
+    then=(
+        "Session creation is disabled without inventing models while browsing existing Sessions "
+        "still works"
+    ),
 )
 @pytest.mark.parametrize("failure", ["empty", "error", "malformed"])
 async def test_model_discovery_failure_never_invents_models_or_blocks_browsing(
@@ -815,9 +843,12 @@ async def test_model_discovery_failure_never_invents_models_or_blocks_browsing(
 
 
 @spec(
-    given="rejection or failed follow-up reads",
-    when="sending",
-    then="preserve admission truth",
+    given="a send request that is rejected by the Service or followed by a failed history refresh",
+    when="submitting a message in the Web UI",
+    then=(
+        "rejections preserve the draft for editing as a new input, while post-admission refresh "
+        "failures keep admission status"
+    ),
 )
 @pytest.mark.parametrize("failure", ["validation", "auth", "refresh"])
 async def test_rejection_retains_draft_and_refresh_failure_does_not_change_admission(
@@ -888,9 +919,9 @@ async def test_rejection_retains_draft_and_refresh_failure_does_not_change_admis
 
 
 @spec(
-    given="a capped Session",
-    when="browsing or refreshing",
-    then="require Resume for a new turn",
+    given="a Session paused at a one-operation turn limit",
+    when="browsing, refreshing, and clicking Resume",
+    then="reads never advance the Session and each turn requires an explicit Resume continuation",
 )
 async def test_browser_requires_explicit_resume_at_each_turn_limit(
     make_runtime, serve, external_tool, browser_page
@@ -937,9 +968,9 @@ async def test_browser_requires_explicit_resume_at_each_turn_limit(
 
 
 @spec(
-    given="an in-flight write",
-    when="switching targets or authority",
-    then="isolate late results",
+    given="an in-flight create, send, or resume request",
+    when="switching Sessions or reconnecting before the late success or error response arrives",
+    then="the late response never mutates the newly selected Session, draft, or connection state",
 )
 @pytest.mark.parametrize(
     ("operation", "move"),
@@ -1038,9 +1069,14 @@ async def test_late_write_results_cannot_change_new_target_or_connection(
 
 
 @spec(
-    given="ambiguous outcomes",
-    when="editing instead of retrying",
-    then="warn about duplication",
+    given=(
+        "a send request returning a server error, malformed JSON, mismatched identity, or timeout"
+    ),
+    when="choosing to edit the message instead of retrying the original input",
+    then=(
+        "the UI reports Result unknown and requires confirmation before warning about potential "
+        "duplicate input"
+    ),
 )
 @pytest.mark.parametrize("response", ["server-error", "malformed", "wrong-identity", "timeout"])
 async def test_ambiguous_write_response_is_unknown_and_editing_is_an_explicit_new_input(
@@ -1099,9 +1135,9 @@ async def test_ambiguous_write_response_is_unknown_and_editing_is_an_explicit_ne
 
 
 @spec(
-    given="delayed models",
-    when="changing selection",
-    then="scope the reply to its Runtime",
+    given="an in-flight model catalog request",
+    when="selecting a Session on the same Service versus switching to a different Service",
+    then="the catalog populates for the same Service but is discarded after switching Services",
 )
 async def test_model_discovery_survives_session_selection_but_not_runtime_switch(
     make_runtime, make_store, serve, browser_page
@@ -1162,9 +1198,15 @@ async def test_model_discovery_survives_session_selection_but_not_runtime_switch
 
 
 @spec(
-    given="invalid creation values",
-    when="submitting",
-    then="reject without losing the form",
+    given=(
+        "a Service that rejects an initial creation request and later fails the session list "
+        "refresh"
+    ),
+    when="submitting, editing, and retrying Session creation in the Web UI",
+    then=(
+        "rejected drafts are preserved for retry and a post-create list failure still reflects "
+        "the created Session"
+    ),
 )
 async def test_creation_uses_service_value_validation_and_preserves_rejected_fields(
     make_runtime, serve, browser_page
@@ -1236,9 +1278,9 @@ async def test_creation_uses_service_value_validation_and_preserves_rejected_fie
 
 
 @spec(
-    given="a lost admission reply",
-    when="retry is rejected",
-    then="retain uncertainty",
+    given="a lost send or resume reply whose subsequent retry is rejected with 400 or 401",
+    when="staying connected or reconnecting and attempting to edit or retry again",
+    then="uncertainty is retained across the rejected retry so duplicate admission is prevented",
 )
 @pytest.mark.parametrize("operation", ["send", "resume"])
 @pytest.mark.parametrize("reconnect", [False, True])
@@ -1331,9 +1373,9 @@ async def test_rejected_retry_cannot_clear_original_admission_uncertainty(
 
 
 @spec(
-    given="directory refresh",
-    when="a write succeeds first",
-    then="restore both selectors",
+    given="a send or create write racing with an in-flight session-directory refresh",
+    when="the write succeeds before the directory refresh finishes",
+    then="both the active Session selection and directory selectors remain intact and usable",
 )
 @pytest.mark.parametrize("operation", ["send", "create"])
 async def test_write_success_during_directory_refresh_restores_all_selectors(
@@ -1408,9 +1450,11 @@ async def test_write_success_during_directory_refresh_restores_all_selectors(
 
 
 @spec(
-    given="an admitted input",
-    when="its result arrives later",
-    then="stream it without polling",
+    given="an admitted user message whose model response finishes asynchronously",
+    when="typing a new unsent draft while waiting for the result",
+    then=(
+        "committed events stream live without history polling and without clearing the unsent draft"
+    ),
 )
 async def test_live_send_result_updates_without_history_polling_or_losing_draft(
     make_runtime, serve, browser_page, monkeypatch
@@ -1472,9 +1516,9 @@ async def test_live_send_result_updates_without_history_polling_or_losing_draft(
 
 
 @spec(
-    given="concurrent commits",
-    when="history and live delivery overlap",
-    then="merge without gaps",
+    given="events committing concurrently with initial WebSocket catch-up",
+    when="the history snapshot arrives behind, ahead of, or overlapping live stream frames",
+    then="the Web UI merges snapshot and live events into one ordered, gap-free timeline",
 )
 @pytest.mark.parametrize("ordering", ["history-behind-live", "history-ahead-live", "overlap"])
 async def test_checkpoint_first_catchup_merges_all_snapshot_live_orderings(
@@ -1554,9 +1598,12 @@ async def test_checkpoint_first_catchup_merges_all_snapshot_live_orderings(
 
 
 @spec(
-    given="an outage",
-    when="reconnecting",
-    then="catch up facts without replaying inputs",
+    given="a WebSocket outage during which new facts commit on the Service",
+    when="the stream reconnects, is stopped manually, or the user disconnects",
+    then=(
+        "offline facts catch up without replaying inputs or losing drafts, and stopping prevents "
+        "auto-reconnect"
+    ),
 )
 async def test_disconnect_reconnect_catches_offline_facts_without_input_replay(
     make_runtime, serve, browser_page
@@ -1614,9 +1661,12 @@ async def test_disconnect_reconnect_catches_offline_facts_without_input_replay(
 
 
 @spec(
-    given="invalid stream evidence",
-    when="observing",
-    then="stop with an explicit error",
+    given=(
+        "a WebSocket stream delivering invalid frames, cursor jumps, conflicts, overflow, or "
+        "unauthorized errors"
+    ),
+    when="observing a Session in the Web UI",
+    then="the stream stops immediately with an explicit error state and never auto-retries",
 )
 @pytest.mark.parametrize(
     "case",
@@ -1744,9 +1794,12 @@ async def test_invalid_stream_or_stale_catchup_is_explicit_and_never_retried(
 
 
 @spec(
-    given="an empty tail",
-    when="unknown facts arrive",
-    then="retain JSON and coalesce reads",
+    given="a live stream starting from an empty checkpoint",
+    when="multiple unknown-version event frames arrive in rapid succession",
+    then=(
+        "the UI renders their raw JSON safely, preserves expanded items, and coalesces snapshot "
+        "refreshes"
+    ),
 )
 async def test_empty_checkpoint_unknown_facts_and_coalesced_resource_refresh(
     make_runtime, serve, browser_page
@@ -1830,9 +1883,11 @@ async def test_empty_checkpoint_unknown_facts_and_coalesced_resource_refresh(
 
 
 @spec(
-    given="a persistent outage",
-    when="retries exhaust or stop is chosen",
-    then="stop reconnecting",
+    given="a persistent WebSocket outage",
+    when="automatic reconnect attempts exhaust their budget or the user clicks Stop observation",
+    then=(
+        "reconnecting halts after the bounded retry limit and manual stop cancels any pending retry"
+    ),
 )
 async def test_reconnect_budget_is_finite_and_manual_stop_cancels_scheduled_retry(
     make_runtime, serve, browser_page
@@ -1866,9 +1921,9 @@ async def test_reconnect_budget_is_finite_and_manual_stop_cancels_scheduled_retr
 
 
 @spec(
-    given="a silent peer",
-    when="a required checkpoint is missing",
-    then="report a bounded failure",
+    given="a WebSocket peer that never sends an initial or post-batch checkpoint",
+    when="observing a Session in the Web UI",
+    then="the wait times out with an explicit checkpoint timeout error without reconnecting",
 )
 @pytest.mark.parametrize("kind", ["initial", "batch"])
 async def test_checkpoint_waits_are_bounded(make_runtime, serve, browser_page, kind):
@@ -1909,9 +1964,9 @@ async def test_checkpoint_waits_are_bounded(make_runtime, serve, browser_page, k
 
 
 @spec(
-    given="delayed catch-up",
-    when="its view retires",
-    then="no old response or socket revives it",
+    given="an in-flight catch-up history read and open WebSocket stream",
+    when="switching Sessions, refreshing, disconnecting, stopping observation, or hiding the page",
+    then="the old stream closes and the delayed catch-up response never revives the retired view",
 )
 @pytest.mark.parametrize("action", ["selection", "refresh", "disconnect", "pagehide", "stop"])
 async def test_delayed_catchup_and_stream_are_retired_together(
@@ -1990,9 +2045,9 @@ async def test_delayed_catchup_and_stream_are_retired_together(
 
 
 @spec(
-    given="observed facts",
-    when="any reread regresses",
-    then="fail instead of replace",
+    given="a Session with already observed history facts",
+    when="a reconnect, refresh, or post-write reread returns a regressed cursor or altered history",
+    then="the Web UI fails with an invalid-response error instead of replacing observed facts",
 )
 @pytest.mark.parametrize("kind", ["cursor", "history"])
 @pytest.mark.parametrize(
@@ -2068,9 +2123,13 @@ async def test_reconnect_cannot_regress_or_replace_already_observed_facts(
 
 
 @spec(
-    given="a pending write",
-    when="observation stops",
-    then="its late receipt cannot restart it",
+    given=(
+        "an in-flight send or resume whose stream observation is stopped before the receipt returns"
+    ),
+    when="the late write receipt arrives",
+    then=(
+        "the UI loads a static snapshot and refreshes catalogs without reopening the stopped stream"
+    ),
 )
 @pytest.mark.parametrize("operation", ["send", "resume"])
 async def test_late_write_receipt_refreshes_catalog_without_restarting_stopped_observation(
@@ -2144,9 +2203,12 @@ async def test_late_write_receipt_refreshes_catalog_without_restarting_stopped_o
 
 
 @spec(
-    given="retained observation state",
-    when="selection or authority changes",
-    then="isolate it",
+    given="a Session whose live observation was manually stopped",
+    when="selecting another Session or disconnecting and reconnecting with fresh authority",
+    then=(
+        "manual stop intent and the observed fact baseline do not leak across Sessions or "
+        "connections"
+    ),
 )
 async def test_observation_intent_and_fact_baseline_are_scoped_to_selection_and_authority(
     make_runtime, serve, browser_page
@@ -2193,9 +2255,12 @@ async def test_observation_intent_and_fact_baseline_are_scoped_to_selection_and_
 
 
 @spec(
-    given="unavailable streaming",
-    when="refreshing",
-    then="read a labelled static snapshot",
+    given="a Session whose live WebSocket transport is unavailable",
+    when="triggering a manual refresh and later reconnecting when transport recovers",
+    then=(
+        "manual refresh loads a static snapshot labelled without live coverage, and reconnect "
+        "restores live streaming"
+    ),
 )
 async def test_manual_refresh_can_read_snapshot_when_stream_transport_is_unavailable(
     make_runtime, serve, browser_page

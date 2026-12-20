@@ -1,4 +1,4 @@
-"""System tests for daemon-ready dura-agent-service CLI startup, probing, and SIGTERM shutdown."""
+"""Service daemon CLI startup, health probing, integrated Web UI serving, and SIGTERM shutdown."""
 
 from __future__ import annotations
 
@@ -52,9 +52,12 @@ def _wait_for_healthz(base_url: str, proc: subprocess.Popen[str], timeout: float
 
 
 @spec(
-    given="valid TOML config",
-    when="booting the daemon",
-    then="probes pass and SIGTERM exits 0",
+    given="a valid TOML daemon configuration with Bearer auth and a configured provider",
+    when="starting the daemon, probing health, status, and models endpoints, and sending SIGTERM",
+    then=(
+        "health and authenticated endpoints succeed, unauthenticated requests get 401, and SIGTERM "
+        "exits 0 without leaking tokens"
+    ),
 )
 def test_daemon_cli_boots_from_toml_probes_endpoints_and_exits_cleanly_on_sigterm(tmp_path: Path):
     port = _free_port()
@@ -148,9 +151,9 @@ models = ["daemon-test-model"]
 
 
 @spec(
-    given="TOML with a plaintext secret",
-    when="starting",
-    then="it fails without leaking it",
+    given="a TOML configuration containing a plaintext api_key secret",
+    when="starting the Service daemon",
+    then="startup fails immediately without leaking the secret or creating the data directory",
 )
 def test_daemon_cli_fails_fast_on_invalid_toml_config(tmp_path: Path):
     bad_config = tmp_path / "invalid.toml"
@@ -179,9 +182,12 @@ api_key = "sk-plaintext-must-be-rejected"
 
 
 @spec(
-    given="a configured web dir",
-    when="serving",
-    then="SPA is public and API enforces auth",
+    given="a daemon configured with a static Web UI directory and Bearer auth",
+    when="requesting SPA routes, static assets, and /v1 API endpoints",
+    then=(
+        "SPA routes fall back to index.html publicly, missing assets return 404, and /v1 API "
+        "routes enforce Bearer auth and JSON errors"
+    ),
 )
 def test_daemon_cli_serves_integrated_web_ui_with_spa_fallback_and_auth_boundary(tmp_path: Path):
     port = _free_port()

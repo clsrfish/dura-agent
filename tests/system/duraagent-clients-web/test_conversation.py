@@ -1,4 +1,4 @@
-"""Conversation view acceptance: safe Markdown, IME composer, quick sessions, tools & approvals."""
+"""Web UI conversation view: Markdown, composer controls, tools, cancellation, and steering."""
 
 import asyncio
 import re
@@ -161,8 +161,14 @@ async def test_composer_enter_shift_enter_and_ime_composition_safety(
 
 @spec(
     given="the Web UI with an active runtime connection",
-    when="clicking New Session, configuring options, and submitting the first prompt",
-    then="the centered composer creates the session and docks to the bottom",
+    when=(
+        "selecting model, reasoning effort, and context window in the New Session composer and "
+        "submitting the first prompt"
+    ),
+    then=(
+        "the session is created with those choices, the composer docks to conversation mode, and "
+        "New Session resets cleanly"
+    ),
 )
 async def test_one_click_new_session_and_custom_title_options(make_runtime, serve, browser_page):
     reasoning_model = ModelDescriptor(
@@ -432,7 +438,7 @@ async def test_stop_button_cancels_running_turn_renders_interrupt_and_allows_fol
 
 @spec(
     given="a session with a turn currently running",
-    when="sending a follow-up steering message mid- run on desktop and mobile",
+    when="sending a follow-up steering message mid-run on desktop and mobile",
     then=(
         "a live queued indicator appears, clears when consumed, and keeps strict CSP with zero "
         "overflow"

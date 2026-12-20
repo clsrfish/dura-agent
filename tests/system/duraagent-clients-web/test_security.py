@@ -1,4 +1,4 @@
-"""XSS sanitization and in-memory-only Bearer token security contract tests."""
+"""Web UI XSS sanitization, in-memory-only Bearer tokens, and cross-Service state isolation."""
 
 from dataclasses import dataclass
 

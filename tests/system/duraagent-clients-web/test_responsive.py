@@ -1,4 +1,4 @@
-"""Desktop (1280x800) and mobile (390x844) responsive layout contract tests."""
+"""Desktop (1280x800) and mobile (390x844) responsive Web UI layout."""
 
 import pytest
 from playwright.async_api import expect

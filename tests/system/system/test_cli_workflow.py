@@ -123,9 +123,12 @@ def restored(store):
 
 
 @spec(
-    given="fixed session choices",
-    when="sends or resumes repeat IDs",
-    then="history is idempotent",
+    given="a Session created via the CLI with explicit model and reasoning choices",
+    when="repeating create, send, and resume commands with existing IDs",
+    then=(
+        "duplicate creation fails, repeated event IDs are idempotent, and model calls use the "
+        "fixed choices"
+    ),
 )
 def test_create_send_and_idempotent_resume_use_fixed_choices(invoke, store, provider):
     requests, responses = provider
@@ -171,9 +174,9 @@ def test_create_send_and_idempotent_resume_use_fixed_choices(invoke, store, prov
 
 
 @spec(
-    given="no session",
-    when="a non-creation command runs",
-    then="it fails without creating one",
+    given="an empty store with no Session for the requested ID",
+    when="running a non-creation CLI command",
+    then="the command fails with an unknown Session error without creating a Session",
 )
 @pytest.mark.parametrize("command", ["send", "resume", "status", "history", "receipt"])
 def test_missing_session_is_not_created_by_a_non_creation_request(invoke, store, command):
@@ -187,9 +190,9 @@ def test_missing_session_is_not_created_by_a_non_creation_request(invoke, store,
 
 
 @spec(
-    given="another session exists",
-    when="sending to an unknown ID",
-    then="it fails cleanly",
+    given="a store containing a different Session",
+    when="sending a message to an unknown Session ID",
+    then="the CLI fails without creating the unknown Session or invoking the model",
 )
 def test_missing_session_is_not_implicitly_created(invoke, store, provider):
     assert invoke("session", "create", "--session-id", "another", "--model", MODEL)[0] == 0
@@ -199,9 +202,12 @@ def test_missing_session_is_not_implicitly_created(invoke, store, provider):
 
 
 @spec(
-    given="another owner holds the lease",
-    when="input is sent",
-    then="it stays pending",
+    given="another owner holding the active execution lease for a Session",
+    when="sending user input via the CLI and resuming after the lease is released",
+    then=(
+        "the input is admitted as pending without running the model until the lease is released "
+        "and resumed"
+    ),
 )
 def test_lease_competition_reports_pending_admission(invoke, store, provider):
     requests, responses = provider
@@ -257,9 +263,12 @@ class Approval:
 
 
 @spec(
-    given="a pending approval inquiry",
-    when="a receipt arrives",
-    then="execution resolves once",
+    given="a Session paused on a pending approval inquiry",
+    when="submitting invalid, valid, and duplicate inquiry receipts via the CLI",
+    then=(
+        "unknown calls are rejected, valid receipts settle the model call once, and duplicates "
+        "are idempotent"
+    ),
 )
 @pytest.mark.parametrize("approved", [True, False])
 def test_inquiry_receipts_preserve_protocol_and_resume(
@@ -318,9 +327,12 @@ def test_inquiry_receipts_preserve_protocol_and_resume(
 
 
 @spec(
-    given="a bound extension",
-    when="inspected without it",
-    then="reads pass and sends fail",
+    given="a Session bound to an extension capability",
+    when="running status and history without that extension versus sending new input",
+    then=(
+        "read-only inspection succeeds without loading extensions while sending fails with "
+        "binding_mismatch"
+    ),
 )
 def test_inspection_does_not_load_capabilities_but_execution_requires_binding(
     invoke, store, provider, install_extension
@@ -345,9 +357,12 @@ def test_inspection_does_not_load_capabilities_but_execution_requires_binding(
 
 
 @spec(
-    given="a length-truncated model reply",
-    when="settled",
-    then="it fails with no partial text",
+    given="a Session whose model provider returns a length-truncated response",
+    when="sending input and subsequently resuming",
+    then=(
+        "the Model Call fails without exposing partial text and resuming does not re-invoke the "
+        "model"
+    ),
 )
 def test_incomplete_model_report_fails_without_exposing_partial_output(invoke, store, provider):
     requests, responses = provider
@@ -366,9 +381,9 @@ def test_incomplete_model_report_fails_without_exposing_partial_output(invoke, s
 
 
 @spec(
-    given="an after-policy failure",
-    when="fixed and resumed",
-    then="the staged result is reused",
+    given="a Session whose after-call interceptor fails after the model response is staged",
+    when="fixing the interceptor and resuming the Session",
+    then="the staged model response commits as the Final result without calling the model again",
 )
 def test_after_policy_recovery_reuses_known_staged_result(
     invoke, store, provider, install_extension
@@ -445,9 +460,11 @@ def tool_response():
 
 
 @spec(
-    given="a one-operation run limit",
-    when="resumed",
-    then="work advances without replay",
+    given="a Session configured with a one-operation-per-run limit",
+    when="sending input and explicitly resuming across multiple runs",
+    then=(
+        "each run advances one operation at a time and finishes without replaying completed effects"
+    ),
 )
 def test_operation_bound_preserves_work_and_requires_fresh_input(
     invoke, store, provider, install_extension
@@ -492,9 +509,9 @@ def test_operation_bound_preserves_work_and_requires_fresh_input(
 
 
 @spec(
-    given="a lost tool reply",
-    when="resumed",
-    then="the same call retries without replay",
+    given="a tool invocation whose reply is lost after applying its side effect",
+    when="resuming the Session via the CLI",
+    then="the same Tool Call ID retries and completes the turn without repeating the side effect",
 )
 def test_lost_tool_reply_retries_the_same_execution_without_repeating_the_effect(
     invoke, store, provider, install_extension
@@ -537,9 +554,9 @@ def test_lost_tool_reply_retries_the_same_execution_without_repeating_the_effect
 
 
 @spec(
-    given="malformed receipt JSON",
-    when="parsing args",
-    then="it exits 2 before creating a store",
+    given="malformed or non-standard JSON passed to the CLI receipt command",
+    when="parsing CLI arguments",
+    then="the CLI exits with status 2 before initializing the store",
 )
 @pytest.mark.parametrize("value", ["not-json", "NaN", "Infinity", "1e999", '{"a":1,"a":2}'])
 def test_invalid_json_fails_before_creating_a_store(invoke, store, value):
@@ -549,9 +566,9 @@ def test_invalid_json_fails_before_creating_a_store(invoke, store, value):
 
 
 @spec(
-    given="a blank model name",
-    when="creating a session",
-    then="it exits 2 before store creation",
+    given="an empty or whitespace-only model name",
+    when="creating a Session via the CLI",
+    then="the CLI exits with status 2 before initializing the store",
 )
 @pytest.mark.parametrize("value", ["", " "])
 def test_create_requires_a_nonblank_provider_independent_model(invoke, store, value):
@@ -561,9 +578,9 @@ def test_create_requires_a_nonblank_provider_independent_model(invoke, store, va
 
 
 @spec(
-    given="an invalid extension spec",
-    when="creating a session",
-    then="it fails before store init",
+    given="a malformed, missing, or invalid extension specification",
+    when="creating a Session via the CLI",
+    then="the CLI exits with an error before initializing the store",
 )
 @pytest.mark.parametrize(
     "specification", ["bad-format", "cli_capabilities:absent", "cli_capabilities:build"]
@@ -586,9 +603,9 @@ def test_invalid_extension_fails_before_store_creation(
 
 
 @spec(
-    given="a provider failure",
-    when="resumed and given new input",
-    then="only new input runs",
+    given="a Session whose model call fails with a provider error",
+    when="resuming and later sending new user input",
+    then="resuming does not replay the failed call while new input invokes the model and recovers",
 )
 def test_provider_failure_is_durable_and_new_input_can_continue(invoke, store, provider):
     invoke("session", "create", "--session-id", "demo", "--model", MODEL)
@@ -604,9 +621,9 @@ def test_provider_failure_is_durable_and_new_input_can_continue(invoke, store, p
 
 
 @spec(
-    given="no auth",
-    when="running create, status, history, or idle resume",
-    then="no model runs",
+    given="an unauthenticated CLI environment",
+    when="running session create, status, history, and idle resume",
+    then="all commands succeed without triggering provider authentication or model calls",
 )
 def test_create_inspect_and_idle_resume_do_not_authenticate_or_invoke_models(
     invoke, monkeypatch, provider
@@ -624,9 +641,9 @@ def test_create_inspect_and_idle_resume_do_not_authenticate_or_invoke_models(
 
 
 @spec(
-    given="sync login",
-    when="tokens are or are not saved",
-    then="status or error is reported",
+    given="a synchronous login command",
+    when="credentials are saved or fail to save",
+    then="login reports cached status or an error without leaking tokens or creating a store",
 )
 @pytest.mark.parametrize("saved", [True, False])
 def test_login_is_synchronous_and_requires_saved_credentials(
@@ -663,9 +680,9 @@ def test_login_is_synchronous_and_requires_saved_credentials(
 
 
 @spec(
-    given="completed SQLite history",
-    when="resumed in a new process",
-    then="history restores",
+    given="a completed Session persisted in SQLite",
+    when="resuming the Session from a fresh subprocess",
+    then="the persisted history is restored intact with the new resume event appended",
 )
 def test_module_entrypoint_restores_completed_history_in_a_new_process(invoke, store, provider):
     invoke("session", "create", "--session-id", "demo", "--model", MODEL)

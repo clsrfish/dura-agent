@@ -1,4 +1,4 @@
-"""Playwright E2E tests for Issue #79 daily-driver conversation UX."""
+"""Daily-driver Web UI UX: reasoning blocks, tool previews, attachments, and notifications."""
 
 from __future__ import annotations
 
@@ -538,8 +538,11 @@ async def test_composer_attachments_propagate_content_blocks_and_render_under_st
 
 @spec(
     given="the Web UI notification preference",
-    when="loading the page, opting in, and receiving completion while unfocused",
-    then="notifications never prompt on load, avoid localStorage, and fire only when unfocused",
+    when="loading the page, opting in, and a session enters Needs Attention while unfocused",
+    then=(
+        "notifications never prompt on load, avoid localStorage, fire only when unfocused, and "
+        "navigate on click"
+    ),
 )
 async def test_opt_in_notifications_respect_permission_and_fire_only_when_unfocused(
     browser_page,

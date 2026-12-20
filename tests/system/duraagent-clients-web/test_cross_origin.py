@@ -1,4 +1,4 @@
-"""Cross-origin Service connection, CORS rejection, and strict CSP E2E contract tests."""
+"""Cross-origin Web UI connection, CORS allowlist enforcement, and strict CSP."""
 
 from dataclasses import dataclass
 from urllib.parse import urlparse

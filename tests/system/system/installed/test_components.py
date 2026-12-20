@@ -27,9 +27,9 @@ pytestmark = pytest.mark.contract
 
 
 @spec(
-    given="installed commands",
-    when="starting or misconfiguring them",
-    then="fail explicitly",
+    given="installed Service, CLI, and provider entrypoints without model credentials",
+    when="invoking help, passing invalid configuration, and starting a stock Service",
+    then=("invalid inputs fail explicitly on stderr and the stock Service responds to CLI queries"),
 )
 async def test_installed_stock_entries_validate_configuration_without_model_credentials(
     installed_product, tmp_path
@@ -86,9 +86,12 @@ async def test_installed_stock_entries_validate_configuration_without_model_cred
 
 
 @spec(
-    given="installed providers",
-    when="hosts restart offline",
-    then="old bindings survive",
+    given="a Session created with a scoped GitHub Copilot provider configuration",
+    when="the host restarts offline with changed default provider settings",
+    then=(
+        "the existing Session keeps its saved provider binding while new Sessions use updated "
+        "defaults"
+    ),
 )
 async def test_installed_copilot_registration_and_saved_configuration_restore_without_credentials(
     installed_product,
@@ -196,9 +199,12 @@ instances = [
 
 
 @spec(
-    given="installed registrations",
-    when="execution restarts",
-    then="export with saved settings",
+    given="Sessions created with inherited, scoped, and disabled telemetry settings",
+    when="sending messages and restarting the host with telemetry disabled globally",
+    then=(
+        "each Session exports OTLP spans using its own saved telemetry settings without leaking "
+        "secrets"
+    ),
 )
 async def test_installed_stock_telemetry_registration_exports_and_restores_scoped_settings(
     installed_product,
@@ -350,9 +356,15 @@ async def test_installed_stock_telemetry_registration_exports_and_restores_scope
 
 
 @spec(
-    given="installed Skills",
-    when="stock hosts restart",
-    then="retain bound tool results",
+    given="Sessions bound to inherited and scoped Skills snapshots",
+    when=(
+        "restarting the host with new defaults, mutating skill files, or submitting invalid "
+        "frontmatter"
+    ),
+    then=(
+        "bound Sessions keep their recorded tool results, reject tampered snapshots, and reject "
+        "invalid skill definitions"
+    ),
 )
 async def test_installed_stock_skills_registration_calls_tools_and_restores_accepted_sources(
     installed_product, tmp_path
