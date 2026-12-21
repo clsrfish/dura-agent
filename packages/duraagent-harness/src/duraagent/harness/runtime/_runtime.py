@@ -89,6 +89,7 @@ from ._ports import RuntimeStore, ToolExecutions
 from ._providers import model_catalog, resolve_provider
 
 logger = logging.getLogger(__name__)
+_DEFAULT_INBOX_BATCH_POLICY = InboxBatchPolicy()
 _UNSET: object = object()
 
 
@@ -250,7 +251,7 @@ class Runtime:
         extension_specs: tuple[ExtensionSpec, ...] = (),
         extension_registry: ExtensionRegistry | None = None,
         default_session_config: SessionChoices | None = None,
-        inbox_batch_policy: InboxBatchPolicy | None = None,
+        inbox_batch_policy: InboxBatchPolicy = _DEFAULT_INBOX_BATCH_POLICY,
     ):
         self.store = store
         self.tool_executions = tool_executions
@@ -283,9 +284,7 @@ class Runtime:
         self._errors: dict[str, Exception] = {}
         self._wake = asyncio.Event()
         self._idle_retention = 60.0
-        self._batch_policy = (
-            InboxBatchPolicy() if inbox_batch_policy is None else inbox_batch_policy
-        )
+        self._batch_policy = inbox_batch_policy
         self._batch_windows: dict[str, tuple[float, float]] = {}
         self._passive_only: set[str] = set()
         self._lifecycle_lock = asyncio.Lock()
@@ -1499,7 +1498,7 @@ def create_runtime(
     extension_specs: tuple[ExtensionSpec, ...] = (),
     extension_registry: ExtensionRegistry | None = None,
     default_session_config: SessionChoices | None = None,
-    inbox_batch_policy: InboxBatchPolicy | None = None,
+    inbox_batch_policy: InboxBatchPolicy = _DEFAULT_INBOX_BATCH_POLICY,
 ) -> Runtime:
     return Runtime(
         store=store,
@@ -1520,7 +1519,7 @@ def create_runtime_for_profile(
     extensions: tuple[Extension, ...] = (),
     extension_specs: tuple[ExtensionSpec, ...] = (),
     extension_registry: ExtensionRegistry | None = None,
-    inbox_batch_policy: InboxBatchPolicy | None = None,
+    inbox_batch_policy: InboxBatchPolicy = _DEFAULT_INBOX_BATCH_POLICY,
 ) -> Runtime:
     profile = revalidated(profile)
     return create_runtime(

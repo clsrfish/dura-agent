@@ -28,7 +28,7 @@ async def _make_batched_runtime(
     make_store,
     provider: MockModelProvider,
     *,
-    policy: InboxBatchPolicy | None,
+    policy: InboxBatchPolicy,
     store=None,
 ):
     storage = store if store is not None else make_store()
@@ -76,8 +76,6 @@ async def test_external_event_burst_coalesces_into_single_model_call(make_store)
             assert admission.created is True
             await asyncio.sleep(0.03)
 
-        # Still inside the debounce window: all three events are durably admitted and pending,
-        # and the model has not been invoked yet.
         _, pending = await runtime.inspect_state(session_id="s-burst")
         assert [e.event_id for e in pending] == ["ext-1", "ext-2", "ext-3"]
         assert provider.requests == []
@@ -126,7 +124,6 @@ async def test_max_wait_bounds_debounce_under_continuous_stream(make_store):
                 break
             await asyncio.sleep(0.06)
 
-        # At least one activation must have occurred before the stream ended (or right after).
         async with asyncio.timeout(2.0):
             while len(provider.requests) < 1:
                 await asyncio.sleep(0.01)
@@ -324,7 +321,6 @@ async def test_debounce_windows_are_isolated_per_session(make_store):
         )
         await asyncio.wait_for(runtime.wait_idle(session_id="s-b"), timeout=1.0)
 
-        # Session B finished immediately; Session A should still be waiting in its debounce window.
         session_b, pending_b = await runtime.inspect_state(session_id="s-b")
         assert pending_b == ()
         assert any(isinstance(e, ModelResultEvent) for e in session_b.history)
@@ -332,7 +328,6 @@ async def test_debounce_windows_are_isolated_per_session(make_store):
         _, pending_a = await runtime.inspect_state(session_id="s-a")
         assert [e.event_id for e in pending_a] == ["a-ext"]
 
-        # Once Session A's debounce expires, it completes as well.
         await asyncio.wait_for(runtime.wait_idle(session_id="s-a"), timeout=2.0)
         session_a, pending_a_after = await runtime.inspect_state(session_id="s-a")
         assert pending_a_after == ()
