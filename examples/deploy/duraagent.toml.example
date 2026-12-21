@@ -21,6 +21,10 @@ max_operations_per_run = 16
 [session.model]
 reasoning_effort = "medium"
 
+# [inbox]
+# debounce_seconds = 0.25
+# max_wait_seconds = 2.0
+
 [approval]
 require_approval = ["write_file", "edit_file", "run_shell"]
 

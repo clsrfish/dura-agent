@@ -17,6 +17,7 @@ from yarl import URL
 from duraagent.harness.domain import ModelSettings, SessionChoices
 from duraagent.harness.domain._validation import Json, finite_json
 from duraagent.harness.extensions.api import ExtensionConfigOverride, typed_value
+from duraagent.harness.runtime import InboxBatchPolicy
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -39,6 +40,7 @@ _TOP_LEVEL_KEYS = frozenset(
         "profiles",
         "storage",
         "session",
+        "inbox",
         "approval",
         "workspace",
         "providers",
@@ -51,6 +53,7 @@ _PROFILE_KEYS = frozenset(
     {
         "storage",
         "session",
+        "inbox",
         "approval",
         "workspace",
         "providers",
@@ -72,6 +75,7 @@ _SERVICE_KEYS = frozenset(
 )
 _AUTH_KEYS = frozenset({"token_env", "required"})
 _STORAGE_KEYS = frozenset({"data_dir", "backend", "options"})
+_INBOX_KEYS = frozenset({"debounce_seconds", "max_wait_seconds"})
 _APPROVAL_KEYS = frozenset({"require_approval", "default_action", "rules"})
 _APPROVAL_ACTIONS = frozenset({"allow", "ask", "deny"})
 _APPROVAL_RULE_KEYS = frozenset({"action", "tool", "match", "reason"})
@@ -313,6 +317,36 @@ def _require_positive_float(value: Any, *, path: str) -> float:
     return numeric
 
 
+def _require_nonnegative_float(value: Any, *, path: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ConfigError("Expected a non-negative number", path=path)
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric < 0:
+        raise ConfigError("Expected a non-negative finite number", path=path)
+    return numeric
+
+
+def _parse_inbox_policy(raw: dict[str, Any], *, path: str) -> InboxBatchPolicy:
+    _check_unknown_keys(raw, _INBOX_KEYS, path=path)
+    debounce_seconds = (
+        _require_nonnegative_float(raw["debounce_seconds"], path=f"{path}.debounce_seconds")
+        if "debounce_seconds" in raw
+        else 0.0
+    )
+    max_wait_seconds = (
+        _require_nonnegative_float(raw["max_wait_seconds"], path=f"{path}.max_wait_seconds")
+        if "max_wait_seconds" in raw
+        else None
+    )
+    try:
+        return InboxBatchPolicy(
+            debounce_seconds=debounce_seconds,
+            max_wait_seconds=max_wait_seconds,
+        )
+    except ValueError as error:
+        raise ConfigError(str(error), path=path) from error
+
+
 def _resolve_path(raw: str, *, base_dir: Path) -> Path:
     candidate = Path(raw).expanduser()
     if not candidate.is_absolute():
@@ -386,6 +420,7 @@ class RuntimeProfileConfig:
     storage_backend: str = "sqlite"
     storage_options: dict[str, Json] = field(default_factory=dict)
     session: SessionChoices = field(default_factory=SessionChoices)
+    inbox: InboxBatchPolicy = field(default_factory=InboxBatchPolicy)
     extensions: tuple[str, ...] = ()
     extension_config: dict[str, dict[str, Json]] = field(default_factory=dict)
     disabled_extensions: frozenset[str] = frozenset()
@@ -598,6 +633,11 @@ def _parse_profile(
     if "session" in raw:
         session_table = _require_table(raw["session"], path=_p("session"))
         session = _parse_session_choices(session_table, path=_p("session"))
+
+    inbox = InboxBatchPolicy()
+    if "inbox" in raw:
+        inbox_table = _require_table(raw["inbox"], path=_p("inbox"))
+        inbox = _parse_inbox_policy(inbox_table, path=_p("inbox"))
 
     extension_specs: list[str] = []
     extension_config: dict[str, dict[str, Json]] = {}
@@ -897,6 +937,7 @@ def _parse_profile(
         storage_backend=storage_backend,
         storage_options=storage_options,
         session=session,
+        inbox=inbox,
         extensions=tuple(extension_specs),
         extension_config=extension_config,
         disabled_extensions=frozenset(disabled_extensions),

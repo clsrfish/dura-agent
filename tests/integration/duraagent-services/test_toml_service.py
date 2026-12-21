@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 from aiohttp import ClientSession
 from aiohttp.test_utils import TestServer
 
-from duraagent.services.bootstrap import create_app_from_config
-from duraagent.services.config import load_toml_config
+from duraagent.harness.domain import ExternalInputEvent, SessionChoices
+from duraagent.harness.runtime import ModelResponse
+from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
+from duraagent.services.bootstrap import (
+    create_app,
+    create_app_from_config,
+    create_service_runtime,
+)
+from duraagent.services.config import load_toml_config, parse_toml_config
 from tests._support.spec import spec
 
 TOKEN = "test-only-service-token-not-a-credential"
@@ -158,3 +166,65 @@ models = ["beta-model"]
 
     assert (tmp_path / "beta-store").is_dir()
     assert not (tmp_path / "alpha-store").exists()
+
+
+@spec(
+    given="a Service configured from TOML with [inbox] debounce_seconds and max_wait_seconds",
+    when="a burst of external events arrives over HTTP",
+    then="coalesce the burst into a single model invocation in FIFO order",
+)
+async def test_service_http_external_events_coalesce_with_toml_inbox_policy(tmp_path: Path):
+    cfg = parse_toml_config(
+        """
+[storage]
+data_dir = "./store"
+
+[inbox]
+debounce_seconds = 0.15
+max_wait_seconds = 0.5
+""",
+        base_dir=tmp_path,
+        env={},
+    )
+    profile = cfg.select_profile()
+    provider = MockModelProvider(
+        [ModelResponse(session_id="mock", call_id="mock", content="Handled burst")]
+    )
+    runtime = await create_service_runtime(
+        profile.data_dir,
+        extensions=(provider.extension(),),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
+        inbox_batch_policy=profile.inbox,
+    )
+    app = create_app(runtime, token=TOKEN)
+    auth_headers = {"Authorization": f"Bearer {TOKEN}"}
+
+    async with TestServer(app) as server, ClientSession() as http:
+        base = str(server.make_url("/")).rstrip("/")
+        async with http.post(
+            f"{base}/v1/sessions",
+            headers=auth_headers,
+            json={"session_id": "s-proactive", "model": MOCK_MODEL.name},
+        ) as resp:
+            assert resp.status == 201
+
+        for seq in range(1, 4):
+            async with http.post(
+                f"{base}/v1/sessions/s-proactive/events/external",
+                headers=auth_headers,
+                json={
+                    "source": "webhook",
+                    "name": "ci_alert",
+                    "value": {"seq": seq},
+                    "event_id": f"ext-{seq}",
+                },
+            ) as resp:
+                assert resp.status == 200
+            await asyncio.sleep(0.025)
+
+        await asyncio.wait_for(runtime.wait_idle(session_id="s-proactive"), timeout=3.0)
+        assert len(provider.requests) == 1
+        seen = [
+            e.event_id for e in provider.requests[0].events if isinstance(e, ExternalInputEvent)
+        ]
+        assert seen == ["ext-1", "ext-2", "ext-3"]

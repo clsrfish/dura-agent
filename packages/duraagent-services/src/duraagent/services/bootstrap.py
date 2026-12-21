@@ -29,7 +29,7 @@ from duraagent.harness.extensions.api import (
     discover_installed_extensions,
     reconcile_extensions,
 )
-from duraagent.harness.runtime import Runtime, create_runtime
+from duraagent.harness.runtime import InboxBatchPolicy, Runtime, create_runtime
 from duraagent.services.protocol import RequestError, RequestErrorCode
 
 from .application.extensions import (
@@ -54,6 +54,7 @@ from .infrastructure.storage import DEFAULT_STORAGE_BACKEND, open_storage
 from .interfaces.endpoints import Endpoints
 
 logger = logging.getLogger(__name__)
+_DEFAULT_INBOX_BATCH_POLICY = InboxBatchPolicy()
 
 _ERROR_STATUS: dict[RequestErrorCode, int] = {
     "unauthorized": 401,
@@ -280,6 +281,7 @@ async def create_service_runtime(
     extension_specs: tuple[ExtensionSpec, ...] = (),
     extension_registry: ExtensionRegistry | None = None,
     default_session_config: SessionChoices | None = None,
+    inbox_batch_policy: InboxBatchPolicy = _DEFAULT_INBOX_BATCH_POLICY,
 ) -> Runtime:
     bundle = open_storage(
         storage_backend,
@@ -297,6 +299,7 @@ async def create_service_runtime(
         extension_specs=extension_specs,
         extension_registry=extension_registry,
         default_session_config=default_session_config,
+        inbox_batch_policy=inbox_batch_policy,
     )
     await runtime.initialize()
     return runtime
@@ -426,6 +429,7 @@ async def create_app_from_config(
         extension_specs=active_declarations,
         extension_registry=registry,
         default_session_config=selected.session,
+        inbox_batch_policy=selected.inbox,
     )
     catalog = _build_extension_catalog(
         registry,

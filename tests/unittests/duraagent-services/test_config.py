@@ -402,6 +402,66 @@ def test_cli_init_scaffolds_valid_config_and_guards_overwrite(tmp_path: Path, ca
 
 
 @spec(
+    given="a TOML file with top-level and per-profile [inbox] settings",
+    when="parsed with parse_toml_config",
+    then="populate profile.inbox as an InboxBatchPolicy with configured windows",
+)
+def test_parses_inbox_batch_policy_for_top_level_and_named_profiles(tmp_path: Path):
+    top_cfg = parse_toml_config(
+        """
+[inbox]
+debounce_seconds = 0.25
+max_wait_seconds = 1.5
+""",
+        base_dir=tmp_path,
+        env={},
+    )
+    default_profile = top_cfg.select_profile()
+    assert default_profile.inbox.debounce_seconds == 0.25
+    assert default_profile.inbox.max_wait_seconds == 1.5
+
+    multi_cfg = parse_toml_config(
+        """
+[service]
+default_profile = "fast"
+
+[profiles.fast.inbox]
+debounce_seconds = 0.1
+
+[profiles.batched.inbox]
+debounce_seconds = 0.5
+max_wait_seconds = 2.0
+""",
+        base_dir=tmp_path,
+        env={},
+    )
+    assert multi_cfg.select_profile("fast").inbox.debounce_seconds == 0.1
+    assert multi_cfg.select_profile("fast").inbox.max_wait_seconds is None
+    assert multi_cfg.select_profile("batched").inbox.debounce_seconds == 0.5
+    assert multi_cfg.select_profile("batched").inbox.max_wait_seconds == 2.0
+
+
+@spec(
+    given="invalid [inbox] TOML settings <toml_text>",
+    when="parsed with parse_toml_config",
+    then="raise ConfigError containing <expected_fragment>",
+)
+@pytest.mark.parametrize(
+    ("toml_text", "expected_fragment"),
+    [
+        ("[inbox]\nunknown_key = 1", "Unknown field"),
+        ("[inbox]\ndebounce_seconds = -0.1", "debounce_seconds"),
+        ("[inbox]\ndebounce_seconds = 0.5\nmax_wait_seconds = 0.2", "max_wait_seconds"),
+    ],
+)
+def test_rejects_invalid_inbox_toml_settings(
+    tmp_path: Path, toml_text: str, expected_fragment: str
+):
+    with pytest.raises(ConfigError, match=expected_fragment):
+        parse_toml_config(toml_text, base_dir=tmp_path, env={})
+
+
+@spec(
     given="third-party and disabled extensions in TOML",
     when="parsed",
     then="both persist",
