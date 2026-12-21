@@ -28,9 +28,9 @@ from duraagent.clients.cli.bridge import (
     verify_hmac_signature,
 )
 from duraagent.clients.cli.transport import HttpConnection
-from duraagent.harness.domain import ModelToolCall, SessionChoices
+from duraagent.harness.domain import ModelToolCall, SessionChoices, UserInputEvent
 from duraagent.harness.extensions.builtin import builtin
-from duraagent.harness.runtime import ModelResponse, create_runtime
+from duraagent.harness.runtime import InboxBatchPolicy, ModelResponse, create_runtime
 from duraagent.harness.testing import MOCK_MODEL, MockModelProvider
 from duraagent.services.application.runtime import RuntimeEndpoint
 from duraagent.services.bootstrap import create_app
@@ -491,3 +491,104 @@ allowed_senders = ["ops-bot"]
 """
     service_cfg = parse_toml_config(toml_text, base_dir=Path("/tmp"))
     assert service_cfg.service.port == 8765
+
+
+@spec(
+    given="a Service with InboxBatchPolicy and a Telegram ChannelBridge",
+    when="a user sends three rapid consecutive Telegram messages",
+    then="coalesce the burst into a single model invocation in FIFO order and deliver one reply",
+)
+async def test_telegram_burst_messages_coalesce_via_inbox_batch_policy(tmp_path: Path) -> None:
+    store = SqliteStore(location=tmp_path / "service", now=lambda: datetime.now(UTC))
+    provider = MockModelProvider(
+        [
+            ModelResponse(
+                session_id="template",
+                call_id="template",
+                content="Got all three parts!",
+            ),
+        ]
+    )
+    runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        extensions=(provider.extension(),),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
+        inbox_batch_policy=InboxBatchPolicy(
+            debounce_seconds=0.15,
+            max_wait_seconds=0.6,
+            wake_classifier=lambda _: "batch",
+        ),
+    )
+    await runtime.initialize()
+    endpoint = RuntimeEndpoint(runtime)
+    service_app = create_app(runtime)
+
+    sent_messages: list[dict[str, Any]] = []
+
+    async def _tg_send_message(request: web.Request) -> web.Response:
+        payload = await request.json()
+        sent_messages.append(payload)
+        return web.json_response({"ok": True, "result": {"message_id": len(sent_messages)}})
+
+    tg_app = web.Application()
+    tg_app.router.add_post("/bot{token}/sendMessage", _tg_send_message)
+
+    env = {"TG_BOT_TOKEN": "123456:FAKE_TOKEN", "TG_WEBHOOK_SECRET": "tg-secret-burst"}
+
+    async with (
+        TestServer(service_app) as service_server,
+        TestServer(tg_app) as tg_server,
+    ):
+        service_url = str(service_server.make_url("/")).rstrip("/")
+        tg_api_base = str(tg_server.make_url("/")).rstrip("/")
+        await endpoint.create(session_id="sess-tg-burst", model="mock/vendor/model")
+
+        bridge_config = BridgeConfig(
+            service_url=service_url,
+            telegram=(
+                TelegramAccountConfig(
+                    account_id="personal",
+                    namespace="default",
+                    bot_token_env="TG_BOT_TOKEN",
+                    webhook_secret_env="TG_WEBHOOK_SECRET",
+                    allowed_user_ids=(555,),
+                    allowed_chat_ids=(777,),
+                    default_chat_id=777,
+                    default_session_id="sess-tg-burst",
+                    api_base_url=tg_api_base,
+                ),
+            ),
+        )
+        connection = HttpConnection(service_url)
+        bridge = ChannelBridge(connection=connection, config=bridge_config, env=env)
+        bridge_app = bridge.create_web_app(start_background_tasks=True)
+
+        async with TestServer(bridge_app) as bridge_server, ClientSession() as http:
+            parts = ["Part 1: check logs", "Part 2: check metrics", "Part 3: summarize"]
+            for idx, text in enumerate(parts, start=1):
+                update = {
+                    "update_id": 100 + idx,
+                    "message": {
+                        "message_id": idx,
+                        "from": {"id": 555},
+                        "chat": {"id": 777},
+                        "text": text,
+                    },
+                }
+                async with http.post(
+                    bridge_server.make_url("/bridge/telegram/personal"),
+                    headers={"X-Telegram-Bot-Api-Secret-Token": "tg-secret-burst"},
+                    json=update,
+                ) as resp:
+                    assert resp.status == 200
+                await asyncio.sleep(0.025)
+
+            await _wait_for(
+                lambda: any("Got all three parts!" in m.get("text", "") for m in sent_messages)
+            )
+            assert len(provider.requests) == 1
+            seen = [e.content for e in provider.requests[0].events if isinstance(e, UserInputEvent)]
+            assert seen == parts
+
+    await runtime.close()
