@@ -11,6 +11,7 @@ from ._contracts import (
     EphemeralUpdate,
     ExecutionPoint,
     ForkResult,
+    InboxBatchPolicy,
     InboxDisposition,
     InputAlreadyConsumedError,
     InputRejectedError,
@@ -37,6 +38,7 @@ from ._contracts import (
     SessionSummary,
     SessionVersionConflictError,
     ToolInvocation,
+    WakePolicy,
     parse_model_selector,
 )
 from ._ephemeral import emit_ephemeral, has_ephemeral_subscribers
@@ -85,6 +87,7 @@ __all__ = [
     "ExecutionPoint",
     "ForkResult",
     "ForkSource",
+    "InboxBatchPolicy",
     "InboxDisposition",
     "InputAlreadyConsumedError",
     "InputRejectedError",
@@ -116,6 +119,7 @@ __all__ = [
     "ToolExecutions",
     "ToolInvocation",
     "ToolResultSpec",
+    "WakePolicy",
     "canonicalize_conversation_events",
     "create_runtime",
     "create_runtime_for_profile",

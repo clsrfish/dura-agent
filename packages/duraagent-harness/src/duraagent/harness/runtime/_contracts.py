@@ -4,6 +4,7 @@ from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from math import isfinite
 from typing import Literal, Protocol
 from urllib.parse import quote, unquote
 
@@ -33,6 +34,7 @@ type EphemeralKind = Literal["model_delta", "tool_progress"]
 type EphemeralSubscriber = Callable[[EphemeralUpdate], None]
 type SessionExecutionState = Literal["running", "waiting", "idle"]
 type InboxDisposition = Literal["queued", "pending"]
+type WakePolicy = Literal["immediate", "batch", "passive"]
 type RuntimeNotificationKind = Literal[
     "session_created",
     "session_metadata_updated",
@@ -40,6 +42,39 @@ type RuntimeNotificationKind = Literal[
     "session_state_changed",
 ]
 type RuntimeSubscriber = Callable[[RuntimeNotification], None]
+
+
+@dataclass(frozen=True, kw_only=True)
+class InboxBatchPolicy:
+    """Activation batching and tiered wake-up policy for a Session's Agent Inbox."""
+
+    debounce_seconds: float = 0.0
+    max_wait_seconds: float | None = None
+    wake_classifier: Callable[[Event], WakePolicy] | None = None
+
+    def __post_init__(self):
+        if (
+            isinstance(self.debounce_seconds, bool)
+            or not isinstance(self.debounce_seconds, int | float)
+            or not isfinite(self.debounce_seconds)
+            or self.debounce_seconds < 0
+        ):
+            raise ValueError("debounce_seconds must be finite and nonnegative")
+        if self.max_wait_seconds is not None:
+            if (
+                isinstance(self.max_wait_seconds, bool)
+                or not isinstance(self.max_wait_seconds, int | float)
+                or not isfinite(self.max_wait_seconds)
+                or self.max_wait_seconds < 0
+            ):
+                raise ValueError("max_wait_seconds must be finite and nonnegative")
+            if self.max_wait_seconds < self.debounce_seconds:
+                raise ValueError("max_wait_seconds must be >= debounce_seconds")
+        if self.wake_classifier is not None and not callable(self.wake_classifier):
+            raise TypeError("wake_classifier must be callable")
+        object.__setattr__(self, "debounce_seconds", float(self.debounce_seconds))
+        if self.max_wait_seconds is not None:
+            object.__setattr__(self, "max_wait_seconds", float(self.max_wait_seconds))
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
@@ -53,6 +54,7 @@ from ._contracts import (
     Admission,
     CancellationResult,
     EphemeralSubscriber,
+    InboxBatchPolicy,
     InboxDisposition,
     ModelDescriptor,
     ObservationContext,
@@ -70,6 +72,7 @@ from ._contracts import (
     SessionSnapshot,
     SessionSummary,
     SessionVersionConflictError,
+    WakePolicy,
     parse_model_selector,
 )
 from ._ephemeral import _bind_ephemeral_hub, _EphemeralHub
@@ -247,6 +250,7 @@ class Runtime:
         extension_specs: tuple[ExtensionSpec, ...] = (),
         extension_registry: ExtensionRegistry | None = None,
         default_session_config: SessionChoices | None = None,
+        inbox_batch_policy: InboxBatchPolicy | None = None,
     ):
         self.store = store
         self.tool_executions = tool_executions
@@ -279,6 +283,11 @@ class Runtime:
         self._errors: dict[str, Exception] = {}
         self._wake = asyncio.Event()
         self._idle_retention = 60.0
+        self._batch_policy = (
+            InboxBatchPolicy() if inbox_batch_policy is None else inbox_batch_policy
+        )
+        self._batch_windows: dict[str, tuple[float, float]] = {}
+        self._passive_only: set[str] = set()
         self._lifecycle_lock = asyncio.Lock()
         self._started_extensions: list[Extension] = []
         self._tool_runtime = _ToolRuntimeHandle(self)
@@ -564,6 +573,8 @@ class Runtime:
             self._instances.clear()
             self._idle_since.clear()
             self._errors.clear()
+            self._batch_windows.clear()
+            self._passive_only.clear()
             started = self._started_extensions
             self._started_extensions = []
             errors: list[Exception] = []
@@ -582,8 +593,26 @@ class Runtime:
             if len(errors) > 1:
                 raise ExceptionGroup("One or more extensions failed to stop", errors)
 
+    def _classify_wake(self, event: Event) -> WakePolicy:
+        classifier = self._batch_policy.wake_classifier
+        if classifier is not None:
+            decision = classifier(event)
+            if decision not in ("immediate", "batch", "passive"):
+                raise ValueError(
+                    "wake_classifier must return 'immediate', 'batch', or 'passive', "
+                    f"got {decision!r}"
+                )
+            return decision
+        if self._batch_policy.debounce_seconds <= 0:
+            return "immediate"
+        if isinstance(event, ExternalInputEvent):
+            return "batch"
+        return "immediate"
+
     async def activate(self, *, session_id: str) -> None:
         await self.inspect(session_id=session_id)
+        self._passive_only.discard(session_id)
+        self._batch_windows.pop(session_id, None)
         if self._loop is not None and session_id not in self._workers:
             self._start_worker(session_id)
         self._wake.set()
@@ -596,9 +625,22 @@ class Runtime:
         self._workers[session_id] = task
 
     async def wait_idle(self, *, session_id: str) -> None:
-        task = self._workers.get(session_id)
-        if task is not None:
-            await asyncio.shield(task)
+        while True:
+            task = self._workers.get(session_id)
+            if task is not None:
+                await asyncio.shield(task)
+                continue
+            window = self._batch_windows.get(session_id)
+            if window is not None and self._loop is not None:
+                remaining = window[1] - time.monotonic()
+                await asyncio.sleep(min(0.02, max(0.005, remaining)))
+                continue
+            if self._loop is not None and session_id not in self._passive_only:
+                ready = await self.store.pending_sessions()
+                if session_id in ready:
+                    await asyncio.sleep(0.01)
+                    continue
+            break
         error = self._errors.get(session_id)
         if error is not None:
             raise error
@@ -613,6 +655,11 @@ class Runtime:
             for since in self._idle_since.values():
                 remaining = self._idle_retention - (now - since).total_seconds()
                 timeout = min(timeout, max(0.05, remaining))
+        if self._batch_windows:
+            now_mono = time.monotonic()
+            for _, activate_at in self._batch_windows.values():
+                remaining = activate_at - now_mono
+                timeout = min(timeout, max(0.005, remaining))
         return timeout
 
     async def _activate_ready(self) -> None:
@@ -620,9 +667,29 @@ class Runtime:
             self._wake.clear()
             try:
                 ready = await self.store.pending_sessions()
+                now_mono = time.monotonic()
+                for session_id in tuple(self._batch_windows):
+                    if session_id not in ready:
+                        self._batch_windows.pop(session_id, None)
+                for session_id in tuple(self._passive_only):
+                    if session_id not in ready:
+                        self._passive_only.discard(session_id)
                 for session_id in ready:
-                    if session_id not in self._workers:
-                        self._start_worker(session_id)
+                    if session_id in self._workers or session_id in self._passive_only:
+                        continue
+                    window = self._batch_windows.get(session_id)
+                    if window is not None:
+                        if now_mono < window[1]:
+                            continue
+                        self._batch_windows.pop(session_id, None)
+                    elif self._batch_policy.wake_classifier is not None:
+                        pending = await self.store.pending_inputs(session_id=session_id)
+                        if pending and all(
+                            self._classify_wake(item) == "passive" for item in pending
+                        ):
+                            self._passive_only.add(session_id)
+                            continue
+                    self._start_worker(session_id)
                 for session_id, since in tuple(self._idle_since.items()):
                     if (
                         session_id not in self._workers
@@ -1123,7 +1190,28 @@ class Runtime:
                 context=self._observation_context,
             )
             await self._notify_session_state(event.session_id)
-        await self.activate(session_id=event.session_id)
+            wake = self._classify_wake(admission.item)
+            if wake == "passive":
+                if (
+                    event.session_id not in self._batch_windows
+                    and event.session_id not in self._workers
+                ):
+                    self._passive_only.add(event.session_id)
+            elif wake == "batch" and self._batch_policy.debounce_seconds > 0:
+                self._passive_only.discard(event.session_id)
+                if self._loop is not None and event.session_id not in self._workers:
+                    now_mono = time.monotonic()
+                    existing_window = self._batch_windows.get(event.session_id)
+                    first_at = now_mono if existing_window is None else existing_window[0]
+                    activate_at = now_mono + self._batch_policy.debounce_seconds
+                    if self._batch_policy.max_wait_seconds is not None:
+                        activate_at = min(
+                            activate_at, first_at + self._batch_policy.max_wait_seconds
+                        )
+                    self._batch_windows[event.session_id] = (first_at, activate_at)
+                    self._wake.set()
+            else:
+                await self.activate(session_id=event.session_id)
         return admission
 
     async def update_pending_input(
@@ -1411,6 +1499,7 @@ def create_runtime(
     extension_specs: tuple[ExtensionSpec, ...] = (),
     extension_registry: ExtensionRegistry | None = None,
     default_session_config: SessionChoices | None = None,
+    inbox_batch_policy: InboxBatchPolicy | None = None,
 ) -> Runtime:
     return Runtime(
         store=store,
@@ -1419,6 +1508,7 @@ def create_runtime(
         extension_specs=extension_specs,
         extension_registry=extension_registry,
         default_session_config=default_session_config,
+        inbox_batch_policy=inbox_batch_policy,
     )
 
 
@@ -1430,6 +1520,7 @@ def create_runtime_for_profile(
     extensions: tuple[Extension, ...] = (),
     extension_specs: tuple[ExtensionSpec, ...] = (),
     extension_registry: ExtensionRegistry | None = None,
+    inbox_batch_policy: InboxBatchPolicy | None = None,
 ) -> Runtime:
     profile = revalidated(profile)
     return create_runtime(
@@ -1441,4 +1532,5 @@ def create_runtime_for_profile(
         default_session_config=SessionChoices(
             system_prompt=profile.system_prompt, model=profile.model, tools=profile.tools
         ),
+        inbox_batch_policy=inbox_batch_policy,
     )
