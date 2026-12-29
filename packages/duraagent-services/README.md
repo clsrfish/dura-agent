@@ -87,4 +87,4 @@ competing hosts against one store. Run `dura-agent-service --help` for all optio
 - [Shared-process example](../../examples/README.md#shared-process-console)
 - [Application use cases](src/duraagent/services/application/)
 - [Endpoints](src/duraagent/services/interfaces/) and [storage](src/duraagent/services/infrastructure/storage/)
-- [Service transport contract](../../docs/ubiquitous-language.md#service-transport)
+- [Architecture & ubiquitous language](../../docs/ubiquitous-language.md#architecture-vocabulary)

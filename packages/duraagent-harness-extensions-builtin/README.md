@@ -1,8 +1,9 @@
 # Builtin Harness extensions
 
 `duraagent-harness-extensions-builtin` supplies inquiry/approval, local Agent Skills,
-context compaction, automatic backoff retry, sub-agent orchestration and optional
-OpenTelemetry. Each capability is selected explicitly.
+context compaction, automatic backoff retry, sub-agent orchestration, optional
+OpenTelemetry, durable triggers, cross-session memory, and session metadata tools.
+Each capability is selected explicitly.
 
 ## Registration
 
@@ -67,12 +68,15 @@ Your own extension must supply `delete`. `builtin()` alone provides `inquire`.
 
 | Capability | Source/configuration | Specification |
 | --- | --- | --- |
-| Inquiry and approval | [Builtin factory](src/duraagent/harness/extensions/builtin/__init__.py) | [Approval](../../docs/ubiquitous-language.md#ext-007--inquiry-based-tool-approval) |
-| Skills | [Skills package](src/duraagent/harness/extensions/builtin/skills/) | [Builtin capabilities](../../docs/ubiquitous-language.md#builtin-extension-vocabulary) |
-| Context compaction | [Compaction package](src/duraagent/harness/extensions/builtin/compaction/) | [Builtin capabilities](../../docs/ubiquitous-language.md#builtin-extension-vocabulary) |
-| Automatic backoff retry | [Retry package](src/duraagent/harness/extensions/builtin/retry/) | [Builtin capabilities](../../docs/ubiquitous-language.md#builtin-extension-vocabulary) |
-| Sub-agent orchestration | [Subagents package](src/duraagent/harness/extensions/builtin/subagents/) | [Builtin capabilities](../../docs/ubiquitous-language.md#builtin-extension-vocabulary) |
-| Telemetry | [Telemetry package](src/duraagent/harness/extensions/builtin/telemetry/) | [Builtin capabilities](../../docs/ubiquitous-language.md#builtin-extension-vocabulary) |
+| Inquiry and approval | [Builtin factory](src/duraagent/harness/extensions/builtin/__init__.py) | [Ubiquitous language](../../docs/ubiquitous-language.md#ubiquitous-language) |
+| Skills | [Skills package](src/duraagent/harness/extensions/builtin/skills/) | [Ubiquitous language](../../docs/ubiquitous-language.md#ubiquitous-language) |
+| Context compaction | [Compaction package](src/duraagent/harness/extensions/builtin/compaction/) | [Ubiquitous language](../../docs/ubiquitous-language.md#ubiquitous-language) |
+| Automatic backoff retry | [Retry package](src/duraagent/harness/extensions/builtin/retry/) | [Ubiquitous language](../../docs/ubiquitous-language.md#ubiquitous-language) |
+| Sub-agent orchestration | [Subagents package](src/duraagent/harness/extensions/builtin/subagents/) | [Ubiquitous language](../../docs/ubiquitous-language.md#ubiquitous-language) |
+| Telemetry | [Telemetry package](src/duraagent/harness/extensions/builtin/telemetry/) | [Ubiquitous language](../../docs/ubiquitous-language.md#ubiquitous-language) |
+| Scheduler & webhook triggers | [Triggers package](src/duraagent/harness/extensions/builtin/triggers/) | [Ubiquitous language](../../docs/ubiquitous-language.md#ubiquitous-language) |
+| Cross-session memory | [Memory package](src/duraagent/harness/extensions/builtin/memory/) | [Ubiquitous language](../../docs/ubiquitous-language.md#ubiquitous-language) |
+| Session self-introspection & metadata | [Session package](src/duraagent/harness/extensions/builtin/session/) | [Ubiquitous language](../../docs/ubiquitous-language.md#ubiquitous-language) |
 
 See the [Harness API](../duraagent-harness/README.md) for extension composition and
 the [installed acceptance](../../tests/system/system/test_installed_recovery.py) for a

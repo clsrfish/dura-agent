@@ -40,4 +40,4 @@ instances share the host-selected credentials.
 
 - [Registration, configuration and embedding API](src/duraagent/harness/extensions/github_copilot/__init__.py)
 - [Direct embedding example](../../examples/embedded_agent.py)
-- [Provider contracts](../../docs/ubiquitous-language.md#model-provider-requirements)
+- [Ownership and model boundaries](../../docs/ubiquitous-language.md#ownership-and-model-boundaries)

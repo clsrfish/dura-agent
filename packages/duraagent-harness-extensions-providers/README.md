@@ -38,8 +38,8 @@ api_key_env = "ANTHROPIC_API_KEY"
 models = ["claude-sonnet-4-20250514"]
 ```
 
-Models are addressed by their canonical `provider_id/vendor/model_id` selector
-(`MOD-003`). Omit `models` to discover available models dynamically via `GET /models`.
+Models are addressed by their canonical `provider_id/vendor/model_id` selector.
+Omit `models` to discover available models dynamically via `GET /models`.
 Keep API keys in environment variables rather than Session configuration.
 
 Combine with [`builtin.retry`](../duraagent-harness-extensions-builtin/README.md) to
@@ -60,5 +60,5 @@ extensions = (
 
 ## Contracts
 
-- [Model contracts (`MOD-001`–`MOD-004`)](../../docs/ubiquitous-language.md#mod-001--bounded-conversation-input)
+- [Ownership and model boundaries](../../docs/ubiquitous-language.md#ownership-and-model-boundaries)
 - [Harness API](../duraagent-harness/README.md)

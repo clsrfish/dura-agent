@@ -55,4 +55,4 @@ writes. Run `dura-agent --help` or `dura-agent <resource> <action> --help` for o
 - [Reusable console](src/duraagent/clients/cli/console.py)
 - [Shared-process console example](../../examples/README.md#shared-process-console)
 - [Service configuration](../duraagent-services/README.md#configuration)
-- [Service transport contract](../../docs/ubiquitous-language.md#service-transport)
+- [Architecture & ubiquitous language](../../docs/ubiquitous-language.md#architecture-vocabulary)

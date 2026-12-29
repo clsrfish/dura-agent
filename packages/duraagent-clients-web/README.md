@@ -93,6 +93,6 @@ against deterministic providers without live model requests.
 ## Further reading
 
 - [SPA source](src/)
-- [Web behavior specification](../../docs/ubiquitous-language.md#local-web-client)
+- [Architecture & ubiquitous language](../../docs/ubiquitous-language.md#architecture-vocabulary)
 - [Installed-product acceptance](../../tests/system/system/test_installed_recovery.py)
 - [Test projects and commands](../../tests/README.md)
