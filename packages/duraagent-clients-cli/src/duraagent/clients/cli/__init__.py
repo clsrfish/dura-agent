@@ -616,7 +616,7 @@ def parser() -> argparse.ArgumentParser:
 
     bridge_parser = resources.add_parser(
         "bridge",
-        help="Run or validate the external Webhook / Telegram channel bridge",
+        help="Run or validate the external Webhook / Telegram / Feishu channel bridge",
     )
     bridge_actions = bridge_parser.add_subparsers(dest="action", required=True)
 

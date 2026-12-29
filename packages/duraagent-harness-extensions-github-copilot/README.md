@@ -18,7 +18,7 @@ Keep credentials out of configuration and source control.
 
 Once installed, the [Service](../duraagent-services/README.md#start-the-service)
 discovers this extension automatically via Python entry points (`duraagent.extensions`).
-Enable it in `duraagent.toml` (or via Settings UI), then use `dura-agent models`
+Enable it in `duraagent.toml` (or via Settings UI), then use `dura-agent model list`
 to discover exact model selectors. Real model requests may consume your subscription
 allowance.
 

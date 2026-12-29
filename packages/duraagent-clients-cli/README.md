@@ -30,6 +30,7 @@ dura-agent --url http://127.0.0.1:8765 session status <session-id>
 
 - `runtime watch [--json]` — stream live Session and sub-agent observations
 - `model list [--json]` — list models from the Service Runtime's provider
+- `extension <list|update|action>` — inspect, update, and run actions on Runtime extensions
 - `session list [--tree] [--mode foreground|background] [--attention] [--json]` — browse Sessions, agent hierarchy, and attention state
 - `session create [--session-id ID] --model MODEL [--title STR] [--metadata JSON]` — create a foreground Session (auto-generates UUID v4 if ID is omitted; background Sessions are only created as subagents by an owning Session)
 - `session update <session> [--title STR] [--metadata JSON] [--event-id ID]` — durably merge Session metadata
@@ -38,9 +39,12 @@ dura-agent --url http://127.0.0.1:8765 session status <session-id>
 - `session send <session> <message> [--event-id ID]` — durably admit a message
 - `session external-event <session> <source> <name> <value>` — admit a named external event
 - `session resume <session> [--event-id ID]` — continue existing work after a turn limit
+- `session cancel <session>` — cancel an active turn
 - `session watch <session> [--json]` — stream live ephemeral updates and committed Events
 - `session receipt <session> <call_id> <result>` — submit an external tool or inquiry result
 - `session chat <session>` — interactive chat with inline inquiry and approval prompts
+- `trigger <list|create|get|pause|resume|delete>` — manage durable scheduled and webhook triggers
+- `bridge <validate|serve>` — validate or run the Webhook / Telegram / Feishu channel bridge
 
 Admission is not completion; inspect status/history before retrying uncertain
 writes. Run `dura-agent --help` or `dura-agent <resource> <action> --help` for options.

@@ -24,7 +24,7 @@ To learn direct embedding without HTTP, start with the [examples](examples/READM
 | Component | Entry point |
 | --- | --- |
 | Harness | [Domain, execution and extension APIs](packages/duraagent-harness/README.md "read when changing core domain, runtime, or extension contracts") |
-| Service | [Host startup and configuration](packages/duraagent-services/README.md "read when changing HTTP/SSE host, storage, or service config") |
+| Service | [Host startup and configuration](packages/duraagent-services/README.md "read when changing HTTP/WebSocket host, storage, or service config") |
 | Service contracts | [Shared input/output types](packages/duraagent-services-protocol/README.md "read when changing public service request/response schemas") |
 | CLI | [Commands, live watch and Python client](packages/duraagent-clients-cli/README.md "read when changing CLI commands or Python HTTP client") |
 | Web | [Browser UI (Conversation View, Agent View) and local tests](packages/duraagent-clients-web/README.md "read when changing Web UI, frontend API types, or browser tests") |

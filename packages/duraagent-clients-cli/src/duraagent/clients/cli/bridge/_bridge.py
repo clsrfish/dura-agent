@@ -1,4 +1,4 @@
-"""External channel bridge orchestrator connecting Webhook/Telegram adapters to Service APIs."""
+"""External channel bridge connecting Webhook, Telegram, and Feishu adapters to Service APIs."""
 
 from __future__ import annotations
 
