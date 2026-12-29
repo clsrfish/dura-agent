@@ -1,6 +1,7 @@
 """Service process composition with explicitly registered host extensions."""
 
 import argparse
+import asyncio
 import hmac
 import importlib
 import json
@@ -11,6 +12,7 @@ import sys
 import urllib.error
 import urllib.request
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, cast
 
@@ -39,6 +41,7 @@ from .application.extensions import (
 )
 from .application.runtime import RuntimeEndpoint
 from .application.triggers import TriggerManager
+from .application.watchdog import WaitingCallWatchdog
 from .config import (
     DEFAULT_HOST,
     DEFAULT_PORT,
@@ -150,6 +153,7 @@ def create_app(
     triggers: TriggerManager | None = None,
     extensions: ExtensionCatalog | None = None,
     web_dir: Path | None = None,
+    waiting_call_timeout_seconds: float | None = None,
 ) -> web.Application:
     """Compose the HTTP host and manage the lifetime of the initialized Runtime."""
     if token is not None and (not isinstance(token, str) or len(token) < 32):
@@ -234,9 +238,21 @@ def create_app(
     async def runtime_lifetime(app: web.Application):
         await runtime.start()
         target.mark_ready()
+        watchdog_task: asyncio.Task[None] | None = None
+        if waiting_call_timeout_seconds is not None:
+            watchdog = WaitingCallWatchdog(
+                endpoint=target,
+                timeout_seconds=waiting_call_timeout_seconds,
+            )
+            poll_interval = max(0.5, min(5.0, waiting_call_timeout_seconds / 4.0))
+            watchdog_task = asyncio.create_task(watchdog.run(poll_interval_seconds=poll_interval))
         try:
             yield
         finally:
+            if watchdog_task is not None:
+                watchdog_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await watchdog_task
             target.mark_draining()
             await runtime.close()
             close_store = getattr(runtime.store, "close", None)
@@ -445,6 +461,7 @@ async def create_app_from_config(
         allowed_origins=config.service.allowed_origins,
         extensions=catalog,
         web_dir=config.service.web_dir,
+        waiting_call_timeout_seconds=config.service.waiting_call_timeout_seconds,
     )
 
 
@@ -486,6 +503,7 @@ def _resolve_launch_plan(
             "allowed_origins": allowed_origins,
             "token": token,
             "shutdown_timeout": service_config.service.shutdown_timeout_seconds,
+            "waiting_call_timeout_seconds": service_config.service.waiting_call_timeout_seconds,
             "log_level": service_config.service.log_level,
             "session_defaults": selected.session,
             "registry": registry,
@@ -954,6 +972,7 @@ def main(argv: list[str] | None = None) -> int:
                 allowed_origins=plan["allowed_origins"],
                 extensions=catalog,
                 web_dir=plan["web_dir"],
+                waiting_call_timeout_seconds=plan.get("waiting_call_timeout_seconds"),
             )
             summary = f"listening url={base_url} health={base_url}/healthz"
             if plan["web_dir"] is not None:

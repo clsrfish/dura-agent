@@ -228,3 +228,81 @@ max_wait_seconds = 0.5
             e.event_id for e in provider.requests[0].events if isinstance(e, ExternalInputEvent)
         ]
         assert seen == ["ext-1", "ext-2", "ext-3"]
+
+
+@spec(
+    given="a Service configured from TOML with [[inbox.wake_rules]] marking digest events passive",
+    when="passive external events arrive followed by an immediate external event over HTTP",
+    then="keep passive events dormant until the immediate event wakes and consumes all of them",
+)
+async def test_service_http_declarative_wake_rules_defer_passive_events(tmp_path: Path):
+    cfg = parse_toml_config(
+        """
+[storage]
+data_dir = "./store"
+
+[inbox]
+debounce_seconds = 0.2
+
+[[inbox.wake_rules]]
+source = "rss"
+name = "digest"
+wake = "passive"
+
+[[inbox.wake_rules]]
+source = "pagerduty"
+wake = "immediate"
+""",
+        base_dir=tmp_path,
+        env={},
+    )
+    profile = cfg.select_profile()
+    provider = MockModelProvider(
+        [ModelResponse(session_id="mock", call_id="mock", content="Handled incident with digests")]
+    )
+    runtime = await create_service_runtime(
+        profile.data_dir,
+        extensions=(provider.extension(),),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
+        inbox_batch_policy=profile.inbox,
+    )
+    app = create_app(runtime, token=TOKEN)
+    auth_headers = {"Authorization": f"Bearer {TOKEN}"}
+
+    async with TestServer(app) as server, ClientSession() as http:
+        base = str(server.make_url("/")).rstrip("/")
+        async with http.post(
+            f"{base}/v1/sessions",
+            headers=auth_headers,
+            json={"session_id": "s-wake", "model": MOCK_MODEL.name},
+        ) as resp:
+            assert resp.status == 201
+
+        async with http.post(
+            f"{base}/v1/sessions/s-wake/events/external",
+            headers=auth_headers,
+            json={"source": "rss", "name": "digest", "value": {"id": 1}, "event_id": "dig-1"},
+        ) as resp:
+            assert resp.status == 200
+
+        await asyncio.sleep(0.15)
+        assert provider.requests == []
+
+        async with http.post(
+            f"{base}/v1/sessions/s-wake/events/external",
+            headers=auth_headers,
+            json={
+                "source": "pagerduty",
+                "name": "alert",
+                "value": {"sev": 1},
+                "event_id": "pd-1",
+            },
+        ) as resp:
+            assert resp.status == 200
+
+        await asyncio.wait_for(runtime.wait_idle(session_id="s-wake"), timeout=3.0)
+        assert len(provider.requests) == 1
+        seen = [
+            e.event_id for e in provider.requests[0].events if isinstance(e, ExternalInputEvent)
+        ]
+        assert seen == ["dig-1", "pd-1"]

@@ -10,14 +10,20 @@ import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, get_args
 
 from yarl import URL
 
-from duraagent.harness.domain import ModelSettings, SessionChoices
+from duraagent.harness.domain import (
+    Event,
+    ExternalInputEvent,
+    ModelSettings,
+    SessionChoices,
+    UserInputEvent,
+)
 from duraagent.harness.domain._validation import Json, finite_json
 from duraagent.harness.extensions.api import ExtensionConfigOverride, typed_value
-from duraagent.harness.runtime import InboxBatchPolicy
+from duraagent.harness.runtime import InboxBatchPolicy, WakePolicy
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -67,6 +73,7 @@ _SERVICE_KEYS = frozenset(
         "port",
         "allowed_origins",
         "shutdown_timeout_seconds",
+        "waiting_call_timeout_seconds",
         "log_level",
         "default_profile",
         "auth",
@@ -75,7 +82,10 @@ _SERVICE_KEYS = frozenset(
 )
 _AUTH_KEYS = frozenset({"token_env", "required"})
 _STORAGE_KEYS = frozenset({"data_dir", "backend", "options"})
-_INBOX_KEYS = frozenset({"debounce_seconds", "max_wait_seconds"})
+_INBOX_KEYS = frozenset({"debounce_seconds", "max_wait_seconds", "wake_rules"})
+_INBOX_WAKE_RULE_KEYS = frozenset({"event_type", "source", "name", "wake"})
+_INBOX_WAKE_VALUES = frozenset(get_args(WakePolicy.__value__))
+_INBOX_EVENT_TYPES = frozenset({"user", "external"})
 _APPROVAL_KEYS = frozenset({"require_approval", "default_action", "rules"})
 _APPROVAL_ACTIONS = frozenset({"allow", "ask", "deny"})
 _APPROVAL_RULE_KEYS = frozenset({"action", "tool", "match", "reason"})
@@ -326,6 +336,73 @@ def _require_nonnegative_float(value: Any, *, path: str) -> float:
     return numeric
 
 
+@dataclass(frozen=True)
+class _InboxWakeRule:
+    wake: WakePolicy
+    event_type: Literal["user", "external"] | None = None
+    source: str | None = None
+    name: str | None = None
+
+    def matches(self, event: Event) -> bool:
+        if not isinstance(event, UserInputEvent | ExternalInputEvent):
+            return False
+        if self.event_type == "user":
+            return isinstance(event, UserInputEvent)
+        if self.event_type == "external" or self.source is not None or self.name is not None:
+            if not isinstance(event, ExternalInputEvent):
+                return False
+            if self.source is not None and event.source != self.source:
+                return False
+            return self.name is None or event.name == self.name
+        return True
+
+
+def _parse_inbox_wake_rules(raw_rules: Any, *, path: str) -> tuple[_InboxWakeRule, ...]:
+    if not isinstance(raw_rules, list):
+        raise ConfigError(
+            "wake_rules must be an array of rule tables ([[inbox.wake_rules]])",
+            path=path,
+        )
+    rules: list[_InboxWakeRule] = []
+    for idx, item in enumerate(raw_rules):
+        rule_path = f"{path}[{idx}]"
+        rule_table = _require_table(item, path=rule_path)
+        _check_unknown_keys(rule_table, _INBOX_WAKE_RULE_KEYS, path=rule_path)
+        raw_wake = rule_table.get("wake")
+        if not isinstance(raw_wake, str) or raw_wake not in _INBOX_WAKE_VALUES:
+            raise ConfigError(
+                "wake must be one of 'immediate', 'batch', or 'passive'",
+                path=f"{rule_path}.wake",
+            )
+        wake: WakePolicy = raw_wake  # type: ignore[assignment]
+        event_type: Literal["user", "external"] | None = None
+        if "event_type" in rule_table:
+            raw_type = rule_table["event_type"]
+            if not isinstance(raw_type, str) or raw_type not in _INBOX_EVENT_TYPES:
+                raise ConfigError(
+                    "event_type must be 'user' or 'external'",
+                    path=f"{rule_path}.event_type",
+                )
+            event_type = raw_type  # type: ignore[assignment]
+        source = (
+            _require_nonblank_str(rule_table["source"], path=f"{rule_path}.source")
+            if "source" in rule_table
+            else None
+        )
+        name = (
+            _require_nonblank_str(rule_table["name"], path=f"{rule_path}.name")
+            if "name" in rule_table
+            else None
+        )
+        if event_type == "user" and (source is not None or name is not None):
+            raise ConfigError(
+                "source and name filters only apply to external events",
+                path=rule_path,
+            )
+        rules.append(_InboxWakeRule(wake=wake, event_type=event_type, source=source, name=name))
+    return tuple(rules)
+
+
 def _parse_inbox_policy(raw: dict[str, Any], *, path: str) -> InboxBatchPolicy:
     _check_unknown_keys(raw, _INBOX_KEYS, path=path)
     debounce_seconds = (
@@ -338,10 +415,23 @@ def _parse_inbox_policy(raw: dict[str, Any], *, path: str) -> InboxBatchPolicy:
         if "max_wait_seconds" in raw
         else None
     )
+    wake_classifier = None
+    if "wake_rules" in raw:
+        rules = _parse_inbox_wake_rules(raw["wake_rules"], path=f"{path}.wake_rules")
+        if rules:
+
+            def _classify(event: Event) -> WakePolicy | None:
+                for rule in rules:
+                    if rule.matches(event):
+                        return rule.wake
+                return None
+
+            wake_classifier = _classify
     try:
         return InboxBatchPolicy(
             debounce_seconds=debounce_seconds,
             max_wait_seconds=max_wait_seconds,
+            wake_classifier=wake_classifier,
         )
     except ValueError as error:
         raise ConfigError(str(error), path=path) from error
@@ -405,6 +495,7 @@ class ServiceSettings:
     port: int = DEFAULT_PORT
     allowed_origins: tuple[str, ...] = ()
     shutdown_timeout_seconds: float = DEFAULT_SHUTDOWN_TIMEOUT_SECONDS
+    waiting_call_timeout_seconds: float | None = None
     log_level: str = DEFAULT_LOG_LEVEL
     default_profile: str = DEFAULT_PROFILE_NAME
     auth: AuthConfig = field(default_factory=AuthConfig)
@@ -507,6 +598,13 @@ def _parse_service_settings(raw: dict[str, Any], *, base_dir: Path) -> ServiceSe
             path="service.shutdown_timeout_seconds",
         )
 
+    waiting_call_timeout: float | None = None
+    if "waiting_call_timeout_seconds" in raw:
+        waiting_call_timeout = _require_positive_float(
+            raw["waiting_call_timeout_seconds"],
+            path="service.waiting_call_timeout_seconds",
+        )
+
     log_level = DEFAULT_LOG_LEVEL
     if "log_level" in raw:
         candidate = (
@@ -572,6 +670,7 @@ def _parse_service_settings(raw: dict[str, Any], *, base_dir: Path) -> ServiceSe
         port=port,
         allowed_origins=allowed_origins,
         shutdown_timeout_seconds=shutdown_timeout,
+        waiting_call_timeout_seconds=waiting_call_timeout,
         log_level=log_level,
         default_profile=default_profile,
         auth=auth,

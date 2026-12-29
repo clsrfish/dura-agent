@@ -452,6 +452,14 @@ max_wait_seconds = 2.0
         ("[inbox]\nunknown_key = 1", "Unknown field"),
         ("[inbox]\ndebounce_seconds = -0.1", "debounce_seconds"),
         ("[inbox]\ndebounce_seconds = 0.5\nmax_wait_seconds = 0.2", "max_wait_seconds"),
+        ("[inbox]\nwake_rules = 'bad'", "wake_rules"),
+        ("[[inbox.wake_rules]]\nwake = 'urgent'", "wake"),
+        ("[[inbox.wake_rules]]\nevent_type = 'system'\nwake = 'batch'", "event_type"),
+        (
+            "[[inbox.wake_rules]]\nevent_type = 'user'\nsource = 'rss'\nwake = 'passive'",
+            "source",
+        ),
+        ("[[inbox.wake_rules]]\nwake = 'batch'\nextra = 1", "Unknown field"),
     ],
 )
 def test_rejects_invalid_inbox_toml_settings(
@@ -459,6 +467,67 @@ def test_rejects_invalid_inbox_toml_settings(
 ):
     with pytest.raises(ConfigError, match=expected_fragment):
         parse_toml_config(toml_text, base_dir=tmp_path, env={})
+
+
+@spec(
+    given="a TOML file with [[inbox.wake_rules]] classifying external and user events",
+    when="parsed with parse_toml_config and evaluated against domain events",
+    then="apply first-match-wins wake policy and default remaining events cleanly",
+)
+def test_parses_declarative_inbox_wake_rules(tmp_path: Path):
+    from duraagent.harness.domain import ExternalInputEvent, ResumeRequestedEvent, UserInputEvent
+
+    cfg = parse_toml_config(
+        """
+[inbox]
+debounce_seconds = 0.2
+
+[[inbox.wake_rules]]
+event_type = "external"
+source = "rss"
+name = "digest"
+wake = "passive"
+
+[[inbox.wake_rules]]
+source = "pagerduty"
+wake = "immediate"
+
+[[inbox.wake_rules]]
+event_type = "user"
+wake = "batch"
+""",
+        base_dir=tmp_path,
+        env={},
+    )
+    policy = cfg.select_profile().inbox
+    assert policy.wake_classifier is not None
+
+    digest = ExternalInputEvent(
+        session_id="s", event_id="e1", source="rss", name="digest", value={}
+    )
+    page = ExternalInputEvent(
+        session_id="s", event_id="e2", source="pagerduty", name="incident", value={}
+    )
+    other_ext = ExternalInputEvent(
+        session_id="s", event_id="e3", source="github", name="push", value={}
+    )
+    user_msg = UserInputEvent(session_id="s", event_id="e4", content="hi")
+    resume = ResumeRequestedEvent(session_id="s", event_id="e5")
+
+    assert policy.classify(digest) == "passive"
+    assert policy.classify(page) == "immediate"
+    assert policy.classify(other_ext) == "batch"
+    assert policy.classify(user_msg) == "batch"
+    assert policy.classify(resume) == "immediate"
+
+    # A catch-all passive rule never swallows explicit ResumeRequestedEvent.
+    catch_all = parse_toml_config(
+        '[[inbox.wake_rules]]\nwake = "passive"\n',
+        base_dir=tmp_path,
+        env={},
+    )
+    assert catch_all.select_profile().inbox.classify(user_msg) == "passive"
+    assert catch_all.select_profile().inbox.classify(resume) == "immediate"
 
 
 @spec(
@@ -544,3 +613,32 @@ default_action = "invalid"
     )
     with pytest.raises(ConfigError, match="default_action"):
         load_toml_config(config_file)
+
+
+@spec(
+    given="service.waiting_call_timeout_seconds in TOML",
+    when="loaded",
+    then="ServiceSettings exposes the positive timeout and rejects non-positive values",
+)
+def test_service_waiting_call_timeout_seconds_from_toml(tmp_path: Path):
+    config_file = tmp_path / "duraagent.toml"
+    config_file.write_text(
+        """
+[service]
+waiting_call_timeout_seconds = 120.5
+""".strip(),
+        encoding="utf-8",
+    )
+    loaded = load_toml_config(config_file)
+    assert loaded.service.waiting_call_timeout_seconds == 120.5
+
+    bad_file = tmp_path / "bad.toml"
+    bad_file.write_text(
+        """
+[service]
+waiting_call_timeout_seconds = 0
+""".strip(),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="waiting_call_timeout_seconds"):
+        load_toml_config(bad_file)
