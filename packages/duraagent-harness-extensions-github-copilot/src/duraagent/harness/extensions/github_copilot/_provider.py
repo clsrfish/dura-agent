@@ -6,7 +6,7 @@ import json
 import logging
 import math
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -34,11 +34,22 @@ from duraagent.harness.domain._validation import (
     revalidated,
 )
 from duraagent.harness.runtime import (
+    EphemeralUpdate,
     ModelContext,
     ModelDescriptor,
     ModelResponse,
+    emit_ephemeral,
+    has_ephemeral_subscribers,
     parse_model_selector,
 )
+
+
+@dataclass
+class _StreamToolCall:
+    id: str = ""
+    type: str = "function"
+    name: str = ""
+    arguments: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -94,6 +105,27 @@ def _json(value: Json) -> str:
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
+def _user_message_content(event: UserInputEvent) -> Json:
+    if not event.content_blocks:
+        return event.content
+    parts: list[Json] = []
+    if event.content:
+        parts.append({"type": "text", "text": event.content})
+    for block in event.content_blocks:
+        if block.type == "text" and block.text:
+            parts.append({"type": "text", "text": block.text})
+        elif block.type == "image" and block.media_type and block.data:
+            data_url = f"data:{block.media_type};base64,{block.data}"
+            parts.append({"type": "image_url", "image_url": {"url": data_url}})
+        elif block.type == "file":
+            header = f"[Attachment: {block.name} ({block.media_type})]"
+            body = (
+                block.text if block.text is not None else f"(base64 {len(block.data or '')} chars)"
+            )
+            parts.append({"type": "text", "text": f"{header}\n{body}"})
+    return parts if parts else event.content
+
+
 def _messages(value: ModelContext) -> list[dict[str, Json]]:
     messages: list[dict[str, Json]] = []
     origins = {
@@ -110,7 +142,7 @@ def _messages(value: ModelContext) -> list[dict[str, Json]]:
     for event in value.events:
         if isinstance(event, UserInputEvent):
             target = deferred if pending_tools else messages
-            target.append({"role": "user", "content": event.content})
+            target.append({"role": "user", "content": _user_message_content(event)})
         elif isinstance(event, ExternalInputEvent):
             target = deferred if pending_tools else messages
             target.append(
@@ -232,6 +264,65 @@ def _metadata(raw: dict) -> ModelResponseMetadata:
     )
 
 
+def _build_model_response(
+    *,
+    session_id: str,
+    call_id: str,
+    value: ModelContext,
+    content: object,
+    refusal: object,
+    raw_tool_calls: Sequence[tuple[str, str, str | None, object]],
+    reason: str,
+    metadata: ModelResponseMetadata,
+) -> ModelResponse:
+    if refusal is not None:
+        if not isinstance(refusal, str) or not refusal.strip():
+            raise ValueError("GitHub Copilot returned an invalid refusal")
+        return ModelResponse(
+            session_id=session_id,
+            call_id=call_id,
+            outcome="failed",
+            error=refusal,
+            stop_reason=reason,
+            metadata=metadata,
+        )
+    tool_calls = []
+    tools = {tool.name: tool for tool in value.tools}
+    for tool_id, tool_type, tool_name, raw_arguments in raw_tool_calls:
+        if tool_type != "function" or not isinstance(tool_name, str) or tool_name not in tools:
+            raise ValueError("GitHub Copilot proposed an unavailable tool")
+        if not isinstance(raw_arguments, str):
+            raise ValueError("GitHub Copilot tool arguments must be JSON text")
+        arguments: Json = json.loads(raw_arguments, object_pairs_hook=_object)
+        if not isinstance(arguments, dict):
+            raise ValueError("GitHub Copilot tool arguments must be a JSON object")
+        finite_json(arguments)
+        matches_schema(arguments, tools[tool_name].input_schema)
+        tool_calls.append(
+            ModelToolCall(
+                tool_call_id=tool_id,
+                name=tool_name,
+                arguments=arguments,
+            )
+        )
+    if (reason == "tool_calls" and not tool_calls) or (
+        reason in {"stop", "end_turn"} and tool_calls
+    ):
+        raise ValueError("GitHub Copilot finish reason disagrees with its tool calls")
+    if content is None and (tool_calls or reason not in {"stop", "end_turn"}):
+        content = ""
+    if not isinstance(content, str):
+        raise ValueError("GitHub Copilot response lacks text or tool calls")
+    return ModelResponse(
+        session_id=session_id,
+        call_id=call_id,
+        content=content,
+        tool_calls=tuple(tool_calls),
+        stop_reason=reason,
+        metadata=metadata,
+    )
+
+
 def _response(
     session_id: str,
     call_id: str,
@@ -253,52 +344,139 @@ def _response(
     message = choice.message
     if message.role != "assistant" or message.function_call is not None:
         raise ValueError("GitHub Copilot returned an unsupported message shape")
-    refusal = getattr(message, "refusal", None)
-    if refusal is not None:
-        if not isinstance(refusal, str) or not refusal.strip():
-            raise ValueError("GitHub Copilot returned an invalid refusal")
-        return ModelResponse(
-            session_id=session_id,
-            call_id=call_id,
-            outcome="failed",
-            error=refusal,
-            stop_reason=reason,
-            metadata=metadata,
-        )
-    tool_calls = []
-    tools = {tool.name: tool for tool in value.tools}
+    raw_tool_calls: list[tuple[str, str, str | None, object]] = []
     for call in message.tool_calls or ():
-        if call.type != "function" or call.function.name not in tools:
-            raise ValueError("GitHub Copilot proposed an unavailable tool")
-        if not isinstance(call.function.arguments, str):
-            raise ValueError("GitHub Copilot tool arguments must be JSON text")
-        arguments: Json = json.loads(call.function.arguments, object_pairs_hook=_object)
-        if not isinstance(arguments, dict):
-            raise ValueError("GitHub Copilot tool arguments must be a JSON object")
-        finite_json(arguments)
-        matches_schema(arguments, tools[call.function.name].input_schema)
-        tool_calls.append(
-            ModelToolCall(
-                tool_call_id=call.id,
-                name=call.function.name,
-                arguments=arguments,
+        fn = getattr(call, "function", None)
+        raw_tool_calls.append(
+            (
+                call.id,
+                call.type,
+                getattr(fn, "name", None),
+                getattr(fn, "arguments", None),
             )
         )
-    if (reason == "tool_calls" and not tool_calls) or (
-        reason in {"stop", "end_turn"} and tool_calls
-    ):
-        raise ValueError("GitHub Copilot finish reason disagrees with its tool calls")
-    content = message.content
-    if content is None and (tool_calls or reason not in {"stop", "end_turn"}):
-        content = ""
-    if not isinstance(content, str):
-        raise ValueError("GitHub Copilot response lacks text or tool calls")
-    return ModelResponse(
+    return _build_model_response(
         session_id=session_id,
         call_id=call_id,
-        content=content,
-        tool_calls=tuple(tool_calls),
-        stop_reason=reason,
+        value=value,
+        content=message.content,
+        refusal=getattr(message, "refusal", None),
+        raw_tool_calls=raw_tool_calls,
+        reason=reason,
+        metadata=metadata,
+    )
+
+
+def _chunk_dict(chunk: object) -> dict:
+    if isinstance(chunk, dict):
+        return chunk
+    model_dump = getattr(chunk, "model_dump", None)
+    if callable(model_dump):
+        dumped = model_dump()
+        if isinstance(dumped, dict):
+            return dumped
+    raise ValueError("GitHub Copilot stream chunk must be a JSON object")
+
+
+async def _consume_stream(
+    stream: object,
+    *,
+    session_id: str,
+    call_id: str,
+    value: ModelContext,
+) -> ModelResponse:
+    if not isinstance(stream, AsyncIterable):
+        raise ValueError("GitHub Copilot streaming response must be an async iterable")
+    response_id: str | None = None
+    response_model: str | None = None
+    usage: dict | None = None
+    finish_reason: str | None = None
+    content_parts: list[str] = []
+    refusal_parts: list[str] = []
+    tool_calls_by_index: dict[int, _StreamToolCall] = {}
+
+    async for raw_chunk in stream:
+        chunk = _chunk_dict(raw_chunk)
+        if isinstance(chunk.get("id"), str) and chunk["id"].strip():
+            response_id = chunk["id"]
+        if isinstance(chunk.get("model"), str) and chunk["model"].strip():
+            response_model = chunk["model"]
+        if isinstance(chunk.get("usage"), dict):
+            usage = chunk["usage"]
+        choices = chunk.get("choices")
+        if not isinstance(choices, list) or not choices:
+            continue
+        if len(choices) != 1 or not isinstance(choices[0], dict):
+            raise ValueError("GitHub Copilot must return one stream choice")
+        choice = choices[0]
+        raw_reason = choice.get("finish_reason")
+        if isinstance(raw_reason, str) and raw_reason.strip():
+            finish_reason = {
+                "max_tokens": "length",
+                "tool_use": "tool_calls",
+                "stop_sequence": "stop",
+            }.get(raw_reason, raw_reason)
+        delta = choice.get("delta")
+        if not isinstance(delta, dict):
+            continue
+        if delta.get("function_call") is not None:
+            raise ValueError("GitHub Copilot returned an unsupported message shape")
+        delta_content = delta.get("content")
+        if isinstance(delta_content, str) and delta_content:
+            content_parts.append(delta_content)
+            emit_ephemeral(
+                EphemeralUpdate(
+                    session_id=session_id,
+                    call_id=call_id,
+                    kind="model_delta",
+                    text=delta_content,
+                )
+            )
+        delta_refusal = delta.get("refusal")
+        if isinstance(delta_refusal, str) and delta_refusal:
+            refusal_parts.append(delta_refusal)
+        delta_tool_calls = delta.get("tool_calls")
+        if isinstance(delta_tool_calls, list):
+            for item in delta_tool_calls:
+                if not isinstance(item, dict):
+                    continue
+                idx = item.get("index", 0)
+                if type(idx) is not int or idx < 0:
+                    continue
+                entry = tool_calls_by_index.setdefault(idx, _StreamToolCall())
+                if isinstance(item.get("id"), str) and item["id"]:
+                    entry.id = item["id"]
+                if isinstance(item.get("type"), str) and item["type"]:
+                    entry.type = item["type"]
+                fn = item.get("function")
+                if isinstance(fn, dict):
+                    if isinstance(fn.get("name"), str) and fn["name"]:
+                        entry.name += fn["name"]
+                    if isinstance(fn.get("arguments"), str) and fn["arguments"]:
+                        entry.arguments.append(fn["arguments"])
+
+    if finish_reason is None:
+        raise ValueError("GitHub Copilot response is missing its finish reason")
+    raw_meta: dict[str, object] = {}
+    if response_id is not None:
+        raw_meta["id"] = response_id
+    if response_model is not None:
+        raw_meta["model"] = response_model
+    if usage is not None:
+        raw_meta["usage"] = usage
+    metadata = _metadata(raw_meta)
+    raw_tool_calls: list[tuple[str, str, str, object]] = [
+        (entry.id, entry.type, entry.name, "".join(entry.arguments))
+        for entry in (tool_calls_by_index[idx] for idx in sorted(tool_calls_by_index))
+    ]
+    return _build_model_response(
+        session_id=session_id,
+        call_id=call_id,
+        value=value,
+        content="".join(content_parts),
+        refusal="".join(refusal_parts) if refusal_parts else None,
+        raw_tool_calls=raw_tool_calls,
+        reason=finish_reason,
         metadata=metadata,
     )
 
@@ -510,26 +688,38 @@ class GitHubCopilotProvider:
                 except ValueError as error:
                     originals.append(error)
 
+        streaming = has_ephemeral_subscribers(session_id)
+        request_kwargs: dict[str, object] = {
+            "model": f"github_copilot/{model.model_id}",
+            "messages": messages,
+            "tools": tools or None,
+            "reasoning_effort": value.model.reasoning_effort,
+            "n": 1,
+            "stream": streaming,
+            "timeout": self.timeout,
+            "num_retries": 0,
+            "fallbacks": [],
+            "caching": False,
+            "drop_params": False,
+            "logger_fn": capture,
+            "extra_headers": {
+                **get_copilot_default_headers(Authenticator().get_api_key()),
+                "Idempotency-Key": _wire_id(session_id, call_id),
+            },
+        }
+        if streaming:
+            request_kwargs["stream_options"] = {"include_usage": True}
+
         async with _request_slot(self.timeout) as gate:
             try:
-                response = await litellm.acompletion(
-                    model=f"github_copilot/{model.model_id}",
-                    messages=messages,
-                    tools=tools or None,
-                    reasoning_effort=value.model.reasoning_effort,
-                    n=1,
-                    stream=False,
-                    timeout=self.timeout,
-                    num_retries=0,
-                    fallbacks=[],
-                    caching=False,
-                    drop_params=False,
-                    logger_fn=capture,
-                    extra_headers={
-                        **get_copilot_default_headers(Authenticator().get_api_key()),
-                        "Idempotency-Key": _wire_id(session_id, call_id),
-                    },
-                )
+                response = await litellm.acompletion(**request_kwargs)
+                if streaming:
+                    return await _consume_stream(
+                        response,
+                        session_id=session_id,
+                        call_id=call_id,
+                        value=value,
+                    )
             except RateLimitError as error:
                 _cooldown(
                     gate,
