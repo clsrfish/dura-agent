@@ -3,6 +3,8 @@
 import asyncio
 import json
 from copy import deepcopy
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from itertools import pairwise
 from typing import Any, cast
 
@@ -10,18 +12,24 @@ import httpx
 import pytest
 
 from duraagent.harness.domain import (
+    CallAttemptFailedEvent,
     CallOrigin,
+    ContentBlock,
     Event,
     ModelResultEvent,
     ModelSettings,
     ModelToolCall,
+    SessionChoices,
     ToolCallRequestEvent,
     ToolResultEvent,
     UserInputEvent,
 )
+from duraagent.harness.extensions.api import BoundProvider, BoundTool, Extension, Json, ToolContext
 from duraagent.harness.extensions.github_copilot import (
     GitHubCopilotProvider,
 )
+from duraagent.harness.runtime import EphemeralUpdate, create_runtime
+from duraagent.services.testing import create_store
 from tests._support.copilot import (
     MODEL,
     TOOL,
@@ -1006,3 +1014,307 @@ async def test_litellm_missing_original_response_is_rejected(litellm, monkeypatc
         await GitHubCopilotProvider().complete(
             model_context(), session_id="session", call_id="current"
         )
+
+
+@spec(
+    given="user input with text, file, and image content blocks",
+    when="GitHubCopilotProvider completes",
+    then="content blocks translate to OpenAI-compatible multimodal message parts",
+)
+async def test_user_content_blocks_translate_to_multimodal_messages(litellm, completion):
+    calls, responses = completion
+    responses.extend((output(litellm, content="Got it."), output(litellm, content="Image only.")))
+    provider = GitHubCopilotProvider()
+
+    first_context = model_context(
+        events=(
+            UserInputEvent(
+                session_id="session",
+                content="Inspect these",
+                content_blocks=(
+                    ContentBlock(type="text", text="Extra note"),
+                    ContentBlock(
+                        type="file",
+                        name="a.txt",
+                        media_type="text/plain",
+                        text="line 1",
+                    ),
+                    ContentBlock(
+                        type="file",
+                        name="raw.bin",
+                        media_type="application/octet-stream",
+                        data="QUJD",
+                    ),
+                    ContentBlock(
+                        type="image",
+                        name="b.png",
+                        media_type="image/png",
+                        data="AAAA",
+                    ),
+                ),
+            ),
+        )
+    )
+    first = await provider.complete(first_context, session_id="session", call_id="m1")
+    assert first.content == "Got it."
+    user_msg = calls[0]["messages"][-1]
+    assert user_msg["role"] == "user"
+    assert isinstance(user_msg["content"], list)
+    assert user_msg["content"][0] == {"type": "text", "text": "Inspect these"}
+    assert user_msg["content"][1] == {"type": "text", "text": "Extra note"}
+    assert "a.txt" in user_msg["content"][2]["text"]
+    assert "line 1" in user_msg["content"][2]["text"]
+    assert "raw.bin" in user_msg["content"][3]["text"]
+    assert "base64" in user_msg["content"][3]["text"]
+    assert user_msg["content"][4] == {
+        "type": "image_url",
+        "image_url": {"url": "data:image/png;base64,AAAA"},
+    }
+
+    image_only_context = model_context(
+        events=(
+            UserInputEvent(
+                session_id="session",
+                content="",
+                content_blocks=(
+                    ContentBlock(
+                        type="image",
+                        name="only.png",
+                        media_type="image/png",
+                        data="BBBB",
+                    ),
+                ),
+            ),
+        )
+    )
+    second = await provider.complete(image_only_context, session_id="session", call_id="m2")
+    assert second.content == "Image only."
+    assert calls[1]["messages"][-1] == {
+        "role": "user",
+        "content": [
+            {
+                "type": "image_url",
+                "image_url": {"url": "data:image/png;base64,BBBB"},
+            }
+        ],
+    }
+
+
+async def _async_chunks(chunks):
+    for chunk in chunks:
+        yield chunk
+
+
+async def _run_copilot_session(
+    tmp_path,
+    session_id: str,
+    *,
+    subscribe: bool = True,
+    tools: tuple[BoundTool[Any], ...] = (),
+) -> tuple[list[EphemeralUpdate], Exception | None, tuple[Event, ...]]:
+    ext = Extension(
+        id=f"test.copilot-stream-{session_id}",
+        version="1",
+        providers=(
+            BoundProvider(
+                provider_id="github-copilot",
+                provider_type="github-copilot",
+                provider=GitHubCopilotProvider(),
+            ),
+        ),
+        tools=tools,
+    )
+    store = create_store(location=tmp_path / session_id, now=lambda: datetime.now(UTC))
+    await store.initialize()
+    runtime = create_runtime(store=store, tool_executions=store, extensions=(ext,))
+    deltas: list[EphemeralUpdate] = []
+    unsub = runtime.subscribe_ephemeral(session_id, deltas.append) if subscribe else None
+    error: Exception | None = None
+    try:
+        await runtime.create_session(
+            session_id=session_id,
+            config=SessionChoices(model=ModelSettings(name=MODEL), max_operations_per_run=4),
+        )
+        await runtime.submit_message(session_id=session_id, content="hi")
+        try:
+            await runtime.run(session_id=session_id)
+        except Exception as exc:
+            error = exc
+    finally:
+        if unsub is not None:
+            unsub()
+    return deltas, error, (await runtime.restore(session_id=session_id)).history
+
+
+@spec(
+    given="an ephemeral subscriber on Runtime",
+    when="GitHubCopilotProvider completes a turn",
+    then=(
+        "it requests stream=True, emits model_delta updates, and assembles metadata; "
+        "without subscribers it uses stream=False"
+    ),
+)
+async def test_streaming_emits_ephemeral_deltas_and_assembles_result_when_subscribed(
+    litellm, monkeypatch, tmp_path
+):
+    seen_kwargs: list[dict[str, Any]] = []
+
+    async def complete(**kwargs):
+        seen_kwargs.append(deepcopy(kwargs))
+        if kwargs.get("stream") is True:
+            return _async_chunks(
+                [
+                    {
+                        "id": "chatcmpl-stream-1",
+                        "model": "gpt-4.1",
+                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hel"}}],
+                    },
+                    {
+                        "id": "chatcmpl-stream-1",
+                        "model": "gpt-4.1",
+                        "choices": [{"index": 0, "delta": {"content": "lo!"}}],
+                    },
+                    {
+                        "id": "chatcmpl-stream-1",
+                        "model": "gpt-4.1",
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                    },
+                ]
+            )
+        return observed(kwargs, output(litellm, content="Non-stream"))
+
+    monkeypatch.setattr(litellm, "acompletion", complete)
+
+    deltas, error, history = await _run_copilot_session(tmp_path, "s-stream", subscribe=True)
+    assert error is None
+    assert seen_kwargs[0]["stream"] is True
+    assert [u.text for u in deltas if u.kind == "model_delta"] == ["Hel", "lo!"]
+    streamed = next(e for e in reversed(history) if isinstance(e, ModelResultEvent))
+    assert streamed.content == "Hello!"
+    assert streamed.metadata.response_id == "chatcmpl-stream-1"
+    assert streamed.metadata.model == "gpt-4.1"
+    assert streamed.metadata.input_tokens == 10
+    assert streamed.metadata.output_tokens == 5
+
+    no_deltas, plain_error, plain_history = await _run_copilot_session(
+        tmp_path, "s-plain", subscribe=False
+    )
+    assert plain_error is None
+    assert seen_kwargs[1]["stream"] is False
+    assert no_deltas == []
+    non_streamed = next(e for e in reversed(plain_history) if isinstance(e, ModelResultEvent))
+    assert non_streamed.content == "Non-stream"
+
+
+@spec(
+    given="a streaming Copilot response with fragmented tool calls, refusal, or truncation",
+    when="GitHubCopilotProvider completes with an ephemeral subscriber",
+    then="tool call fragments assemble into proposals and refusals or truncated stops fail",
+)
+async def test_streaming_assembles_tool_calls_and_rejects_refusal_or_incomplete(
+    litellm, monkeypatch, tmp_path
+):
+    @dataclass(frozen=True)
+    class AddArgs:
+        value: int
+
+    streams = [
+        [
+            {
+                "id": "chatcmpl-tc",
+                "model": "gpt-4.1",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "tc1",
+                                    "type": "function",
+                                    "function": {"name": "add", "arguments": '{"val'},
+                                }
+                            ],
+                        },
+                    }
+                ],
+            },
+            {
+                "id": "chatcmpl-tc",
+                "model": "gpt-4.1",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{"index": 0, "function": {"arguments": 'ue": 2}'}}]
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+            },
+        ],
+        [
+            {
+                "id": "chatcmpl-done",
+                "model": "gpt-4.1",
+                "choices": [
+                    {"index": 0, "delta": {"content": "sum is 3"}, "finish_reason": "stop"}
+                ],
+            }
+        ],
+        [
+            {
+                "id": "chatcmpl-refusal",
+                "model": "gpt-4.1",
+                "choices": [
+                    {"index": 0, "delta": {"refusal": "Cannot comply"}, "finish_reason": "stop"}
+                ],
+            }
+        ],
+        [
+            {
+                "id": "chatcmpl-len",
+                "model": "gpt-4.1",
+                "choices": [
+                    {"index": 0, "delta": {"content": "partial"}, "finish_reason": "length"}
+                ],
+            }
+        ],
+    ]
+
+    async def complete(**kwargs):
+        assert kwargs.get("stream") is True
+        return _async_chunks(streams.pop(0))
+
+    monkeypatch.setattr(litellm, "acompletion", complete)
+
+    async def add_handler(arguments: AddArgs, context: ToolContext) -> Json:
+        return {"sum": arguments.value + 1}
+
+    _, tc_error, tc_history = await _run_copilot_session(
+        tmp_path,
+        "s-tc",
+        tools=(BoundTool(definition=TOOL, arguments_type=AddArgs, handler=add_handler),),
+    )
+    assert tc_error is None
+    tc_results = [e for e in tc_history if isinstance(e, ModelResultEvent)]
+    assert tc_results[0].tool_calls == (
+        ModelToolCall(tool_call_id="tc1", name="add", arguments={"value": 2}),
+    )
+    assert tc_results[1].content == "sum is 3"
+
+    _, refusal_error, refusal_history = await _run_copilot_session(tmp_path, "s-refusal")
+    assert refusal_error is None
+    refusal_results = [e for e in refusal_history if isinstance(e, ModelResultEvent)]
+    assert len(refusal_results) == 1
+    assert refusal_results[0].outcome == "failed"
+    assert refusal_results[0].error == "Cannot comply"
+
+    _, len_error, len_history = await _run_copilot_session(tmp_path, "s-len")
+    assert len_error is not None and "not definitive" in str(len_error)
+    assert any(isinstance(e, CallAttemptFailedEvent) for e in len_history)
+    assert not any(
+        isinstance(e, ModelResultEvent) and e.outcome == "succeeded" for e in len_history
+    )
