@@ -501,6 +501,93 @@ allowed_senders = ["ops-bot"]
         assert bad_payload["ok"] is False
         assert "Plaintext secret" in bad_payload["error"]
 
+    @spec(
+        given="Feishu bridge TOML with env-backed credentials and plaintext rejection",
+        when="parsed with parse_bridge_toml",
+        then="resolve FeishuAccountConfig and reject inline app_secret or verification_token",
+    )
+    def test_parse_feishu_bridge_toml_and_reject_plaintext_secrets(self) -> None:
+        toml_text = """
+[bridge.feishu.work]
+namespace = "default"
+app_id_env = "FEISHU_APP_ID"
+app_secret_env = "FEISHU_APP_SECRET"
+verification_token_env = "FEISHU_VERIFY_TOKEN"
+allowed_open_ids = ["ou_alice"]
+allowed_chat_ids = ["oc_chat1"]
+default_chat_id = "oc_chat1"
+default_session_id = "sess-feishu"
+"""
+        cfg = parse_bridge_toml(toml_text, base_dir=Path("/tmp"), env={})
+        assert len(cfg.feishu) == 1
+        acc = cfg.feishu[0]
+        assert acc.account_id == "work"
+        assert acc.namespace == "default"
+        assert acc.allowed_open_ids == ("ou_alice",)
+        assert acc.allowed_chat_ids == ("oc_chat1",)
+        assert acc.default_chat_id == "oc_chat1"
+        assert acc.default_session_id == "sess-feishu"
+
+        for bad in (
+            '[bridge.feishu.work]\napp_id_env = "ID"\napp_secret = "plain"\n',
+            (
+                '[bridge.feishu.work]\napp_id_env = "ID"\napp_secret_env = "SEC"\n'
+                'verification_token = "plain"\n'
+            ),
+        ):
+            with pytest.raises(BridgeConfigError, match="Plaintext secret"):
+                parse_bridge_toml(bad, base_dir=Path("/tmp"), env={})
+
+    @spec(
+        given="Feishu v2 message events and interactive card approval callbacks",
+        when="parsed with parse_feishu_event",
+        then="produce normalized InboundAction items for commands, text, and card approvals",
+    )
+    def test_parse_feishu_message_and_card_callback(self) -> None:
+        from duraagent.clients.cli.bridge import parse_feishu_event
+
+        msg_event = {
+            "schema": "2.0",
+            "header": {
+                "event_id": "evt-100",
+                "event_type": "im.message.receive_v1",
+                "token": "verify-tok",
+            },
+            "event": {
+                "sender": {"sender_id": {"open_id": "ou_alice"}},
+                "message": {
+                    "message_id": "om_1",
+                    "chat_id": "oc_chat1",
+                    "message_type": "text",
+                    "content": json.dumps({"text": "hello feishu"}),
+                },
+            },
+        }
+        action = parse_feishu_event(msg_event, account_id="work", namespace="default")
+        assert action is not None
+        assert action.channel_type == "feishu"
+        assert action.action == "message"
+        assert action.text == "hello feishu"
+        assert action.sender_id == "ou_alice"
+        assert action.external_chat_id == "oc_chat1"
+        assert action.delivery_id == "feishu:evt-100"
+
+        card_event = {
+            "open_id": "ou_alice",
+            "open_chat_id": "oc_chat1",
+            "token": "verify-tok",
+            "action": {
+                "value": {"action": "approve", "correlation_id": "corr-99"},
+            },
+        }
+        card_action = parse_feishu_event(card_event, account_id="work", namespace="default")
+        assert card_action is not None
+        assert card_action.channel_type == "feishu"
+        assert card_action.action == "approve"
+        assert card_action.correlation_id == "corr-99"
+        assert card_action.sender_id == "ou_alice"
+        assert card_action.external_chat_id == "oc_chat1"
+
 
 # ---------------------------------------------------------------------------
 # Persistence & namespace isolation
@@ -565,6 +652,48 @@ class TestBridgeStore:
         assert store2.record_delivery_if_new("team-a", "telegram", "bot-a", "deliv-1") is False
         corr = store2.get_correlation("team-a", "corr-1")
         assert corr is not None and corr.call_id == "call-1" and corr.resolved is False
+
+    @spec(
+        given="a session already bound to an IM channel",
+        when="a second IM channel binds the same session",
+        then="the store rejects the second IM binding until the first releases it",
+    )
+    def test_store_enforces_single_im_binding_per_session(self) -> None:
+        store = InMemoryBridgeStore()
+        tg = SessionBinding(
+            namespace="default",
+            channel_type="telegram",
+            account_id="personal",
+            external_chat_id="100",
+            session_id="sess-1",
+        )
+        store.set_binding(tg)
+        # Re-binding the same IM chat is idempotent.
+        store.set_binding(tg)
+
+        feishu = SessionBinding(
+            namespace="default",
+            channel_type="feishu",
+            account_id="work",
+            external_chat_id="oc_1",
+            session_id="sess-1",
+        )
+        with pytest.raises(ValueError, match="already bound"):
+            store.set_binding(feishu)
+
+        # Moving the Telegram chat to another session releases sess-1.
+        store.set_binding(
+            SessionBinding(
+                namespace="default",
+                channel_type="telegram",
+                account_id="personal",
+                external_chat_id="100",
+                session_id="sess-2",
+            )
+        )
+        store.set_binding(feishu)
+        bound = store.get_binding("default", "feishu", "work", "oc_1")
+        assert bound is not None and bound.session_id == "sess-1"
 
 
 # ---------------------------------------------------------------------------
@@ -772,3 +901,167 @@ class TestBridgeSecurityAndRouting:
         )
         adapter = WebhookAdapter(cfg, env={"SECRET_ENV": "super-secret-value"})
         assert "super-secret-value" not in repr(adapter)
+
+    @spec(
+        given="a FeishuAdapter without verification_token_env configured",
+        when="verify_payload_token is called",
+        then="it fails closed and rejects the payload",
+    )
+    def test_feishu_verify_payload_token_fails_closed_when_unconfigured(self) -> None:
+        from duraagent.clients.cli.bridge import FeishuAccountConfig, FeishuAdapter
+
+        adapter = FeishuAdapter(
+            FeishuAccountConfig(
+                account_id="work",
+                app_id_env="FS_ID",
+                app_secret_env="FS_SEC",
+                verification_token_env=None,
+            ),
+            env={"FS_ID": "cli_a", "FS_SEC": "sec"},
+        )
+        assert adapter.verify_payload_token({"token": "anything"}) is False
+
+    @spec(
+        given="a session bound to Telegram",
+        when="Feishu attempts to bind or message the same session",
+        then="bridge rejects with 409 conflict until Telegram switches away",
+    )
+    async def test_session_allows_at_most_one_im_binding(self) -> None:
+        from duraagent.clients.cli.bridge import FeishuAccountConfig
+
+        env = {
+            "TG_TOKEN": "123:TG",
+            "TG_SECRET": "tg-sec",
+            "FS_ID": "cli_a",
+            "FS_SEC": "fs-sec",
+            "FS_VER": "fs-ver",
+        }
+        conn = FakeConnection(
+            {
+                "sess-1": _make_session("sess-1", namespace="default"),
+                "sess-2": _make_session("sess-2", namespace="default"),
+            }
+        )
+        config = BridgeConfig(
+            telegram=(
+                TelegramAccountConfig(
+                    account_id="personal",
+                    namespace="default",
+                    bot_token_env="TG_TOKEN",
+                    webhook_secret_env="TG_SECRET",
+                    allowed_user_ids=(1001,),
+                    allowed_chat_ids=(2001,),
+                ),
+            ),
+            feishu=(
+                FeishuAccountConfig(
+                    account_id="work",
+                    namespace="default",
+                    app_id_env="FS_ID",
+                    app_secret_env="FS_SEC",
+                    verification_token_env="FS_VER",
+                    allowed_open_ids=("ou_alice",),
+                    allowed_chat_ids=("oc_1",),
+                    default_session_id="sess-1",
+                ),
+            ),
+        )
+        bridge = ChannelBridge(connection=cast(Connection, conn), config=config, env=env)
+
+        # 1. Telegram binds sess-1 -> 200
+        tg_bind = {
+            "update_id": 10,
+            "message": {"from": {"id": 1001}, "chat": {"id": 2001}, "text": "/bind sess-1"},
+        }
+        res = await bridge.handle_telegram_http(
+            "personal",
+            json.dumps(tg_bind).encode("utf-8"),
+            {"X-Telegram-Bot-Api-Secret-Token": "tg-sec"},
+        )
+        assert res.http_status == 200
+        assert res.status == "bound"
+
+        # 2. Feishu tries to /bind sess-1 -> 409 session_already_bound
+        fs_bind = {
+            "schema": "2.0",
+            "header": {
+                "event_id": "evt-fs-1",
+                "event_type": "im.message.receive_v1",
+                "token": "fs-ver",
+            },
+            "event": {
+                "sender": {"sender_id": {"open_id": "ou_alice"}},
+                "message": {
+                    "message_id": "om_1",
+                    "chat_id": "oc_1",
+                    "message_type": "text",
+                    "content": json.dumps({"text": "/bind sess-1"}),
+                },
+            },
+        }
+        status, payload = await bridge.handle_feishu_http(
+            "work", json.dumps(fs_bind).encode("utf-8")
+        )
+        assert status == 409
+        assert payload["status"] == "session_already_bound"
+
+        # 3. Feishu sends plain message targeting default_session_id=sess-1 -> 409, no send
+        fs_msg = {
+            "schema": "2.0",
+            "header": {
+                "event_id": "evt-fs-2",
+                "event_type": "im.message.receive_v1",
+                "token": "fs-ver",
+            },
+            "event": {
+                "sender": {"sender_id": {"open_id": "ou_alice"}},
+                "message": {
+                    "message_id": "om_2",
+                    "chat_id": "oc_1",
+                    "message_type": "text",
+                    "content": json.dumps({"text": "hello from feishu"}),
+                },
+            },
+        }
+        status, payload = await bridge.handle_feishu_http(
+            "work", json.dumps(fs_msg).encode("utf-8")
+        )
+        assert status == 409
+        assert payload["status"] == "session_already_bound"
+        assert conn.messages == []
+
+        # 4. Telegram switches to sess-2 -> releases sess-1
+        tg_switch = {
+            "update_id": 11,
+            "message": {"from": {"id": 1001}, "chat": {"id": 2001}, "text": "/bind sess-2"},
+        }
+        res = await bridge.handle_telegram_http(
+            "personal",
+            json.dumps(tg_switch).encode("utf-8"),
+            {"X-Telegram-Bot-Api-Secret-Token": "tg-sec"},
+        )
+        assert res.http_status == 200
+
+        # 5. Now Feishu can bind sess-1 -> 200
+        fs_bind_retry = {
+            "schema": "2.0",
+            "header": {
+                "event_id": "evt-fs-3",
+                "event_type": "im.message.receive_v1",
+                "token": "fs-ver",
+            },
+            "event": {
+                "sender": {"sender_id": {"open_id": "ou_alice"}},
+                "message": {
+                    "message_id": "om_3",
+                    "chat_id": "oc_1",
+                    "message_type": "text",
+                    "content": json.dumps({"text": "/bind sess-1"}),
+                },
+            },
+        }
+        status, payload = await bridge.handle_feishu_http(
+            "work", json.dumps(fs_bind_retry).encode("utf-8")
+        )
+        assert status == 200
+        assert payload["status"] == "bound"

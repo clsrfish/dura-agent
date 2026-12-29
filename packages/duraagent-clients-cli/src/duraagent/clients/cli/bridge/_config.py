@@ -18,6 +18,7 @@ DEFAULT_BRIDGE_PORT = 8766
 DEFAULT_SERVICE_URL = "http://127.0.0.1:8765"
 DEFAULT_SERVICE_TOKEN_ENV = "DURA_AGENT_TOKEN"
 DEFAULT_TELEGRAM_API_BASE_URL = "https://api.telegram.org"
+DEFAULT_FEISHU_API_BASE_URL = "https://open.feishu.cn"
 
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _ENV_TOKEN_RE = re.compile(r"\$\$|\$\{([^}]*)\}")
@@ -33,6 +34,8 @@ _FORBIDDEN_SECRET_KEYS = frozenset(
         "secret",
         "signing_secret",
         "webhook_secret",
+        "app_secret",
+        "verification_token",
     }
 )
 
@@ -45,6 +48,7 @@ _BRIDGE_KEYS = frozenset(
         "state_path",
         "webhooks",
         "telegram",
+        "feishu",
     }
 )
 
@@ -77,6 +81,24 @@ _TELEGRAM_KEYS = frozenset(
         "polling_enabled",
         "polling_interval_seconds",
         "polling_timeout_seconds",
+        "forward_replies",
+        "timeout_seconds",
+    }
+)
+
+
+_FEISHU_KEYS = frozenset(
+    {
+        "namespace",
+        "app_id_env",
+        "app_secret_env",
+        "verification_token_env",
+        "api_base_url",
+        "allowed_open_ids",
+        "allowed_chat_ids",
+        "allowed_sessions",
+        "default_chat_id",
+        "default_session_id",
         "forward_replies",
         "timeout_seconds",
     }
@@ -313,6 +335,25 @@ class TelegramAccountConfig:
 
 
 @dataclass(frozen=True)
+class FeishuAccountConfig:
+    """Configuration for one named Feishu/Lark Bot account."""
+
+    account_id: str
+    app_id_env: str
+    app_secret_env: str
+    namespace: str = "default"
+    verification_token_env: str | None = None
+    api_base_url: str = DEFAULT_FEISHU_API_BASE_URL
+    allowed_open_ids: tuple[str, ...] = ()
+    allowed_chat_ids: tuple[str, ...] = ()
+    allowed_sessions: tuple[str, ...] = ()
+    default_chat_id: str | None = None
+    default_session_id: str | None = None
+    forward_replies: bool = True
+    timeout_seconds: float = 10.0
+
+
+@dataclass(frozen=True)
 class BridgeConfig:
     """Complete validated configuration for an external channel bridge instance."""
 
@@ -323,6 +364,7 @@ class BridgeConfig:
     state_path: Path | None = None
     webhooks: tuple[WebhookChannelConfig, ...] = ()
     telegram: tuple[TelegramAccountConfig, ...] = ()
+    feishu: tuple[FeishuAccountConfig, ...] = ()
     referenced_env_vars: tuple[str, ...] = field(default=())
 
     def resolve_service_token(self, env: Mapping[str, str]) -> str:
@@ -525,6 +567,103 @@ def _parse_telegram(
     )
 
 
+def _parse_feishu(
+    account_id: str,
+    raw: dict[str, Any],
+    *,
+    path: str,
+    referenced_env_vars: list[str],
+) -> FeishuAccountConfig:
+    _check_secrets(raw, path=path)
+    _check_unknown_keys(raw, _FEISHU_KEYS, path=path)
+    if "app_id_env" not in raw:
+        raise BridgeConfigError(
+            "Feishu account requires 'app_id_env'",
+            path=f"{path}.app_id_env",
+            hint='Set app_id_env = "FEISHU_APP_ID"',
+        )
+    if "app_secret_env" not in raw:
+        raise BridgeConfigError(
+            "Feishu account requires 'app_secret_env'",
+            path=f"{path}.app_secret_env",
+            hint='Set app_secret_env = "FEISHU_APP_SECRET"',
+        )
+    app_id_env = _require_env_var_name(raw["app_id_env"], path=f"{path}.app_id_env")
+    app_secret_env = _require_env_var_name(raw["app_secret_env"], path=f"{path}.app_secret_env")
+    referenced_env_vars.extend((app_id_env, app_secret_env))
+
+    verification_token_env: str | None = None
+    if "verification_token_env" in raw:
+        verification_token_env = _require_env_var_name(
+            raw["verification_token_env"], path=f"{path}.verification_token_env"
+        )
+        referenced_env_vars.append(verification_token_env)
+
+    namespace = (
+        _require_nonblank_str(raw["namespace"], path=f"{path}.namespace")
+        if "namespace" in raw
+        else "default"
+    )
+    api_base_url = (
+        _require_nonblank_str(raw["api_base_url"], path=f"{path}.api_base_url").rstrip("/")
+        if "api_base_url" in raw
+        else DEFAULT_FEISHU_API_BASE_URL
+    )
+    allowed_open_ids = (
+        _require_str_tuple(raw["allowed_open_ids"], path=f"{path}.allowed_open_ids")
+        if "allowed_open_ids" in raw
+        else ()
+    )
+    allowed_chat_ids = (
+        _require_str_tuple(raw["allowed_chat_ids"], path=f"{path}.allowed_chat_ids")
+        if "allowed_chat_ids" in raw
+        else ()
+    )
+    allowed_sessions = (
+        _require_str_tuple(raw["allowed_sessions"], path=f"{path}.allowed_sessions")
+        if "allowed_sessions" in raw
+        else ()
+    )
+    default_chat_id: str | None = None
+    if "default_chat_id" in raw:
+        default_chat_id = _require_nonblank_str(
+            raw["default_chat_id"], path=f"{path}.default_chat_id"
+        )
+    elif len(allowed_chat_ids) == 1:
+        default_chat_id = allowed_chat_ids[0]
+
+    default_session_id = (
+        _require_nonblank_str(raw["default_session_id"], path=f"{path}.default_session_id")
+        if "default_session_id" in raw
+        else None
+    )
+    forward_replies = (
+        _require_bool(raw["forward_replies"], path=f"{path}.forward_replies")
+        if "forward_replies" in raw
+        else True
+    )
+    timeout_seconds = (
+        _require_positive_float(raw["timeout_seconds"], path=f"{path}.timeout_seconds")
+        if "timeout_seconds" in raw
+        else 10.0
+    )
+    return FeishuAccountConfig(
+        account_id=account_id,
+        app_id_env=app_id_env,
+        app_secret_env=app_secret_env,
+        namespace=namespace,
+        verification_token_env=verification_token_env,
+        api_base_url=api_base_url,
+        allowed_open_ids=allowed_open_ids,
+        allowed_chat_ids=allowed_chat_ids,
+        allowed_sessions=allowed_sessions,
+        default_chat_id=default_chat_id,
+        default_session_id=default_session_id,
+        forward_replies=forward_replies,
+        timeout_seconds=timeout_seconds,
+    )
+
+
 def parse_bridge_toml(
     text: str,
     *,
@@ -633,6 +772,20 @@ def parse_bridge_toml(
                 )
             )
 
+    feishu: list[FeishuAccountConfig] = []
+    if "feishu" in expanded:
+        feishu_table = _require_table(expanded["feishu"], path="bridge.feishu")
+        for account_id, account_raw in feishu_table.items():
+            account_table = _require_table(account_raw, path=f"bridge.feishu.{account_id}")
+            feishu.append(
+                _parse_feishu(
+                    account_id,
+                    account_table,
+                    path=f"bridge.feishu.{account_id}",
+                    referenced_env_vars=referenced_env_vars,
+                )
+            )
+
     return BridgeConfig(
         service_url=service_url,
         service_token_env=service_token_env,
@@ -641,6 +794,7 @@ def parse_bridge_toml(
         state_path=state_path,
         webhooks=tuple(webhooks),
         telegram=tuple(telegram),
+        feishu=tuple(feishu),
         referenced_env_vars=tuple(dict.fromkeys(referenced_env_vars)),
     )
 

@@ -1,32 +1,22 @@
-"""External channel bridge (HMAC-signed Webhook and Telegram Bot adapters)."""
+"""External channel bridge (HMAC-signed Webhook, Telegram, and Feishu adapters)."""
 
-from ._adapters import (
-    ChannelType,
-    InboundAction,
-    InboundActionKind,
-    OutboundNotification,
-    OutboundReply,
-    TelegramAdapter,
-    WebhookAdapter,
-    build_approval_reply_markup,
-    format_needs_attention_text,
-    format_reply_chunks,
-    parse_telegram_update,
-)
 from ._bridge import BridgeActionResult, ChannelBridge
 from ._config import (
     DEFAULT_BRIDGE_HOST,
     DEFAULT_BRIDGE_PORT,
+    DEFAULT_FEISHU_API_BASE_URL,
     DEFAULT_SERVICE_TOKEN_ENV,
     DEFAULT_SERVICE_URL,
     DEFAULT_TELEGRAM_API_BASE_URL,
     BridgeConfig,
     BridgeConfigError,
+    FeishuAccountConfig,
     TelegramAccountConfig,
     WebhookChannelConfig,
     load_bridge_config,
     parse_bridge_toml,
 )
+from ._feishu import FeishuAdapter, parse_feishu_event
 from ._signature import (
     DEFAULT_DELIVERY_ID_HEADER,
     DEFAULT_SIGNATURE_HEADER,
@@ -45,11 +35,23 @@ from ._store import (
     PendingCorrelation,
     SessionBinding,
 )
+from ._telegram import TelegramAdapter, build_approval_reply_markup, parse_telegram_update
+from ._types import (
+    ChannelType,
+    InboundAction,
+    InboundActionKind,
+    OutboundNotification,
+    OutboundReply,
+    format_needs_attention_text,
+    format_reply_chunks,
+)
+from ._webhook import WebhookAdapter
 
 __all__ = [
     "DEFAULT_BRIDGE_HOST",
     "DEFAULT_BRIDGE_PORT",
     "DEFAULT_DELIVERY_ID_HEADER",
+    "DEFAULT_FEISHU_API_BASE_URL",
     "DEFAULT_SERVICE_TOKEN_ENV",
     "DEFAULT_SERVICE_URL",
     "DEFAULT_SIGNATURE_HEADER",
@@ -63,6 +65,8 @@ __all__ = [
     "ChannelBridge",
     "ChannelType",
     "CorrelationKind",
+    "FeishuAccountConfig",
+    "FeishuAdapter",
     "InMemoryBridgeStore",
     "InboundAction",
     "InboundActionKind",
@@ -81,6 +85,7 @@ __all__ = [
     "format_reply_chunks",
     "load_bridge_config",
     "parse_bridge_toml",
+    "parse_feishu_event",
     "parse_telegram_update",
     "verify_hmac_signature",
     "verify_telegram_secret_token",

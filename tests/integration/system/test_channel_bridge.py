@@ -592,3 +592,142 @@ async def test_telegram_burst_messages_coalesce_via_inbox_batch_policy(tmp_path:
             assert seen == parts
 
     await runtime.close()
+
+
+@spec(
+    given="a Feishu ChannelBridge account connected to a DuraAgent Service",
+    when="Feishu sends a URL verification challenge followed by a text message event",
+    then="echo challenge, forward message to bound Session, and deliver reply via Feishu API",
+)
+async def test_feishu_channel_bridge_challenge_and_message_roundtrip(tmp_path: Path) -> None:
+    from duraagent.clients.cli.bridge import FeishuAccountConfig
+
+    store = SqliteStore(location=tmp_path / "service", now=lambda: datetime.now(UTC))
+    provider = MockModelProvider(
+        [
+            ModelResponse(
+                session_id="template",
+                call_id="template",
+                content="Reply from DuraAgent to Feishu!",
+            ),
+        ]
+    )
+    runtime = create_runtime(
+        store=store,
+        tool_executions=store,
+        extensions=(provider.extension(),),
+        default_session_config=SessionChoices(model=MOCK_MODEL),
+    )
+    await runtime.initialize()
+    endpoint = RuntimeEndpoint(runtime)
+    service_app = create_app(runtime)
+
+    sent_messages: list[dict[str, Any]] = []
+    auth_headers_seen: list[str] = []
+
+    async def _feishu_token(request: web.Request) -> web.Response:
+        body = await request.json()
+        assert body["app_id"] == "cli_test_app"
+        assert body["app_secret"] == "cli_test_secret"
+        return web.json_response({"code": 0, "tenant_access_token": "t-fake-token", "expire": 7200})
+
+    async def _feishu_send_message(request: web.Request) -> web.Response:
+        auth_headers_seen.append(request.headers.get("Authorization", ""))
+        payload = await request.json()
+        sent_messages.append(payload)
+        return web.json_response({"code": 0, "data": {"message_id": f"om_{len(sent_messages)}"}})
+
+    feishu_app = web.Application()
+    feishu_app.router.add_post("/open-apis/auth/v3/tenant_access_token/internal", _feishu_token)
+    feishu_app.router.add_post("/open-apis/im/v1/messages", _feishu_send_message)
+
+    env = {
+        "FEISHU_APP_ID": "cli_test_app",
+        "FEISHU_APP_SECRET": "cli_test_secret",
+        "FEISHU_VERIFY_TOKEN": "feishu-verify-secret",
+    }
+
+    try:
+        async with (
+            TestServer(service_app) as service_server,
+            TestServer(feishu_app) as feishu_server,
+        ):
+            service_url = str(service_server.make_url("/")).rstrip("/")
+            feishu_api_base = str(feishu_server.make_url("/")).rstrip("/")
+            await endpoint.create(session_id="sess-feishu", model="mock/vendor/model")
+
+            bridge_config = BridgeConfig(
+                service_url=service_url,
+                feishu=(
+                    FeishuAccountConfig(
+                        account_id="work",
+                        namespace="default",
+                        app_id_env="FEISHU_APP_ID",
+                        app_secret_env="FEISHU_APP_SECRET",
+                        verification_token_env="FEISHU_VERIFY_TOKEN",
+                        allowed_open_ids=("ou_alice",),
+                        allowed_chat_ids=("oc_chat1",),
+                        default_chat_id="oc_chat1",
+                        default_session_id="sess-feishu",
+                        api_base_url=feishu_api_base,
+                    ),
+                ),
+            )
+            connection = HttpConnection(service_url)
+            bridge = ChannelBridge(connection=connection, config=bridge_config, env=env)
+            bridge_app = bridge.create_web_app(start_background_tasks=True)
+
+            async with TestServer(bridge_app) as bridge_server, ClientSession() as http:
+                url = bridge_server.make_url("/bridge/feishu/work")
+
+                async with http.post(
+                    url,
+                    json={
+                        "type": "url_verification",
+                        "token": "feishu-verify-secret",
+                        "challenge": "chal-123",
+                    },
+                ) as resp:
+                    assert resp.status == 200
+                    assert await resp.json() == {"challenge": "chal-123"}
+
+                async with http.post(
+                    url,
+                    json={
+                        "type": "url_verification",
+                        "token": "wrong-token",
+                        "challenge": "chal-bad",
+                    },
+                ) as resp:
+                    assert resp.status == 401
+
+                event_payload = {
+                    "schema": "2.0",
+                    "header": {
+                        "event_id": "evt-feishu-1",
+                        "event_type": "im.message.receive_v1",
+                        "token": "feishu-verify-secret",
+                    },
+                    "event": {
+                        "sender": {"sender_id": {"open_id": "ou_alice"}},
+                        "message": {
+                            "message_id": "om_in_1",
+                            "chat_id": "oc_chat1",
+                            "message_type": "text",
+                            "content": json.dumps({"text": "Hello from Feishu"}),
+                        },
+                    },
+                }
+                async with http.post(url, json=event_payload) as resp:
+                    assert resp.status == 200
+
+                await _wait_for(
+                    lambda: any(
+                        "Reply from DuraAgent to Feishu!" in m.get("content", "")
+                        for m in sent_messages
+                    )
+                )
+                assert auth_headers_seen[0] == "Bearer t-fake-token"
+                assert sent_messages[0]["receive_id"] == "oc_chat1"
+    finally:
+        await runtime.close()

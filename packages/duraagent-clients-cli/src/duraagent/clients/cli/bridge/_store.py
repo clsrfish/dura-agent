@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 type CorrelationKind = Literal["approval", "inquiry"]
+IM_CHANNEL_TYPES = frozenset({"telegram", "feishu"})
 
 
 def _utc_now() -> str:
@@ -155,6 +156,18 @@ class InMemoryBridgeStore:
             binding.account_id,
             binding.external_chat_id,
         )
+        if binding.channel_type in IM_CHANNEL_TYPES:
+            for existing_key, existing in self._bindings.items():
+                if (
+                    existing_key != key
+                    and existing.namespace == binding.namespace
+                    and existing.session_id == binding.session_id
+                    and existing.channel_type in IM_CHANNEL_TYPES
+                ):
+                    raise ValueError(
+                        f"Session {binding.session_id!r} is already bound to "
+                        f"{existing.channel_type}:{existing.account_id}:{existing.external_chat_id}"
+                    )
         self._bindings[key] = binding
         self._persist()
 

@@ -25,22 +25,24 @@ from duraagent.services.protocol import (
 
 from .._format import unwrap_codec_value
 from ..transport import Connection
-from ._adapters import (
-    InboundAction,
-    OutboundNotification,
-    OutboundReply,
-    TelegramAdapter,
-    WebhookAdapter,
-    parse_telegram_update,
-)
 from ._config import BridgeConfig
+from ._feishu import FeishuAdapter, parse_feishu_event
 from ._store import (
+    IM_CHANNEL_TYPES,
     BridgeStore,
     CorrelationKind,
     InMemoryBridgeStore,
     PendingCorrelation,
     SessionBinding,
 )
+from ._telegram import TelegramAdapter, parse_telegram_update
+from ._types import (
+    ChannelType,
+    InboundAction,
+    OutboundNotification,
+    OutboundReply,
+)
+from ._webhook import WebhookAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +167,9 @@ class ChannelBridge:
         self._telegram: dict[str, TelegramAdapter] = {
             item.account_id: TelegramAdapter(item, env=self._env) for item in config.telegram
         }
+        self._feishu: dict[str, FeishuAdapter] = {
+            item.account_id: FeishuAdapter(item, env=self._env) for item in config.feishu
+        }
 
     @property
     def store(self) -> BridgeStore:
@@ -203,25 +208,19 @@ class ChannelBridge:
         channel_type: str,
         account_id: str,
     ) -> tuple[str, tuple[str, ...], str | None] | None:
-        if channel_type == "webhook":
-            adapter = self._webhooks.get(account_id)
-            if adapter is None:
-                return None
-            return (
-                adapter.config.namespace,
-                adapter.config.allowed_sessions,
-                adapter.config.default_session_id,
-            )
-        if channel_type == "telegram":
-            adapter = self._telegram.get(account_id)
-            if adapter is None:
-                return None
-            return (
-                adapter.config.namespace,
-                adapter.config.allowed_sessions,
-                adapter.config.default_session_id,
-            )
-        return None
+        registry: Mapping[str, WebhookAdapter | TelegramAdapter | FeishuAdapter] | None = {
+            "webhook": self._webhooks,
+            "telegram": self._telegram,
+            "feishu": self._feishu,
+        }.get(channel_type)
+        adapter = registry.get(account_id) if registry is not None else None
+        if adapter is None:
+            return None
+        return (
+            adapter.config.namespace,
+            adapter.config.allowed_sessions,
+            adapter.config.default_session_id,
+        )
 
     async def sync_sessions(self) -> int:
         """Scan current Service sessions and notify for any needing attention."""
@@ -251,14 +250,7 @@ class ChannelBridge:
         namespace = _session_namespace(snapshot["metadata"])
         title = _session_title(snapshot["metadata"])
         calls = snapshot["calls"]
-        waiting_calls = [
-            call
-            for call in calls
-            if call["kind"] == "tool"
-            and call["start"] is not None
-            and call["result"] is None
-            and not call["waiting"]
-        ]
+        waiting_calls = [call for call in calls if call["awaiting_external_result"]]
         if not waiting_calls:
             return 0
 
@@ -328,10 +320,18 @@ class ChannelBridge:
                         )
                     targets_sent += 1
 
-            # 2. Deliver to matching Telegram accounts in this namespace.
+            # 2. Deliver to at most one IM channel (Telegram or Feishu) per Session.
             session_bindings = self._store.bindings_for_session(namespace, session_id)
-            for adapter in self._telegram.values():
-                cfg = adapter.config
+            bound_im = next(
+                (b for b in session_bindings if b.channel_type in IM_CHANNEL_TYPES),
+                None,
+            )
+            for im_type, im_adapter in self._im_adapters():
+                cfg = im_adapter.config
+                if bound_im is not None and (
+                    bound_im.channel_type != im_type or bound_im.account_id != cfg.account_id
+                ):
+                    continue
                 if not self._session_allowed(
                     session_id,
                     snapshot["metadata"],
@@ -339,40 +339,43 @@ class ChannelBridge:
                     allowed_sessions=cfg.allowed_sessions,
                 ):
                     continue
-                chat_ids: list[int] = []
-                for binding in session_bindings:
-                    if binding.channel_type == "telegram" and binding.account_id == cfg.account_id:
-                        with suppress(ValueError):
-                            chat_ids.append(int(binding.external_chat_id))
-                if not chat_ids:
-                    default_chat = adapter.default_outbound_chat_id()
-                    if default_chat is not None:
-                        chat_ids.append(default_chat)
-                for chat_id in dict.fromkeys(chat_ids):
-                    ok = await adapter.send_notification(
-                        notification,
-                        chat_id=chat_id,
-                        session=http_session,
+                target_chat_id = (
+                    bound_im.external_chat_id
+                    if bound_im is not None
+                    else (
+                        str(default_chat)
+                        if (default_chat := im_adapter.default_outbound_chat_id()) is not None
+                        else None
                     )
-                    if ok:
-                        if targets_sent == 0:
-                            primary_channel_type = "telegram"
-                            primary_account_id = cfg.account_id
-                            primary_chat_id = str(chat_id)
-                        existing = self._store.get_binding(
-                            namespace, "telegram", cfg.account_id, str(chat_id)
+                )
+                if target_chat_id is None:
+                    continue
+                ok = await im_adapter.send_notification(
+                    notification,
+                    chat_id=target_chat_id,
+                    session=http_session,
+                )
+                if ok:
+                    if targets_sent == 0:
+                        primary_channel_type = im_type
+                        primary_account_id = cfg.account_id
+                        primary_chat_id = target_chat_id
+                    existing = self._store.get_binding(
+                        namespace, im_type, cfg.account_id, target_chat_id
+                    )
+                    if existing is None or existing.session_id != session_id:
+                        bound_im = SessionBinding(
+                            namespace=namespace,
+                            channel_type=im_type,
+                            account_id=cfg.account_id,
+                            external_chat_id=target_chat_id,
+                            session_id=session_id,
                         )
-                        if existing is None or existing.session_id != session_id:
-                            self._store.set_binding(
-                                SessionBinding(
-                                    namespace=namespace,
-                                    channel_type="telegram",
-                                    account_id=cfg.account_id,
-                                    external_chat_id=str(chat_id),
-                                    session_id=session_id,
-                                )
-                            )
-                        targets_sent += 1
+                        self._store.set_binding(bound_im)
+                    else:
+                        bound_im = existing
+                    targets_sent += 1
+                    break
 
             if targets_sent > 0:
                 self._store.save_correlation(
@@ -457,16 +460,12 @@ class ChannelBridge:
                     if ok:
                         forwarded += 1
                 self._store.set_binding(replace(binding, last_history_index=max_index))
-            elif binding.channel_type == "telegram":
-                adapter = self._telegram.get(binding.account_id)
-                if adapter is None or not adapter.config.forward_replies:
-                    continue
-                try:
-                    chat_id = int(binding.external_chat_id)
-                except ValueError:
+            elif binding.channel_type in IM_CHANNEL_TYPES:
+                im_adapter = self._im_adapter(binding.channel_type, binding.account_id)
+                if im_adapter is None or not im_adapter.config.forward_replies:
                     continue
                 for idx, text in new_replies:
-                    ok = await adapter.send_reply(
+                    ok = await im_adapter.send_reply(
                         OutboundReply(
                             namespace=namespace,
                             session_id=session_id,
@@ -475,13 +474,12 @@ class ChannelBridge:
                             history_index=idx,
                             timestamp=_utc_now(),
                         ),
-                        chat_id=chat_id,
+                        chat_id=binding.external_chat_id,
                         session=http_session,
                     )
                     if ok:
                         forwarded += 1
                 self._store.set_binding(replace(binding, last_history_index=max_index))
-
         return forwarded
 
     async def handle_inbound_action(self, action: InboundAction) -> BridgeActionResult:
@@ -603,6 +601,77 @@ class ChannelBridge:
             )
         return snapshot, None
 
+    def _im_adapters(self) -> list[tuple[ChannelType, TelegramAdapter | FeishuAdapter]]:
+        return [
+            *[("telegram", adapter) for adapter in self._telegram.values()],
+            *[("feishu", adapter) for adapter in self._feishu.values()],
+        ]
+
+    def _im_adapter(
+        self, channel_type: str, account_id: str
+    ) -> TelegramAdapter | FeishuAdapter | None:
+        if channel_type == "telegram":
+            return self._telegram.get(account_id)
+        if channel_type == "feishu":
+            return self._feishu.get(account_id)
+        return None
+
+    def _resolve_correlation(
+        self,
+        action: InboundAction,
+        *,
+        namespace: str,
+        kind_label: str,
+    ) -> tuple[PendingCorrelation | None, str | None, str | None, BridgeActionResult | None]:
+        correlation: PendingCorrelation | None = None
+        session_id = action.session_id
+        call_id = action.call_id
+
+        if action.correlation_id:
+            correlation = self._store.get_correlation(namespace, action.correlation_id)
+            if correlation is None:
+                return (
+                    None,
+                    None,
+                    None,
+                    BridgeActionResult(
+                        accepted=False,
+                        status="unknown_correlation",
+                        http_status=404,
+                        detail=f"Unknown correlation_id: {action.correlation_id}",
+                    ),
+                )
+            if correlation.resolved:
+                return (
+                    None,
+                    None,
+                    None,
+                    BridgeActionResult(
+                        accepted=False,
+                        status="already_resolved",
+                        http_status=409,
+                        detail=f"Correlation already resolved: {action.correlation_id}",
+                        session_id=correlation.session_id,
+                        call_id=correlation.call_id,
+                    ),
+                )
+            session_id = correlation.session_id
+            call_id = correlation.call_id
+
+        if not session_id or not call_id:
+            return (
+                None,
+                None,
+                None,
+                BridgeActionResult(
+                    accepted=False,
+                    status="invalid_request",
+                    http_status=400,
+                    detail=f"{kind_label} requires correlation_id or both session_id and call_id",
+                ),
+            )
+        return correlation, session_id, call_id, None
+
     async def _handle_decision(
         self,
         action: InboundAction,
@@ -611,38 +680,12 @@ class ChannelBridge:
         namespace: str,
         allowed_sessions: tuple[str, ...],
     ) -> BridgeActionResult:
-        correlation: PendingCorrelation | None = None
-        session_id = action.session_id
-        call_id = action.call_id
-
-        if action.correlation_id:
-            correlation = self._store.get_correlation(namespace, action.correlation_id)
-            if correlation is None:
-                return BridgeActionResult(
-                    accepted=False,
-                    status="unknown_correlation",
-                    http_status=404,
-                    detail=f"Unknown correlation_id: {action.correlation_id}",
-                )
-            if correlation.resolved:
-                return BridgeActionResult(
-                    accepted=False,
-                    status="already_resolved",
-                    http_status=409,
-                    detail=f"Correlation already resolved: {action.correlation_id}",
-                    session_id=correlation.session_id,
-                    call_id=correlation.call_id,
-                )
-            session_id = correlation.session_id
-            call_id = correlation.call_id
-
-        if not session_id or not call_id:
-            return BridgeActionResult(
-                accepted=False,
-                status="invalid_request",
-                http_status=400,
-                detail="Decision requires correlation_id or both session_id and call_id",
-            )
+        correlation, session_id, call_id, error_result = self._resolve_correlation(
+            action, namespace=namespace, kind_label="Decision"
+        )
+        if error_result is not None or session_id is None or call_id is None:
+            assert error_result is not None
+            return error_result
 
         _, rejection = await self._verify_target_session(
             session_id,
@@ -699,38 +742,12 @@ class ChannelBridge:
         namespace: str,
         allowed_sessions: tuple[str, ...],
     ) -> BridgeActionResult:
-        correlation: PendingCorrelation | None = None
-        session_id = action.session_id
-        call_id = action.call_id
-
-        if action.correlation_id:
-            correlation = self._store.get_correlation(namespace, action.correlation_id)
-            if correlation is None:
-                return BridgeActionResult(
-                    accepted=False,
-                    status="unknown_correlation",
-                    http_status=404,
-                    detail=f"Unknown correlation_id: {action.correlation_id}",
-                )
-            if correlation.resolved:
-                return BridgeActionResult(
-                    accepted=False,
-                    status="already_resolved",
-                    http_status=409,
-                    detail=f"Correlation already resolved: {action.correlation_id}",
-                    session_id=correlation.session_id,
-                    call_id=correlation.call_id,
-                )
-            session_id = correlation.session_id
-            call_id = correlation.call_id
-
-        if not session_id or not call_id:
-            return BridgeActionResult(
-                accepted=False,
-                status="invalid_request",
-                http_status=400,
-                detail="Reply requires correlation_id or both session_id and call_id",
-            )
+        correlation, session_id, call_id, error_result = self._resolve_correlation(
+            action, namespace=namespace, kind_label="Reply"
+        )
+        if error_result is not None or session_id is None or call_id is None:
+            assert error_result is not None
+            return error_result
 
         _, rejection = await self._verify_target_session(
             session_id,
@@ -781,6 +798,35 @@ class ChannelBridge:
             event_id=receipt["event_id"],
         )
 
+    def _im_binding_conflict(
+        self,
+        *,
+        namespace: str,
+        session_id: str,
+        channel_type: str,
+        account_id: str,
+        external_chat_id: str,
+    ) -> BridgeActionResult | None:
+        if channel_type not in IM_CHANNEL_TYPES:
+            return None
+        for existing in self._store.bindings_for_session(namespace, session_id):
+            if existing.channel_type in IM_CHANNEL_TYPES and (
+                existing.channel_type,
+                existing.account_id,
+                existing.external_chat_id,
+            ) != (channel_type, account_id, external_chat_id):
+                return BridgeActionResult(
+                    accepted=False,
+                    status="session_already_bound",
+                    http_status=409,
+                    detail=(
+                        f"Session {session_id!r} is already bound to "
+                        f"{existing.channel_type}:{existing.account_id}:{existing.external_chat_id}"
+                    ),
+                    session_id=session_id,
+                )
+        return None
+
     async def _handle_bind(
         self,
         action: InboundAction,
@@ -802,6 +848,16 @@ class ChannelBridge:
         )
         if rejection is not None:
             return rejection
+
+        conflict = self._im_binding_conflict(
+            namespace=namespace,
+            session_id=action.session_id,
+            channel_type=action.channel_type,
+            account_id=action.account_id,
+            external_chat_id=action.external_chat_id,
+        )
+        if conflict is not None:
+            return conflict
 
         history = await self._connection.history(session_id=action.session_id)
         last_index = history[-1]["index"] if history else -1
@@ -857,17 +913,16 @@ class ChannelBridge:
                 http_status=404,
                 detail=f"Unknown session: {session_id}",
             )
-        waiting = sum(1 for call in snapshot["calls"] if call["waiting"])
+        waiting = sum(1 for call in snapshot["calls"] if call["awaiting_external_result"])
         detail = f"session={session_id} version={snapshot['version']} waiting_calls={waiting}"
-        if action.channel_type == "telegram":
-            adapter = self._telegram.get(action.account_id)
-            if adapter is not None:
-                with suppress(ValueError):
-                    await adapter.send_text(
-                        int(action.external_chat_id),
-                        detail,
-                        session=await self._http(),
-                    )
+        if action.channel_type in IM_CHANNEL_TYPES:
+            im_adapter = self._im_adapter(action.channel_type, action.account_id)
+            if im_adapter is not None:
+                await im_adapter.send_text(
+                    action.external_chat_id,
+                    detail,
+                    session=await self._http(),
+                )
         return BridgeActionResult(
             accepted=True,
             status="ok",
@@ -968,6 +1023,16 @@ class ChannelBridge:
         )
         if rejection is not None:
             return rejection
+
+        conflict = self._im_binding_conflict(
+            namespace=namespace,
+            session_id=session_id,
+            channel_type=action.channel_type,
+            account_id=action.account_id,
+            external_chat_id=action.external_chat_id,
+        )
+        if conflict is not None:
+            return conflict
 
         if binding is None or binding.session_id != session_id:
             history = await self._connection.history(session_id=session_id)
@@ -1188,6 +1253,74 @@ class ChannelBridge:
                 )
             await asyncio.sleep(adapter.config.polling_interval_seconds)
 
+    async def handle_feishu_http(
+        self,
+        account_id: str,
+        raw_body: bytes,
+    ) -> tuple[int, dict[str, Any]]:
+        def _reject(status: str, http_status: int, detail: str) -> tuple[int, dict[str, Any]]:
+            res = BridgeActionResult(
+                accepted=False, status=status, http_status=http_status, detail=detail
+            )
+            return res.http_status, res.as_dict()
+
+        adapter = self._feishu.get(account_id)
+        if adapter is None:
+            return _reject("unknown_account", 404, f"Unknown feishu account: {account_id}")
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except UnicodeDecodeError, json.JSONDecodeError:
+            return _reject("invalid_json", 400, "Feishu body must be valid UTF-8 JSON")
+        if not isinstance(payload, Mapping):
+            return _reject("invalid_payload", 400, "Feishu payload must be a JSON object")
+        if not adapter.verify_payload_token(payload):
+            return _reject("unauthorized", 401, "Feishu verification token invalid")
+        if payload.get("type") == "url_verification":
+            challenge = payload.get("challenge")
+            if not isinstance(challenge, str) or not challenge:
+                return _reject(
+                    "invalid_payload",
+                    400,
+                    "Feishu url_verification requires a non-empty challenge",
+                )
+            return 200, {"challenge": challenge}
+        result = await self.handle_feishu_event(account_id, payload)
+        return result.http_status, result.as_dict()
+
+    async def handle_feishu_event(
+        self,
+        account_id: str,
+        payload: Mapping[str, Any],
+    ) -> BridgeActionResult:
+        adapter = self._feishu.get(account_id)
+        if adapter is None:
+            return BridgeActionResult(
+                accepted=False,
+                status="unknown_account",
+                http_status=404,
+                detail=f"Unknown feishu account: {account_id}",
+            )
+        action = parse_feishu_event(
+            payload,
+            account_id=account_id,
+            namespace=adapter.config.namespace,
+        )
+        if action is None:
+            return BridgeActionResult(
+                accepted=True,
+                status="ignored",
+                http_status=200,
+                detail="Unsupported or non-actionable Feishu event",
+            )
+        if not adapter.is_sender_allowed(action.sender_id, action.external_chat_id):
+            return BridgeActionResult(
+                accepted=False,
+                status="forbidden",
+                http_status=403,
+                detail="Feishu sender or chat is not in the allowlist",
+            )
+        return await self.handle_inbound_action(action)
+
     def create_web_app(self, *, start_background_tasks: bool = True) -> web.Application:
         """Create an aiohttp web application exposing inbound bridge routes and healthz."""
 
@@ -1197,6 +1330,7 @@ class ChannelBridge:
                     "status": "ok",
                     "webhooks": sorted(self._webhooks),
                     "telegram": sorted(self._telegram),
+                    "feishu": sorted(self._feishu),
                 }
             )
 
@@ -1211,6 +1345,12 @@ class ChannelBridge:
             raw_body = await request.read()
             result = await self.handle_telegram_http(account_id, raw_body, dict(request.headers))
             return web.json_response(result.as_dict(), status=result.http_status)
+
+        async def feishu_handler(request: web.Request) -> web.Response:
+            account_id = request.match_info["account_id"]
+            raw_body = await request.read()
+            status, body = await self.handle_feishu_http(account_id, raw_body)
+            return web.json_response(body, status=status)
 
         async def lifecycle(_app: web.Application):
             tasks: list[asyncio.Task[Any]] = []
@@ -1232,5 +1372,6 @@ class ChannelBridge:
         app.router.add_get("/healthz", healthz)
         app.router.add_post("/bridge/webhook/{channel_id}", webhook_handler)
         app.router.add_post("/bridge/telegram/{account_id}", telegram_handler)
+        app.router.add_post("/bridge/feishu/{account_id}", feishu_handler)
         app.cleanup_ctx.append(lifecycle)
         return app
