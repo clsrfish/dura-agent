@@ -622,7 +622,7 @@ class ChannelBridge:
         *,
         namespace: str,
         kind_label: str,
-    ) -> tuple[PendingCorrelation | None, str | None, str | None, BridgeActionResult | None]:
+    ) -> tuple[PendingCorrelation | None, str, str] | BridgeActionResult:
         correlation: PendingCorrelation | None = None
         session_id = action.session_id
         call_id = action.call_id
@@ -630,47 +630,32 @@ class ChannelBridge:
         if action.correlation_id:
             correlation = self._store.get_correlation(namespace, action.correlation_id)
             if correlation is None:
-                return (
-                    None,
-                    None,
-                    None,
-                    BridgeActionResult(
-                        accepted=False,
-                        status="unknown_correlation",
-                        http_status=404,
-                        detail=f"Unknown correlation_id: {action.correlation_id}",
-                    ),
+                return BridgeActionResult(
+                    accepted=False,
+                    status="unknown_correlation",
+                    http_status=404,
+                    detail=f"Unknown correlation_id: {action.correlation_id}",
                 )
             if correlation.resolved:
-                return (
-                    None,
-                    None,
-                    None,
-                    BridgeActionResult(
-                        accepted=False,
-                        status="already_resolved",
-                        http_status=409,
-                        detail=f"Correlation already resolved: {action.correlation_id}",
-                        session_id=correlation.session_id,
-                        call_id=correlation.call_id,
-                    ),
+                return BridgeActionResult(
+                    accepted=False,
+                    status="already_resolved",
+                    http_status=409,
+                    detail=f"Correlation already resolved: {action.correlation_id}",
+                    session_id=correlation.session_id,
+                    call_id=correlation.call_id,
                 )
             session_id = correlation.session_id
             call_id = correlation.call_id
 
         if not session_id or not call_id:
-            return (
-                None,
-                None,
-                None,
-                BridgeActionResult(
-                    accepted=False,
-                    status="invalid_request",
-                    http_status=400,
-                    detail=f"{kind_label} requires correlation_id or both session_id and call_id",
-                ),
+            return BridgeActionResult(
+                accepted=False,
+                status="invalid_request",
+                http_status=400,
+                detail=f"{kind_label} requires correlation_id or both session_id and call_id",
             )
-        return correlation, session_id, call_id, None
+        return correlation, session_id, call_id
 
     async def _handle_decision(
         self,
@@ -680,12 +665,10 @@ class ChannelBridge:
         namespace: str,
         allowed_sessions: tuple[str, ...],
     ) -> BridgeActionResult:
-        correlation, session_id, call_id, error_result = self._resolve_correlation(
-            action, namespace=namespace, kind_label="Decision"
-        )
-        if error_result is not None or session_id is None or call_id is None:
-            assert error_result is not None
-            return error_result
+        resolved = self._resolve_correlation(action, namespace=namespace, kind_label="Decision")
+        if isinstance(resolved, BridgeActionResult):
+            return resolved
+        correlation, session_id, call_id = resolved
 
         _, rejection = await self._verify_target_session(
             session_id,
@@ -742,12 +725,10 @@ class ChannelBridge:
         namespace: str,
         allowed_sessions: tuple[str, ...],
     ) -> BridgeActionResult:
-        correlation, session_id, call_id, error_result = self._resolve_correlation(
-            action, namespace=namespace, kind_label="Reply"
-        )
-        if error_result is not None or session_id is None or call_id is None:
-            assert error_result is not None
-            return error_result
+        resolved = self._resolve_correlation(action, namespace=namespace, kind_label="Reply")
+        if isinstance(resolved, BridgeActionResult):
+            return resolved
+        correlation, session_id, call_id = resolved
 
         _, rejection = await self._verify_target_session(
             session_id,

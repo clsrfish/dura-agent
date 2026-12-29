@@ -7,6 +7,7 @@ import inspect
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
+from typing import Literal
 
 from duraagent.services.protocol import Json, RequestError
 
@@ -107,9 +108,10 @@ class RemoteToolWorker:
         key = (session_id, call_id)
         handler = self._handlers[tool_name]
         try:
+            outcome: Literal["succeeded", "failed"] = "succeeded"
             try:
                 raw_result = handler(arguments)
-                result = await raw_result if inspect.isawaitable(raw_result) else raw_result
+                result: Json = await raw_result if inspect.isawaitable(raw_result) else raw_result
             except Exception as exc:
                 logger.warning(
                     "Remote tool %s failed for session=%s call=%s: %s",
@@ -118,33 +120,20 @@ class RemoteToolWorker:
                     call_id,
                     exc,
                 )
-                try:
-                    await self._connection.submit_tool_result(
-                        session_id=session_id,
-                        call_id=call_id,
-                        result={"error": str(exc), "error_type": type(exc).__name__},
-                        outcome="failed",
-                    )
-                except Exception as submit_exc:
-                    logger.warning(
-                        "Failed to submit error result for tool=%s session=%s call=%s: %s",
-                        tool_name,
-                        session_id,
-                        call_id,
-                        submit_exc,
-                    )
-                return
+                outcome = "failed"
+                result = {"error": str(exc), "error_type": type(exc).__name__}
 
             try:
                 await self._connection.submit_tool_result(
                     session_id=session_id,
                     call_id=call_id,
                     result=result,
-                    outcome="succeeded",
+                    outcome=outcome,
                 )
             except Exception as submit_exc:
                 logger.warning(
-                    "Failed to submit result for tool=%s session=%s call=%s: %s",
+                    "Failed to submit %s result for tool=%s session=%s call=%s: %s",
+                    outcome,
                     tool_name,
                     session_id,
                     call_id,
