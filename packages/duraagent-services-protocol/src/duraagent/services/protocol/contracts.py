@@ -204,6 +204,7 @@ class CallResource(TypedDict):
     kind: str
     status: str
     waiting: bool
+    awaiting_external_result: bool
     request: dict[str, Json]
     start: dict[str, Json] | None
     result: dict[str, Json] | None

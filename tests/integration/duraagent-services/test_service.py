@@ -556,6 +556,7 @@ async def test_resource_preserves_all_current_work_without_selecting_display_res
             "kind",
             "status",
             "waiting",
+            "awaiting_external_result",
             "request",
             "start",
             "result",

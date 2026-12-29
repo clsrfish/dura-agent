@@ -73,6 +73,7 @@ export interface CallResource {
   kind: string;
   status: "before" | "executing" | "completed";
   waiting: boolean;
+  awaiting_external_result: boolean;
   request: JsonObject;
   start: JsonObject | null;
   result: JsonObject | null;

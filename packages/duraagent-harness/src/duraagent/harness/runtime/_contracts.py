@@ -19,6 +19,7 @@ from duraagent.harness.domain._validation import (
 from duraagent.harness.domain.events import (
     CallRequestEvent,
     Event,
+    ExternalInputEvent,
     ModelCallRequestEvent,
     ToolCallRequestEvent,
     new_id,
@@ -61,7 +62,7 @@ class InboxBatchPolicy:
 
     debounce_seconds: float = 0.0
     max_wait_seconds: float | None = None
-    wake_classifier: Callable[[Event], WakePolicy] | None = None
+    wake_classifier: Callable[[Event], WakePolicy | None] | None = None
 
     def __post_init__(self):
         debounce = _validate_nonnegative_seconds(self.debounce_seconds, "debounce_seconds")
@@ -76,6 +77,23 @@ class InboxBatchPolicy:
             raise TypeError("wake_classifier must be callable")
         object.__setattr__(self, "debounce_seconds", debounce)
         object.__setattr__(self, "max_wait_seconds", max_wait)
+
+    def classify(self, event: Event) -> WakePolicy:
+        """Resolve the effective wake-up policy for an admitted inbox event."""
+        if self.wake_classifier is not None:
+            decision = self.wake_classifier(event)
+            if decision is not None:
+                if decision not in ("immediate", "batch", "passive"):
+                    raise ValueError(
+                        "wake_classifier must return 'immediate', 'batch', or 'passive', "
+                        f"got {decision!r}"
+                    )
+                return decision
+        if self.debounce_seconds <= 0:
+            return "immediate"
+        if isinstance(event, ExternalInputEvent):
+            return "batch"
+        return "immediate"
 
 
 @dataclass(frozen=True, kw_only=True)

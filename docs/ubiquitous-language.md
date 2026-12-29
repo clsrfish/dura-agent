@@ -111,8 +111,9 @@ and transport envelopes map to these concepts without redefining them.
   complete without starting).
 - **Session-owned Agent Inbox**: Unifies user input, explicit resume, execution
   reports, and external notifications as facts in Session history. Queue
-  storage, processing dispositions, and activation are Runtime/infrastructure
-  implementations of that domain concept.
+  storage, processing dispositions, and activation—including debounce batching
+  and tiered wake policies (`immediate`, `batch`, `passive`)—are
+  Runtime/infrastructure implementations that never delay durable admission.
 - **Multiple projections, single history**: Aggregate state, client timelines,
   and `ModelContext` are projections over the same committed Event stream.
   Neither current-work retirement nor compaction deletes history.

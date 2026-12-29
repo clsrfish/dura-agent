@@ -336,11 +336,7 @@ class Runtime:
             execution_state = "idle"
             waiting_call_count = 0
         has_awaiting_receipt = any(
-            isinstance(call, ToolCall)
-            and call.status == "executing"
-            and not call.waiting
-            and call.attempt_failure is None
-            for call in resolved.calls.values()
+            self.is_awaiting_external_result(resolved, call) for call in resolved.calls.values()
         )
         paused_at_turn_limit = _paused_at_turn_limit(resolved.history)
         needs_attention = (
@@ -592,21 +588,26 @@ class Runtime:
             if len(errors) > 1:
                 raise ExceptionGroup("One or more extensions failed to stop", errors)
 
+    def is_awaiting_external_result(self, session: Session, call: object) -> bool:
+        """Whether a Tool Call is paused awaiting an external tool result."""
+        if not (
+            isinstance(call, ToolCall)
+            and call.status == "executing"
+            and not call.waiting
+            and call.attempt_failure is None
+            and call.start is not None
+            and call.result is None
+        ):
+            return False
+        try:
+            composition = self._session_composition(session)
+        except SessionBindingError:
+            return True
+        tool = composition.tools.get(call.request.name)
+        return tool is None or tool.handler is None
+
     def _classify_wake(self, event: Event) -> WakePolicy:
-        classifier = self._batch_policy.wake_classifier
-        if classifier is not None:
-            decision = classifier(event)
-            if decision not in ("immediate", "batch", "passive"):
-                raise ValueError(
-                    "wake_classifier must return 'immediate', 'batch', or 'passive', "
-                    f"got {decision!r}"
-                )
-            return decision
-        if self._batch_policy.debounce_seconds <= 0:
-            return "immediate"
-        if isinstance(event, ExternalInputEvent):
-            return "batch"
-        return "immediate"
+        return self._batch_policy.classify(event)
 
     async def activate(self, *, session_id: str) -> None:
         await self.inspect(session_id=session_id)

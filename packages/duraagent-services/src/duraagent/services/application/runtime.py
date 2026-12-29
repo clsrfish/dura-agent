@@ -964,6 +964,9 @@ class RuntimeEndpoint:
                     "kind": call.request.kind,
                     "status": call.status,
                     "waiting": call.waiting,
+                    "awaiting_external_result": self._runtime.is_awaiting_external_result(
+                        session, call
+                    ),
                     "request": _event(call.request),
                     "start": _event(call.start) if call.start is not None else None,
                     "result": _event(call.result) if call.result is not None else None,

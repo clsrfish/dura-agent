@@ -98,6 +98,7 @@ const CallResourceSchema = v.looseObject({
   kind: v.string(),
   status: v.picklist(["before", "executing", "completed"]),
   waiting: v.boolean(),
+  awaiting_external_result: v.boolean(),
   request: PlainObjectSchema,
   start: v.nullable(PlainObjectSchema),
   result: v.nullable(PlainObjectSchema),
@@ -226,6 +227,7 @@ export function extractInquiryFact(value: CallResource, identity: string): Inqui
   const request = eventFields(value.request, "ToolCallRequestEvent");
   const start = eventFields(value.start, "CallStartedEvent");
   if (
+    !value.awaiting_external_result ||
     value.kind !== "tool" ||
     value.status !== "executing" ||
     value.result !== null ||

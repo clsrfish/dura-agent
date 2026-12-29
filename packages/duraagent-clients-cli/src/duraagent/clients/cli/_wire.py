@@ -142,6 +142,7 @@ SESSION_SCHEMA = {
                     "kind": TEXT,
                     "status": {"enum": ["before", "executing", "completed"]},
                     "waiting": {"type": "boolean"},
+                    "awaiting_external_result": {"type": "boolean"},
                     "request": {"type": "object"},
                     "start": {"type": ["object", "null"]},
                     "result": {"type": ["object", "null"]},
