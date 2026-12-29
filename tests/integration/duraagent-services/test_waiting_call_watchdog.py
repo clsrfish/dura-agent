@@ -61,25 +61,25 @@ async def test_watchdog_settles_timed_out_external_tool_and_skips_inquire(
                 session_id="template",
                 call_id="template",
                 content="",
-                tool_calls=[
+                tool_calls=(
                     ModelToolCall(
                         tool_call_id="tc-ext-timeout",
                         name="remote_exec",
                         arguments={"cmd": "sleep 999"},
-                    )
-                ],
+                    ),
+                ),
             ),
             ModelResponse(
                 session_id="template",
                 call_id="template",
                 content="",
-                tool_calls=[
+                tool_calls=(
                     ModelToolCall(
                         tool_call_id="tc-hitl",
                         name="inquire",
                         arguments={"prompt": "Continue?"},
-                    )
-                ],
+                    ),
+                ),
             ),
             ModelResponse(
                 session_id="template",

@@ -58,25 +58,25 @@ async def test_remote_worker_executes_external_tools_and_reports_results(tmp_pat
                 session_id="template",
                 call_id="template",
                 content="",
-                tool_calls=[
+                tool_calls=(
                     ModelToolCall(
                         tool_call_id="tc-remote-ok",
                         name="mac_mini_exec",
                         arguments={"cmd": "uname -m"},
-                    )
-                ],
+                    ),
+                ),
             ),
             ModelResponse(
                 session_id="template",
                 call_id="template",
                 content="",
-                tool_calls=[
+                tool_calls=(
                     ModelToolCall(
                         tool_call_id="tc-remote-err",
                         name="mac_mini_fail",
                         arguments={"cmd": "bad"},
-                    )
-                ],
+                    ),
+                ),
             ),
             ModelResponse(
                 session_id="template",
